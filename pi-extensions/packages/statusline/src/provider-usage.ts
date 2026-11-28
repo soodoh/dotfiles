@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
 	createProxyUsageStore,
+	type DirectProxyFallback,
 	type ProxyRequestFn,
 	type ProxyUsageStore,
 } from "./cliproxy-usage";
@@ -8,24 +9,33 @@ import {
 	extractOpenAiAccountId,
 	fetchDirectProviderUsage,
 	normalizeBaseUrl,
+	type ProviderUsageAuthKind,
 	parseCachedCopilotUsage,
 } from "./provider-fetchers";
 import {
 	createSharedKeyedCache,
 	isUsageCacheFresh,
 	type SharedKeyedCache,
+	usageSnapshotFreshness,
 } from "./usage-cache";
-import { isRecord, numericField, type ProviderUsageScope } from "./usage-quota";
+import {
+	formatProviderScope,
+	isRecord,
+	numericField,
+	type ProviderUsageScope,
+} from "./usage-quota";
 import {
 	buildProviderUsageCliSnapshot,
+	type CopilotUsageAccount,
 	type CopilotUsageDetails,
 	compareProviderFamilies,
 	LLMHUB_USAGE_PROVIDER_ID,
-	type ProviderUsageAuthKind,
 	type ProviderUsageCliSnapshot,
 	type ProviderUsageRenderOptions,
 	type ProviderUsageRenderSnapshot,
 	type ProviderUsageState,
+	type ResolvedDirectUsageEntry,
+	type ResolvedProxyUsageEntry,
 	renderProviderUsageLine,
 } from "./usage-render";
 
@@ -1289,24 +1299,130 @@ function refreshProviderUsageInStore(
 	});
 }
 
+function buildCopilotUsageAccount(
+	state: ProviderUsageStoreState,
+	targets: ProviderUsageTarget[],
+	now: number,
+): CopilotUsageAccount | undefined {
+	const target = targets.find(
+		(candidate) =>
+			candidate.providerId === "github-copilot" &&
+			candidate.authKind === "oauth",
+	);
+	if (!target) return undefined;
+	const status = state.cache.get(
+		providerCacheKey(state, target.providerId, target.authKind),
+	);
+	const freshness = usageSnapshotFreshness(status, now);
+	return {
+		summary:
+			freshness === "expired"
+				? "?"
+				: (formatProviderScope(status?.scope) ?? "?"),
+		details: freshness === "expired" ? undefined : status?.copilot,
+		state: status?.state ?? "unknown",
+		fetchedAt: status?.fetchedAt,
+		lastAttemptAt: status?.lastAttemptAt,
+		stale: freshness === "stale",
+	};
+}
+
 function buildRenderSnapshot(
 	state: ProviderUsageStoreState,
 	targets: ProviderUsageTarget[],
 ): ProviderUsageRenderSnapshot {
 	hydrateSharedCache(state);
+	const now = Date.now();
+	const proxySnapshot = state.proxyStore.readSnapshot();
+	const directEntries: ResolvedDirectUsageEntry[] = [];
+	const directFallbacks = new Map<string, DirectProxyFallback>();
+	const linkedDirectByAccount = new Map<
+		string,
+		{ active: boolean; families: Set<string> }
+	>();
+
+	for (const target of targets) {
+		const family = providerFamily(target.providerId);
+		const targetKey = providerTargetKey(target.providerId, target.authKind);
+		const status = state.cache.get(
+			providerCacheKey(state, target.providerId, target.authKind),
+		);
+
+		const linkedAccountKey = proxySnapshot?.linkedAccountKey(targetKey);
+		if (linkedAccountKey) {
+			const linked = linkedDirectByAccount.get(linkedAccountKey) ?? {
+				active: false,
+				families: new Set<string>(),
+			};
+			linked.active ||= target.active;
+			linked.families.add(family);
+			linkedDirectByAccount.set(linkedAccountKey, linked);
+		}
+
+		if (isLegacyCodexTarget(target) && status?.scope) {
+			const freshness = usageSnapshotFreshness(status, now);
+			if (freshness !== "expired") {
+				directFallbacks.set(targetKey, {
+					scope: status.scope,
+					freshness,
+					state: status.state,
+					fetchedAt: status.fetchedAt,
+					lastAttemptAt: status.lastAttemptAt,
+				});
+			}
+		}
+
+		if (
+			!isProviderSupportedAuth(target.providerId, target.authKind) ||
+			(proxySnapshot?.targetQuotaState(targetKey) ?? "unlinked") !== "unlinked"
+		) {
+			continue;
+		}
+
+		if (isNativeOpenAiTarget(target)) {
+			directEntries.push({
+				providerId: target.providerId,
+				family,
+				active: target.active,
+				stale: false,
+				alwaysShow: true,
+			});
+			continue;
+		}
+
+		const freshness = usageSnapshotFreshness(status, now);
+		const summary =
+			freshness === "expired" ? undefined : formatProviderScope(status?.scope);
+		directEntries.push({
+			providerId: target.providerId,
+			family,
+			active: target.active,
+			summary,
+			stale: freshness === "stale",
+		});
+	}
+
+	const proxyEntries: ResolvedProxyUsageEntry[] = proxySnapshot
+		? proxySnapshot.resolveAccounts(directFallbacks).map((account) => {
+				const linked = linkedDirectByAccount.get(account.key);
+				return {
+					account,
+					...(linked
+						? {
+								linkedDirect: {
+									active: linked.active,
+									families: [...linked.families],
+								},
+							}
+						: {}),
+				};
+			})
+		: [];
+
 	return {
-		targets: targets.map((target) => ({
-			...target,
-			family: providerFamily(target.providerId),
-			targetKey: providerTargetKey(target.providerId, target.authKind),
-			supported: isProviderSupportedAuth(target.providerId, target.authKind),
-			proxyOnly: isNativeOpenAiTarget(target),
-			proxyFallback: isLegacyCodexTarget(target),
-			status: state.cache.get(
-				providerCacheKey(state, target.providerId, target.authKind),
-			),
-		})),
-		proxySnapshot: state.proxyStore.readSnapshot(),
+		directEntries,
+		proxyEntries,
+		copilot: buildCopilotUsageAccount(state, targets, now),
 	};
 }
 

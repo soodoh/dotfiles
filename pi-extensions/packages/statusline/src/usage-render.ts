@@ -1,14 +1,5 @@
-import type {
-	DirectProxyFallback,
-	ProxySnapshotView,
-	ProxyUsageAccount,
-} from "./cliproxy-usage";
-import { usageSnapshotFreshness } from "./usage-cache";
-import {
-	formatProviderScope,
-	PROVIDER_BADGE_SEPARATOR,
-	type ProviderUsageScope,
-} from "./usage-quota";
+import type { ProxyUsageAccount } from "./cliproxy-usage";
+import { PROVIDER_BADGE_SEPARATOR } from "./usage-quota";
 
 /** Sanitized account data only: never retain identity, organizations, SKU or tokens. */
 export type CopilotQuota = {
@@ -41,38 +32,29 @@ export type ProviderUsageRenderOptions = {
 	activeProxy?: boolean;
 };
 
-export type ProviderUsageAuthKind = "oauth" | "api_key" | "unknown";
 export type ProviderUsageState = "ready" | "unknown" | "error" | "unsupported";
 
-export type ProviderUsageStatusView = {
-	state: ProviderUsageState;
-	scope?: ProviderUsageScope;
-	copilot?: CopilotUsageDetails;
-	fetchedAt?: number;
-	lastAttemptAt?: number;
-};
-
-export type ProviderUsageRenderTarget = {
+export type ResolvedDirectUsageEntry = {
 	providerId: string;
-	authKind: ProviderUsageAuthKind;
-	active: boolean;
 	family: string;
-	targetKey: string;
-	supported: boolean;
-	proxyOnly?: boolean;
-	proxyFallback?: boolean;
-	status?: ProviderUsageStatusView;
+	active: boolean;
+	summary?: string;
+	stale: boolean;
+	alwaysShow?: boolean;
 };
 
-export type ProxyUsageView = Pick<
-	ProxySnapshotView,
-	"targetQuotaState" | "linkedAccountKey" | "resolveAccounts"
->;
+export type ResolvedProxyUsageEntry = {
+	account: ProxyUsageAccount;
+	linkedDirect?: {
+		active: boolean;
+		families: string[];
+	};
+};
 
 export type ProviderUsageRenderSnapshot = {
-	targets: ProviderUsageRenderTarget[];
-	proxySnapshot?: ProxyUsageView;
-	now?: number;
+	directEntries: ResolvedDirectUsageEntry[];
+	proxyEntries: ResolvedProxyUsageEntry[];
+	copilot?: CopilotUsageAccount;
 };
 
 export type CopilotUsageAccount = {
@@ -133,164 +115,85 @@ function providerDisplayLabel(family: string, providerId: string): string {
 	}
 }
 
-function providerUsageLabelsForTarget(
-	target: ProviderUsageRenderTarget,
-	now: number,
-): string[] {
-	if (target.proxyOnly) {
-		return [`${providerDisplayLabel(target.family, target.providerId)} ?`];
-	}
-	const status = target.status;
-	const freshness = usageSnapshotFreshness(status, now);
-	const scopeText =
-		freshness === "expired" ? undefined : formatProviderScope(status?.scope);
-	if (!scopeText && !target.active) return [];
-	return [
-		`${providerDisplayLabel(target.family, target.providerId)} ${scopeText ? `${scopeText}${freshness === "stale" ? " !" : ""}` : "?"}`,
-	];
+function formatDirectEntry(
+	entry: ResolvedDirectUsageEntry,
+	active: boolean,
+): string | undefined {
+	const label = providerDisplayLabel(entry.family, entry.providerId);
+	if (!entry.summary && !active && !entry.alwaysShow) return undefined;
+	return `${label} ${entry.summary ? `${entry.summary}${entry.stale ? " !" : ""}` : "?"}`;
 }
 
-function isTargetActive(
-	target: ProviderUsageRenderTarget,
-	activeFamilyOverride?: string,
-): boolean {
-	return (
-		target.active ||
-		(activeFamilyOverride !== undefined &&
-			target.family === activeFamilyOverride)
-	);
-}
-
-function directProviderUsageBadges(
-	targets: ProviderUsageRenderTarget[],
+function directUsageBadges(
+	entries: ResolvedDirectUsageEntry[],
 	activeOnly: boolean,
 	activeFamilyOverride: string | undefined,
-	proxySnapshot: ProxyUsageView | undefined,
-	now: number,
 ): { active: boolean; text: string }[] {
-	return targets
-		.filter(
-			(target) =>
-				target.supported &&
-				(proxySnapshot?.targetQuotaState(target.targetKey) ?? "unlinked") ===
-					"unlinked",
-		)
-		.map((target) => ({
-			...target,
-			active: isTargetActive(target, activeFamilyOverride),
+	return entries
+		.map((entry) => ({
+			entry,
+			active:
+				entry.active ||
+				(activeFamilyOverride !== undefined &&
+					entry.family === activeFamilyOverride),
 		}))
-		.filter((target) => !activeOnly || target.active)
-		.sort((a, b) => compareProviderFamilies(a.family, b.family))
-		.flatMap((target) =>
-			providerUsageLabelsForTarget(target, now).map((text) => ({
-				active: target.active,
-				text,
-			})),
-		);
-}
-
-function buildCopilotUsageAccount(
-	targets: ProviderUsageRenderTarget[],
-	now: number,
-): CopilotUsageAccount | undefined {
-	const target = targets.find(
-		(candidate) =>
-			candidate.providerId === "github-copilot" &&
-			candidate.authKind === "oauth",
-	);
-	if (!target) return undefined;
-	const status = target.status;
-	const freshness = usageSnapshotFreshness(status, now);
-	return {
-		summary:
-			freshness === "expired"
-				? "?"
-				: (formatProviderScope(status?.scope) ?? "?"),
-		details: freshness === "expired" ? undefined : status?.copilot,
-		state: status?.state ?? "unknown",
-		fetchedAt: status?.fetchedAt,
-		lastAttemptAt: status?.lastAttemptAt,
-		stale: freshness === "stale",
-	};
-}
-
-function directProxyFallbacks(
-	targets: ProviderUsageRenderTarget[],
-	now: number,
-): Map<string, DirectProxyFallback> {
-	const fallbacks = new Map<string, DirectProxyFallback>();
-	for (const target of targets) {
-		if (!target.proxyFallback) continue;
-		const status = target.status;
-		if (!status?.scope) continue;
-		const freshness = usageSnapshotFreshness(status, now);
-		if (freshness === "expired") continue;
-		fallbacks.set(target.targetKey, {
-			scope: status.scope,
-			freshness,
-			state: status.state,
-			fetchedAt: status.fetchedAt,
-			lastAttemptAt: status.lastAttemptAt,
+		.filter(({ active }) => !activeOnly || active)
+		.sort((a, b) => compareProviderFamilies(a.entry.family, b.entry.family))
+		.flatMap(({ entry, active }) => {
+			const text = formatDirectEntry(entry, active);
+			return text ? [{ active, text }] : [];
 		});
-	}
-	return fallbacks;
 }
 
-function resolveProxyAccounts(
-	targets: ProviderUsageRenderTarget[],
-	proxySnapshot: ProxyUsageView | undefined,
-	now: number,
-): ProxyUsageAccount[] {
-	if (!proxySnapshot) return [];
-	return proxySnapshot.resolveAccounts(directProxyFallbacks(targets, now));
+function isLinkedDirectActive(
+	entry: ResolvedProxyUsageEntry,
+	activeFamilyOverride: string | undefined,
+): boolean {
+	if (!entry.linkedDirect) return false;
+	return (
+		entry.linkedDirect.active ||
+		(activeFamilyOverride !== undefined &&
+			entry.linkedDirect.families.includes(activeFamilyOverride))
+	);
 }
 
 function renderProxyUsageBadges(
-	targets: ProviderUsageRenderTarget[],
-	proxySnapshot: ProxyUsageView | undefined,
+	entries: ResolvedProxyUsageEntry[],
 	options: {
 		compact: boolean;
 		activeOnly: boolean;
 		activeFamilyOverride?: string;
 		activeProxy: boolean;
-		now: number;
-		resolvedProxyAccounts?: ProxyUsageAccount[];
 	},
 	renderPart: (text: string, active: boolean) => string,
 ): string[] {
-	if (!proxySnapshot) return [];
-	const linked = new Map<string, boolean>();
-	for (const target of targets) {
-		const accountKey = proxySnapshot.linkedAccountKey(target.targetKey);
-		if (!accountKey) continue;
-		linked.set(
-			accountKey,
-			!!linked.get(accountKey) ||
-				isTargetActive(target, options.activeFamilyOverride),
+	if (entries.length === 0) return [];
+	const valid = entries
+		.map((entry) => ({
+			entry,
+			directActive: isLinkedDirectActive(entry, options.activeFamilyOverride),
+		}))
+		.filter(
+			({ directActive }) =>
+				!options.activeOnly || options.activeProxy || directActive,
 		);
-	}
-	const accounts =
-		options.resolvedProxyAccounts ??
-		resolveProxyAccounts(targets, proxySnapshot, options.now);
-	const valid = accounts.filter(
-		(account) =>
-			!options.activeOnly || options.activeProxy || linked.get(account.key),
-	);
 	const visible = options.compact ? valid.slice(0, 2) : valid;
-	const scopes = visible.map((account) => {
-		const proxyActive = options.activeProxy && !account.disabled;
-		if (linked.has(account.key)) {
-			const directActive = linked.get(account.key) === true;
-			return `${renderPart(OPENAI_LOGO, directActive)} ${renderPart(CODEX_PROXY_LOGO, proxyActive)} ${renderPart(account.summary, directActive || proxyActive)}`;
+	const scopes = visible.map(({ entry, directActive }) => {
+		const proxyActive = options.activeProxy && !entry.account.disabled;
+		if (entry.linkedDirect) {
+			return `${renderPart(OPENAI_LOGO, directActive)} ${renderPart(CODEX_PROXY_LOGO, proxyActive)} ${renderPart(entry.account.summary, directActive || proxyActive)}`;
 		}
-		return renderPart(`${CODEX_PROXY_LOGO} ${account.summary}`, proxyActive);
+		return renderPart(
+			`${CODEX_PROXY_LOGO} ${entry.account.summary}`,
+			proxyActive,
+		);
 	});
 	if (scopes.length === 0) return [];
 	if (options.compact && valid.length > visible.length) {
 		scopes.push(renderPart(`+${valid.length - visible.length}`, false));
 	}
 	return [
-		`${scopes.join(renderPart(PROVIDER_BADGE_SEPARATOR, false))}${valid.some((account) => account.stale) ? renderPart(" !", false) : ""}`,
+		`${scopes.join(renderPart(PROVIDER_BADGE_SEPARATOR, false))}${valid.some(({ entry }) => entry.account.stale) ? renderPart(" !", false) : ""}`,
 	];
 }
 
@@ -301,21 +204,16 @@ function renderUsageLine(
 		activeFamilyOverride?: string;
 		compact: boolean;
 		activeProxy: boolean;
-		now: number;
-		resolvedProxyAccounts?: ProxyUsageAccount[];
 	},
 	renderPart: (text: string, active: boolean) => string,
 ): string | undefined {
-	const directBadges = directProviderUsageBadges(
-		snapshot.targets,
+	const directBadges = directUsageBadges(
+		snapshot.directEntries,
 		options.activeOnly,
 		options.activeFamilyOverride,
-		snapshot.proxySnapshot,
-		options.now,
 	).map(({ active, text }) => renderPart(text, active));
 	const proxyBadges = renderProxyUsageBadges(
-		snapshot.targets,
-		snapshot.proxySnapshot,
+		snapshot.proxyEntries,
 		options,
 		renderPart,
 	);
@@ -329,7 +227,6 @@ export function renderProviderUsageLine(
 	snapshot: ProviderUsageRenderSnapshot,
 	options: ProviderUsageRenderOptions,
 ): string | undefined {
-	const now = snapshot.now ?? Date.now();
 	const renderActive =
 		options.renderActive ?? ((text: string) => options.theme.fg("dim", text));
 	return renderUsageLine(
@@ -339,7 +236,6 @@ export function renderProviderUsageLine(
 			activeFamilyOverride: options.activeFamilyOverride,
 			compact: false,
 			activeProxy: options.activeProxy ?? false,
-			now,
 		},
 		(text, active) =>
 			active ? renderActive(text) : options.theme.fg("dim", text),
@@ -349,14 +245,8 @@ export function renderProviderUsageLine(
 export function buildProviderUsageCliSnapshot(
 	snapshot: ProviderUsageRenderSnapshot,
 ): ProviderUsageCliSnapshot {
-	const now = snapshot.now ?? Date.now();
-	const nonCopilotTargets = snapshot.targets.filter(
-		(target) => target.providerId !== "github-copilot",
-	);
-	const proxyAccounts = resolveProxyAccounts(
-		snapshot.targets,
-		snapshot.proxySnapshot,
-		now,
+	const nonCopilotEntries = snapshot.directEntries.filter(
+		(entry) => entry.providerId !== "github-copilot",
 	);
 	return {
 		text:
@@ -366,21 +256,13 @@ export function buildProviderUsageCliSnapshot(
 					activeOnly: false,
 					compact: true,
 					activeProxy: false,
-					now,
-					resolvedProxyAccounts: proxyAccounts,
 				},
 				(text) => text,
 			) ?? "",
-		directText: directProviderUsageBadges(
-			nonCopilotTargets,
-			false,
-			undefined,
-			snapshot.proxySnapshot,
-			now,
-		)
+		directText: directUsageBadges(nonCopilotEntries, false, undefined)
 			.map(({ text }) => text)
 			.join(PROVIDER_BADGE_SEPARATOR),
-		copilot: buildCopilotUsageAccount(snapshot.targets, now),
-		proxyAccounts,
+		copilot: snapshot.copilot,
+		proxyAccounts: snapshot.proxyEntries.map((entry) => entry.account),
 	};
 }

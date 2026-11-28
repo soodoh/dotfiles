@@ -10,10 +10,11 @@ import {
 import {
 	type CopilotUsageDetails,
 	LLMHUB_USAGE_PROVIDER_ID,
-	type ProviderUsageAuthKind,
 	type ProviderUsageState,
 } from "./usage-render";
 import { parseRetryAfterMs, retryUsageRequest } from "./usage-retry";
+
+export type ProviderUsageAuthKind = "oauth" | "api_key" | "unknown";
 
 const PROVIDER_USAGE_FETCH_TIMEOUT_MS = 5000;
 const PROVIDER_USAGE_FETCH_MAX_ATTEMPTS = 3;
