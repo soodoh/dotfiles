@@ -15,7 +15,7 @@ from pathlib import Path
 from types import ModuleType
 from urllib.parse import urlsplit
 
-from mise_resolution import CONFIG_FILES, LOCK_FILES
+from mise_resolution import CONFIG_FILES, LOCK_FILES, read_tool_declarations
 
 ROOT = Path(__file__).resolve().parent
 
@@ -35,23 +35,18 @@ def load_mise_lock_module() -> ModuleType:
 
 
 def tool_version(specification: object) -> str:
-    if isinstance(specification, str):
-        return specification
-    if isinstance(specification, dict) and isinstance(
-        specification.get("version"), str
-    ):
-        return specification["version"]
-    raise TypeError(f"unsupported tool specification: {specification!r}")
+    requests = read_tool_declarations({"tool": specification}, "mise.toml")["tool"]
+    if len(requests) != 1:
+        raise ValueError(f"expected single tool request, got {len(requests)}")
+    return requests[0].version
 
 
-def host_tools(tools: dict) -> dict:
+def host_tool_versions(tools: dict) -> dict[str, list[str]]:
     host_os = "macos" if sys.platform == "darwin" else sys.platform
     return {
-        tool: specification
-        for tool, specification in tools.items()
-        if not isinstance(specification, dict)
-        or not specification.get("os")
-        or host_os in specification["os"]
+        tool: selected
+        for tool, requests in read_tool_declarations(tools, "mise.toml").items()
+        if (selected := [r.version for r in requests if r.supports_os(host_os)])
     }
 
 
@@ -83,8 +78,10 @@ class MisePolicyTests(unittest.TestCase):
             def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
                 stage = Path(kwargs["cwd"])
                 args = tuple(command[3:])
-                self.assertIn(
-                    mise_lock.UNLOCKED_CONFIG, (stage / "mise.toml").read_text()
+                self.assertFalse(
+                    tomllib.loads((stage / "mise.toml").read_text())["tool_config"][
+                        "locked"
+                    ]
                 )
                 with calls_lock:
                     if args[2] == "upgrade":
@@ -96,8 +93,10 @@ class MisePolicyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
             mise_lock.update_unsupported_tools(repo_copy, run_command=fake_run)
-            self.assertIn(
-                mise_lock.LOCKED_CONFIG, (repo_copy / "mise.toml").read_text()
+            self.assertTrue(
+                tomllib.loads((repo_copy / "mise.toml").read_text())["tool_config"][
+                    "locked"
+                ]
             )
 
         self.assertEqual(
@@ -1052,13 +1051,7 @@ class MiseConfigurationTests(unittest.TestCase):
                             tool: [record["requested_version"] for record in records]
                             for tool, records in json.loads(result.stdout).items()
                         }
-                        self.assertEqual(
-                            selected,
-                            {
-                                tool: [tool_version(specification)]
-                                for tool, specification in host_tools(expected).items()
-                            },
-                        )
+                        self.assertEqual(selected, host_tool_versions(expected))
 
     def test_workstation_profile_can_be_overridden_explicitly(self) -> None:
         mise = shutil.which("mise")
@@ -1078,10 +1071,10 @@ class MiseConfigurationTests(unittest.TestCase):
                     for tool, records in json.loads(result.stdout).items()
                 }
                 other_config = self.personal if other == "personal" else self.work
-                self.assertEqual(selected, {
-                    tool: [tool_version(specification)]
-                    for tool, specification in host_tools(self.base["tools"] | other_config["tools"]).items()
-                })
+                self.assertEqual(
+                    selected,
+                    host_tool_versions(self.base["tools"] | other_config["tools"]),
+                )
 
     def test_workstation_global_settings_work_without_shell_exports(self) -> None:
         mise = shutil.which("mise")

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -528,9 +529,10 @@ class MiseLockTests(unittest.TestCase):
                 generation_root = Path(kwargs["cwd"])
                 observed_roots.append(generation_root)
                 self.assertNotEqual(generation_root, root)
-                self.assertIn(
-                    self.module.UNLOCKED_CONFIG,
-                    (generation_root / "mise.toml").read_text(),
+                self.assertFalse(
+                    tomllib.loads((generation_root / "mise.toml").read_text())[
+                        "tool_config"
+                    ]["locked"]
                 )
                 self.assertEqual(
                     tuple(command[3:]),
@@ -617,9 +619,10 @@ class MiseLockTests(unittest.TestCase):
                 name: (root / name).read_bytes() for name in self.module.CONFIG_FILES
             }
             self.assertEqual(after, before)
-            self.assertIn(
-                self.module.LOCKED_CONFIG,
-                (root / "mise.toml").read_text(),
+            self.assertTrue(
+                tomllib.loads((root / "mise.toml").read_text())["tool_config"][
+                    "locked"
+                ]
             )
 
     def test_check_lockfiles_rejects_mise_resolution_warnings(self) -> None:
@@ -637,6 +640,25 @@ class MiseLockTests(unittest.TestCase):
 
             with self.assertRaisesRegex(SystemExit, "Failed to resolve"):
                 self.module.check_lockfiles(root, run_command=warn_run)
+
+    def test_set_tool_locking_stops_at_array_of_tables_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "mise.toml").write_text(
+                "[tool_config]\n"
+                "locked = true  # enforce locks\n"
+                "\n"
+                "[[hooks]]\n"
+                "locked = true\n"
+            )
+            self.module.set_tool_locking(root, locked=False)
+            parsed = tomllib.loads((root / "mise.toml").read_text())
+            self.assertFalse(parsed["tool_config"]["locked"])
+            self.assertEqual(parsed["hooks"], [{"locked": True}])
+            self.module.set_tool_locking(root, locked=True)
+            parsed = tomllib.loads((root / "mise.toml").read_text())
+            self.assertTrue(parsed["tool_config"]["locked"])
+            self.assertEqual(parsed["hooks"], [{"locked": True}])
 
 
 if __name__ == "__main__":

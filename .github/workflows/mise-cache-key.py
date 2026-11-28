@@ -1,6 +1,7 @@
 """Build CI cache keys from mise inputs that affect installed tools."""
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -8,17 +9,167 @@ import re
 import subprocess
 import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 # Executing this helper by path puts .github/workflows, not the root, on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from mise_resolution import RunCommand, resolve_cache_declarations
+from mise_resolution import (
+    PLATFORM_PREFIX,
+    LockRecords,
+    Record,
+    RunCommand,
+    ToolRequest,
+    expand_http_url,
+    read_tool_declarations,
+    resolve_projected_configs,
+)
 
 # v4 hashes ordered requests per tool instead of one request per tool.
 SCHEMA = "mise-tools-v4"
 # Default to invalidating on new settings; these only govern workstation state.
 NON_INSTALL_SETTINGS = {"age", "dotfiles"}
+
+
+@dataclass(frozen=True)
+class ResolvedCacheEntry:
+    request: ToolRequest
+    version: str
+    lock_entries: list[Record]
+
+    def backend_metadata(self) -> list[Record]:
+        return [
+            {
+                key: lock_entry[key]
+                for key in ("backend", "options")
+                if key in lock_entry
+            }
+            for lock_entry in self.lock_entries
+        ]
+
+
+def _project_record(record: Record, platform: str) -> Record:
+    """Keep the record's metadata and only the requested platform's artifact."""
+    platform_key = f"{PLATFORM_PREFIX}{platform}"
+    return {
+        key: value
+        for key, value in record.items()
+        if not key.startswith(PLATFORM_PREFIX) or key == platform_key
+    }
+
+
+def _check_cache_template_inputs(source: str, tool: str, request: ToolRequest) -> None:
+    """Reject templated inputs except {{ version }} inside http: archive URLs."""
+    error_message = f"{tool}: templated tool inputs require a cache-key policy review"
+    reviewed = copy.deepcopy(request.options)
+    if tool.startswith("http:"):
+        for options in (reviewed, *reviewed.get("platforms", {}).values()):
+            if isinstance(url := options.get("url"), str):
+                try:
+                    options["url"] = expand_http_url(url, version="")
+                except ValueError as error:
+                    raise ValueError(error_message) from error
+    encoded = json.dumps([source, tool, request.version, reviewed])
+    if any(marker in encoded for marker in ("{{", "{%", "{#")):
+        raise ValueError(error_message)
+
+
+def resolve_cache_declarations(
+    root: Path,
+    config: dict[str, Any],
+    lock: dict[str, Any],
+    *,
+    platform: str,
+    run_command: RunCommand = subprocess.run,
+) -> dict[str, dict[str, list[ResolvedCacheEntry]]]:
+    """Resolve active root and task tool declarations for one target platform."""
+    operating_system = platform.split("-", 1)[0]
+    locks = LockRecords("mise.lock", lock)
+
+    def active(tools: object, source: str) -> dict[str, list[ToolRequest]]:
+        return {
+            tool: selected
+            for tool, requests in read_tool_declarations(tools, source).items()
+            if (selected := [r for r in requests if r.supports_os(operating_system)])
+        }
+
+    declarations: dict[str, dict[str, list[ToolRequest]]] = {
+        "root": active(config.get("tools", {}), "mise.toml")
+    }
+    for task_name, task in config.get("tasks", {}).items():
+        if (
+            isinstance(task, dict)
+            and "tools" in task
+            and (tools := active(task["tools"], f"mise.toml: task {task_name}"))
+        ):
+            declarations[f"task:{task_name}"] = tools
+
+    for source, tools in declarations.items():
+        for tool, requests in tools.items():
+            for request in requests:
+                _check_cache_template_inputs(source, tool, request)
+
+    # `mise ls` does not include task tools. Project every distinct declaration
+    # into [tools] so root and task requests use the same native resolver, even
+    # when they request different versions of one tool. Never modify the checkout.
+    projected_tools: dict[str, list[ToolRequest]] = {}
+    for source_tools in declarations.values():
+        for tool, requests in source_tools.items():
+            versions = projected_tools.setdefault(tool, [])
+            for request in requests:
+                if request not in versions:
+                    versions.append(request)
+
+    records, diagnostics = resolve_projected_configs(
+        root,
+        {"mise.toml": config},
+        {"mise.toml": projected_tools},
+        root_config_only=True,
+        unlocked=True,
+        run_command=run_command,
+    )
+    if diagnostics:
+        print(diagnostics, file=sys.stderr)
+
+    versions: dict[tuple[str, str], str] = {}
+    for tool, resolved_versions in records.items():
+        for request_version, version in resolved_versions:
+            key = (tool, request_version)
+            if key in versions and versions[key] != version:
+                raise ValueError(
+                    f"mise returned ambiguous versions for {tool}@{request_version}"
+                )
+            versions[key] = version
+
+    result: dict[str, dict[str, list[ResolvedCacheEntry]]] = {}
+    for source, tools in declarations.items():
+        result[source] = {}
+        for tool, requests in tools.items():
+            resolved_entries: list[ResolvedCacheEntry] = []
+            for request in requests:
+                version = versions.get((tool, request.version))
+                if version is None:
+                    raise ValueError(
+                        f"mise did not resolve {tool}@{request.version}"
+                    )
+                entries = [
+                    _project_record(record, platform)
+                    for record in locks.matching(tool, version)
+                ]
+                if source == "root" and not entries:
+                    raise ValueError(
+                        f"{tool}@{version} has no matching mise.lock entry"
+                    )
+                resolved_entries.append(
+                    ResolvedCacheEntry(
+                        request=request,
+                        version=version,
+                        lock_entries=entries,
+                    )
+                )
+            result[source][tool] = resolved_entries
+    return result
 
 
 def canonical_hash(value: Any) -> str:
