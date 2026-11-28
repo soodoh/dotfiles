@@ -2,7 +2,6 @@ import { describe, expect, test, vi } from "vitest";
 import {
 	type AutoTitleState,
 	createTitleOwnershipState,
-	type GenerationLease,
 } from "./title-ownership";
 
 const INITIAL_STATE: AutoTitleState = {
@@ -13,169 +12,138 @@ const INITIAL_STATE: AutoTitleState = {
 	initialFallback: false,
 };
 
-function requireLease<T extends GenerationLease>(lease: T | undefined): T {
-	expect(lease).toBeDefined();
-	if (!lease) throw new Error("expected lease");
-	return lease;
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
 }
 
 describe("createTitleOwnershipState", () => {
-	test("releases ownership and aborts in-flight refinement when session name is cleared to undefined", () => {
+	test("releases ownership and aborts in-flight refinement when session name is cleared to undefined", async () => {
+		const persistedStates: AutoTitleState[] = [];
+		const persistedTitles: AutoTitleState[] = [];
 		const state = createTitleOwnershipState({
 			maxRecentRawRequests: 4,
 			timeoutMs: 5_000,
+			persistState: (next) => persistedStates.push(next),
+			persistTitle: (next) => {
+				persistedTitles.push(next);
+				state.handleSessionInfoChanged(next.title);
+			},
 		});
-		const persisted: AutoTitleState[] = [];
 
-		const initialLease = requireLease(state.beginInitial(undefined));
-		expect(
-			initialLease.commit(
-				{ name: undefined, released: false },
-				INITIAL_STATE,
-				(committed) => {
-					state.handleSessionInfoChanged(committed.title, (s) =>
-						persisted.push(s),
-					);
-				},
-			),
-		).toBe(true);
-		initialLease.finish();
+		const committedInitial = await state.runInitial({
+			currentSessionName: undefined,
+			readTitleInfo: () => ({ name: undefined, released: false }),
+			parentSignal: undefined,
+			prepare: async () => "ready",
+			generate: async () => INITIAL_STATE,
+		});
+		expect(committedInitial).toBe(true);
+		expect(persistedTitles).toEqual([INITIAL_STATE]);
 
-		const refinementLease = requireLease(
-			state.beginRefinement(INITIAL_STATE.title, {
-				name: INITIAL_STATE.title,
-				released: false,
-			}),
-		);
-		const generation = refinementLease.createController(undefined);
+		const gate = deferred<string | undefined>();
+		let capturedSignal: AbortSignal | undefined;
+		const refinementPromise = state.runRefinement({
+			candidate: INITIAL_STATE,
+			readTitleInfo: () => ({ name: INITIAL_STATE.title, released: false }),
+			parentSignal: undefined,
+			prepare: async () => "ready",
+			generate: async (_prepared, _recent, signal) => {
+				capturedSignal = signal;
+				return gate.promise;
+			},
+		});
+
+		await vi.waitFor(() => expect(capturedSignal).toBeDefined());
 
 		// Clearing the title fires session_info_changed with name === undefined.
-		state.handleSessionInfoChanged(undefined, (s) => persisted.push(s));
+		state.handleSessionInfoChanged(undefined);
 
-		expect(generation.controller.signal.aborted).toBe(true);
+		expect(capturedSignal?.aborted).toBe(true);
 		expect(state.refinementCandidate()).toBeUndefined();
-		expect(persisted).toEqual([{ ...INITIAL_STATE, ownershipReleased: true }]);
-		expect(
-			refinementLease.commit(
-				{ name: INITIAL_STATE.title, released: false },
-				{
-					...INITIAL_STATE,
-					title: "Refined title",
-					phase: "refinement",
-					refinementAttempted: true,
-				},
-				() => {
-					throw new Error("should not apply after ownership release");
-				},
-			),
-		).toBe(false);
+		expect(persistedStates).toEqual([
+			{ ...INITIAL_STATE, refinementAttempted: true },
+			{ ...INITIAL_STATE, refinementAttempted: true, ownershipReleased: true },
+		]);
 
-		generation.cleanup();
-		refinementLease.finish();
+		gate.resolve("Refined title");
+		expect(await refinementPromise).toBe(false);
+		expect(persistedTitles).toEqual([INITIAL_STATE]);
 	});
 
-	test("stale lease createController aborts immediately without clobbering a newer epoch controller", () => {
+	test("branch restore supersedes an in-flight run without clobbering the newer epoch abort controller", async () => {
+		const persistedTitles: AutoTitleState[] = [];
 		const state = createTitleOwnershipState({
 			maxRecentRawRequests: 4,
 			timeoutMs: 5_000,
+			persistState: vi.fn(),
+			persistTitle: (next) => persistedTitles.push(next),
 		});
 
-		const staleLease = requireLease(state.beginInitial(undefined));
+		const stalePrepare = deferred<string | undefined>();
+		let staleGenerateCalled = false;
+		const staleRun = state.runInitial({
+			currentSessionName: undefined,
+			readTitleInfo: () => ({ name: undefined, released: false }),
+			parentSignal: undefined,
+			prepare: () => stalePrepare.promise,
+			generate: async () => {
+				staleGenerateCalled = true;
+				return INITIAL_STATE;
+			},
+		});
 
-		// Branch restore advances the epoch and supersedes staleLease.
+		// Branch restore advances the epoch and supersedes staleRun.
 		state.restore({
 			branchState: undefined,
 			titleInfo: { name: undefined, released: false },
 			hasExistingRequests: false,
 		});
 
-		const currentLease = requireLease(state.beginInitial(undefined));
-		const activeGen = currentLease.createController(undefined);
+		const activeGate = deferred<AutoTitleState | undefined>();
+		let activeSignal: AbortSignal | undefined;
+		const activeRun = state.runInitial({
+			currentSessionName: undefined,
+			readTitleInfo: () => ({ name: undefined, released: false }),
+			parentSignal: undefined,
+			prepare: async () => "ready",
+			generate: async (_prepared, signal) => {
+				activeSignal = signal;
+				return activeGate.promise;
+			},
+		});
 
-		// Calling createController on the stale lease must immediately abort and
-		// must not replace activeGen's controller.
-		const staleGen = staleLease.createController(undefined);
-		expect(staleGen.controller.signal.aborted).toBe(true);
-		expect(activeGen.controller.signal.aborted).toBe(false);
+		await vi.waitFor(() => expect(activeSignal).toBeDefined());
 
-		// Manual rename must still abort activeGen's controller.
-		state.handleSessionInfoChanged("Manual Title", vi.fn());
-		expect(activeGen.controller.signal.aborted).toBe(true);
+		// Resolving the stale run's prepare must not invoke generate or touch activeSignal.
+		stalePrepare.resolve("ready");
+		expect(await staleRun).toBe(false);
+		expect(staleGenerateCalled).toBe(false);
+		expect(activeSignal?.aborted).toBe(false);
 
-		staleGen.cleanup();
-		activeGen.cleanup();
-		currentLease.finish();
-		staleLease.finish();
+		// Manual rename must still abort the active run's controller.
+		state.handleSessionInfoChanged("Manual Title");
+		expect(activeSignal?.aborted).toBe(true);
+
+		activeGate.resolve(INITIAL_STATE);
+		expect(await activeRun).toBe(false);
+		expect(persistedTitles).toEqual([]);
 	});
 
-	test("rejects stale epoch commit and markAttempted without mutating state", () => {
+	test("rejects stale epoch commits and prevents concurrent runs until finished", async () => {
+		const persistState = vi.fn();
+		const persistTitle = vi.fn();
 		const state = createTitleOwnershipState({
 			maxRecentRawRequests: 4,
 			timeoutMs: 5_000,
-		});
-		const apply = vi.fn();
-		const persist = vi.fn();
-
-		const initialLease = requireLease(state.beginInitial(undefined));
-
-		// Advance epoch before commit.
-		state.restore({
-			branchState: INITIAL_STATE,
-			titleInfo: { name: INITIAL_STATE.title, released: false },
-			hasExistingRequests: true,
+			persistState,
+			persistTitle,
 		});
 
-		expect(
-			initialLease.commit(
-				{ name: undefined, released: false },
-				INITIAL_STATE,
-				apply,
-			),
-		).toBe(false);
-		expect(apply).not.toHaveBeenCalled();
-
-		const staleRefinement = requireLease(
-			state.beginRefinement(INITIAL_STATE.title, {
-				name: INITIAL_STATE.title,
-				released: false,
-			}),
-		);
-		state.restore({
-			branchState: INITIAL_STATE,
-			titleInfo: { name: INITIAL_STATE.title, released: false },
-			hasExistingRequests: true,
-		});
-		expect(
-			staleRefinement.markAttempted(
-				{ name: INITIAL_STATE.title, released: false },
-				persist,
-			),
-		).toBeUndefined();
-		expect(persist).not.toHaveBeenCalled();
-
-		const refinementLease = requireLease(
-			state.beginRefinement(INITIAL_STATE.title, {
-				name: INITIAL_STATE.title,
-				released: false,
-			}),
-		);
-		const consumed = refinementLease.markAttempted(
-			{ name: INITIAL_STATE.title, released: false },
-			persist,
-		);
-		expect(consumed).toEqual({ ...INITIAL_STATE, refinementAttempted: true });
-		expect(persist).toHaveBeenCalledOnce();
-
-		refinementLease.finish();
-	});
-
-	test("rejects already-finished leases in the same epoch and enforces shouldRunInitial and lazy titleInfo", () => {
-		const state = createTitleOwnershipState({
-			maxRecentRawRequests: 4,
-			timeoutMs: 5_000,
-		});
-
-		// Resumed untitled sessions with existing requests are not eligible for initial naming.
+		// Resumed untitled sessions with existing requests are ineligible for initial naming.
 		state.restore({
 			branchState: undefined,
 			titleInfo: { name: undefined, released: false },
@@ -190,92 +158,191 @@ describe("createTitleOwnershipState", () => {
 		});
 		expect(state.shouldRunInitial()).toBe(true);
 
-		const abortedInitial = requireLease(state.beginInitial(undefined));
+		const gate = deferred<AutoTitleState | undefined>();
+		const firstRun = state.runInitial({
+			currentSessionName: undefined,
+			readTitleInfo: () => ({ name: undefined, released: false }),
+			parentSignal: undefined,
+			prepare: async () => "ready",
+			generate: () => gate.promise,
+		});
 		expect(state.shouldRunInitial()).toBe(false);
-		abortedInitial.finish();
-		expect(state.shouldRunInitial()).toBe(true);
 
-		// A newer lease in the same epoch owns the active slot; the finished lease cannot commit or abort it.
-		const activeInitial = requireLease(state.beginInitial(undefined));
-		abortedInitial.finish();
-		expect(abortedInitial.canCommit({ name: undefined, released: false })).toBe(
-			false,
-		);
+		// Concurrent initial run is rejected while the first run holds the lease.
 		expect(
-			abortedInitial.commit(
-				{ name: undefined, released: false },
-				INITIAL_STATE,
-				() => {
-					throw new Error("finished lease must not commit");
-				},
-			),
+			await state.runInitial({
+				currentSessionName: undefined,
+				readTitleInfo: () => ({ name: undefined, released: false }),
+				parentSignal: undefined,
+				prepare: async () => "ready",
+				generate: async () => INITIAL_STATE,
+			}),
 		).toBe(false);
-		const finishedGen = abortedInitial.createController(undefined);
-		expect(finishedGen.controller.signal.aborted).toBe(true);
-		finishedGen.cleanup();
 
-		// Pre-aborted parent signal returns an already-aborted controller without scheduling a timer.
+		// Advancing epoch before firstRun resolves blocks its commit.
+		state.restore({
+			branchState: INITIAL_STATE,
+			titleInfo: { name: INITIAL_STATE.title, released: false },
+			hasExistingRequests: true,
+		});
+		gate.resolve(INITIAL_STATE);
+		expect(await firstRun).toBe(false);
+		expect(persistTitle).not.toHaveBeenCalled();
+
+		// Refinement in the restored epoch persists refinementAttempted and commits the refined title.
+		const refined = await state.runRefinement({
+			candidate: INITIAL_STATE,
+			readTitleInfo: () => ({ name: INITIAL_STATE.title, released: false }),
+			parentSignal: undefined,
+			prepare: async () => "ready",
+			generate: async () => "Clarified OAuth redirect fix",
+		});
+		expect(refined).toBe(true);
+		expect(persistState).toHaveBeenCalledWith({
+			...INITIAL_STATE,
+			refinementAttempted: true,
+		});
+		expect(persistTitle).toHaveBeenCalledWith({
+			...INITIAL_STATE,
+			title: "Clarified OAuth redirect fix",
+			phase: "refinement",
+			refinementAttempted: true,
+		});
+	});
+
+	test("rejects stale-epoch refinement during prepare or generate and prevents duplicate refinement", async () => {
+		const persistState = vi.fn();
+		const persistTitle = vi.fn();
+		const state = createTitleOwnershipState({
+			maxRecentRawRequests: 4,
+			timeoutMs: 5_000,
+			persistState,
+			persistTitle,
+		});
+
+		state.restore({
+			branchState: INITIAL_STATE,
+			titleInfo: { name: INITIAL_STATE.title, released: false },
+			hasExistingRequests: true,
+		});
+
+		// Advancing epoch during prepare skips persistState and generate.
+		const prepareGate = deferred<string | undefined>();
+		const stalePrepareGenerate = vi.fn(async () => "Stale prepare refinement");
+		const stalePrepareRun = state.runRefinement({
+			candidate: INITIAL_STATE,
+			readTitleInfo: () => ({ name: INITIAL_STATE.title, released: false }),
+			parentSignal: undefined,
+			prepare: () => prepareGate.promise,
+			generate: stalePrepareGenerate,
+		});
+		state.restore({
+			branchState: INITIAL_STATE,
+			titleInfo: { name: INITIAL_STATE.title, released: false },
+			hasExistingRequests: true,
+		});
+		prepareGate.resolve("ready");
+		expect(await stalePrepareRun).toBe(false);
+		expect(persistState).not.toHaveBeenCalled();
+		expect(stalePrepareGenerate).not.toHaveBeenCalled();
+
+		// Advancing epoch during generate blocks commit even when the restored epoch keeps the same title.
+		const generateGate = deferred<string | undefined>();
+		let generateStarted = false;
+		const staleGenerateRun = state.runRefinement({
+			candidate: INITIAL_STATE,
+			readTitleInfo: () => ({ name: INITIAL_STATE.title, released: false }),
+			parentSignal: undefined,
+			prepare: async () => "ready",
+			generate: () => {
+				generateStarted = true;
+				return generateGate.promise;
+			},
+		});
+		await vi.waitFor(() => expect(generateStarted).toBe(true));
+		state.restore({
+			branchState: { ...INITIAL_STATE, refinementAttempted: true },
+			titleInfo: { name: INITIAL_STATE.title, released: false },
+			hasExistingRequests: true,
+		});
+		generateGate.resolve("Stale generate refinement");
+		expect(await staleGenerateRun).toBe(false);
+		expect(persistTitle).not.toHaveBeenCalled();
+
+		// Already-attempted state rejects a second refinement without invoking prepare or generate.
+		const duplicatePrepare = vi.fn(async () => "ready");
+		const duplicateGenerate = vi.fn(async () => "Duplicate refinement");
+		expect(
+			await state.runRefinement({
+				candidate: INITIAL_STATE,
+				readTitleInfo: () => ({ name: INITIAL_STATE.title, released: false }),
+				parentSignal: undefined,
+				prepare: duplicatePrepare,
+				generate: duplicateGenerate,
+			}),
+		).toBe(false);
+		expect(duplicatePrepare).not.toHaveBeenCalled();
+		expect(duplicateGenerate).not.toHaveBeenCalled();
+	});
+
+	test("handles pre-aborted parent signals without timers and skips readTitleInfo after shutdown", async () => {
+		const persistState = vi.fn();
+		const state = createTitleOwnershipState({
+			maxRecentRawRequests: 4,
+			timeoutMs: 5_000,
+			persistState,
+			persistTitle: vi.fn(),
+		});
+
 		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
 		const preAborted = new AbortController();
 		preAborted.abort();
-		const parentAbortedGen = activeInitial.createController(preAborted.signal);
-		expect(parentAbortedGen.controller.signal.aborted).toBe(true);
+
+		let observedAborted = false;
+		await state.runInitial({
+			currentSessionName: undefined,
+			readTitleInfo: () => ({ name: undefined, released: false }),
+			parentSignal: preAborted.signal,
+			prepare: async () => "ready",
+			generate: async (_prepared, signal) => {
+				observedAborted = signal.aborted;
+				return undefined;
+			},
+		});
+		expect(observedAborted).toBe(true);
 		expect(setTimeoutSpy).not.toHaveBeenCalled();
 		setTimeoutSpy.mockRestore();
-		parentAbortedGen.cleanup();
 
+		// Pre-aborted refinement does not burn refinementAttempted or call generate.
+		state.restore({
+			branchState: INITIAL_STATE,
+			titleInfo: { name: INITIAL_STATE.title, released: false },
+			hasExistingRequests: true,
+		});
+		const refinementGenerate = vi.fn(async () => "Unused");
 		expect(
-			activeInitial.commit(
-				{ name: undefined, released: false },
-				INITIAL_STATE,
-				vi.fn(),
-			),
-		).toBe(true);
-		activeInitial.finish();
-
-		// Same-epoch finished refinement lease cannot markAttempted or commit while a newer refinement owns the slot.
-		const firstRefinement = requireLease(
-			state.beginRefinement(INITIAL_STATE.title, {
-				name: INITIAL_STATE.title,
-				released: false,
+			await state.runRefinement({
+				candidate: INITIAL_STATE,
+				readTitleInfo: () => ({ name: INITIAL_STATE.title, released: false }),
+				parentSignal: preAborted.signal,
+				prepare: async () => "ready",
+				generate: refinementGenerate,
 			}),
-		);
-		firstRefinement.finish();
-		const secondRefinement = requireLease(
-			state.beginRefinement(INITIAL_STATE.title, {
-				name: INITIAL_STATE.title,
-				released: false,
-			}),
-		);
-		expect(
-			firstRefinement.markAttempted(
-				{ name: INITIAL_STATE.title, released: false },
-				vi.fn(),
-			),
-		).toBeUndefined();
-		expect(
-			firstRefinement.commit(
-				{ name: INITIAL_STATE.title, released: false },
-				{ ...INITIAL_STATE, title: "Stale", phase: "refinement" },
-				vi.fn(),
-			),
 		).toBe(false);
-		secondRefinement.finish();
+		expect(persistState).not.toHaveBeenCalled();
+		expect(refinementGenerate).not.toHaveBeenCalled();
+		expect(state.refinementCandidate()?.refinementAttempted).toBe(false);
 
-		// Lazy titleInfo getter is skipped when in-memory guards already reject.
 		state.shutdown();
-		expect(state.beginInitial(undefined)).toBeUndefined();
-		const readTitleInfo = vi.fn(() => ({
-			name: INITIAL_STATE.title,
-			released: false,
-		}));
-		expect(activeInitial.canCommit(readTitleInfo)).toBe(false);
+		const readTitleInfo = vi.fn(() => ({ name: undefined, released: false }));
 		expect(
-			secondRefinement.commit(
+			await state.runInitial({
+				currentSessionName: undefined,
 				readTitleInfo,
-				{ ...INITIAL_STATE, title: "Ignored", phase: "refinement" },
-				vi.fn(),
-			),
+				parentSignal: undefined,
+				prepare: async () => "ready",
+				generate: async () => INITIAL_STATE,
+			}),
 		).toBe(false);
 		expect(readTitleInfo).not.toHaveBeenCalled();
 	});

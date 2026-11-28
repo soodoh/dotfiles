@@ -549,22 +549,20 @@ const authoritativeTitleInfo = (
 };
 
 export default function autoSessionName(pi: AutoSessionNameAPI) {
-	const state = createTitleOwnershipState({
-		maxRecentRawRequests: MAX_RECENT_RAW_REQUESTS,
-		timeoutMs: TITLE_TIMEOUT_MS,
-	});
-
 	const titleInfoFor = (ctx: AutoSessionNameContext): AuthoritativeTitleInfo =>
 		authoritativeTitleInfo(pi, ctx);
 
-	const persistState = (nextState: AutoTitleState) => {
-		pi.appendEntry(STATE_ENTRY_TYPE, nextState);
-	};
-
-	const persistTitle = (committed: AutoTitleState) => {
-		pi.setSessionName(committed.title);
-		pi.appendEntry(STATE_ENTRY_TYPE, committed);
-	};
+	const state = createTitleOwnershipState({
+		maxRecentRawRequests: MAX_RECENT_RAW_REQUESTS,
+		timeoutMs: TITLE_TIMEOUT_MS,
+		persistState(nextState) {
+			pi.appendEntry(STATE_ENTRY_TYPE, nextState);
+		},
+		persistTitle(committed) {
+			pi.setSessionName(committed.title);
+			pi.appendEntry(STATE_ENTRY_TYPE, committed);
+		},
+	});
 
 	const restoreBranch = (
 		ctx: AutoSessionNameContext,
@@ -584,52 +582,45 @@ export default function autoSessionName(pi: AutoSessionNameAPI) {
 		ctx: AutoSessionNameContext,
 		storedRequests: string[],
 	) => {
-		const lease = state.beginInitial(sessionName(pi));
-		if (!lease) return;
-		try {
-			const settings = await readSettings();
-			if (!settings.enabled || !lease.canCommit(() => titleInfoFor(ctx))) {
-				return;
-			}
+		await state.runInitial({
+			currentSessionName: sessionName(pi),
+			readTitleInfo: () => titleInfoFor(ctx),
+			parentSignal: ctx.signal,
+			async prepare({ firstRequest }) {
+				const settings = await readSettings();
+				if (!settings.enabled) return undefined;
 
-			const cleanedRequest = state.firstRequest(storedRequests[0]);
-			if (!cleanedRequest) return;
-			const request = truncateHeadAndTail(
-				compactWhitespace(extractUserRequest(cleanedRequest)),
-			);
-			if (!isMeaningfulUserRequest(request)) return;
-
-			const generation = lease.createController(ctx.signal);
-			let generatedTitle: string | undefined;
-			try {
-				generatedTitle = await generateTitle(
-					createInitialTitlePrompt(request),
-					ctx,
-					settings,
-					generation.controller.signal,
+				const cleanedRequest = firstRequest(storedRequests[0]);
+				if (!cleanedRequest) return undefined;
+				const request = truncateHeadAndTail(
+					compactWhitespace(extractUserRequest(cleanedRequest)),
 				);
-			} catch {
-				generatedTitle = undefined;
-			} finally {
-				generation.cleanup();
-			}
-
-			const title = generatedTitle ?? makeFallbackTitle(request);
-			if (!title) return;
-			lease.commit(
-				() => titleInfoFor(ctx),
-				{
+				if (!isMeaningfulUserRequest(request)) return undefined;
+				return { settings, request };
+			},
+			async generate({ settings, request }, signal) {
+				let generatedTitle: string | undefined;
+				try {
+					generatedTitle = await generateTitle(
+						createInitialTitlePrompt(request),
+						ctx,
+						settings,
+						signal,
+					);
+				} catch {
+					generatedTitle = undefined;
+				}
+				const title = generatedTitle ?? makeFallbackTitle(request);
+				if (!title) return undefined;
+				return {
 					title,
 					originalRequest: request,
 					phase: "initial",
 					refinementAttempted: false,
 					initialFallback: !generatedTitle,
-				},
-				persistTitle,
-			);
-		} finally {
-			lease.finish();
-		}
+				};
+			},
+		});
 	};
 
 	const runRefinement = async (
@@ -637,67 +628,40 @@ export default function autoSessionName(pi: AutoSessionNameAPI) {
 		candidate: AutoTitleState,
 		storedRequests: string[],
 	) => {
-		const currentTitle = candidate.title;
-		const lease = state.beginRefinement(currentTitle, () => titleInfoFor(ctx));
-		if (!lease) return;
-		try {
-			const settings = await readSettings();
-			if (!settings.enabled) return;
-
-			const consumedState = lease.markAttempted(
-				() => titleInfoFor(ctx),
-				persistState,
-			);
-			if (!consumedState) return;
-			const recentRaw = state.recentRequests();
-			const recentRequests = (
-				recentRaw.length > 0 ? recentRaw : storedRequests.slice(-2)
-			)
-				.slice(-2)
-				.map((request) =>
-					truncateHeadAndTail(request, MAX_RECENT_REQUEST_CHARS),
-				);
-			const anchors = extractStableAnchors([
-				...recentRaw.slice(-2).reverse(),
-				...storedRequests.slice(-2).reverse(),
-				candidate.originalRequest,
-			]);
-			const prompt = createRefinementTitlePrompt({
-				currentTitle,
-				originalRequest: candidate.originalRequest,
-				recentRequests,
-				anchors,
-			});
-			const generation = lease.createController(ctx.signal);
-			let refinedTitle: string | undefined;
-			try {
-				refinedTitle = await generateTitle(
-					prompt,
-					ctx,
-					settings,
-					generation.controller.signal,
-				);
-			} catch {
-				refinedTitle = undefined;
-			} finally {
-				generation.cleanup();
-			}
-
-			if (!refinedTitle || refinedTitle === currentTitle) {
-				return;
-			}
-			lease.commit(
-				() => titleInfoFor(ctx),
-				{
-					...consumedState,
-					title: refinedTitle,
-					phase: "refinement",
-				},
-				persistTitle,
-			);
-		} finally {
-			lease.finish();
-		}
+		await state.runRefinement({
+			candidate,
+			readTitleInfo: () => titleInfoFor(ctx),
+			parentSignal: ctx.signal,
+			async prepare() {
+				const settings = await readSettings();
+				return settings.enabled ? settings : undefined;
+			},
+			async generate(settings, recentRaw, signal) {
+				const recentRequests = (
+					recentRaw.length > 0 ? recentRaw : storedRequests.slice(-2)
+				)
+					.slice(-2)
+					.map((request) =>
+						truncateHeadAndTail(request, MAX_RECENT_REQUEST_CHARS),
+					);
+				const anchors = extractStableAnchors([
+					...recentRaw.slice(-2).reverse(),
+					...storedRequests.slice(-2).reverse(),
+					candidate.originalRequest,
+				]);
+				const prompt = createRefinementTitlePrompt({
+					currentTitle: candidate.title,
+					originalRequest: candidate.originalRequest,
+					recentRequests,
+					anchors,
+				});
+				try {
+					return await generateTitle(prompt, ctx, settings, signal);
+				} catch {
+					return undefined;
+				}
+			},
+		});
 	};
 
 	pi.on("input", (event) => {
@@ -739,7 +703,7 @@ export default function autoSessionName(pi: AutoSessionNameAPI) {
 	});
 
 	pi.on("session_info_changed", (event) => {
-		state.handleSessionInfoChanged(event.name, persistState);
+		state.handleSessionInfoChanged(event.name);
 	});
 
 	pi.on("session_shutdown", () => {
