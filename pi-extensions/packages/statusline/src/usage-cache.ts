@@ -58,10 +58,29 @@ export type LeasedRefreshResult<T> =
 	| { status: "compromised"; error: Error }
 	| { status: "error"; phase: "acquire" | "work"; error: unknown };
 
+export type SharedCacheLockOptions = {
+	stale: number;
+	update: number;
+	onCompromised: (error: Error) => void;
+};
+
+export type SharedCacheLockFn = (
+	file: string,
+	options: SharedCacheLockOptions,
+) => Promise<() => Promise<void>>;
+
+export const defaultSharedCacheLock: SharedCacheLockFn = (file, options) =>
+	lockfile.lock(file, {
+		...options,
+		realpath: false,
+		retries: 0,
+	});
+
 export type SharedUsageCacheOptions<T> = {
 	filename: string;
 	envOverride: string;
 	env?: NodeJS.ProcessEnv;
+	lock?: SharedCacheLockFn;
 	parse: (raw: unknown) => T | undefined;
 	serialize?: (value: T) => unknown;
 };
@@ -148,6 +167,7 @@ type InternalLease = SharedFileLease & {
 async function acquireLease(
 	lockPath: string,
 	options: LeasedRefreshOptions,
+	lock: SharedCacheLockFn = defaultSharedCacheLock,
 	parentLease?: SharedFileLease,
 ): Promise<InternalLease> {
 	const stale = options.stale ?? DEFAULT_LEASE_STALE_MS;
@@ -159,11 +179,9 @@ async function acquireLease(
 		parentLease?.assertOwned();
 		let compromisedError: Error | undefined;
 		try {
-			const release = await lockfile.lock(lockPath, {
-				realpath: false,
+			const release = await lock(lockPath, {
 				stale,
 				update,
-				retries: 0,
 				onCompromised: (error) => {
 					compromisedError = error;
 				},
@@ -219,11 +237,12 @@ async function runLeasedWork<T>(
 	lockPath: string,
 	work: (lease: SharedFileLease) => Promise<T>,
 	options: LeasedRefreshOptions = {},
+	lock: SharedCacheLockFn = defaultSharedCacheLock,
 	parentLease?: SharedFileLease,
 ): Promise<LeasedRefreshResult<T>> {
 	let lease: InternalLease;
 	try {
-		lease = await acquireLease(lockPath, options, parentLease);
+		lease = await acquireLease(lockPath, options, lock, parentLease);
 	} catch (error) {
 		if (isLockContentionError(error)) return { status: "contended" };
 		return { status: "error", phase: "acquire", error };
@@ -286,6 +305,7 @@ export function createSharedSnapshotCache<T>(
 	options: SharedUsageCacheOptions<T>,
 ): SharedSnapshotCache<T> {
 	const storage = createCacheStorage(options);
+	const lock = options.lock ?? defaultSharedCacheLock;
 
 	return {
 		path: storage.resolvePath,
@@ -306,6 +326,7 @@ export function createSharedSnapshotCache<T>(
 						},
 					}),
 				refreshOptions,
+				lock,
 			);
 		},
 	};
@@ -316,6 +337,7 @@ export function createSharedKeyedCache<T>(
 	options: SharedUsageCacheOptions<T>,
 ): SharedKeyedCache<T> {
 	const storage = createCacheStorage(options);
+	const lock = options.lock ?? defaultSharedCacheLock;
 
 	async function updateAt(
 		cachePath: string,
@@ -341,6 +363,7 @@ export function createSharedKeyedCache<T>(
 				return true;
 			},
 			updateOptions,
+			lock,
 			parentLease,
 		);
 		parentLease?.assertOwned();
@@ -374,6 +397,7 @@ export function createSharedKeyedCache<T>(
 							updateAt(cachePath, build, updateOptions, lease),
 					}),
 				refreshOptions,
+				lock,
 			);
 		},
 	};

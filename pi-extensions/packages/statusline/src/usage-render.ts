@@ -1,4 +1,4 @@
-import type { ProxyUsageAccount } from "./cliproxy-usage";
+import type { ProxyUsageAccount, ResolvedProxyEntry } from "./cliproxy-usage";
 import { PROVIDER_BADGE_SEPARATOR } from "./usage-quota";
 
 /** Sanitized account data only: never retain identity, organizations, SKU or tokens. */
@@ -43,13 +43,7 @@ export type ResolvedDirectUsageEntry = {
 	alwaysShow?: boolean;
 };
 
-export type ResolvedProxyUsageEntry = {
-	account: ProxyUsageAccount;
-	linkedDirect?: {
-		active: boolean;
-		families: string[];
-	};
-};
+export type ResolvedProxyUsageEntry = ResolvedProxyEntry;
 
 export type ProviderUsageRenderSnapshot = {
 	directEntries: ResolvedDirectUsageEntry[];

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	createProxyUsageStore,
 	type DirectProxyFallback,
+	type DirectProxyTarget,
 	type ProxyRequestFn,
 	type ProxyUsageStore,
 } from "./cliproxy-usage";
@@ -15,14 +16,15 @@ import {
 import {
 	createSharedKeyedCache,
 	isUsageCacheFresh,
+	type SharedCacheLockFn,
 	type SharedKeyedCache,
 	usageSnapshotFreshness,
 } from "./usage-cache";
 import {
 	formatProviderScope,
 	isRecord,
-	numericField,
 	type ProviderUsageScope,
+	parseCachedProviderUsageScope,
 } from "./usage-quota";
 import {
 	buildProviderUsageCliSnapshot,
@@ -35,7 +37,6 @@ import {
 	type ProviderUsageRenderSnapshot,
 	type ProviderUsageState,
 	type ResolvedDirectUsageEntry,
-	type ResolvedProxyUsageEntry,
 	renderProviderUsageLine,
 } from "./usage-render";
 
@@ -52,6 +53,7 @@ export type ProviderUsageStoreOptions = {
 	fetch?: typeof globalThis.fetch;
 	requestProxy?: ProxyRequestFn;
 	env?: NodeJS.ProcessEnv;
+	lock?: SharedCacheLockFn;
 };
 
 export type ModelLike = {
@@ -176,11 +178,13 @@ function createStoreState(
 		proxyStore: createProxyUsageStore({
 			requestProxy: options?.requestProxy,
 			env: options?.env,
+			lock: options?.lock,
 		}),
 		sharedCache: createSharedKeyedCache({
 			filename: "provider-usage.json",
 			envOverride: "PI_PROVIDER_USAGE_CACHE_PATH",
 			env: options?.env,
+			lock: options?.lock,
 			parse: parseSharedCachePayload,
 			serialize: serializeSharedCachePayload,
 		}),
@@ -212,44 +216,6 @@ function isProviderUsageState(value: unknown): value is ProviderUsageState {
 	);
 }
 
-function parseCachedScope(value: unknown): ProviderUsageScope | undefined {
-	if (!isRecord(value)) return undefined;
-	return {
-		sessionPercentUsed:
-			typeof value.sessionPercentUsed === "number"
-				? value.sessionPercentUsed
-				: undefined,
-		sessionResetAt:
-			typeof value.sessionResetAt === "number"
-				? value.sessionResetAt
-				: undefined,
-		weeklyPercentUsed:
-			typeof value.weeklyPercentUsed === "number"
-				? value.weeklyPercentUsed
-				: undefined,
-		weeklyResetAt:
-			typeof value.weeklyResetAt === "number" ? value.weeklyResetAt : undefined,
-		monthlyPercentUsed:
-			typeof value.monthlyPercentUsed === "number"
-				? value.monthlyPercentUsed
-				: undefined,
-		monthlyResetAt: numericField(value.monthlyResetAt),
-		percentUsed:
-			typeof value.percentUsed === "number" ? value.percentUsed : undefined,
-		resetAt: numericField(value.resetAt),
-		windowSeconds: numericField(value.windowSeconds),
-		availableResets:
-			typeof value.availableResets === "number"
-				? value.availableResets
-				: undefined,
-		balanceUsd:
-			typeof value.balanceUsd === "number" ? value.balanceUsd : undefined,
-		creditsUsd:
-			typeof value.creditsUsd === "number" ? value.creditsUsd : undefined,
-		spendUsd: typeof value.spendUsd === "number" ? value.spendUsd : undefined,
-	};
-}
-
 function parseCacheEntry(value: unknown): ProviderUsageCacheEntry | undefined {
 	if (!isRecord(value)) return undefined;
 	if (
@@ -260,7 +226,7 @@ function parseCacheEntry(value: unknown): ProviderUsageCacheEntry | undefined {
 		return undefined;
 	}
 
-	const scope = parseCachedScope(value.scope);
+	const scope = parseCachedProviderUsageScope(value.scope);
 	return {
 		providerId: value.providerId,
 		authKind: value.authKind,
@@ -330,7 +296,7 @@ function hydrateSharedCache(state: ProviderUsageStoreState): void {
 	if (state.cachePath !== path) {
 		state.cache.clear();
 		state.resolvedCacheKeys.clear();
-		state.proxyStore.pruneTargetLinks();
+		state.proxyStore.syncLinks({ clearAll: true });
 		state.resolutionIds.clear();
 		state.cachePath = path;
 	}
@@ -640,11 +606,11 @@ async function discoverProviderUsageTargetsAsyncInStore(
 	}
 	const targets = discoverProviderUsageTargets(state, ctx);
 	if (discoveryId === state.discoveryId) {
-		state.proxyStore.pruneTargetLinks(
-			targets.map((target) =>
+		state.proxyStore.syncLinks({
+			retainKeys: targets.map((target) =>
 				providerTargetKey(target.providerId, target.authKind),
 			),
-		);
+		});
 	}
 	return targets;
 }
@@ -1118,10 +1084,10 @@ async function queueProviderUsageRefresh(
 			error instanceof Error ? error.message : String(error),
 		);
 		if (state.resolutionIds.get(targetKey) === resolutionId) {
-			const hadProxyBinding = state.proxyStore.setTargetLink(
+			const hadProxyBinding = state.proxyStore.syncLinks({
 				targetKey,
-				undefined,
-			);
+				identity: undefined,
+			});
 			if (state.resolvedCacheKeys.delete(targetKey) || hadProxyBinding)
 				onUpdate();
 		}
@@ -1135,12 +1101,12 @@ async function queueProviderUsageRefresh(
 		mappingChanged = state.resolvedCacheKeys.get(targetKey) !== access.cacheKey;
 		state.resolvedCacheKeys.set(targetKey, access.cacheKey);
 		if (isLegacyCodexTarget(target)) {
-			const bindingChanged = state.proxyStore.setTargetLink(
+			const bindingChanged = state.proxyStore.syncLinks({
 				targetKey,
-				access.codexAccountId
+				identity: access.codexAccountId
 					? { kind: "codex", id: access.codexAccountId }
 					: undefined,
-			);
+			});
 			mappingChanged ||= bindingChanged;
 		}
 	}
@@ -1149,7 +1115,7 @@ async function queueProviderUsageRefresh(
 		// Give the shared reader first refusal, including cold-cache refreshes.
 		await proxyRefresh;
 		if (state.resolutionIds.get(targetKey) !== resolutionId) return;
-		if (state.proxyStore.targetQuotaState(targetKey) === "fresh") {
+		if (state.proxyStore.hasFreshQuota(targetKey)) {
 			onUpdate();
 			return;
 		}
@@ -1225,11 +1191,13 @@ async function refreshNativeOpenAiBinding(
 	state.resolutionIds.set(targetKey, resolutionId);
 	const expectedClientId = nativeOpenAiClientId(ctx);
 	if (
-		state.proxyStore.setTargetLink(
+		state.proxyStore.syncLinks({
 			targetKey,
-			expectedClientId ? { kind: "native", id: expectedClientId } : undefined,
-			{ clearOnlyOnMismatch: true },
-		)
+			identity: expectedClientId
+				? { kind: "native", id: expectedClientId }
+				: undefined,
+			clearOnlyOnMismatch: true,
+		})
 	) {
 		onUpdate();
 	}
@@ -1244,10 +1212,10 @@ async function refreshNativeOpenAiBinding(
 	}
 	if (state.resolutionIds.get(targetKey) !== resolutionId) return;
 	if (
-		state.proxyStore.setTargetLink(
+		state.proxyStore.syncLinks({
 			targetKey,
-			clientId ? { kind: "native", id: clientId } : undefined,
-		)
+			identity: clientId ? { kind: "native", id: clientId } : undefined,
+		})
 	) {
 		onUpdate();
 	}
@@ -1262,24 +1230,22 @@ function refreshProviderUsageInStore(
 	getConfiguredModels(state, ctx, onUpdate);
 	// Initialize shared-cache state before any asynchronous auth resolution starts.
 	hydrateSharedCache(state);
-	state.proxyStore.pruneTargetLinks(
-		targets.map((target) =>
+	state.proxyStore.syncLinks({
+		retainKeys: targets.map((target) =>
 			providerTargetKey(target.providerId, target.authKind),
 		),
-	);
+	});
 	const nativeTargets = targets.filter(isNativeOpenAiTarget);
 	const proxyRefresh = Promise.all(
 		nativeTargets.map((target) =>
 			refreshNativeOpenAiBinding(state, ctx, target, onUpdate),
 		),
 	).then(() =>
-		state.proxyStore.refreshSnapshot(
+		state.proxyStore.refresh(
 			onUpdate,
-			state.proxyStore.hasNativeTargetLink()
-				? "native"
-				: targets.some(isLegacyCodexTarget)
-					? "codex"
-					: undefined,
+			targets.some(isLegacyCodexTarget)
+				? { fallbackLookup: "codex" }
+				: undefined,
 		),
 	);
 	return Promise.all([
@@ -1333,48 +1299,44 @@ function buildRenderSnapshot(
 ): ProviderUsageRenderSnapshot {
 	hydrateSharedCache(state);
 	const now = Date.now();
-	const proxySnapshot = state.proxyStore.readSnapshot();
-	const directEntries: ResolvedDirectUsageEntry[] = [];
-	const directFallbacks = new Map<string, DirectProxyFallback>();
-	const linkedDirectByAccount = new Map<
-		string,
-		{ active: boolean; families: Set<string> }
-	>();
-
-	for (const target of targets) {
+	const targetSnapshots = targets.map((target) => {
 		const family = providerFamily(target.providerId);
 		const targetKey = providerTargetKey(target.providerId, target.authKind);
 		const status = state.cache.get(
 			providerCacheKey(state, target.providerId, target.authKind),
 		);
-
-		const linkedAccountKey = proxySnapshot?.linkedAccountKey(targetKey);
-		if (linkedAccountKey) {
-			const linked = linkedDirectByAccount.get(linkedAccountKey) ?? {
-				active: false,
-				families: new Set<string>(),
-			};
-			linked.active ||= target.active;
-			linked.families.add(family);
-			linkedDirectByAccount.set(linkedAccountKey, linked);
-		}
-
+		let fallback: DirectProxyFallback | undefined;
 		if (isLegacyCodexTarget(target) && status?.scope) {
 			const freshness = usageSnapshotFreshness(status, now);
 			if (freshness !== "expired") {
-				directFallbacks.set(targetKey, {
+				fallback = {
 					scope: status.scope,
 					freshness,
 					state: status.state,
 					fetchedAt: status.fetchedAt,
 					lastAttemptAt: status.lastAttemptAt,
-				});
+				};
 			}
 		}
+		return { target, family, targetKey, status, fallback };
+	});
 
+	const proxyTargets: DirectProxyTarget[] = targetSnapshots.map(
+		({ target, family, targetKey, fallback }) => ({
+			targetKey,
+			family,
+			active: target.active,
+			fallback,
+		}),
+	);
+	const { entries: proxyEntries, linkedTargetKeys } =
+		state.proxyStore.resolveRenderEntries(proxyTargets);
+
+	const directEntries: ResolvedDirectUsageEntry[] = [];
+	for (const { target, family, targetKey, status } of targetSnapshots) {
 		if (
 			!isProviderSupportedAuth(target.providerId, target.authKind) ||
-			(proxySnapshot?.targetQuotaState(targetKey) ?? "unlinked") !== "unlinked"
+			linkedTargetKeys.has(targetKey)
 		) {
 			continue;
 		}
@@ -1401,23 +1363,6 @@ function buildRenderSnapshot(
 			stale: freshness === "stale",
 		});
 	}
-
-	const proxyEntries: ResolvedProxyUsageEntry[] = proxySnapshot
-		? proxySnapshot.resolveAccounts(directFallbacks).map((account) => {
-				const linked = linkedDirectByAccount.get(account.key);
-				return {
-					account,
-					...(linked
-						? {
-								linkedDirect: {
-									active: linked.active,
-									families: [...linked.families],
-								},
-							}
-						: {}),
-				};
-			})
-		: [];
 
 	return {
 		directEntries,

@@ -8,7 +8,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
 	createProxyUsageStore,
@@ -23,7 +22,11 @@ import {
 	type ProviderUsageStore,
 	type ProviderUsageTarget,
 } from "./provider-usage";
-import { createSharedSnapshotCache } from "./usage-cache";
+import {
+	createSharedSnapshotCache,
+	defaultSharedCacheLock,
+	type SharedCacheLockFn,
+} from "./usage-cache";
 
 type MockEndpointResponse =
 	| { management_status?: number; status_code?: number; body?: string }
@@ -35,6 +38,7 @@ const path = join(directory, "usage.json");
 const directCachePath = join(directory, "direct.json");
 
 let env: NodeJS.ProcessEnv = {};
+let lockOverride: SharedCacheLockFn | undefined;
 let proxyState = createProxyMockState();
 let store: ProviderUsageStore = createStore();
 
@@ -99,7 +103,12 @@ async function requestProxy(request: ProxyRequest): Promise<ProxyResponse> {
 }
 
 function createStore(): ProviderUsageStore {
-	return createProviderUsageStore({ requestProxy, env });
+	return createProviderUsageStore({
+		requestProxy,
+		env,
+		lock: (file, options) =>
+			(lockOverride ?? defaultSharedCacheLock)(file, options),
+	});
 }
 
 function configureProxyEnv(
@@ -172,11 +181,13 @@ function account(id: string, used: number, observedAt = Date.now()) {
 
 beforeEach(() => {
 	env = { PI_PROVIDER_USAGE_CACHE_PATH: directCachePath };
+	lockOverride = undefined;
 	proxyState = createProxyMockState();
 	resetStores();
 });
 
 afterEach(() => {
+	lockOverride = undefined;
 	resetStores();
 	vi.restoreAllMocks();
 	vi.useRealTimers();
@@ -1366,8 +1377,8 @@ test("waits across multi-second lock contention and does not mark contended refr
 	writeFileSync(path, JSON.stringify(graceCached));
 	resetStores();
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	const lockSpy = vi
-		.spyOn(lockfile, "lock")
+	lockOverride = vi
+		.fn<SharedCacheLockFn>()
 		.mockRejectedValue(Object.assign(new Error("locked"), { code: "ELOCKED" }));
 	const firstContended = refreshProxySnapshot(() => {});
 	const joinedContended = refreshProxySnapshot(() => {});
@@ -1378,7 +1389,7 @@ test("waits across multi-second lock contention and does not mark contended refr
 
 	// Because contention clears the throttle, the next call can immediately refresh.
 	vi.useRealTimers();
-	lockSpy.mockRestore();
+	lockOverride = undefined;
 	const refreshed = vi.fn();
 	await refreshProxySnapshot(refreshed);
 	expect(refreshed).toHaveBeenCalledOnce();
@@ -1395,13 +1406,14 @@ test("waits across multi-second lock contention and does not mark contended refr
 	const lockReady = new Promise<void>((resolve) => {
 		lockEntered = resolve;
 	});
-	const eaccesSpy = vi.spyOn(lockfile, "lock").mockImplementationOnce(
+	const eaccesLock = vi.fn<SharedCacheLockFn>().mockImplementationOnce(
 		() =>
 			new Promise((_resolve, reject) => {
 				rejectLock = reject;
 				lockEntered();
 			}),
 	);
+	lockOverride = eaccesLock;
 	const failedUpdates = vi.fn();
 	const joinedFailedUpdates = vi.fn();
 	const failedLeader = refreshProxySnapshot(failedUpdates);
@@ -1413,22 +1425,22 @@ test("waits across multi-second lock contention and does not mark contended refr
 	expect(joinedFailedUpdates).toHaveBeenCalledOnce();
 	expect(proxyUsageAccounts()[0]?.stale).toBe(true);
 	await refreshProxySnapshot(() => {});
-	expect(eaccesSpy).toHaveBeenCalledTimes(1);
+	expect(eaccesLock).toHaveBeenCalledTimes(1);
 
 	// Contention after a failed refresh's cooldown must keep the failure warning visible
 	// while still allowing an immediate subsequent retry.
 	const now = Date.now();
 	vi.spyOn(Date, "now").mockReturnValue(now + 65_000);
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	const contendedAgain = vi
-		.spyOn(lockfile, "lock")
+	lockOverride = vi
+		.fn<SharedCacheLockFn>()
 		.mockRejectedValue(Object.assign(new Error("locked"), { code: "ELOCKED" }));
 	const pendingContended = refreshProxySnapshot(() => {});
 	await vi.advanceTimersByTimeAsync(60_000);
 	await pendingContended;
 	expect(proxyUsageAccounts()[0]?.stale).toBe(true);
 	vi.useRealTimers();
-	contendedAgain.mockRestore();
+	lockOverride = undefined;
 	const recovered = vi.fn();
 	await refreshProxySnapshot(recovered);
 	expect(recovered).toHaveBeenCalledOnce();
@@ -1497,13 +1509,14 @@ test("aborts cache write without throwing or falsely marking fresh peer data sta
 		...cached,
 		fetchedAt: Date.now() - 10,
 	};
-	vi.spyOn(lockfile, "lock").mockImplementationOnce(async (_p, options) => {
+	lockOverride = async (_p, options) => {
+		lockOverride = undefined;
 		writeFileSync(path, JSON.stringify(newerSnapshot));
-		options?.onCompromised?.(
+		options.onCompromised(
 			Object.assign(new Error("lock compromised"), { code: "ECOMPROMISED" }),
 		);
 		return async () => {};
-	});
+	};
 	const updates = vi.fn();
 	await refreshProxySnapshot(updates);
 	expect(updates).toHaveBeenCalledOnce();
@@ -1656,17 +1669,17 @@ process.stdout.write(JSON.stringify({ status_code: 200, body: usageBody }) + "\\
 		rmSync(cachePath, { force: true });
 		process.env.CURL_ADAPTER_TEST_MODE = mode;
 		const curlStore = createProxyUsageStore({ env: curlEnv });
-		await curlStore.refreshSnapshot(() => {});
+		await curlStore.refresh(() => {});
 		const calls = JSON.parse(readFileSync(capturePath, "utf8")) as Array<{
 			config: string;
 			argv: string[];
 		}>;
-		return { calls, snapshot: curlStore.readSnapshot() };
+		return { calls, entries: curlStore.resolveRenderEntries().entries };
 	};
 	try {
 		const ok = await runRefresh("ok");
-		expect(ok.snapshot?.accounts).toHaveLength(1);
-		expect(ok.snapshot?.accounts[0]?.scope.weeklyPercentUsed).toBe(40);
+		expect(ok.entries).toHaveLength(1);
+		expect(ok.entries[0]?.account.scope.weeklyPercentUsed).toBe(40);
 		expect(ok.calls.length).toBeGreaterThanOrEqual(2);
 		for (const call of ok.calls) {
 			expect(call.config).toContain(
@@ -1682,13 +1695,13 @@ process.stdout.write(JSON.stringify({ status_code: 200, body: usageBody }) + "\\
 		for (const mode of ["oversized", "exit60", "bad-status", "bad-json"]) {
 			const res = await runRefresh(mode);
 			expect(res.calls).toHaveLength(1);
-			expect(res.snapshot).toBeUndefined();
+			expect(res.entries).toHaveLength(0);
 		}
 
 		// Transient curl timeout (exit 28) is classified as retryable and retried 3 times.
 		const retried = await runRefresh("exit28");
 		expect(retried.calls).toHaveLength(3);
-		expect(retried.snapshot).toBeUndefined();
+		expect(retried.entries).toHaveLength(0);
 	} finally {
 		delete process.env.CURL_ADAPTER_TEST_MODE;
 		if (originalPath === undefined) delete process.env.PATH;

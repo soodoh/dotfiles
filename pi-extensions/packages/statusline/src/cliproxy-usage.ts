@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
 	createSharedSnapshotCache,
 	isUsageCacheFresh,
+	type SharedCacheLockFn,
 	type SharedSnapshotCache,
 	usageSnapshotFreshness,
 } from "./usage-cache";
@@ -12,6 +13,7 @@ import {
 	numericField,
 	type OpenAiResetCredit,
 	type ProviderUsageScope,
+	parseCachedProviderUsageScope,
 	parseOpenAiResetCreditsBody,
 	parseOpenAiUsageBody,
 } from "./usage-quota";
@@ -101,27 +103,45 @@ export type DirectProxyFallback = {
 	lastAttemptAt?: number;
 };
 
-export type ProxySnapshotView = {
-	accounts: ProxyUsageAccount[];
-	freshness: "fresh" | "stale";
-	linkedAccountKey(targetKey: string): string | undefined;
-	targetQuotaState(targetKey: string): "unlinked" | "stale" | "fresh";
-	resolveAccounts(
-		directFallbacks?: ReadonlyMap<string, DirectProxyFallback>,
-	): ProxyUsageAccount[];
+export type DirectProxyTarget = {
+	targetKey: string;
+	family: string;
+	active: boolean;
+	fallback?: DirectProxyFallback;
 };
 
+export type ResolvedProxyEntry = {
+	account: ProxyUsageAccount;
+	linkedDirect?: {
+		active: boolean;
+		families: string[];
+	};
+};
+
+export type ProxyRenderResolution = {
+	entries: ResolvedProxyEntry[];
+	linkedTargetKeys: ReadonlySet<string>;
+};
+
+export type ProxyTargetLinkSync =
+	| { clearAll: true }
+	| { retainKeys: Iterable<string> }
+	| {
+			targetKey: string;
+			identity?: ProxyTargetIdentity;
+			clearOnlyOnMismatch?: boolean;
+	  };
+
 export type ProxyUsageStore = {
-	setTargetLink(
-		targetKey: string,
-		identity?: ProxyTargetIdentity,
-		options?: { clearOnlyOnMismatch?: boolean },
-	): boolean;
-	pruneTargetLinks(activeTargetKeys?: Iterable<string>): void;
-	hasNativeTargetLink(): boolean;
-	targetQuotaState(targetKey: string): "unlinked" | "stale" | "fresh";
-	refreshSnapshot(onUpdate: () => void, lookup?: AccountLookup): Promise<void>;
-	readSnapshot(): ProxySnapshotView | undefined;
+	syncLinks(update: ProxyTargetLinkSync): boolean;
+	refresh(
+		onUpdate: () => void,
+		options?: { fallbackLookup?: "codex" },
+	): Promise<void>;
+	hasFreshQuota(targetKey: string): boolean;
+	resolveRenderEntries(
+		targets?: readonly DirectProxyTarget[],
+	): ProxyRenderResolution;
 	cachedPercentUsed(): number | undefined;
 };
 
@@ -156,6 +176,7 @@ export type ProxyRequestFn = (request: ProxyRequest) => Promise<ProxyResponse>;
 export type ProxyStoreOptions = {
 	requestProxy?: ProxyRequestFn;
 	env?: NodeJS.ProcessEnv;
+	lock?: SharedCacheLockFn;
 };
 
 type ProxyState = {
@@ -198,6 +219,7 @@ function createProxyState(options?: ProxyStoreOptions): ProxyState {
 			filename: "cliproxy-usage.json",
 			envOverride: "PI_CLIPROXY_USAGE_CACHE_PATH",
 			env: options?.env,
+			lock: options?.lock,
 			parse: parseProxySnapshot,
 		}),
 		requestProxy: options?.requestProxy ?? requestManagementViaCurl,
@@ -1030,7 +1052,8 @@ function usableScope(
 	account: Account,
 	now: number,
 ): ProviderUsageScope | undefined {
-	if (!account.scope || typeof account.scope !== "object") return undefined;
+	const parsed = parseCachedProviderUsageScope(account.scope);
+	if (!parsed) return undefined;
 	const scope: ProviderUsageScope = {};
 	for (const [percentKey, resetKey] of [
 		["sessionPercentUsed", "sessionResetAt"],
@@ -1038,9 +1061,9 @@ function usableScope(
 		["monthlyPercentUsed", "monthlyResetAt"],
 		["percentUsed", "resetAt"],
 	] as const) {
-		const used = account.scope[percentKey];
-		const resetAt = account.scope[resetKey];
-		if (typeof used !== "number" || !Number.isFinite(used)) continue;
+		const used = parsed[percentKey];
+		const resetAt = parsed[resetKey];
+		if (used === undefined) continue;
 		if (
 			(account.disabled || account.quotaLookupFailed) &&
 			usageSnapshotFreshness(
@@ -1050,7 +1073,7 @@ function usableScope(
 		)
 			continue;
 		if (
-			typeof resetAt === "number"
+			resetAt !== undefined
 				? resetAt <= now
 				: usageSnapshotFreshness(
 						{ fetchedAt: account.observedAt, state: "ready" },
@@ -1059,15 +1082,13 @@ function usableScope(
 		)
 			continue;
 		scope[percentKey] = used;
-		if (typeof resetAt === "number" && Number.isFinite(resetAt))
-			scope[resetKey] = resetAt;
+		if (resetAt !== undefined) scope[resetKey] = resetAt;
 	}
 	if (scope.percentUsed !== undefined)
-		scope.windowSeconds = numericField(account.scope.windowSeconds);
-	const resets = account.scope.availableResets;
+		scope.windowSeconds = parsed.windowSeconds;
+	const resets = parsed.availableResets;
 	if (
-		typeof resets === "number" &&
-		Number.isFinite(resets) &&
+		resets !== undefined &&
 		resets >= 0 &&
 		(account.resetCreditsObservedAt === undefined ||
 			usageSnapshotFreshness(
@@ -1263,9 +1284,16 @@ function linkedAccountKeyInSnapshot(
 	return matches[link.hash];
 }
 
-function readProxySnapshotState(
+type ResolvedProxySnapshot = {
+	accounts: ProxyUsageAccount[];
+	freshness: "fresh" | "stale";
+	targetLinks: Map<string, ProxyTargetLink>;
+	linkedAccountKey(targetKey: string): string | undefined;
+};
+
+function readResolvedProxySnapshot(
 	state: ProxyState,
-): ProxySnapshotView | undefined {
+): ResolvedProxySnapshot | undefined {
 	const source = sourceKey(state.env);
 	if (!source) return undefined;
 	const data = currentSnapshot(state, source);
@@ -1273,42 +1301,73 @@ function readProxySnapshotState(
 	if (freshness === "expired" || !data) return undefined;
 	const accounts = proxyUsageAccountsFromSnapshot(state, source, data);
 	const targetLinks = new Map(state.targetLinks);
-	const linkedAccountKey = (targetKey: string): string | undefined =>
-		linkedAccountKeyInSnapshot(targetLinks, data, targetKey);
 	return {
 		accounts,
 		freshness,
-		linkedAccountKey,
-		targetQuotaState(targetKey: string): "unlinked" | "stale" | "fresh" {
-			const accountKey = linkedAccountKey(targetKey);
-			if (!accountKey) return "unlinked";
-			const account = accounts.find((entry) => entry.key === accountKey);
-			if (!account) return "unlinked";
-			return freshness === "fresh" && hasQuota(account.scope)
-				? "fresh"
-				: "stale";
-		},
-		resolveAccounts(
-			directFallbacks?: ReadonlyMap<string, DirectProxyFallback>,
-		): ProxyUsageAccount[] {
-			if (!directFallbacks?.size) return accounts;
-			const fallbacksByAccount = new Map<string, DirectProxyFallback>();
-			for (const [targetKey, fallback] of directFallbacks) {
-				if (targetLinks.get(targetKey)?.kind !== "codex") continue;
-				const accountKey = linkedAccountKey(targetKey);
-				if (accountKey) fallbacksByAccount.set(accountKey, fallback);
-			}
-			if (!fallbacksByAccount.size) return accounts;
-			const proxySnapshotStale = freshness !== "fresh";
-			return accounts.map((account) =>
-				mergeDirectFallback(
+		targetLinks,
+		linkedAccountKey: (targetKey: string) =>
+			linkedAccountKeyInSnapshot(targetLinks, data, targetKey),
+	};
+}
+
+function resolveProxyRenderEntries(
+	state: ProxyState,
+	targets: readonly DirectProxyTarget[] = [],
+): ProxyRenderResolution {
+	const snapshot = readResolvedProxySnapshot(state);
+	if (!snapshot) {
+		return { entries: [], linkedTargetKeys: new Set() };
+	}
+	const accountKeys = new Set(snapshot.accounts.map((account) => account.key));
+	const linkedTargetKeys = new Set<string>();
+	const fallbacksByAccount = new Map<string, DirectProxyFallback>();
+	const linkedDirectByAccount = new Map<
+		string,
+		{ active: boolean; families: Set<string> }
+	>();
+
+	for (const target of targets) {
+		const accountKey = snapshot.linkedAccountKey(target.targetKey);
+		if (!accountKey || !accountKeys.has(accountKey)) continue;
+		const linked = linkedDirectByAccount.get(accountKey) ?? {
+			active: false,
+			families: new Set<string>(),
+		};
+		linked.active ||= target.active;
+		linked.families.add(target.family);
+		linkedDirectByAccount.set(accountKey, linked);
+		linkedTargetKeys.add(target.targetKey);
+		if (
+			target.fallback &&
+			snapshot.targetLinks.get(target.targetKey)?.kind === "codex"
+		) {
+			fallbacksByAccount.set(accountKey, target.fallback);
+		}
+	}
+
+	const proxySnapshotStale = snapshot.freshness !== "fresh";
+	const entries: ResolvedProxyEntry[] = snapshot.accounts.map((account) => {
+		const resolvedAccount = fallbacksByAccount.size
+			? mergeDirectFallback(
 					account,
 					fallbacksByAccount.get(account.key),
 					proxySnapshotStale,
-				),
-			);
-		},
-	};
+				)
+			: account;
+		const linked = linkedDirectByAccount.get(resolvedAccount.key);
+		return {
+			account: resolvedAccount,
+			...(linked
+				? {
+						linkedDirect: {
+							active: linked.active,
+							families: [...linked.families],
+						},
+					}
+				: {}),
+		};
+	});
+	return { entries, linkedTargetKeys };
 }
 
 export function createProxyUsageStore(
@@ -1316,59 +1375,75 @@ export function createProxyUsageStore(
 ): ProxyUsageStore {
 	const state = createProxyState(options);
 	return {
-		setTargetLink(
-			targetKey: string,
-			identity?: ProxyTargetIdentity,
-			options?: { clearOnlyOnMismatch?: boolean },
-		): boolean {
-			const previous = state.targetLinks.get(targetKey);
-			const next = identity
+		syncLinks(update: ProxyTargetLinkSync): boolean {
+			if ("clearAll" in update) {
+				const hadLinks = state.targetLinks.size > 0;
+				state.targetLinks.clear();
+				return hadLinks;
+			}
+			if ("retainKeys" in update) {
+				const active = new Set(update.retainKeys);
+				let removed = false;
+				for (const key of state.targetLinks.keys()) {
+					if (!active.has(key)) {
+						state.targetLinks.delete(key);
+						removed = true;
+					}
+				}
+				return removed;
+			}
+			const previous = state.targetLinks.get(update.targetKey);
+			const next = update.identity
 				? {
-						kind: identity.kind,
-						hash: hashProxyTargetIdentity(identity.kind, identity.id),
+						kind: update.identity.kind,
+						hash: hashProxyTargetIdentity(
+							update.identity.kind,
+							update.identity.id,
+						),
 					}
 				: undefined;
 			const same =
 				previous?.kind === next?.kind && previous?.hash === next?.hash;
-			if (options?.clearOnlyOnMismatch) {
+			if (update.clearOnlyOnMismatch) {
 				if (same || !previous) return false;
-				state.targetLinks.delete(targetKey);
+				state.targetLinks.delete(update.targetKey);
 				return true;
 			}
 			if (same) return false;
-			if (!next) state.targetLinks.delete(targetKey);
-			else state.targetLinks.set(targetKey, next);
+			if (!next) state.targetLinks.delete(update.targetKey);
+			else state.targetLinks.set(update.targetKey, next);
 			return true;
 		},
-		pruneTargetLinks(activeTargetKeys?: Iterable<string>): void {
-			if (!activeTargetKeys) {
-				state.targetLinks.clear();
-				return;
-			}
-			const active = new Set(activeTargetKeys);
-			for (const key of state.targetLinks.keys()) {
-				if (!active.has(key)) state.targetLinks.delete(key);
-			}
-		},
-		hasNativeTargetLink(): boolean {
-			for (const link of state.targetLinks.values()) {
-				if (link.kind === "native") return true;
-			}
-			return false;
-		},
-		targetQuotaState(targetKey: string): "unlinked" | "stale" | "fresh" {
-			return (
-				readProxySnapshotState(state)?.targetQuotaState(targetKey) ?? "unlinked"
-			);
-		},
-		refreshSnapshot(
+		refresh(
 			onUpdate: () => void,
-			lookup?: AccountLookup,
+			refreshOptions?: { fallbackLookup?: "codex" },
 		): Promise<void> {
+			let hasNative = false;
+			for (const link of state.targetLinks.values()) {
+				if (link.kind === "native") {
+					hasNative = true;
+					break;
+				}
+			}
+			const lookup: AccountLookup | undefined = hasNative
+				? "native"
+				: refreshOptions?.fallbackLookup;
 			return refreshProxySnapshotState(state, onUpdate, lookup);
 		},
-		readSnapshot(): ProxySnapshotView | undefined {
-			return readProxySnapshotState(state);
+		hasFreshQuota(targetKey: string): boolean {
+			const snapshot = readResolvedProxySnapshot(state);
+			if (snapshot?.freshness !== "fresh") return false;
+			const accountKey = snapshot.linkedAccountKey(targetKey);
+			if (!accountKey) return false;
+			const account = snapshot.accounts.find(
+				(entry) => entry.key === accountKey,
+			);
+			return account ? hasQuota(account.scope) : false;
+		},
+		resolveRenderEntries(
+			targets?: readonly DirectProxyTarget[],
+		): ProxyRenderResolution {
+			return resolveProxyRenderEntries(state, targets);
 		},
 		cachedPercentUsed(): number | undefined {
 			return cachedProxyPercentUsed(state);

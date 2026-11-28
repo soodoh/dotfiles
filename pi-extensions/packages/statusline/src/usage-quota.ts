@@ -36,6 +36,29 @@ export function hasQuota(scope: ProviderUsageScope | undefined): boolean {
 	);
 }
 
+export function parseCachedProviderUsageScope(
+	value: unknown,
+): ProviderUsageScope | undefined {
+	if (!isRecord(value)) return undefined;
+	const finiteNumber = (field: unknown): number | undefined =>
+		typeof field === "number" && Number.isFinite(field) ? field : undefined;
+	return {
+		sessionPercentUsed: finiteNumber(value.sessionPercentUsed),
+		sessionResetAt: finiteNumber(value.sessionResetAt),
+		weeklyPercentUsed: finiteNumber(value.weeklyPercentUsed),
+		weeklyResetAt: finiteNumber(value.weeklyResetAt),
+		monthlyPercentUsed: finiteNumber(value.monthlyPercentUsed),
+		monthlyResetAt: finiteNumber(value.monthlyResetAt),
+		percentUsed: finiteNumber(value.percentUsed),
+		resetAt: finiteNumber(value.resetAt),
+		windowSeconds: finiteNumber(value.windowSeconds),
+		availableResets: finiteNumber(value.availableResets),
+		balanceUsd: finiteNumber(value.balanceUsd),
+		creditsUsd: finiteNumber(value.creditsUsd),
+		spendUsd: finiteNumber(value.spendUsd),
+	};
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -8,7 +8,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
@@ -19,6 +18,7 @@ import {
 	type ProviderUsageStore,
 	type ProviderUsageTarget,
 } from "./provider-usage";
+import { defaultSharedCacheLock, type SharedCacheLockFn } from "./usage-cache";
 import { formatProviderScope, parseOpenAiUsageBody } from "./usage-quota";
 
 let store: ProviderUsageStore = createProviderUsageStore();
@@ -34,8 +34,8 @@ const cachedProviderPercentUsed: ProviderUsageStore["cachedPercentUsed"] = (
 const providerUsageCopilot = (targets: ProviderUsageTarget[]) =>
 	store.cliSnapshot(targets).copilot;
 
-function resetStore(clearDisk = true): void {
-	store = createProviderUsageStore();
+function resetStore(clearDisk = true, lock?: SharedCacheLockFn): void {
+	store = createProviderUsageStore(lock ? { lock } : undefined);
 	if (clearDisk) {
 		rmSync(process.env.PI_PROVIDER_USAGE_CACHE_PATH ?? sharedTestCachePath, {
 			force: true,
@@ -1726,10 +1726,11 @@ describe("provider usage", () => {
 		const staleAt = Date.now() - 6 * 60_000;
 		seeded.entries[cacheKey].fetchedAt = staleAt;
 		seeded.entries[cacheKey].lastAttemptAt = staleAt;
-		resetStore(false);
+		const lockSpy = vi.fn<SharedCacheLockFn>((file, options) =>
+			defaultSharedCacheLock(file, options),
+		);
+		resetStore(false, lockSpy);
 		writeFileSync(cachePath, JSON.stringify(seeded));
-
-		const lockSpy = vi.spyOn(lockfile, "lock");
 
 		// Non-contention lock error must not misreport contention timeout.
 		lockSpy.mockRejectedValueOnce(
@@ -1762,7 +1763,7 @@ describe("provider usage", () => {
 			);
 			// Simulate a concurrent render hydrating the peer cache mid-flight.
 			expect(render(targets)).toBe("Anthropic 27%");
-			options?.onCompromised?.(
+			options.onCompromised(
 				Object.assign(new Error("lock compromised"), {
 					code: "ECOMPROMISED",
 				}),
@@ -2217,16 +2218,16 @@ describe("provider usage", () => {
 			PI_PROVIDER_USAGE_CACHE_PATH: persistPath,
 		};
 		const errors: string[] = [];
-		const originalLock = lockfile.lock.bind(lockfile);
-		const lockSpy = vi.spyOn(lockfile, "lock");
-		lockSpy.mockImplementation(async (file, options) => {
-			if (file === persistPath) {
-				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-			}
-			return originalLock(file, options);
-		});
 		const store = createProviderUsageStore({
 			env,
+			lock: async (file, options) => {
+				if (file === persistPath) {
+					throw Object.assign(new Error("permission denied"), {
+						code: "EACCES",
+					});
+				}
+				return defaultSharedCacheLock(file, options);
+			},
 			fetch: async () =>
 				new Response(
 					JSON.stringify({
