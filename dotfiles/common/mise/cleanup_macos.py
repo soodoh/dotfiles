@@ -1,5 +1,6 @@
 """Local macOS maintenance for the explicit cleanup task."""
 
+import contextlib
 import json
 import os
 import re
@@ -15,12 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import macos_host as host
-from cleanup_host import Blocker
+from cleanup_host import Blocker, Plan, PlatformAdditions, report
 
 LSOF = "/usr/sbin/lsof"
 MISE_PACKAGES = ("mise", "bootstrap", "packages", "prune", "--manager")
 BREW_CLEANUP = ("brew", "cleanup")
 BREW_PREFIX = Path(os.environ.get("MISE_SYSTEM_BREW_PREFIX") or "/opt/homebrew")
+MACOS_PROFILES = frozenset({"personal-macos", "work-macos"})
 
 # Wait even if mise itself fails before starting the Python worker, and leave
 # successful runs with nonfatal warnings readable without trying to parse them.
@@ -66,13 +68,6 @@ class OpenFileBlocker:
     message: str
     pid: int | None
     target: str
-
-
-@dataclass(frozen=True)
-class PlanAdditions:
-    steps: tuple[tuple[str, ...], ...]
-    targets: tuple[Path, ...]
-    blockers: tuple[OpenFileBlocker, ...]
 
 
 def parse_lsof(output: str) -> list[OpenFileEntry]:
@@ -185,15 +180,23 @@ def brew_plan(
 
 def plan_additions(
     existing_targets: Sequence[Path], *, show: bool, env: Host = DEFAULT_HOST
-) -> PlanAdditions:
+) -> PlatformAdditions:
     steps, paths = brew_plan(show, env=env)
     all_targets = [*existing_targets, *paths]
-    blockers = (
+    open_blockers = (
         open_file_blockers(all_targets, env.command(LSOF, "-nP", "-F0pcn"))
         if all_targets
         else []
     )
-    return PlanAdditions(tuple(steps), tuple(paths), tuple(blockers))
+    blockers = tuple(
+        Blocker(
+            message=item.message,
+            pids=(item.pid,) if item.pid else (),
+            reason=item.target,
+        )
+        for item in open_blockers
+    )
+    return PlatformAdditions(tuple(steps), tuple(paths), blockers)
 
 
 def needs_handoff(*, env: Host = DEFAULT_HOST) -> bool:
@@ -994,3 +997,100 @@ def plan_maintenance(
     return MaintenancePlan(
         changes, tuple(before), tuple(after), fish, to_terminate, unknown, env
     )
+
+
+@dataclass(frozen=True)
+class MacOSMaintenance:
+    host: Host = DEFAULT_HOST
+
+    def interrupt_guard(self) -> contextlib.AbstractContextManager[None]:
+        return host.interrupt_on_hangup()
+
+    def validate_profile(self, profile: str | None) -> str:
+        if profile not in MACOS_PROFILES:
+            raise ValueError(
+                "select personal-macos or work-macos before reviewing or pruning Homebrew"
+            )
+        return profile
+
+    def augment_plan(
+        self, targets: Sequence[Path], *, show: bool
+    ) -> PlatformAdditions:
+        return plan_additions(targets, show=show, env=self.host)
+
+    def report_plan(self, plan: Plan, *, profile: str | None) -> list[str]:
+        selected = self.validate_profile(profile)
+        maintenance = plan_maintenance(plan.processes, selected, env=self.host)
+        for line in maintenance.summary_lines():
+            print(line)
+        try:
+            maintenance.check_replacements(plan.targets)
+        except ValueError as exc:
+            report("Service replacements blocking cleanup:", [str(exc)])
+        return list(maintenance.unknown)
+
+    def apply(
+        self,
+        *,
+        profile: str | None,
+        worker: bool,
+        preflight_fn: Callable[[bool], Plan],
+        prune_fn: Callable[[Plan], int],
+        worker_command: tuple[str, ...],
+    ) -> int:
+        selected = self.validate_profile(profile)
+        if handoff_if_needed(
+            selected, worker=worker, worker_command=worker_command, env=self.host
+        ):
+            return 0
+        with self.host.maintenance_lock():
+            plan = preflight_fn(False)
+            if plan.references:
+                report("Cleanup blocked by retained environments:", plan.references)
+                return 1
+            maintenance = plan_maintenance(plan.processes, selected, env=self.host)
+            for line in maintenance.summary_lines():
+                print(line)
+            if maintenance.unknown:
+                report(
+                    "Cleanup blocked before stopping anything; close these processes first:",
+                    maintenance.unknown,
+                )
+                return 1
+            maintenance.check_replacements(plan.targets)
+
+            if maintenance.has_actions:
+                print(
+                    "Save open work and stop important Docker workloads first. "
+                    "Terminated processes and live pane jobs can be lost."
+                )
+                if not self.host.confirm(
+                    "Interrupt these processes/sessions/services and prune? [y/N] "
+                ):
+                    print("Cleanup cancelled.")
+                    return 1
+
+            with maintenance.paused_for_prune():
+                final = preflight_fn(False)
+                maintenance.check_replacements(final.targets)
+                if prune_fn(final):
+                    return 1
+                if final.targets:
+                    remaining = preflight_fn(False)
+                    if (
+                        remaining.targets
+                        or remaining.references
+                        or remaining.processes
+                    ):
+                        report(
+                            "Cleanup incomplete; the following removals or blockers remain:",
+                            [
+                                *map(str, remaining.targets),
+                                *remaining.references,
+                                *(item.message for item in remaining.processes),
+                            ],
+                        )
+                        return 1
+            maintenance.refresh_deferred()
+            print("Pruning verified; requested service restarts finished.")
+            return 0

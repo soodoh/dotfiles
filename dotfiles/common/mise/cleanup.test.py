@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import cleanup
 import cleanup_macos as macos
+from cleanup import PosixMaintenance
 from cleanup_host import ProcessHost
 
 
@@ -207,6 +208,11 @@ class FakeCleanupHost:
         )
 
 
+    @property
+    def platform(self) -> macos.MacOSMaintenance:
+        return macos.MacOSMaintenance(self.host)
+
+
 class CleanupTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -226,8 +232,9 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=False,
-                    host=ProcessHost(run=fake.run, environ=fake.environ),
+                    platform=PosixMaintenance(
+                        ProcessHost(run=fake.run, environ=fake.environ)
+                    ),
                 ),
                 1,
             )
@@ -300,8 +307,7 @@ class CleanupTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     plan = cleanup.preflight(
                         show=False,
-                        darwin=True,
-                        host=fake.host,
+                        platform=fake.platform,
                     )
                     self.assertEqual(
                         cleanup.prune(plan, host=fake.host),
@@ -333,8 +339,7 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=True,
-                    host=fake.host,
+                    platform=fake.platform,
                 ),
                 0,
             )
@@ -364,9 +369,8 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=True,
                     profile="work-macos",
-                    host=fake.host,
+                    platform=fake.platform,
                 ),
                 1,
             )
@@ -402,9 +406,8 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(
                         cleanup.cleanup(
                             apply=False,
-                            darwin=True,
                             profile="personal-macos",
-                            host=fake.host,
+                            platform=fake.platform,
                         ),
                         0,
                     )
@@ -413,9 +416,8 @@ class CleanupTests(unittest.TestCase):
                     ) as refusal:
                         cleanup.cleanup(
                             apply=True,
-                            darwin=True,
                             profile="personal-macos",
-                            host=fake.host,
+                            platform=fake.platform,
                         )
                 self.assertIn(str(refusal.exception), err.getvalue())
                 self.assertIn(str(link), str(refusal.exception))
@@ -466,9 +468,8 @@ class CleanupTests(unittest.TestCase):
                         self.assertEqual(
                             cleanup.cleanup(
                                 apply=True,
-                                darwin=True,
                                 profile="work-macos",
-                                host=fake.host,
+                                platform=fake.platform,
                             ),
                             1,
                         )
@@ -476,9 +477,8 @@ class CleanupTests(unittest.TestCase):
                         with self.assertRaises(subprocess.CalledProcessError):
                             cleanup.cleanup(
                                 apply=True,
-                                darwin=True,
                                 profile="work-macos",
-                                host=fake.host,
+                                platform=fake.platform,
                             )
                 self.assertEqual(
                     fake.events,
@@ -529,9 +529,8 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=True,
                     profile="work-macos",
-                    host=fake.host,
+                    platform=fake.platform,
                 ),
                 0,
             )
@@ -563,9 +562,8 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=True,
                     profile="work-macos",
-                    host=fake.host,
+                    platform=fake.platform,
                 ),
                 1,
             )
@@ -580,9 +578,8 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=True,
                     profile="work-macos",
-                    host=fake_host.host,
+                    platform=fake_host.platform,
                 ),
                 0,
             )
@@ -664,9 +661,8 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(
                         cleanup.cleanup(
                             apply=False,
-                            darwin=True,
                             profile="work-macos",
-                            host=fake.host,
+                            platform=fake.platform,
                         ),
                         0,
                     )
@@ -715,9 +711,8 @@ class CleanupTests(unittest.TestCase):
         ):
             cleanup.cleanup(
                 apply=True,
-                darwin=True,
                 profile="work-macos",
-                host=fake.host,
+                platform=fake.platform,
             )
         self.assertIn("restore dev.mise.sketchybar", fake.events)
 
@@ -765,28 +760,12 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(
                 cleanup.cleanup(
                     apply=True,
-                    darwin=True,
                     profile="work-macos",
-                    host=fake.host,
+                    platform=fake.platform,
                 ),
                 0,
             )
         self.assertEqual(fake.kills, [])
-
-    def test_darwin_cleanup_rejects_non_macos_cleanup_host(self) -> None:
-        fake = FakeCleanupHost(self.root)
-        base_host = ProcessHost(run=fake.run, environ={"MISE_ENV": "work-macos"})
-        for apply in (False, True):
-            with self.subTest(apply=apply), self.assertRaisesRegex(
-                TypeError, "cleanup_macos.Host"
-            ):
-                cleanup.cleanup(
-                    apply=apply,
-                    darwin=True,
-                    profile="work-macos",
-                    host=base_host,
-                )
-        self.assertEqual(fake.calls, [])
 
     def test_cleanup_host_probe_forwards_explicit_environ(self) -> None:
         captured: list[tuple[tuple[str, ...], dict[str, object]]] = []
@@ -895,7 +874,7 @@ class CleanupTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(
                 cleanup.cleanup(
-                    apply=True, darwin=True, profile="work-macos", host=declined.host
+                    apply=True, profile="work-macos", platform=declined.platform
                 ),
                 1,
             )
@@ -912,7 +891,7 @@ class CleanupTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(
                 cleanup.cleanup(
-                    apply=True, darwin=True, profile="work-macos", host=confirmed.host
+                    apply=True, profile="work-macos", platform=confirmed.platform
                 ),
                 0,
             )
@@ -960,7 +939,7 @@ class CleanupTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(
                         cleanup.cleanup(
-                            apply=True, darwin=True, profile="work-macos", host=fake.host
+                            apply=True, profile="work-macos", platform=fake.platform
                         ),
                         0,
                     )
@@ -1073,7 +1052,7 @@ class CleanupTests(unittest.TestCase):
                 ):
                     self.assertEqual(
                         cleanup.cleanup(
-                            apply=True, darwin=True, profile="work-macos", host=fake.host
+                            apply=True, profile="work-macos", platform=fake.platform
                         ),
                         1,
                     )
@@ -1123,7 +1102,7 @@ class CleanupTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(
                 cleanup.cleanup(
-                    apply=True, darwin=True, profile="work-macos", host=fake.host
+                    apply=True, profile="work-macos", platform=fake.platform
                 ),
                 0,
             )
@@ -1149,7 +1128,7 @@ class CleanupTests(unittest.TestCase):
             ),
         ):
             cleanup.cleanup(
-                apply=True, darwin=True, profile="work-macos", host=fake.host
+                apply=True, profile="work-macos", platform=fake.platform
             )
         self.assertEqual(fake.kills, [(42, signal.SIGTERM)])
         self.assertNotIn(("mise", "prune", "--yes"), fake.calls)

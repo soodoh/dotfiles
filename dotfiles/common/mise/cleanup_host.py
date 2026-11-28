@@ -1,10 +1,13 @@
-"""POSIX-safe command runner and base host seam for workstation cleanup."""
+"""POSIX-safe command runner, base host, and maintenance seam for workstation cleanup."""
 
+import contextlib
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
 
 
 def cleanup_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -40,6 +43,12 @@ def run(
         print(result.stderr, end="", file=sys.stderr, flush=True)
     result.check_returncode()
     return result.stdout if stdout_only else result.stdout + result.stderr
+
+
+def report(heading: str, issues: Sequence[str]) -> None:
+    if issues:
+        print(heading, file=sys.stderr)
+        print("\n".join(dict.fromkeys(issues)), file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -91,3 +100,43 @@ class Blocker:
 
 
 DEFAULT_PROCESS_HOST = ProcessHost()
+
+
+@dataclass
+class Plan:
+    steps: list[tuple[str, ...]]
+    targets: list[Path]
+    references: list[str]
+    processes: list[Blocker]
+
+
+@dataclass(frozen=True)
+class PlatformAdditions:
+    steps: tuple[tuple[str, ...], ...] = ()
+    targets: tuple[Path, ...] = ()
+    blockers: tuple[Blocker, ...] = ()
+
+
+class PlatformMaintenance(Protocol):
+    @property
+    def host(self) -> ProcessHost: ...
+
+    def interrupt_guard(self) -> contextlib.AbstractContextManager[None]: ...
+
+    def validate_profile(self, profile: str | None) -> str | None: ...
+
+    def augment_plan(
+        self, targets: Sequence[Path], *, show: bool
+    ) -> PlatformAdditions: ...
+
+    def report_plan(self, plan: Plan, *, profile: str | None) -> list[str]: ...
+
+    def apply(
+        self,
+        *,
+        profile: str | None,
+        worker: bool,
+        preflight_fn: Callable[[bool], Plan],
+        prune_fn: Callable[[Plan], int],
+        worker_command: tuple[str, ...],
+    ) -> int: ...
