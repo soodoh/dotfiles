@@ -5,11 +5,11 @@ kitty_graphics = true{{ sections[1] }}
 [[keys.command]]
 key = "prefix+b"
 type = "shell"
-command = '/bin/sh "$HOME/.local/share/dotfiles/dotfiles/macos/herdr/browser.sh" tab'
+command = 'python3 "$HOME/.local/share/dotfiles/dotfiles/macos/herdr/browser.py" tab'
 description = "Open browser tab"
 
 [[keys.command]]
 key = "prefix+shift+b"
 type = "shell"
-command = '/bin/sh "$HOME/.local/share/dotfiles/dotfiles/macos/herdr/browser.sh" split'
+command = 'python3 "$HOME/.local/share/dotfiles/dotfiles/macos/herdr/browser.py" split'
 description = "Open browser split to the right"

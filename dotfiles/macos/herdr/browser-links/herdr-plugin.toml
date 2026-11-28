@@ -13,10 +13,10 @@ action = "open"
 [[actions]]
 id = "open"
 title = "Open link in terminal-browser"
-command = ["/bin/sh", "../browser.sh", "link"]
+command = ["python3", "../browser.py", "link"]
 
 [[panes]]
 id = "browser"
 title = "Browser"
 placement = "tab"
-command = ["/bin/sh", "../browser.sh", "open-link"]
+command = ["python3", "../browser.py", "open-link"]

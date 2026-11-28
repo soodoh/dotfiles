@@ -258,7 +258,7 @@ await test("actual host: both macOS profiles discover the bundled browser skill"
 	for (const file of [
 		"mise.toml",
 		"mise.lock",
-		"dotfiles/macos/herdr/browser.sh",
+		"dotfiles/macos/herdr/browser.py",
 	]) {
 		const destination = join(config, file);
 		mkdirSync(dirname(destination), { recursive: true });
