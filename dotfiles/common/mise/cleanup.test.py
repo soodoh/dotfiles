@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import cleanup
 import cleanup_macos as macos
-from cleanup_host import CleanupHost
+from cleanup_host import ProcessHost
 
 
 class FakeCleanupHost:
@@ -227,7 +227,7 @@ class CleanupTests(unittest.TestCase):
                 cleanup.cleanup(
                     apply=True,
                     darwin=False,
-                    host=CleanupHost(run=fake.run, environ=fake.environ),
+                    host=ProcessHost(run=fake.run, environ=fake.environ),
                 ),
                 1,
             )
@@ -775,7 +775,7 @@ class CleanupTests(unittest.TestCase):
 
     def test_darwin_cleanup_rejects_non_macos_cleanup_host(self) -> None:
         fake = FakeCleanupHost(self.root)
-        base_host = CleanupHost(run=fake.run, environ={"MISE_ENV": "work-macos"})
+        base_host = ProcessHost(run=fake.run, environ={"MISE_ENV": "work-macos"})
         for apply in (False, True):
             with self.subTest(apply=apply), self.assertRaisesRegex(
                 TypeError, "cleanup_macos.Host"
@@ -795,12 +795,12 @@ class CleanupTests(unittest.TestCase):
             captured.append((tuple(args), kwargs))
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-        host = CleanupHost(run=fake_run, environ={"CUSTOM": "1"})
+        host = ProcessHost(run=fake_run, environ={"CUSTOM": "1"})
         host.probe("/bin/echo", "ok")
         self.assertEqual(captured[0][0], ("/bin/echo", "ok"))
         self.assertEqual(captured[0][1].get("env"), {"CUSTOM": "1"})
 
-        default_host = CleanupHost(run=fake_run)
+        default_host = ProcessHost(run=fake_run)
         default_host.probe("/bin/echo", "default")
         self.assertNotIn("env", captured[1][1])
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import macos_host as host
-from cleanup_host import Blocker, CleanupHost
+from cleanup_host import Blocker
 
 LSOF = "/usr/sbin/lsof"
 MISE_PACKAGES = ("mise", "bootstrap", "packages", "prune", "--manager")
@@ -37,7 +37,7 @@ def _confirm(prompt: str) -> bool:
 
 
 @dataclass(frozen=True)
-class Host(host.MacOSHost, CleanupHost):
+class Host(host.MacOSHost):
     brew_prefix: Path = BREW_PREFIX
     popen: Callable[..., subprocess.Popen] = subprocess.Popen
     which: Callable[[str], str | None] = shutil.which
@@ -304,14 +304,12 @@ class UserAgentJob(host.LaunchdJob):
         self._mutate(*self.bootout_args, env=env)
 
     def restore(self, *, env: Host = DEFAULT_HOST):
-        if not self.details(probe_fn=env.probe):
+        if not self.details(env=env):
             self._mutate(*self.bootstrap_args, env=env)
         elif self.label == "dev.mise.colima-default":
             # A failed bootout can leave the wrapper up even after the VM stopped.
             self._mutate("kickstart", "-k", self.target, env=env)
-        env.wait_for(
-            lambda: self.pid(probe_fn=env.probe) is not None, self.target, timeout=20
-        )
+        env.wait_for(lambda: self.pid(env=env) is not None, self.target, timeout=20)
 
 
 def jobs(profile: str, *, env: Host = DEFAULT_HOST) -> list[UserAgentJob]:
@@ -431,7 +429,7 @@ def stale_programs(pids, programs, *, env: Host = DEFAULT_HOST):
 def service_changes(profile, blockers, tree, *, env: Host = DEFAULT_HOST):
     changes = []
     for job in jobs(profile, env=env):
-        pid = job.pid(probe_fn=env.probe)
+        pid = job.pid(env=env)
         if pid is None:
             continue  # Do not start stopped or unloaded jobs.
         pids = descendants({pid}, tree)

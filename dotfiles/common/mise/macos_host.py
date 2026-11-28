@@ -100,8 +100,8 @@ class LaunchdJob:
     def target(self):
         return f"{self.domain}/{self.label}"
 
-    def details(self, *, probe_fn=None):
-        result = (probe_fn or DEFAULT_MACOS_HOST.probe)(LAUNCHCTL, "print", self.target)
+    def details(self, *, env: ProcessHost = DEFAULT_MACOS_HOST):
+        result = env.probe(LAUNCHCTL, "print", self.target)
         if result.returncode and "Could not find service" in result.stderr:
             return ""
         details = checked(result)
@@ -116,9 +116,9 @@ class LaunchdJob:
             )
         return details
 
-    def pid(self, *, probe_fn=None) -> int | None:
+    def pid(self, *, env: ProcessHost = DEFAULT_MACOS_HOST) -> int | None:
         match = re.search(
-            r"^\s*pid = (\d+)$", self.details(probe_fn=probe_fn), re.MULTILINE
+            r"^\s*pid = (\d+)$", self.details(env=env), re.MULTILINE
         )
         return int(match[1]) if match else None
 

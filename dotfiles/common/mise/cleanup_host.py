@@ -62,9 +62,6 @@ class ProcessHost:
             kwargs["env"] = dict(self.environ)
         return self.run(args, **kwargs)
 
-
-@dataclass(frozen=True)
-class CleanupHost(ProcessHost):
     def command(
         self,
         *args: str,
@@ -93,4 +90,4 @@ class Blocker:
         return self.more_count > 0
 
 
-DEFAULT_CLEANUP_HOST = CleanupHost()
+DEFAULT_PROCESS_HOST = ProcessHost()

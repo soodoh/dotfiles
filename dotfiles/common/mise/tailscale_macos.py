@@ -192,7 +192,7 @@ class Candidate:
     def verify(self, job: host.LaunchdJob, *, env: Host = DEFAULT_HOST):
         env.wait_for(
             lambda: (
-                job.pid(probe_fn=env.probe) is not None
+                job.pid(env=env) is not None
                 and live_version(self.cli, env=env) == self.version
             ),
             f"{job.target} to report {self.version}",
@@ -355,9 +355,9 @@ class Deployment:
 
         def should_undo(step: Step) -> bool:
             if step.undo_when == "if_unloaded":
-                return not self.job.details(probe_fn=env.probe)
+                return not self.job.details(env=env)
             if step.undo_when == "if_loaded":
-                return bool(self.job.details(probe_fn=env.probe))
+                return bool(self.job.details(env=env))
             return True
 
         try:
@@ -395,7 +395,7 @@ def inspect(candidate: Candidate, *, env: Host = DEFAULT_HOST) -> Deployment:
     if plist_exists:
         validate_plist(paths.plist.read_bytes(), daemon_path=paths.daemon)
     job = host.LaunchdJob("system", LABEL, paths.plist)
-    loaded = bool(job.details(probe_fn=env.probe))
+    loaded = bool(job.details(env=env))
     is_disabled = disabled(job, env=env)
     if loaded and (not binary_exists or is_disabled):
         raise ValueError(

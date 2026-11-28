@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cleanup_host import DEFAULT_CLEANUP_HOST, Blocker, CleanupHost
+from cleanup_host import DEFAULT_PROCESS_HOST, Blocker, ProcessHost
 
 if TYPE_CHECKING:
     import cleanup_macos as macos
@@ -82,10 +82,10 @@ class Plan:
 
 
 def _resolve_hosts(
-    darwin: bool, host: CleanupHost | None
-) -> tuple[CleanupHost, "macos.Host | None"]:
+    darwin: bool, host: ProcessHost | None
+) -> tuple[ProcessHost, "macos.Host | None"]:
     if not darwin:
-        return (DEFAULT_CLEANUP_HOST if host is None else host), None
+        return (DEFAULT_PROCESS_HOST if host is None else host), None
     import cleanup_macos as macos
 
     if host is None:
@@ -98,7 +98,7 @@ def _resolve_hosts(
 def _preflight_resolved(
     *,
     show: bool,
-    effective_host: CleanupHost,
+    effective_host: ProcessHost,
     macos_host: "macos.Host | None",
 ) -> Plan:
     preview = effective_host.command(*MISE_PRUNE, "--dry-run", show=show)
@@ -142,7 +142,7 @@ def preflight(
     *,
     show: bool,
     darwin: bool,
-    host: CleanupHost | None = None,
+    host: ProcessHost | None = None,
 ) -> Plan:
     effective_host, macos_host = _resolve_hosts(darwin, host)
     return _preflight_resolved(
@@ -156,14 +156,14 @@ def report(heading, issues):
         print("\n".join(dict.fromkeys(issues)), file=sys.stderr)
 
 
-def prune(plan: Plan, *, host: CleanupHost | None = None) -> int:
+def prune(plan: Plan, *, host: ProcessHost | None = None) -> int:
     if plan.references or plan.processes:
         report(
             "Cleanup blocked; no packages were pruned:",
             [*plan.references, *(item.message for item in plan.processes)],
         )
         return 1
-    effective_host = DEFAULT_CLEANUP_HOST if host is None else host
+    effective_host = DEFAULT_PROCESS_HOST if host is None else host
     effective_host.command(*MISE_PRUNE, "--yes", show=True)
     effective_host.command(*MISE_CACHE_PRUNE, show=True)
     for step in plan.steps:
@@ -248,7 +248,7 @@ def cleanup(
     worker: bool = False,
     darwin: bool | None = None,
     profile: str | None = None,
-    host: CleanupHost | None = None,
+    host: ProcessHost | None = None,
 ) -> int:
     is_darwin = sys.platform == "darwin" if darwin is None else darwin
     effective_host, macos_host = _resolve_hosts(is_darwin, host)
