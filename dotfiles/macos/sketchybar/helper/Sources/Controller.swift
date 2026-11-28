@@ -8,12 +8,12 @@ struct BarController {
   var sections = Section.defaults
   var notches: () throws -> [NotchedDisplay] = nativeNotches
 
-  func script(_ mode: String) -> String {
+  func script(_ arguments: String...) -> String {
     helperCommand(
       binary: binary,
       configDirectory: configDirectory,
       palette: palette,
-      arguments: [mode]
+      arguments: arguments
     )
   }
   func popupProperties(height: Int) -> [String] {
@@ -56,13 +56,34 @@ struct BarController {
     c.command(
       "--bar", "position=top", "height=\(BarStyle.height)", "padding_left=20", "blur_radius=30",
       "color=\(palette.background)")
+    c.command(
+      "--default",
+      "padding_left=5",
+      "padding_right=5",
+      "icon.font=FiraCode Nerd Font:Bold:17.0",
+      "label.font=FiraCode Nerd Font:Bold:14.0",
+      "icon.color=\(palette.accent)",
+      "label.color=\(palette.accent)",
+      "icon.padding_left=4",
+      "icon.padding_right=4",
+      "label.padding_left=4",
+      "label.padding_right=4"
+    )
     try bar.apply(c)
   }
   func setup() throws {
+    try createFrontApp()
     try createSections()
     try createGuardPadding()
     try installEvents()
     try layout()
+  }
+  private func createFrontApp() throws {
+    var c = Commands()
+    c.command("--add", "item", "front_app", "left")
+    c.set("front_app", ["icon.drawing=off", "script=\(script("front-app"))"])
+    c.command("--subscribe", "front_app", "front_app_switched")
+    try bar.apply(c)
   }
   private func createSections() throws {
     var c = Commands()
@@ -70,9 +91,7 @@ struct BarController {
       let name = section.name
       c.command("--add", "item", name, "right")
       if section.kind == .metric || section.kind == .text {
-        c.set(
-          name,
-          ["script=\(shellQuote(configDirectory + "/plugins/" + name + ".sh"))", "update_freq=120"])
+        c.set(name, ["script=\(script("metric", name))", "update_freq=120"])
       }
       switch name {
       case "clock": c.set(name, ["update_freq=10"])

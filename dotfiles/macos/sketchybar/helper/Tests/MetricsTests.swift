@@ -1,0 +1,170 @@
+import Foundation
+
+final class MetricsTests {
+  private func makeMetrics(
+    now: Date = Date(timeIntervalSince1970: 1_700_000_000),
+    focusedApp: String? = "Terminal",
+    battery: (Int, Bool)? = (82, false),
+    volume: Int? = 67,
+    cpuPercent: Int? = 23,
+    ramPercent: Int? = 58
+  ) -> SystemMetrics {
+    SystemMetrics(
+      now: { now },
+      focusedApp: { focusedApp },
+      battery: { battery },
+      volume: { volume },
+      cpuPercent: { cpuPercent },
+      ramPercent: { ramPercent }
+    )
+  }
+
+  func testAppearanceAndSetupOwnDefaultsFrontAppAndMetricScripts() throws {
+    let fake = FakeBar()
+    let controller = fake.controller()
+    try controller.appearance()
+    try requireEqual(fake.properties["color"], "0xff101314")
+    try requireEqual(fake.defaults["icon.color"], "0xffffffff")
+    try requireEqual(fake.defaults["label.color"], "0xffffffff")
+    try requireEqual(fake.defaults["icon.font"], "FiraCode Nerd Font:Bold:17.0")
+    try requireEqual(fake.defaults["label.font"], "FiraCode Nerd Font:Bold:14.0")
+
+    try controller.setup()
+    try requireEqual(fake.items["front_app"]?["position"], "left")
+    try requireEqual(fake.items["front_app"]?["icon.drawing"], "off")
+    try requireEqual(fake.subscriptions["front_app"], ["front_app_switched"])
+    try require((fake.items["front_app"]?["script"] ?? "").contains("front-app"))
+
+    for metric in ["clock", "battery", "volume", "ram", "cpu"] {
+      let script = fake.items[metric]?["script"] ?? ""
+      try require(script.contains("/fixture/helper"), "\(metric) should invoke helper binary")
+      try require(script.contains("'metric' '\(metric)'"), "\(metric) should pass metric kind")
+      try requireFalse(script.contains(".sh"), "\(metric) should not invoke shell plugins")
+    }
+  }
+
+  func testFrontAppHandlesSwitchFallbackAndAeroSpaceQuery() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    let controller = MetricsController(bar: fake.client, metrics: makeMetrics(focusedApp: "Terminal"))
+
+    try controller.frontApp(sender: "front_app_switched", info: "Ghostty")
+    try requireEqual(fake.items["front_app"]?["label"], "Ghostty")
+
+    // Empty INFO on front_app_switched clears the label without falling back to AeroSpace.
+    try controller.frontApp(sender: "front_app_switched", info: "")
+    try requireEqual(fake.items["front_app"]?["label"], "")
+
+    try controller.frontApp(fallback: "Zen")
+    try requireEqual(fake.items["front_app"]?["label"], "Zen")
+
+    try controller.frontApp()
+    try requireEqual(fake.items["front_app"]?["label"], "Terminal")
+
+    // Missing focused app skips mutation.
+    fake.mutations = []
+    let emptyController = MetricsController(bar: fake.client, metrics: makeMetrics(focusedApp: nil))
+    try emptyController.frontApp()
+    try require(fake.mutations.isEmpty)
+  }
+
+  func testVolumeHandlesEventFallbackLiveProbeAndValidation() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    let controller = MetricsController(bar: fake.client, metrics: makeMetrics(volume: 67))
+
+    try controller.metric(kind: "volume", name: "volume", sender: "volume_change", info: "34")
+    try requireEqual(fake.items["volume"]?["icon"], "󰖀")
+    try requireEqual(fake.items["volume"]?["label"], "34%")
+
+    try controller.metric(kind: "volume", name: "notch.volume", fallbackVolume: "0")
+    try requireEqual(fake.items["notch.volume"]?["icon"], "󰖁")
+    try requireEqual(fake.items["notch.volume"]?["label"], "0%")
+
+    try controller.metric(kind: "volume", name: "volume")
+    try requireEqual(fake.items["volume"]?["icon"], "󰕾")
+    try requireEqual(fake.items["volume"]?["label"], "67%")
+
+    fake.mutations = []
+    try controller.metric(kind: "volume", name: "volume", fallbackVolume: "101")
+    try controller.metric(kind: "volume", name: "volume", sender: "volume_change", info: "abc")
+    try require(fake.mutations.isEmpty)
+  }
+
+  func testBatteryClockCpuRamFormattingAndParsers() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    let utc = try unwrap(TimeZone(secondsFromGMT: 0))
+    let controller = MetricsController(
+      bar: fake.client,
+      metrics: makeMetrics(
+        now: Date(timeIntervalSince1970: 1_700_000_000),  // Tue 11/14 22:13 UTC
+        battery: (95, true),
+        cpuPercent: 18,
+        ramPercent: 64
+      ),
+      timeZone: utc
+    )
+
+    try controller.metric(kind: "clock", name: "clock")
+    try requireEqual(fake.items["clock"]?["label"], "Tue 11/14 22:13")
+
+    try controller.metric(kind: "battery", name: "battery")
+    try requireEqual(fake.items["battery"]?["icon"], "")
+    try requireEqual(fake.items["battery"]?["label"], "95%")
+
+    try controller.metric(kind: "cpu", name: "cpu")
+    try requireEqual(fake.items["cpu"]?["label"], "18%")
+
+    try controller.metric(kind: "ram", name: "ram")
+    try requireEqual(fake.items["ram"]?["label"], "64%")
+
+    // Parsers
+    let parsedBatt = try unwrap(
+      SystemMetrics.parseBattery(
+        "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t74%; charging; 0:45 remaining\n")
+    )
+    try requireEqual(parsedBatt.percentage, 74)
+    try requireEqual(parsedBatt.charging, true)
+    try requireEqual(SystemMetrics.batteryIcon(percentage: 74, charging: false), "")
+    try requireEqual(SystemMetrics.batteryIcon(percentage: 5, charging: false), "")
+
+    try requireEqual(
+      SystemMetrics.parseCpuPercent("  %CPU\n 120.0\n  40.0\n", coreCount: 8),
+      20
+    )
+    try requireEqual(SystemMetrics.parseCpuPercent("  %CPU\n", coreCount: 8), nil)
+    try requireEqual(
+      SystemMetrics.parseCpuPercent("  %CPU\n  nan\n  inf\n", coreCount: 8),
+      nil
+    )
+
+    let vmStat = """
+      Mach Virtual Memory Statistics: (page size of 16384 bytes)
+      Pages free:                               10000.
+      Pages inactive:                           22768.
+      """
+    // (10000 + 22768) * 16384 / 1024 / 1024 = 512 MB free out of 2048 MB -> 75% used.
+    try requireEqual(
+      SystemMetrics.parseRamPercent(vmStat, totalBytes: 2048 * 1024 * 1024),
+      75
+    )
+
+    let hugeVmStat = """
+      Mach Virtual Memory Statistics: (page size of 16384 bytes)
+      Pages free:                               18446744073709551615.
+      Pages inactive:                           18446744073709551615.
+      """
+    try requireEqual(
+      SystemMetrics.parseRamPercent(hugeVmStat, totalBytes: 2048 * 1024 * 1024),
+      0
+    )
+  }
+
+  static let allTests: [(String, (MetricsTests) -> () throws -> Void)] = [
+    ("testAppearanceAndSetupOwnDefaultsFrontAppAndMetricScripts", testAppearanceAndSetupOwnDefaultsFrontAppAndMetricScripts),
+    ("testFrontAppHandlesSwitchFallbackAndAeroSpaceQuery", testFrontAppHandlesSwitchFallbackAndAeroSpaceQuery),
+    ("testVolumeHandlesEventFallbackLiveProbeAndValidation", testVolumeHandlesEventFallbackLiveProbeAndValidation),
+    ("testBatteryClockCpuRamFormattingAndParsers", testBatteryClockCpuRamFormattingAndParsers),
+  ]
+}

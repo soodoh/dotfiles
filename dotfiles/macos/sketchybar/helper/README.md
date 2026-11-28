@@ -1,19 +1,23 @@
 # Sketchybar helper
 
-The macOS-only Swift executable owns AeroSpace workspace items, right-side
-sections, display/notch layout, click guards, AI-usage items, and cached
-account/statistics popups. Small front-app and system-metric shell plugins
-remain unchanged.
+The macOS-only Swift executable owns bar defaults, AeroSpace workspace items,
+front-app and system-metric items, right-side sections, display/notch layout,
+click guards, AI-usage items, and cached account/statistics popups—with no
+shell plugins.
 
 ## Responsibilities
 
 - `Workspaces.swift`: owns AeroSpace workspace items, focus highlights,
   differential app-icon refreshes, and in-process `NSWorkspace` PNG icon caching
   behind `AeroSpaceClient` and `BarClient`.
+- `Metrics.swift`: owns `front_app` updates and system-metric sampling and
+  formatting (`clock`, `battery`, `volume`, `cpu`, `ram`) behind
+  `SystemMetrics` and `BarClient`.
 - `Usage.swift`: decodes the shared TypeScript CLI's sanitized JSON, formats
   popup rows, and invokes that CLI through the installed native mise profile.
   It never parses credentials, contacts providers itself, or consumes credits.
-- `Controller.swift`: the single right-section declaration and native item
+- `Controller.swift`: bar appearance and `--default` styling, `front_app`
+  registration, the single right-section declaration, and native item
   lifecycle. Updates existing objects without closing hovered popups; removes
   obsolete children before parents. Maps stable display IDs to arrangement IDs.
 - `Native.swift`: AppKit safe areas and CoreText glyph sizing. Chooses the largest

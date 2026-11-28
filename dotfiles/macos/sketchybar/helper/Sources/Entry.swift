@@ -19,13 +19,18 @@ struct Entry {
         binary: binary,
         palette: palette
       )
+      let aerospace = AeroSpaceClient.live(environment: environment)
+      let metricsController = MetricsController(
+        bar: bar,
+        metrics: SystemMetrics.live(environment: environment, aerospace: aerospace)
+      )
       func workspaceController() -> WorkspaceController {
         let cacheRoot =
           environment["XDG_CACHE_HOME"].flatMap { $0.isEmpty ? nil : $0 }
           ?? "\(environment["HOME"] ?? NSHomeDirectory())/.cache"
         return WorkspaceController(
           bar: bar,
-          aerospace: AeroSpaceClient.live(environment: environment),
+          aerospace: aerospace,
           configDirectory: configDirectory,
           binary: binary,
           palette: palette,
@@ -41,6 +46,24 @@ struct Entry {
       case "popup":
         try controller.popup(name: environment["NAME"] ?? "", sender: environment["SENDER"] ?? "")
       case "guard": try controller.guardClick(name: environment["NAME"] ?? "")
+      case "front-app":
+        try metricsController.frontApp(
+          name: environment["NAME"] ?? "front_app",
+          sender: environment["SENDER"] ?? "",
+          info: environment["INFO"],
+          fallback: environment["FRONT_APP_FALLBACK"]
+        )
+      case "metric":
+        guard let kind = CommandLine.arguments.dropFirst(2).first, !kind.isEmpty else {
+          throw HelperError("Usage: sketchybar-helper metric <clock|battery|volume|ram|cpu>")
+        }
+        try metricsController.metric(
+          kind: kind,
+          name: environment["NAME"] ?? kind,
+          sender: environment["SENDER"] ?? "",
+          info: environment["INFO"],
+          fallbackVolume: environment["VOLUME_FALLBACK"]
+        )
       case "workspaces-setup": try workspaceController().setup()
       case "workspaces-refresh":
         let extra = Array(CommandLine.arguments.dropFirst(2))
@@ -55,7 +78,7 @@ struct Entry {
         )
       default:
         throw HelperError(
-          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|guard|workspaces-setup|workspaces-refresh"
+          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|guard|front-app|metric|workspaces-setup|workspaces-refresh"
         )
       }
     } catch {

@@ -56,6 +56,7 @@ final class FakeBar {
   var order: [String] = []
   var events: [String] = []
   var subscriptions: [String: [String]] = [:]
+  var defaults: [String: String] = [:]
   var properties = ["topmost": "off", "padding_left": "20", "padding_right": "20", "height": "32"]
   var displays: [Display] = [display(1, native: 99, width: 2560)]
   var mutations: [[String]] = []
@@ -73,7 +74,6 @@ final class FakeBar {
   }
   func ready() throws {
     add("space.1")
-    add("front_app")
     let controller = controller()
     try controller.setup()
     mutations = []
@@ -162,6 +162,11 @@ final class FakeBar {
         for field in fields {
           let parts = field.split(separator: "=", maxSplits: 1)
           properties[String(parts[0])] = String(parts[1])
+        }
+      case "--default":
+        for field in fields {
+          let parts = field.split(separator: "=", maxSplits: 1)
+          defaults[String(parts[0])] = String(parts[1])
         }
       case "--move":
         guard let from = order.firstIndex(of: fields[0]) else {

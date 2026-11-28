@@ -1,61 +1,9 @@
 #!/bin/sh
-if [ -z "${BASH_VERSION:-}" ] || shopt -oq posix; then
-  exec /bin/bash "$0" "$@"
-fi
 
-# This is a demo config to showcase some of the most important commands.
-# It is meant to be changed and configured, as it is intentionally kept sparse.
-# For a (much) more advanced configuration example see my dotfiles:
-# https://github.com/FelixKratz/dotfiles
-
-source "$CONFIG_DIR/plugins/colors.sh"
-PLUGIN_DIR="$CONFIG_DIR/plugins"
 BAR_HELPER="$(/bin/bash "$CONFIG_DIR/helper/build.sh")" || exit 1
 
-##### Bar Appearance #####
-# Configuring the general appearance of the bar.
-# These are only some of the options available. For all options see:
-# https://felixkratz.github.io/SketchyBar/config/bar
-# If you are looking for other colors, see the color picker:
-# https://felixkratz.github.io/SketchyBar/config/tricks#color-picker
-
-# Match the macOS menu-bar row so native vertical centering stays visible.
 "$BAR_HELPER" appearance || exit 1
-
-##### Changing Defaults #####
-# We now change some default values, which are applied to all further items.
-# For a full list of all available item properties see:
-# https://felixkratz.github.io/SketchyBar/config/items
-
-default=(
-  padding_left=5
-  padding_right=5
-  icon.font="FiraCode Nerd Font:Bold:17.0"
-  label.font="FiraCode Nerd Font:Bold:14.0"
-  icon.color="$ACCENT_COLOR"
-  label.color="$ACCENT_COLOR"
-  icon.padding_left=4
-  icon.padding_right=4
-  label.padding_left=4
-  label.padding_right=4
-)
-sketchybar --default "${default[@]}"
-
-##### Aerospace integration #####
 "$BAR_HELPER" workspaces-setup || exit 1
-
-##### Adding Left Items #####
-# We add some regular items to the left side of the bar, where
-# only the properties deviating from the current defaults need to be set
-
-sketchybar --add item front_app left \
-           --set front_app icon.drawing=off script="$PLUGIN_DIR/front_app.sh" \
-           --subscribe front_app front_app_switched
-
-##### Right sections, cached AI popups, and display-specific notch layout #####
-# The compiled helper owns these items and registers direct binary event
-# handlers. No compilation, provider discovery, or network access on hover.
 "$BAR_HELPER" setup || exit 1
 
-##### Force all scripts to run the first time (never do this in a script) #####
 sketchybar --update

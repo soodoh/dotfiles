@@ -11,6 +11,7 @@ struct AeroSpaceClient {
   var listWorkspaces: () throws -> [String]
   var focusedWorkspace: () -> String?
   var listWindows: () -> [WorkspaceWindow]?
+  var focusedApp: () -> String? = { nil }
 
   static func live(environment: [String: String]) -> AeroSpaceClient {
     func run(_ args: [String]) -> String? {
@@ -38,6 +39,13 @@ struct AeroSpaceClient {
           ])
         else { return nil }
         return WorkspaceController.parseWindows(output)
+      },
+      focusedApp: {
+        guard let output = run(["list-windows", "--focused", "--format", "%{app-name}"]) else {
+          return nil
+        }
+        let value = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
       }
     )
   }
