@@ -20,9 +20,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
 	FAST_CHANGED_EVENT,
 	FAST_READER_EVENT,
+	publishSpeedReader,
 	type SpeedMode,
 	type SpeedReader,
-} from "../cliproxyapi";
+} from "../shared/cliproxyapi-speed";
 import statusline from "./index";
 import { createGitStatusStore, type GitStatusStore } from "./src/git-status";
 import {
@@ -111,6 +112,7 @@ function harness(
 	overrides: Partial<Context> & {
 		usageStore?: ProviderUsageStore;
 		gitStatusStore?: GitStatusStore;
+		beforeRegister?: (pi: ReturnType<typeof createPi>) => void;
 	} = {},
 	thinking: "off" | "high" = "off",
 ) {
@@ -132,6 +134,7 @@ function harness(
 	);
 	const usageStore = overrides.usageStore ?? createProviderUsageStore();
 	const gitStatusStore = overrides.gitStatusStore ?? createGitStatusStore();
+	overrides.beforeRegister?.(pi);
 	statusline(pi as unknown as ExtensionAPI, { usageStore, gitStatusStore });
 	const data = {
 		getGitBranch: () => "main",
@@ -347,6 +350,23 @@ describe("statusline extension", () => {
 		speed = undefined;
 		h.pi.events.emit(FAST_CHANGED_EVENT, undefined);
 		expect(bolts()).toBeNull();
+	});
+
+	test("receives the live speed reader even when cliproxyapi loads before statusline", () => {
+		const model = { name: "gpt-fast", id: "gpt-fast", provider: "cliproxyapi" };
+		let unsubscribe: (() => void) | undefined;
+		const h = harness({
+			model,
+			beforeRegister(pi) {
+				unsubscribe = publishSpeedReader(pi.events, (provider, id) =>
+					provider === model.provider && id === model.id
+						? "ultrafast"
+						: undefined,
+				);
+			},
+		});
+		expect(h.render().match(/\uF0E7+/g)).toEqual(["\uF0E7\uF0E7"]);
+		unsubscribe?.();
 	});
 
 	test("reads native effective compaction settings without a context settings manager", () => {

@@ -13,10 +13,10 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import {
-	FAST_CHANGED_EVENT,
-	FAST_READER_EVENT,
+	requestSpeedReader,
 	type SpeedReader,
-} from "../../cliproxyapi";
+	subscribeSpeedReader,
+} from "../../shared/cliproxyapi-speed";
 import {
 	defaultGitStatusStore,
 	GIT_REFRESH_INTERVAL_MS,
@@ -397,18 +397,20 @@ export default function statusline(
 	let refreshGit: (() => void) | undefined;
 	let refreshProviders: ((rediscover?: boolean) => void) | undefined;
 	const requestRender = () => tuiRef?.requestRender?.();
-	pi.events.on(FAST_READER_EVENT, (value) => {
-		speedReader =
-			typeof value === "function" ? (value as SpeedReader) : undefined;
-		requestRender();
+	subscribeSpeedReader(pi.events, {
+		onReader(reader) {
+			speedReader = reader;
+			requestRender();
+		},
+		onChange: requestRender,
 	});
-	pi.events.on(FAST_CHANGED_EVENT, requestRender);
 
 	function install(ctx: ExtensionContext): void {
 		disposeFooter?.();
 		currentCtx = null;
 		if (!ctx.hasUI || (ctx.mode !== undefined && ctx.mode !== "tui")) return;
 		thinkingLevel = pi.getThinkingLevel?.() ?? thinkingLevel;
+		if (!speedReader) requestSpeedReader(pi.events);
 
 		ctx.ui.setFooter((tui, theme, data) => {
 			currentCtx = ctx;

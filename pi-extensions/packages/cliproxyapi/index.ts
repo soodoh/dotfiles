@@ -1,14 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { FastFooterController } from "@router-for-me/pi-cliproxyapi-provider/extensions/fast-footer";
 import provider from "@router-for-me/pi-cliproxyapi-provider/extensions/index";
-
-export type SpeedMode = "fast" | "ultrafast";
-export type SpeedReader = (
-	provider: string,
-	modelId: string,
-) => SpeedMode | undefined;
-export const FAST_READER_EVENT = "dotfiles:cliproxyapi-fast-reader";
-export const FAST_CHANGED_EVENT = "dotfiles:cliproxyapi-fast-changed";
+import {
+	FAST_CHANGED_EVENT,
+	publishSpeedReader,
+	type SpeedReader,
+} from "../shared/cliproxyapi-speed";
 
 type FastModel = Parameters<FastFooterController["isProviderModel"]>[0];
 type FastFooterReader =
@@ -39,13 +36,14 @@ export async function connectCliproxyFast(
 	// after commands, refreshes, and rollback. Restore the prototype immediately
 	// so no other extension inherits our instrumentation.
 	const originalRegister = FastFooterController.prototype.register;
+	let capturedController: FastFooterController | undefined;
 	const captureRegister = function (
 		this: FastFooterController,
 		api: ExtensionAPI,
 	) {
 		FastFooterController.prototype.register = originalRegister;
 		const result = originalRegister.call(this, api);
-		pi.events.emit(FAST_READER_EVENT, createSpeedReader(this));
+		capturedController = this;
 		return result;
 	};
 	FastFooterController.prototype.register = captureRegister;
@@ -81,6 +79,9 @@ export async function connectCliproxyFast(
 		if (FastFooterController.prototype.register === captureRegister) {
 			FastFooterController.prototype.register = originalRegister;
 		}
+	}
+	if (capturedController) {
+		publishSpeedReader(pi.events, createSpeedReader(capturedController));
 	}
 }
 

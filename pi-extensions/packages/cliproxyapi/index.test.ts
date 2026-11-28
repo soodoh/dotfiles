@@ -8,11 +8,12 @@ import { registerFastCommands } from "@router-for-me/pi-cliproxyapi-provider/ext
 import { resolveFastDefault } from "@router-for-me/pi-cliproxyapi-provider/extensions/lib";
 import { afterEach, expect, test, vi } from "vitest";
 import {
-	connectCliproxyFast,
 	FAST_CHANGED_EVENT,
 	FAST_READER_EVENT,
 	type SpeedReader,
-} from "./index";
+	subscribeSpeedReader,
+} from "../shared/cliproxyapi-speed";
+import { connectCliproxyFast } from "./index";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -39,17 +40,26 @@ async function session(agentDir: string, failRefresh = false) {
 		string,
 		(args: string, ctx: never) => Promise<void>
 	>();
-	const listeners = new Map<string, (value: unknown) => void>();
+	const listeners = new Map<string, Set<(value: unknown) => void>>();
 	let reader: SpeedReader | undefined;
 	let changes = 0;
 	const pi = {
 		events: {
 			on(name: string, listener: (value: unknown) => void) {
-				listeners.set(name, listener);
-				return () => listeners.delete(name);
+				let channel = listeners.get(name);
+				if (!channel) {
+					channel = new Set();
+					listeners.set(name, channel);
+				}
+				channel.add(listener);
+				return () => {
+					channel.delete(listener);
+				};
 			},
 			emit(name: string, value: unknown) {
-				listeners.get(name)?.(value);
+				for (const listener of [...(listeners.get(name) ?? [])]) {
+					listener(value);
+				}
 			},
 		},
 		on() {},
@@ -79,6 +89,7 @@ async function session(agentDir: string, failRefresh = false) {
 		});
 	});
 	return {
+		pi,
 		get changes() {
 			return changes;
 		},
@@ -128,17 +139,43 @@ test("switches to Ultrafast locally and persists it for new instances", async ()
 
 test("restores the provider hook and publishes nothing when startup fails", async () => {
 	const register = FastFooterController.prototype.register;
+	const on = vi.fn(() => () => {});
 	const emit = vi.fn();
+	const mode = new FastModeController(false);
 	await expect(
 		connectCliproxyFast(
-			{ events: { emit } } as unknown as ExtensionAPI,
-			async () => {
+			{ events: { on, emit }, on() {} } as unknown as ExtensionAPI,
+			async (wrapped) => {
+				new FastFooterController("cliproxyapi", mode).register(wrapped);
 				throw new Error("provider unavailable");
 			},
 		),
 	).rejects.toThrow("provider unavailable");
 	expect(FastFooterController.prototype.register).toBe(register);
+	expect(on).not.toHaveBeenCalled();
 	expect(emit).not.toHaveBeenCalled();
+});
+
+test("replays the live speed reader to consumers that subscribe after startup", async () => {
+	const instance = await session(await createAgentDir());
+	await instance.run("fast");
+	let lateReader: SpeedReader | undefined;
+	let lateChanges = 0;
+	const unsubscribe = subscribeSpeedReader(instance.pi.events, {
+		onReader(reader) {
+			lateReader = reader;
+		},
+		onChange() {
+			lateChanges += 1;
+		},
+	});
+	expect(lateReader?.("cliproxyapi", "gpt-fast")).toBe("fast");
+	await instance.run("ultrafast");
+	expect(instance.speed).toBe("ultrafast");
+	expect(instance.changes).toBe(2);
+	expect(lateReader?.("cliproxyapi", "gpt-fast")).toBe("ultrafast");
+	expect(lateChanges).toBe(1);
+	unsubscribe();
 });
 
 test("reads the provider's rolled-back state after a failed refresh", async () => {
