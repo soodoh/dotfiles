@@ -1,3 +1,5 @@
+export const AUTO_TITLE_STATE_ENTRY_TYPE = "auto-session-name-state";
+
 export type AutoTitleState = {
 	title: string;
 	originalRequest: string;
@@ -8,7 +10,23 @@ export type AutoTitleState = {
 	ownershipReleased?: boolean;
 };
 
-export type AuthoritativeTitleInfo = {
+export type TitleLogEntry =
+	| { type: "custom"; customType: string; data?: unknown }
+	| { type: "session_info"; name?: string }
+	| { type: string };
+
+export type SessionTitleSnapshot = {
+	name: string | undefined;
+	entries: readonly TitleLogEntry[];
+};
+
+export type TitleSessionLog = {
+	getBranch(): readonly TitleLogEntry[];
+	getEntries(): readonly TitleLogEntry[];
+	readDiskSnapshot?(): SessionTitleSnapshot | undefined;
+};
+
+type AuthoritativeTitleInfo = {
 	name: string | undefined;
 	released: boolean;
 };
@@ -16,21 +34,20 @@ export type AuthoritativeTitleInfo = {
 export type TitleOwnershipStateOptions = {
 	maxRecentRawRequests: number;
 	timeoutMs: number;
-	persistState: (nextState: AutoTitleState) => void;
-	persistTitle: (nextState: AutoTitleState) => void;
+	getSessionName: () => string | undefined;
+	setSessionName: (name: string) => void;
+	appendState: (entryType: string, nextState: AutoTitleState) => void;
 };
 
 export type RestoreBranchOptions = {
-	branchState: AutoTitleState | undefined;
-	titleInfo: AuthoritativeTitleInfo;
+	sessionLog: TitleSessionLog;
 	hasExistingRequests: boolean;
 	allowExistingRequests?: boolean;
 	activate?: boolean;
 };
 
 export type RunInitialOptions<TPrepared> = {
-	currentSessionName: string | undefined;
-	readTitleInfo: () => AuthoritativeTitleInfo;
+	sessionLog: TitleSessionLog;
 	parentSignal: AbortSignal | undefined;
 	prepare: (helpers: {
 		firstRequest: (fallback: string | undefined) => string | undefined;
@@ -43,7 +60,7 @@ export type RunInitialOptions<TPrepared> = {
 
 export type RunRefinementOptions<TPrepared> = {
 	candidate: AutoTitleState;
-	readTitleInfo: () => AuthoritativeTitleInfo;
+	sessionLog: TitleSessionLog;
 	parentSignal: AbortSignal | undefined;
 	prepare: () => Promise<TPrepared | undefined>;
 	generate: (
@@ -52,6 +69,93 @@ export type RunRefinementOptions<TPrepared> = {
 		signal: AbortSignal,
 	) => Promise<string | undefined>;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function normalizeName(name: string | undefined): string | undefined {
+	return name?.trim() || undefined;
+}
+
+function isAutoTitleState(value: unknown): value is AutoTitleState {
+	return (
+		isRecord(value) &&
+		typeof value.title === "string" &&
+		typeof value.originalRequest === "string" &&
+		(value.phase === "initial" || value.phase === "refinement") &&
+		typeof value.refinementAttempted === "boolean" &&
+		typeof value.initialFallback === "boolean" &&
+		(value.ownershipReleased === undefined ||
+			typeof value.ownershipReleased === "boolean")
+	);
+}
+
+function isCustomStateEntry(
+	entry: TitleLogEntry | undefined,
+): entry is { type: "custom"; customType: string; data: AutoTitleState } {
+	return (
+		entry?.type === "custom" &&
+		"customType" in entry &&
+		entry.customType === AUTO_TITLE_STATE_ENTRY_TYPE &&
+		"data" in entry &&
+		isAutoTitleState(entry.data)
+	);
+}
+
+function isSessionInfoEntry(
+	entry: TitleLogEntry | undefined,
+): entry is { type: "session_info"; name?: string } {
+	return entry?.type === "session_info";
+}
+
+function reconstructAutoTitleState(
+	entries: readonly TitleLogEntry[],
+): AutoTitleState | undefined {
+	let state: AutoTitleState | undefined;
+	for (const entry of entries) {
+		if (isCustomStateEntry(entry)) {
+			state = { ...entry.data };
+		} else if (
+			isSessionInfoEntry(entry) &&
+			state &&
+			entry.name !== state.title
+		) {
+			// Also recover explicit choices recorded before ownership markers existed
+			// or made by another process while this runtime was not observing events.
+			state.ownershipReleased = true;
+		}
+	}
+	return state;
+}
+
+// Names are session-wide, unlike title-generation state on the active branch.
+function ownershipReleased(entries: readonly TitleLogEntry[]): boolean {
+	let automaticTitle: string | undefined;
+	for (const [index, entry] of entries.entries()) {
+		if (isCustomStateEntry(entry)) {
+			if (entry.data.ownershipReleased) return true;
+			automaticTitle = entry.data.title;
+		} else if (
+			isSessionInfoEntry(entry) &&
+			automaticTitle &&
+			entry.name !== automaticTitle
+		) {
+			const next = entries[index + 1];
+			// An automatic rename is immediately paired with its persisted title state.
+			if (
+				!(
+					isCustomStateEntry(next) &&
+					next.data.title === entry.name &&
+					!next.data.ownershipReleased
+				)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 	let active = true;
@@ -66,6 +170,23 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 	let requestController: AbortController | undefined;
 	let applyingTitle: string | undefined;
 
+	const currentSessionName = (): string | undefined =>
+		normalizeName(options.getSessionName());
+
+	const readTitleInfo = (
+		sessionLog: TitleSessionLog,
+	): AuthoritativeTitleInfo => {
+		const memoryEntries = sessionLog.getEntries();
+		const disk = sessionLog.readDiskSnapshot?.();
+		const name = disk ? normalizeName(disk.name) : currentSessionName();
+		return {
+			name,
+			released:
+				ownershipReleased(memoryEntries) ||
+				(disk ? ownershipReleased(disk.entries) : false),
+		};
+	};
+
 	const abortRequest = () => {
 		requestController?.abort();
 		requestController = undefined;
@@ -77,18 +198,18 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 	const canCommitInitial = (
 		lease: symbol,
 		epoch: number,
-		readTitleInfo: () => AuthoritativeTitleInfo,
+		sessionLog: TitleSessionLog,
 	): boolean => {
 		if (!isLeaseCurrent(lease, epoch) || manualOverride || autoTitleState) {
 			return false;
 		}
-		const info = readTitleInfo();
+		const info = readTitleInfo(sessionLog);
 		return !info.name && !info.released;
 	};
 
 	const canCommitRefinement = (
 		currentTitle: string,
-		readTitleInfo: () => AuthoritativeTitleInfo,
+		sessionLog: TitleSessionLog,
 		lease?: { lease: symbol; epoch: number },
 	): boolean => {
 		if (lease && !isLeaseCurrent(lease.lease, lease.epoch)) {
@@ -102,7 +223,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 		) {
 			return false;
 		}
-		const info = readTitleInfo();
+		const info = readTitleInfo(sessionLog);
 		return info.name === currentTitle && !info.released;
 	};
 
@@ -113,7 +234,8 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 		if (nextState.phase === "initial") initialEligible = false;
 		applyingTitle = nextState.title;
 		try {
-			options.persistTitle(nextState);
+			options.setSessionName(nextState.title);
+			options.appendState(AUTO_TITLE_STATE_ENTRY_TYPE, nextState);
 		} finally {
 			applyingTitle = undefined;
 		}
@@ -149,8 +271,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 
 	return {
 		restore({
-			branchState,
-			titleInfo,
+			sessionLog,
 			hasExistingRequests,
 			allowExistingRequests = false,
 			activate = false,
@@ -161,6 +282,8 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 			firstRawRequest = undefined;
 			recentRawRequests = [];
 			activeLease = undefined;
+			const branchState = reconstructAutoTitleState(sessionLog.getBranch());
+			const titleInfo = readTitleInfo(sessionLog);
 			autoTitleState = branchState;
 			ownsTitle = Boolean(
 				autoTitleState &&
@@ -198,8 +321,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 		},
 
 		async runInitial<TPrepared>({
-			currentSessionName,
-			readTitleInfo,
+			sessionLog,
 			parentSignal,
 			prepare,
 			generate,
@@ -210,7 +332,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 				!initialEligible ||
 				manualOverride ||
 				autoTitleState ||
-				currentSessionName
+				currentSessionName()
 			) {
 				return false;
 			}
@@ -223,7 +345,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 				});
 				if (
 					prepared === undefined ||
-					!canCommitInitial(lease, epoch, readTitleInfo)
+					!canCommitInitial(lease, epoch, sessionLog)
 				) {
 					return false;
 				}
@@ -233,7 +355,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 					parentSignal,
 					(signal) => generate(prepared, signal),
 				);
-				if (!nextState || !canCommitInitial(lease, epoch, readTitleInfo)) {
+				if (!nextState || !canCommitInitial(lease, epoch, sessionLog)) {
 					return false;
 				}
 				commitAutomaticTitle(nextState);
@@ -252,7 +374,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 
 		async runRefinement<TPrepared>({
 			candidate,
-			readTitleInfo,
+			sessionLog,
 			parentSignal,
 			prepare,
 			generate,
@@ -262,7 +384,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 				activeLease ||
 				parentSignal?.aborted ||
 				autoTitleState?.refinementAttempted ||
-				!canCommitRefinement(currentTitle, readTitleInfo)
+				!canCommitRefinement(currentTitle, sessionLog)
 			) {
 				return false;
 			}
@@ -276,7 +398,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 					parentSignal?.aborted ||
 					!autoTitleState ||
 					autoTitleState.refinementAttempted ||
-					!canCommitRefinement(currentTitle, readTitleInfo, { lease, epoch })
+					!canCommitRefinement(currentTitle, sessionLog, { lease, epoch })
 				) {
 					return false;
 				}
@@ -285,7 +407,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 					refinementAttempted: true,
 				};
 				autoTitleState = consumedState;
-				options.persistState(consumedState);
+				options.appendState(AUTO_TITLE_STATE_ENTRY_TYPE, consumedState);
 
 				const refinedTitle = await withController(
 					lease,
@@ -296,7 +418,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 				if (
 					!refinedTitle ||
 					refinedTitle === currentTitle ||
-					!canCommitRefinement(currentTitle, readTitleInfo, { lease, epoch })
+					!canCommitRefinement(currentTitle, sessionLog, { lease, epoch })
 				) {
 					return false;
 				}
@@ -323,7 +445,7 @@ export function createTitleOwnershipState(options: TitleOwnershipStateOptions) {
 						ownershipReleased: true,
 					};
 					autoTitleState = releasedState;
-					options.persistState(releasedState);
+					options.appendState(AUTO_TITLE_STATE_ENTRY_TYPE, releasedState);
 				}
 				return;
 			}

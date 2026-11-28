@@ -17,3 +17,5 @@
 **Shared usage cache**: A disposable, cross-process disk snapshot of provider or CLIProxyAPI quota shared by Pi and SketchyBar, coordinated by a file lease and freshness policy so concurrent processes avoid duplicate lookups without storing credentials.
 
 **Proxy target link**: The association between a direct OpenAI or legacy Codex provider target and its matching CLIProxyAPI account, tracked by hashed identity so Pi and external renderers merge quota into one entry without exposing raw credentials.
+
+**Session title ownership**: The rule governing whether automatic naming may set or refine a Pi session’s title. Automatic naming keeps ownership across initial naming and one refinement until an explicit user rename or clear releases it permanently for that session.

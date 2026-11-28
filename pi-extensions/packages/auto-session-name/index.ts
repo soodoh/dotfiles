@@ -21,9 +21,9 @@ import {
 	type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
-	type AuthoritativeTitleInfo,
 	type AutoTitleState,
 	createTitleOwnershipState,
+	type TitleSessionLog,
 } from "./title-ownership";
 
 type AutoSessionNameContext = Pick<ExtensionContext, "model" | "signal"> & {
@@ -89,7 +89,6 @@ const GENERIC_REQUEST_RE =
 const GENERIC_TITLE_RE =
 	/^(?:help(?:\s+me)?(?:\s+with\s+this)?|take\s+a\s+look|continue|fix\s+this|new\s+session|session|untitled)$/i;
 const DEFAULT_TITLE_MODEL = ["session-default"];
-const STATE_ENTRY_TYPE = "auto-session-name-state";
 const MAX_TITLE_INPUT_CHARS = 1_600;
 const MAX_RECENT_REQUEST_CHARS = 400;
 const MAX_RECENT_RAW_REQUESTS = 4;
@@ -301,40 +300,6 @@ const shouldRefineTitle = ({
 	return weakInitial && requests.length >= 3;
 };
 
-const isAutoTitleState = (value: unknown): value is AutoTitleState =>
-	isRecord(value) &&
-	typeof value.title === "string" &&
-	typeof value.originalRequest === "string" &&
-	(value.phase === "initial" || value.phase === "refinement") &&
-	typeof value.refinementAttempted === "boolean" &&
-	typeof value.initialFallback === "boolean" &&
-	(value.ownershipReleased === undefined ||
-		typeof value.ownershipReleased === "boolean");
-
-const reconstructAutoTitleState = (
-	entries: SessionEntry[],
-): AutoTitleState | undefined => {
-	let state: AutoTitleState | undefined;
-	for (const entry of entries) {
-		if (
-			entry.type === "custom" &&
-			entry.customType === STATE_ENTRY_TYPE &&
-			isAutoTitleState(entry.data)
-		) {
-			state = { ...entry.data };
-		} else if (
-			entry.type === "session_info" &&
-			state &&
-			entry.name !== state.title
-		) {
-			// Also recover explicit choices recorded before ownership markers existed
-			// or made by another process while this runtime was not observing events.
-			state.ownershipReleased = true;
-		}
-	}
-	return state;
-};
-
 const createUserMessage = (text: string): UserMessage => ({
 	role: "user",
 	content: [{ type: "text", text }],
@@ -489,79 +454,32 @@ const generateTitle = async (
 	return normalizeModelTitle(extractCompletionText(response.content));
 };
 
-const sessionName = (pi: AutoSessionNameAPI): string | undefined =>
-	pi.getSessionName()?.trim() || undefined;
-
-// Names are session-wide, unlike title-generation state on the active branch.
-const ownershipReleased = (entries: SessionEntry[]): boolean => {
-	let automaticTitle: string | undefined;
-	for (const [index, entry] of entries.entries()) {
-		if (
-			entry.type === "custom" &&
-			entry.customType === STATE_ENTRY_TYPE &&
-			isAutoTitleState(entry.data)
-		) {
-			if (entry.data.ownershipReleased) return true;
-			automaticTitle = entry.data.title;
-		} else if (
-			entry.type === "session_info" &&
-			automaticTitle &&
-			entry.name !== automaticTitle
-		) {
-			const next = entries[index + 1];
-			// An automatic rename is immediately paired with its persisted title state.
-			if (
-				!(
-					next?.type === "custom" &&
-					next.customType === STATE_ENTRY_TYPE &&
-					isAutoTitleState(next.data) &&
-					next.data.title === entry.name &&
-					!next.data.ownershipReleased
-				)
-			)
-				return true;
-		}
-	}
-	return false;
-};
-
-const authoritativeTitleInfo = (
-	pi: AutoSessionNameAPI,
-	ctx: AutoSessionNameContext,
-): { name: string | undefined; released: boolean } => {
-	const memoryEntries = ctx.sessionManager.getEntries();
-	let name = sessionName(pi);
-	let entries = memoryEntries;
-	const sessionFile = ctx.sessionManager.getSessionFile();
-	if (sessionFile) {
+const sessionLogFor = (ctx: AutoSessionNameContext): TitleSessionLog => ({
+	getBranch: () => ctx.sessionManager.getBranch(),
+	getEntries: () => ctx.sessionManager.getEntries(),
+	readDiskSnapshot() {
+		const sessionFile = ctx.sessionManager.getSessionFile();
+		if (!sessionFile) return undefined;
 		try {
 			const disk = SessionManager.open(sessionFile);
-			name = disk.getSessionName()?.trim() || undefined;
-			entries = disk.getEntries();
+			return {
+				name: disk.getSessionName(),
+				entries: disk.getEntries(),
+			};
 		} catch {
 			/* In-memory/unflushed sessions use the live manager. */
+			return undefined;
 		}
-	}
-	return {
-		name,
-		released: ownershipReleased(memoryEntries) || ownershipReleased(entries),
-	};
-};
+	},
+});
 
 export default function autoSessionName(pi: AutoSessionNameAPI) {
-	const titleInfoFor = (ctx: AutoSessionNameContext): AuthoritativeTitleInfo =>
-		authoritativeTitleInfo(pi, ctx);
-
 	const state = createTitleOwnershipState({
 		maxRecentRawRequests: MAX_RECENT_RAW_REQUESTS,
 		timeoutMs: TITLE_TIMEOUT_MS,
-		persistState(nextState) {
-			pi.appendEntry(STATE_ENTRY_TYPE, nextState);
-		},
-		persistTitle(committed) {
-			pi.setSessionName(committed.title);
-			pi.appendEntry(STATE_ENTRY_TYPE, committed);
-		},
+		getSessionName: () => pi.getSessionName(),
+		setSessionName: (name) => pi.setSessionName(name),
+		appendState: (entryType, nextState) => pi.appendEntry(entryType, nextState),
 	});
 
 	const restoreBranch = (
@@ -570,8 +488,7 @@ export default function autoSessionName(pi: AutoSessionNameAPI) {
 	) => {
 		const branch = ctx.sessionManager.getBranch();
 		state.restore({
-			branchState: reconstructAutoTitleState(branch),
-			titleInfo: titleInfoFor(ctx),
+			sessionLog: sessionLogFor(ctx),
 			hasExistingRequests: extractUserRequests(branch).length > 0,
 			allowExistingRequests: options?.allowExistingRequests,
 			activate: options?.activate,
@@ -583,8 +500,7 @@ export default function autoSessionName(pi: AutoSessionNameAPI) {
 		storedRequests: string[],
 	) => {
 		await state.runInitial({
-			currentSessionName: sessionName(pi),
-			readTitleInfo: () => titleInfoFor(ctx),
+			sessionLog: sessionLogFor(ctx),
 			parentSignal: ctx.signal,
 			async prepare({ firstRequest }) {
 				const settings = await readSettings();
@@ -630,7 +546,7 @@ export default function autoSessionName(pi: AutoSessionNameAPI) {
 	) => {
 		await state.runRefinement({
 			candidate,
-			readTitleInfo: () => titleInfoFor(ctx),
+			sessionLog: sessionLogFor(ctx),
 			parentSignal: ctx.signal,
 			async prepare() {
 				const settings = await readSettings();
