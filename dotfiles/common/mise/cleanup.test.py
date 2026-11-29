@@ -1133,6 +1133,74 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(fake.kills, [(42, signal.SIGTERM)])
         self.assertNotIn(("mise", "prune", "--yes"), fake.calls)
 
+    def test_colima_stop_failure_still_restores_colima_job(self):
+        keg = self.root / "Cellar/colima/0.8.0"
+        keg.mkdir(parents=True)
+        for name in ("colima", "limactl"):
+            binary = self.root / "bin" / name
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+        lima_home = self.root / "home/.colima/_lima"
+        lima_cmd = (
+            "/usr/bin/env",
+            f"LIMA_HOME={lima_home}",
+            str(self.root / "bin/limactl"),
+            "list",
+            "--json",
+        )
+        colima_stop = (
+            "mise",
+            "exec",
+            "--",
+            str(self.root / "bin/colima"),
+            "stop",
+            "--profile",
+            "default",
+        )
+        fake = FakeCleanupHost(
+            self.root,
+            confirm=True,
+            commands={
+                ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:colima@0.8.0",
+                (macos.LSOF, "-nP", "-F0pcn"): f"p200\0ccolima\0\nftxt\0n{keg}/bin/colima\0\n",
+                lima_cmd: json.dumps({"name": "colima", "status": "Running"}) + "\n",
+                colima_stop: subprocess.TimeoutExpired(colima_stop, 180),
+            },
+        )
+        fake.add_loaded_job("colima-default", pid=200)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            cleanup.cleanup(
+                apply=True, profile="personal-macos", platform=fake.platform
+            )
+        self.assertIn(
+            ("/bin/launchctl", "kickstart", "-k", f"gui/{fake.uid}/dev.mise.colima-default"),
+            fake.launchctl_calls,
+        )
+
+    def test_needs_handoff_ignores_vanished_parent_process(self):
+        fake = FakeCleanupHost(
+            self.root,
+            confirm=True,
+            ppid=777,
+            commands={
+                ("/bin/ps", "-p", "777", "-o", "ppid=,comm="): subprocess.CompletedProcess(
+                    (), 1, stdout="", stderr=""
+                ),
+            },
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                cleanup.cleanup(
+                    apply=True, profile="personal-macos", platform=fake.platform
+                ),
+                0,
+            )
+        self.assertEqual(fake.handoff_launches, [])
+
 
 if __name__ == "__main__":
     unittest.main()

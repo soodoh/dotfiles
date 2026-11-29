@@ -12,8 +12,10 @@ import sys
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import Protocol
 
 import macos_host as host
 from cleanup_host import Blocker, Plan, PlatformAdditions, report
@@ -54,8 +56,46 @@ class Host(host.MacOSHost):
 DEFAULT_HOST = Host()
 
 
+class _ProbeHost(Protocol):
+    """Inspection-only host seam used during planning and blocker checks.
+
+    Excludes side-effecting host primitives (`run`, `popen`, `kill`, `confirm`,
+    `maintenance_lock`, `wait_for`); callers must only pass dry-run/read-only
+    commands to `command()` and `probe()`.
+    """
+
+    @property
+    def brew_prefix(self) -> Path: ...
+
+    @property
+    def which(self) -> Callable[[str], str | None]: ...
+
+    @property
+    def pid(self) -> Callable[[], int]: ...
+
+    @property
+    def ppid(self) -> Callable[[], int]: ...
+
+    @property
+    def uid(self) -> Callable[[], int]: ...
+
+    @property
+    def home(self) -> Callable[[], Path]: ...
+
+    def env_get(self, key: str) -> str | None: ...
+
+    def probe(self, *args: str) -> subprocess.CompletedProcess[str]: ...
+
+    def command(
+        self,
+        *args: str,
+        show: bool = False,
+        stdout_only: bool = False,
+    ) -> str: ...
+
+
 @dataclass(frozen=True)
-class OpenFileEntry:
+class _OpenFileEntry:
     pid: int
     command: str
     fd: str | None
@@ -64,15 +104,63 @@ class OpenFileEntry:
 
 
 @dataclass(frozen=True)
-class OpenFileBlocker:
+class _OpenFileBlocker:
     message: str
     pid: int | None
     target: str
 
 
-def parse_lsof(output: str) -> list[OpenFileEntry]:
+@dataclass(frozen=True)
+class UserAgentJob(host.LaunchdJob):
+    programs: tuple[Path, ...] = ()
+
+    def __post_init__(self):
+        if not self.domain.startswith("gui/"):
+            raise ValueError(
+                f"workstation cleanup only manages user LaunchAgents, not {self.target}"
+            )
+
+
+@dataclass(frozen=True)
+class _Change:
+    job: UserAgentJob
+    pids: set[int]
+    blocking: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class _Herdr:
+    binary: Path
+    name: str
+    socket: str
+
+    @property
+    def command(self) -> tuple[str, ...]:
+        # In a pane, the inherited socket would otherwise override the session.
+        base = (
+            "/usr/bin/env",
+            "-u",
+            "HERDR_SOCKET_PATH",
+            "-u",
+            "HERDR_ENV",
+            str(self.binary),
+        )
+        return base if self.name == "default" else (*base, "--session", self.name)
+
+
+@dataclass(frozen=True)
+class _BlockingProcess:
+    pid: int
+    identity: str
+    name: str
+    parent: str | None
+    reasons: tuple[str, ...]
+
+
+def _parse_lsof(output: str) -> list[_OpenFileEntry]:
     """Parse null-delimited `lsof -F0...` records into structured entries."""
-    entries: list[OpenFileEntry] = []
+    entries: list[_OpenFileEntry] = []
     pid: int | None = None
     command = "?"
     fd: str | None = None
@@ -91,11 +179,11 @@ def parse_lsof(output: str) -> list[OpenFileEntry]:
         elif tag == "i":
             inode = value
         elif tag == "n" and pid is not None:
-            entries.append(OpenFileEntry(pid, command, fd, inode, value))
+            entries.append(_OpenFileEntry(pid, command, fd, inode, value))
     return entries
 
 
-def package_targets(manager: str, output: str, prefix: Path) -> list[Path]:
+def _package_targets(manager: str, output: str, prefix: Path) -> list[Path]:
     root = prefix / ("Cellar" if manager == "brew" else "Caskroom")
     marker = f"remove {manager}:"
     targets = []
@@ -116,7 +204,7 @@ def package_targets(manager: str, output: str, prefix: Path) -> list[Path]:
     return targets
 
 
-def brew_cleanup_targets(output: str) -> list[Path]:
+def _brew_cleanup_targets(output: str) -> list[Path]:
     targets = []
     for line in output.splitlines():
         if line.startswith("Would remove: "):
@@ -133,12 +221,12 @@ def brew_cleanup_targets(output: str) -> list[Path]:
     return targets
 
 
-def open_file_blockers(
+def _open_file_blockers(
     targets: Sequence[Path], open_files: str
-) -> list[OpenFileBlocker]:
+) -> list[_OpenFileBlocker]:
     roots = {path for target in targets for path in (target, target.resolve())}
     matches: set[tuple[Path, int, str]] = set()
-    for entry in parse_lsof(open_files):
+    for entry in _parse_lsof(open_files):
         if not entry.name.startswith("/"):
             continue
         path = Path(entry.name)
@@ -147,307 +235,26 @@ def open_file_blockers(
             for root in roots.intersection((path, *path.parents))
         )
     return [
-        OpenFileBlocker(f"{root} is open in {name} (PID {pid})", pid or None, str(root))
+        _OpenFileBlocker(
+            f"{root} is open in {name} (PID {pid})", pid or None, str(root)
+        )
         for root, pid, name in sorted(matches)
     ]
 
 
-def brew_plan(
-    show: bool, *, env: Host = DEFAULT_HOST
-) -> tuple[list[tuple[str, ...]], list[Path]]:
-    steps, paths = [], []
-    # Check native cleanup first, before mise changes the set of installed kegs.
-    if env.which("brew"):
-        native = brew_cleanup_targets(env.command(*BREW_CLEANUP, "--dry-run", show=show))
-        if native:
-            paths.extend(native)
-            steps.append(BREW_CLEANUP)
-    for manager in ("brew-cask", "brew"):
-        command = (*MISE_PACKAGES, manager)
-        output = env.command(*command, "--dry-run", show=show)
-        targets = package_targets(manager, output, env.brew_prefix)
-        if targets:
-            paths.extend(targets)
-            steps.append((*command, "--yes"))
-        if not show:
-            for line in output.splitlines():
-                if "skipped:" in line:
-                    print(line, file=sys.stderr)
-    if any(not path.is_absolute() for path in paths):
-        raise ValueError("Homebrew cleanup preview contained a non-absolute path")
-    return steps, paths
-
-
-def plan_additions(
-    existing_targets: Sequence[Path], *, show: bool, env: Host = DEFAULT_HOST
-) -> PlatformAdditions:
-    steps, paths = brew_plan(show, env=env)
-    all_targets = [*existing_targets, *paths]
-    open_blockers = (
-        open_file_blockers(all_targets, env.command(LSOF, "-nP", "-F0pcn"))
-        if all_targets
-        else []
-    )
-    blockers = tuple(
-        Blocker(
-            message=item.message,
-            pids=(item.pid,) if item.pid else (),
-            reason=item.target,
-        )
-        for item in open_blockers
-    )
-    return PlatformAdditions(tuple(steps), tuple(paths), blockers)
-
-
-def needs_handoff(*, env: Host = DEFAULT_HOST) -> bool:
-    if any(env.env_get(var) for var in ("HERDR_ENV", "HERDR_SOCKET_PATH")):
-        return True
-    pid = env.ppid()
-    while pid > 1:
-        info = host.checked(
-            env.probe("/bin/ps", "-p", str(pid), "-o", "ppid=,comm=")
-        ).split(maxsplit=1)
-        if not info:
-            break
-        parent, name = info
-        if Path(name.strip()).name.lstrip("-") in {"fish", "herdr"}:
-            return True
-        pid = int(parent)
-    return False
-
-
-def open_handoff(
-    profile: str, worker_command: Sequence[str], *, env: Host = DEFAULT_HOST
-) -> None:
-    # Do not start the normal login shell: Fish would attach to Herdr again.
-    # A separate Ghostty instance also lets the original window close safely.
-    prefix = env.brew_prefix
-    path = f"{env.home() / '.local/bin'}:{prefix / 'bin'}:{prefix / 'sbin'}:/usr/bin:/bin:/usr/sbin:/sbin"
-    command = shlex.join(
-        (
-            "/usr/bin/env",
-            "-u",
-            "HERDR_ENV",
-            "-u",
-            "HERDR_SOCKET_PATH",
-            "-u",
-            "HERDR_PANE_ID",
-            "-u",
-            "HERDR_BIN_PATH",
-            f"PATH={path}",
-            f"MISE_SYSTEM_BREW_PREFIX={prefix}",
-            "MISE_EXEC_AUTO_INSTALL=false",
-            "/bin/sh",
-            "-c",
-            HANDOFF_SCRIPT,
-            "cleanup-handoff",
-            "mise",
-            "--cd",
-            str(host.REPO),
-            "--env",
-            profile,
-            "exec",
-            "--",
-            *worker_command,
-        )
-    )
-    env.run(
-        (
-            "/usr/bin/open",
-            "-n",
-            "-b",
-            "com.mitchellh.ghostty",
-            "--args",
-            "--initial-window=true",
-            "--window-save-state=never",
-            "--shell-integration=none",
-            "--fullscreen=false",
-            "--maximize=false",
-            "--wait-after-command=false",
-            "--quit-after-last-window-closed=true",
-            f"--initial-command=shell:{command}",
-        ),
-        check=True,
-    )
-    print(
-        "Cleanup handed off to Ghostty; it has not finished. Read the result in that window."
-    )
-
-
-def handoff_if_needed(
-    profile: str,
-    *,
-    worker: bool,
-    worker_command: Sequence[str],
-    env: Host = DEFAULT_HOST,
-) -> bool:
-    env.check_local_terminal()
-    if needs_handoff(env=env):
-        if worker:
-            raise ValueError("maintenance terminal is not independent of Fish or Herdr")
-        open_handoff(profile, worker_command, env=env)
-        return True
-    return False
-
-
-@dataclass(frozen=True)
-class UserAgentJob(host.LaunchdJob):
-    programs: tuple[Path, ...] = ()
-
-    def __post_init__(self):
-        if not self.domain.startswith("gui/"):
-            raise ValueError(
-                f"workstation cleanup only manages user LaunchAgents, not {self.target}"
-            )
-
-    def _mutate(self, action, *args, env: Host = DEFAULT_HOST):
-        env.run((host.LAUNCHCTL, action, *args), check=True, timeout=90)
-
-    def stop(self, *, env: Host = DEFAULT_HOST):
-        self._mutate(*self.bootout_args, env=env)
-
-    def restore(self, *, env: Host = DEFAULT_HOST):
-        if not self.details(env=env):
-            self._mutate(*self.bootstrap_args, env=env)
-        elif self.label == "dev.mise.colima-default":
-            # A failed bootout can leave the wrapper up even after the VM stopped.
-            self._mutate("kickstart", "-k", self.target, env=env)
-        env.wait_for(lambda: self.pid(env=env) is not None, self.target, timeout=20)
-
-
-def jobs(profile: str, *, env: Host = DEFAULT_HOST) -> list[UserAgentJob]:
-    home = env.home()
-    prefix = env.brew_prefix
-    bin_dir = prefix / "bin"
-    applications = (
-        home / "Applications" if profile == "work-macos" else Path("/Applications")
-    )
-    agents = (
-        ("aerospace", (applications / "AeroSpace.app/Contents/MacOS/AeroSpace",)),
-        ("sketchybar", (bin_dir / "sketchybar",)),
-        ("borders", (bin_dir / "borders",)),
-        ("colima-default", (bin_dir / "colima", bin_dir / "limactl")),
-        ("moshi-hook", (prefix / "opt/moshi-hook/bin/moshi-hook",)),
-    )
-    if profile == "work-macos":
-        agents += (("tailscale-control-proxy", (bin_dir / "gost",)),)
-    gui = f"gui/{env.uid()}"
-    return [
-        UserAgentJob(
-            gui,
-            f"dev.mise.{name}",
-            home / f"Library/LaunchAgents/dev.mise.{name}.plist",
-            programs,
-        )
-        for name, programs in agents
-    ]
-
-
-@dataclass(frozen=True)
-class Change:
-    job: UserAgentJob
-    pids: set[int]
-    blocking: bool
-    reason: str
-
-
-def process_tree(*, env: Host = DEFAULT_HOST) -> dict[int, tuple[int, str]]:
-    result = host.checked(env.probe("/bin/ps", "-axo", "pid=,ppid=,comm="))
-    return {
-        int(pid): (int(parent), Path(name).name.lstrip("-"))
-        for line in result.splitlines()
-        for pid, parent, name in [line.split(maxsplit=2)]
-    }
-
-
-def descendants(pids, tree):
-    pids = set(pids)
+def _descendants(
+    pids: Sequence[int] | set[int], tree: Mapping[int, tuple[int, str]]
+) -> set[int]:
+    found = set(pids)
     while (
-        children := {pid for pid, (parent, _) in tree.items() if parent in pids} - pids
+        children := {pid for pid, (parent, _) in tree.items() if parent in found}
+        - found
     ):
-        pids.update(children)
-    return pids
+        found.update(children)
+    return found
 
 
-def colima_pids(tree, *, env: Host = DEFAULT_HOST):
-    # Lima and Colima can reparent helpers to launchd, outside the wrapper's tree.
-    vm_dir = env.home() / ".colima/_lima"
-    running = {vm["name"] for vm in lima_instances(env=env) if vm["status"] != "Stopped"}
-    if "colima" not in running:
-        return set()
-    candidates = [
-        pid for pid, (_, name) in tree.items() if name in {"colima", "limactl"}
-    ]
-    if not candidates:
-        return set()
-    output = env.probe(
-        "/bin/ps", "-p", ",".join(map(str, candidates)), "-o", "pid=,command="
-    )
-    pids = set()
-    for line in output.stdout.splitlines():
-        pid, command = line.split(maxsplit=1)
-        if (
-            f"{vm_dir}/colima/" in command
-            or (running == {"colima"} and f"{vm_dir}/_networks/" in command)
-            or re.search(r"\bcolima daemon start default(?:\s|$)", command)
-        ):
-            pids.add(int(pid))
-    return pids
-
-
-def stale_programs(pids, programs, *, env: Host = DEFAULT_HOST):
-    if not pids or not programs:
-        return []
-    result = env.probe(
-        LSOF,
-        "-nP",
-        "-a",
-        "-d",
-        "txt",
-        "-p",
-        ",".join(map(str, sorted(pids))),
-        "-F0pfin",
-    )
-    if result.returncode and result.stderr:
-        host.checked(result)
-    running = {
-        (Path(entry.name), entry.inode)
-        for entry in parse_lsof(result.stdout)
-        if entry.name.startswith("/")
-    }
-    outdated = []
-    for program in programs:
-        current = program.resolve()
-        if not current.is_file():
-            continue
-        ino = str(current.stat().st_ino)
-        if any(
-            path.name == current.name and (path != current or (node and node != ino))
-            for path, node in running
-        ):
-            outdated.append(current.name)
-    return outdated
-
-
-def service_changes(profile, blockers, tree, *, env: Host = DEFAULT_HOST):
-    changes = []
-    for job in jobs(profile, env=env):
-        pid = job.pid(env=env)
-        if pid is None:
-            continue  # Do not start stopped or unloaded jobs.
-        pids = descendants({pid}, tree)
-        if job.label == "dev.mise.colima-default":
-            pids.update(descendants(colima_pids(tree, env=env), tree))
-        if pids & blockers:
-            changes.append(Change(job, pids, True, "holds a planned removal target"))
-        elif stale := stale_programs(pids, job.programs, env=env):
-            changes.append(
-                Change(job, pids, False, "stale executable: " + ", ".join(stale))
-            )
-    return changes
-
-
-def check_replacements(programs: Sequence[Path], targets: Sequence[Path]) -> None:
+def _check_replacements(programs: Sequence[Path], targets: Sequence[Path]) -> None:
     roots = {path for target in targets for path in (target, target.resolve())}
     for program in programs:
         binary = program.resolve()
@@ -465,210 +272,7 @@ def check_replacements(programs: Sequence[Path], targets: Sequence[Path]) -> Non
             )
 
 
-def lima_instances(*, env: Host = DEFAULT_HOST):
-    lima_home = env.home() / ".colima/_lima"
-    listing = host.checked(
-        env.probe(
-            "/usr/bin/env",
-            f"LIMA_HOME={lima_home}",
-            str(env.brew_prefix / "bin/limactl"),
-            "list",
-            "--json",
-        )
-    )
-    return [json.loads(line) for line in listing.splitlines()]
-
-
-def stop_colima(*, env: Host = DEFAULT_HOST):
-    # Do not cut power to the VM by unloading the job first, and never force stop.
-    for vm in lima_instances(env=env):
-        if vm["name"] == "colima" and vm["status"] != "Stopped":
-            env.run(
-                (
-                    "mise",
-                    "exec",
-                    "--",
-                    str(env.brew_prefix / "bin/colima"),
-                    "stop",
-                    "--profile",
-                    "default",
-                ),
-                timeout=180,
-                check=True,
-            )
-            break
-
-
-def fish_identity(pid: int, *, env: Host = DEFAULT_HOST) -> str | None:
-    if pid <= 1:
-        return None
-    result = env.probe("/bin/ps", "-p", str(pid), "-o", "uid=,tty=,lstart=,comm=")
-    if result.returncode == 1 and not result.stderr:
-        return None  # Process exited.
-    identity = host.checked(result).strip()
-    if not identity:
-        return None
-    parts = identity.split(maxsplit=7)
-    if len(parts) < 8:
-        return None
-    uid, tty, *_, name = parts
-    if (
-        uid == str(env.uid())
-        and tty != "??"
-        and Path(name).name.lstrip("-") == "fish"
-    ):
-        return identity
-    return None
-
-
-def blocking_fish(pids, *, env: Host = DEFAULT_HOST) -> dict[int, str]:
-    fish = {}
-    for pid in sorted(pids):
-        if not (identity := fish_identity(pid, env=env)):
-            continue
-        result = env.probe(LSOF, "-nP", "-a", "-d", "txt", "-p", str(pid), "-F0pn")
-        if any(
-            entry.name.endswith("/bin/fish")
-            and entry.name.startswith(f"{env.brew_prefix}/Cellar/fish/")
-            for entry in parse_lsof(result.stdout)
-        ):
-            fish[pid] = identity
-    return fish
-
-
-def close_fish(fish: Mapping[int, str], *, env: Host = DEFAULT_HOST) -> None:
-    # Only signal the same confirmed, same-user processes that blocked the plan.
-    for pid, identity in fish.items():
-        if fish_identity(pid, env=env) == identity:
-            try:
-                env.kill(pid, signal.SIGHUP)
-            except ProcessLookupError:
-                pass
-    env.wait_for(
-        lambda: all(
-            fish_identity(pid, env=env) != ident for pid, ident in fish.items()
-        ),
-        "old Fish shells to exit",
-    )
-
-
-@dataclass(frozen=True)
-class Herdr:
-    binary: Path
-    name: str
-    socket: str
-
-    def pids(self, tree, *, env: Host = DEFAULT_HOST):
-        candidates = [pid for pid, (_, name) in tree.items() if name == "herdr"]
-        if not candidates:
-            return set()
-        result = env.probe(
-            LSOF,
-            "-nP",
-            "-a",
-            "-U",
-            "-p",
-            ",".join(map(str, candidates)),
-            "-F0pn",
-        )
-        owners = {
-            entry.pid for entry in parse_lsof(result.stdout) if entry.name == self.socket
-        }
-        return descendants(owners, tree)
-
-    @property
-    def command(self):
-        # In a pane, the inherited socket would otherwise override the session.
-        base = (
-            "/usr/bin/env",
-            "-u",
-            "HERDR_SOCKET_PATH",
-            "-u",
-            "HERDR_ENV",
-            str(self.binary),
-        )
-        return base if self.name == "default" else (*base, "--session", self.name)
-
-    def status(self, *, env: Host = DEFAULT_HOST):
-        return json.loads(host.checked(env.probe(*self.command, "status", "--json")))[
-            "server"
-        ]
-
-    def stop(self, *, env: Host = DEFAULT_HOST):
-        host.checked(env.probe(*self.command, "server", "stop"))
-        env.wait_for(
-            lambda: not self.status(env=env)["running"], f"Herdr {self.name} to exit"
-        )
-
-    def restore(self, *, env: Host = DEFAULT_HOST):
-        if self.status(env=env)["running"]:
-            return
-        server = env.popen(
-            (*self.command, "server"),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        env.wait_for(
-            lambda: self.status(env=env)["running"] or server.poll() is not None,
-            f"Herdr {self.name} to start",
-        )
-        if not self.status(env=env)["running"]:
-            raise ValueError(f"Herdr {self.name} failed to start; see the Herdr logs")
-
-
-def stale_herdr(*, env: Host = DEFAULT_HOST) -> list[Herdr]:
-    binary = Path(host.checked(env.probe("mise", "which", "herdr")).strip())
-    sessions = json.loads(
-        host.checked(env.probe(str(binary), "session", "list", "--json"))
-    )["sessions"]
-    result = []
-    for row in sessions:
-        if row["running"]:
-            session = Herdr(binary, row["name"], row["socket_path"])
-            status = session.status(env=env)
-            if status.get("server_binary_stale") or status.get("restart_needed"):
-                result.append(session)
-    return result
-
-
-@dataclass(frozen=True)
-class BlockingProcess:
-    pid: int
-    identity: str
-    name: str
-    parent: str | None
-    reasons: tuple[str, ...]
-
-
-def mise_install_path(
-    tool: str, version: str, *, env: Host = DEFAULT_HOST
-) -> Path | None:
-    result = env.probe("mise", "ls", "--json", "--", tool)
-    if result.returncode:
-        return None
-    try:
-        data = json.loads(result.stdout)
-    except ValueError:
-        return None
-    if isinstance(data, dict):
-        rows = data.get(tool, [])
-    elif isinstance(data, list):
-        rows = data
-    else:
-        return None
-    for row in rows:
-        if (
-            isinstance(row, dict)
-            and row.get("version") == version
-            and row.get("install_path")
-        ):
-            return Path(row["install_path"])
-    return None
-
-
-def pids_matching_command(paths: Sequence[Path], ps_commands: str) -> set[int]:
+def _pids_matching_command(paths: Sequence[Path], ps_commands: str) -> set[int]:
     roots = {str(p) for path in paths for p in (path, path.resolve())}
     if not roots:
         return set()
@@ -688,219 +292,20 @@ def pids_matching_command(paths: Sequence[Path], ps_commands: str) -> set[int]:
     return matches
 
 
-def resolve_blockers(
-    processes: Sequence[Blocker], *, env: Host = DEFAULT_HOST
-) -> tuple[list[tuple[Blocker, set[int] | None]], set[int], dict[int, list[str]]]:
-    resolved: list[tuple[Blocker, set[int] | None]] = []
-    blockers: set[int] = set()
-    reasons_by_pid: dict[int, list[str]] = {}
-    ps_commands: str | None = None
-    open_files: str | None = None
-
-    for item in processes:
-        pids: set[int] | None
-        if not item.truncated:
-            pids = set(item.pids) if item.pids else None
-        elif item.mise_tool is None:
-            pids = None
-        else:
-            tool, version = item.mise_tool
-            install_path = mise_install_path(tool, version, env=env)
-            if install_path is None:
-                pids = None
-            else:
-                if ps_commands is None:
-                    ps_commands = host.checked(
-                        env.probe("/bin/ps", "-axo", "pid=,command=")
-                    )
-                if open_files is None:
-                    lsof_result = env.probe(LSOF, "-nP", "-F0pcn")
-                    if lsof_result.returncode and lsof_result.stderr:
-                        host.checked(lsof_result)
-                    open_files = lsof_result.stdout
-                discovered = set(item.pids)
-                discovered.update(pids_matching_command([install_path], ps_commands))
-                discovered.update(
-                    entry.pid
-                    for entry in open_file_blockers([install_path], open_files)
-                    if entry.pid
-                )
-                expected = len(item.pids) + item.more_count
-                pids = discovered if len(discovered) >= expected else None
-
-        resolved.append((item, pids))
-        if pids:
-            blockers.update(pids)
-            if item.reason:
-                for pid in pids:
-                    reasons_by_pid.setdefault(pid, []).append(item.reason)
-
-    return resolved, blockers, reasons_by_pid
-
-
-def protected_pids(
-    tree: Mapping[int, tuple[int, str]], *, env: Host = DEFAULT_HOST
-) -> set[int]:
-    protected: set[int] = set()
-    pid = env.pid()
-    while pid > 1 and pid not in protected:
-        protected.add(pid)
-        if pid in tree:
-            pid = tree[pid][0]
-        elif pid == env.pid():
-            pid = env.ppid()
-        else:
-            break
-    return protected
-
-
-def process_identity(pid: int, *, env: Host = DEFAULT_HOST) -> tuple[str, str] | None:
-    if pid <= 1:
-        return None
-    result = env.probe("/bin/ps", "-p", str(pid), "-o", "uid=,lstart=,comm=")
-    if result.returncode == 1 and not result.stderr:
-        return None  # Process exited.
-    identity = host.checked(result).strip()
-    if not identity:
-        return None
-    parts = identity.split(maxsplit=6)
-    if len(parts) < 7:
-        return None
-    uid, *_, comm = parts
-    if uid != str(env.uid()):
-        return None
-    return identity, Path(comm.strip()).name.lstrip("-")
-
-
-def blocking_processes(
-    pids,
-    tree: Mapping[int, tuple[int, str]],
-    reasons_by_pid: Mapping[int, Sequence[str]],
-    *,
-    protected: set[int],
-    env: Host = DEFAULT_HOST,
-) -> list[BlockingProcess]:
-    matched: list[BlockingProcess] = []
-    for pid in sorted(pids):
-        if pid <= 1 or pid in protected:
-            continue
-        info = process_identity(pid, env=env)
-        if info is None:
-            continue
-        identity, name = info
-        parent: str | None = None
-        if pid in tree:
-            ppid = tree[pid][0]
-            if ppid > 1 and ppid in tree:
-                parent = tree[ppid][1]
-        reasons = tuple(dict.fromkeys(reasons_by_pid.get(pid, ())))
-        matched.append(BlockingProcess(pid, identity, name, parent, reasons))
-    return matched
-
-
-def terminate_processes(
-    processes: Sequence[BlockingProcess], *, env: Host = DEFAULT_HOST
-) -> None:
-    if not processes:
-        return
-    # Only signal the same confirmed, same-user processes that blocked the plan.
-    pending: list[BlockingProcess] = []
-    for proc in processes:
-        current = process_identity(proc.pid, env=env)
-        if current is not None and current[0] == proc.identity:
-            print(f"Terminating {proc.name} (PID {proc.pid})", flush=True)
-            try:
-                env.kill(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                continue
-            pending.append(proc)
-    if not pending:
-        return
-
-    def exited() -> bool:
-        pending[:] = [
-            proc
-            for proc in pending
-            if (current := process_identity(proc.pid, env=env)) is not None
-            and current[0] == proc.identity
-        ]
-        return not pending
-
-    try:
-        env.wait_for(exited, "blocking processes to exit")
-    except ValueError as exc:
-        if pending and "timed out" in str(exc):
-            remaining = ", ".join(f"{proc.name} (PID {proc.pid})" for proc in pending)
-            raise ValueError(
-                f"timed out waiting for blocking processes to exit: {remaining}"
-            ) from exc
-        raise
-
-
-@contextmanager
-def paused(
-    jobs_to_pause,
-    sessions,
-    fish,
-    processes: Sequence[BlockingProcess] = (),
-    *,
-    env: Host = DEFAULT_HOST,
-):
-    # Record intent before the operation: an interrupted command can still have
-    # stopped a job. Restore every attempted job, even if another restore fails.
-    attempted_jobs, attempted_sessions = [], []
-    failures = []
-    try:
-        for session in sessions:
-            attempted_sessions.append(session)
-            session.stop(env=env)
-        close_fish(fish, env=env)
-        terminate_processes(processes, env=env)
-        for job in reversed(jobs_to_pause):
-            print(f"Stopping {job.label}", flush=True)
-            if job.label == "dev.mise.colima-default":
-                stop_colima(env=env)
-            attempted_jobs.append(job)
-            job.stop(env=env)
-        yield
-    finally:
-        original = sys.exception()
-        for item in [*reversed(attempted_jobs), *attempted_sessions]:
-            name = (
-                item.label
-                if isinstance(item, host.LaunchdJob)
-                else f"Herdr {item.name}"
-            )
-            try:
-                print(f"Restoring {name}", flush=True)
-                item.restore(env=env)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-                failures.append(f"{name}: {exc}")
-        if failures:
-            context = f"\nEarlier failure: {original}" if original else ""
-            raise ValueError(
-                "could not restore all services:\n" + "\n".join(failures) + context
-            )
-
-
 @dataclass(frozen=True)
-class MaintenancePlan:
-    changes: tuple[Change, ...]
-    before: tuple[Herdr, ...]
-    after: tuple[Herdr, ...]
+class _MaintenancePlan:
+    changes: tuple[_Change, ...]
+    before: tuple[_Herdr, ...]
+    after: tuple[_Herdr, ...]
     fish: dict[int, str]
-    processes: tuple[BlockingProcess, ...]
+    processes: tuple[_BlockingProcess, ...]
     unknown: tuple[str, ...]
-    env: Host = DEFAULT_HOST
+    brew_prefix: Path
 
     @property
     def has_actions(self) -> bool:
         return bool(
-            self.changes
-            or self.before
-            or self.after
-            or self.fish
-            or self.processes
+            self.changes or self.before or self.after or self.fish or self.processes
         )
 
     @property
@@ -910,7 +315,7 @@ class MaintenancePlan:
         ]
         programs.extend(session.binary for session in (*self.before, *self.after))
         if self.fish:
-            programs.append(self.env.brew_prefix / "bin/fish")
+            programs.append(self.brew_prefix / "bin/fish")
         return programs
 
     def summary_lines(self) -> list[str]:
@@ -942,66 +347,813 @@ class MaintenancePlan:
         return lines
 
     def check_replacements(self, targets: Sequence[Path]) -> None:
-        check_replacements(self.programs, targets)
+        _check_replacements(self.programs, targets)
+
+
+@dataclass(frozen=True)
+class _HomebrewInspector:
+    """Read-only Homebrew and mise package-prune dry-run inspection."""
+
+    env: _ProbeHost
+
+    def _brew_plan(self, show: bool) -> tuple[list[tuple[str, ...]], list[Path]]:
+        steps, paths = [], []
+        # Check native cleanup first, before mise changes the set of installed kegs.
+        if self.env.which("brew"):
+            native = _brew_cleanup_targets(
+                self.env.command(*BREW_CLEANUP, "--dry-run", show=show)
+            )
+            if native:
+                paths.extend(native)
+                steps.append(BREW_CLEANUP)
+        for manager in ("brew-cask", "brew"):
+            command = (*MISE_PACKAGES, manager)
+            output = self.env.command(*command, "--dry-run", show=show)
+            targets = _package_targets(manager, output, self.env.brew_prefix)
+            if targets:
+                paths.extend(targets)
+                steps.append((*command, "--yes"))
+            if not show:
+                for line in output.splitlines():
+                    if "skipped:" in line:
+                        print(line, file=sys.stderr)
+        if any(not path.is_absolute() for path in paths):
+            raise ValueError("Homebrew cleanup preview contained a non-absolute path")
+        return steps, paths
+
+    def plan_additions(
+        self, existing_targets: Sequence[Path], *, show: bool
+    ) -> PlatformAdditions:
+        steps, paths = self._brew_plan(show)
+        all_targets = [*existing_targets, *paths]
+        open_blockers = (
+            _open_file_blockers(all_targets, self.env.command(LSOF, "-nP", "-F0pcn"))
+            if all_targets
+            else []
+        )
+        blockers = tuple(
+            Blocker(
+                message=item.message,
+                pids=(item.pid,) if item.pid else (),
+                reason=item.target,
+            )
+            for item in open_blockers
+        )
+        return PlatformAdditions(tuple(steps), tuple(paths), blockers)
+
+
+@dataclass(frozen=True)
+class _ServiceInspector:
+    """Read-only LaunchAgent, Colima/Lima, and stale-executable inspection."""
+
+    env: _ProbeHost
+
+    def jobs(self, profile: str) -> list[UserAgentJob]:
+        home = self.env.home()
+        prefix = self.env.brew_prefix
+        bin_dir = prefix / "bin"
+        applications = (
+            home / "Applications" if profile == "work-macos" else Path("/Applications")
+        )
+        agents = (
+            ("aerospace", (applications / "AeroSpace.app/Contents/MacOS/AeroSpace",)),
+            ("sketchybar", (bin_dir / "sketchybar",)),
+            ("borders", (bin_dir / "borders",)),
+            ("colima-default", (bin_dir / "colima", bin_dir / "limactl")),
+            ("moshi-hook", (prefix / "opt/moshi-hook/bin/moshi-hook",)),
+        )
+        if profile == "work-macos":
+            agents += (("tailscale-control-proxy", (bin_dir / "gost",)),)
+        gui = f"gui/{self.env.uid()}"
+        return [
+            UserAgentJob(
+                gui,
+                f"dev.mise.{name}",
+                home / f"Library/LaunchAgents/dev.mise.{name}.plist",
+                programs,
+            )
+            for name, programs in agents
+        ]
+
+    def lima_instances(self) -> list[dict]:
+        lima_home = self.env.home() / ".colima/_lima"
+        listing = host.checked(
+            self.env.probe(
+                "/usr/bin/env",
+                f"LIMA_HOME={lima_home}",
+                str(self.env.brew_prefix / "bin/limactl"),
+                "list",
+                "--json",
+            )
+        )
+        return [json.loads(line) for line in listing.splitlines()]
+
+    def _colima_pids(self, tree: Mapping[int, tuple[int, str]]) -> set[int]:
+        # Lima and Colima can reparent helpers to launchd, outside the wrapper's tree.
+        vm_dir = self.env.home() / ".colima/_lima"
+        running = {
+            vm["name"] for vm in self.lima_instances() if vm["status"] != "Stopped"
+        }
+        if "colima" not in running:
+            return set()
+        candidates = [
+            pid for pid, (_, name) in tree.items() if name in {"colima", "limactl"}
+        ]
+        if not candidates:
+            return set()
+        output = self.env.probe(
+            "/bin/ps", "-p", ",".join(map(str, candidates)), "-o", "pid=,command="
+        )
+        pids = set()
+        for line in output.stdout.splitlines():
+            parts = line.split(maxsplit=1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid, command = parts
+            if (
+                f"{vm_dir}/colima/" in command
+                or (running == {"colima"} and f"{vm_dir}/_networks/" in command)
+                or re.search(r"\bcolima daemon start default(?:\s|$)", command)
+            ):
+                pids.add(int(pid))
+        return pids
+
+    def _stale_programs(self, pids: set[int], programs: Sequence[Path]) -> list[str]:
+        if not pids or not programs:
+            return []
+        result = self.env.probe(
+            LSOF,
+            "-nP",
+            "-a",
+            "-d",
+            "txt",
+            "-p",
+            ",".join(map(str, sorted(pids))),
+            "-F0pfin",
+        )
+        if result.returncode and result.stderr:
+            host.checked(result)
+        running = {
+            (Path(entry.name), entry.inode)
+            for entry in _parse_lsof(result.stdout)
+            if entry.name.startswith("/")
+        }
+        outdated = []
+        for program in programs:
+            current = program.resolve()
+            if not current.is_file():
+                continue
+            ino = str(current.stat().st_ino)
+            if any(
+                path.name == current.name
+                and (path != current or (node and node != ino))
+                for path, node in running
+            ):
+                outdated.append(current.name)
+        return outdated
+
+    def changes(
+        self,
+        profile: str,
+        blockers: set[int],
+        tree: Mapping[int, tuple[int, str]],
+    ) -> list[_Change]:
+        result = []
+        for job in self.jobs(profile):
+            pid = job.pid(env=self.env)
+            if pid is None:
+                continue  # Do not start stopped or unloaded jobs.
+            pids = _descendants({pid}, tree)
+            if job.label == "dev.mise.colima-default":
+                pids.update(_descendants(self._colima_pids(tree), tree))
+            if pids & blockers:
+                result.append(
+                    _Change(job, pids, True, "holds a planned removal target")
+                )
+            elif stale := self._stale_programs(pids, job.programs):
+                result.append(
+                    _Change(job, pids, False, "stale executable: " + ", ".join(stale))
+                )
+        return result
+
+
+@dataclass(frozen=True)
+class _HerdrInspector:
+    """Read-only Herdr session status and socket ownership inspection."""
+
+    env: _ProbeHost
+
+    def status(self, session: _Herdr) -> dict:
+        return json.loads(
+            host.checked(self.env.probe(*session.command, "status", "--json"))
+        )["server"]
+
+    def pids(
+        self, session: _Herdr, tree: Mapping[int, tuple[int, str]]
+    ) -> set[int]:
+        candidates = [pid for pid, (_, name) in tree.items() if name == "herdr"]
+        if not candidates:
+            return set()
+        result = self.env.probe(
+            LSOF,
+            "-nP",
+            "-a",
+            "-U",
+            "-p",
+            ",".join(map(str, candidates)),
+            "-F0pn",
+        )
+        owners = {
+            entry.pid
+            for entry in _parse_lsof(result.stdout)
+            if entry.name == session.socket
+        }
+        return _descendants(owners, tree)
+
+    def stale_sessions(self) -> list[_Herdr]:
+        binary = Path(host.checked(self.env.probe("mise", "which", "herdr")).strip())
+        sessions = json.loads(
+            host.checked(self.env.probe(str(binary), "session", "list", "--json"))
+        )["sessions"]
+        result = []
+        for row in sessions:
+            if row["running"]:
+                session = _Herdr(binary, row["name"], row["socket_path"])
+                status = self.status(session)
+                if status.get("server_binary_stale") or status.get("restart_needed"):
+                    result.append(session)
+        return result
+
+
+@dataclass(frozen=True)
+class _ProcessInspector:
+    """Read-only process tree, Fish shell, and mise blocker inspection."""
+
+    env: _ProbeHost
+
+    def needs_handoff(self) -> bool:
+        if any(self.env.env_get(var) for var in ("HERDR_ENV", "HERDR_SOCKET_PATH")):
+            return True
+        pid = self.env.ppid()
+        seen: set[int] = set()
+        while pid > 1 and pid not in seen:
+            seen.add(pid)
+            result = self.env.probe("/bin/ps", "-p", str(pid), "-o", "ppid=,comm=")
+            if result.returncode == 1 and not result.stderr:
+                break  # Parent process exited while walking the tree.
+            info = host.checked(result).split(maxsplit=1)
+            if len(info) < 2:
+                break
+            parent, name = info
+            if Path(name.strip()).name.lstrip("-") in {"fish", "herdr"}:
+                return True
+            pid = int(parent)
+        return False
+
+    def process_tree(self) -> dict[int, tuple[int, str]]:
+        result = host.checked(self.env.probe("/bin/ps", "-axo", "pid=,ppid=,comm="))
+        tree: dict[int, tuple[int, str]] = {}
+        for line in result.splitlines():
+            parts = line.split(maxsplit=2)
+            if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+                continue
+            pid, parent, name = parts
+            tree[int(pid)] = (int(parent), Path(name).name.lstrip("-"))
+        return tree
+
+    def fish_identity(self, pid: int) -> str | None:
+        if pid <= 1:
+            return None
+        result = self.env.probe(
+            "/bin/ps", "-p", str(pid), "-o", "uid=,tty=,lstart=,comm="
+        )
+        if result.returncode == 1 and not result.stderr:
+            return None  # Process exited.
+        identity = host.checked(result).strip()
+        if not identity:
+            return None
+        parts = identity.split(maxsplit=7)
+        if len(parts) < 8:
+            return None
+        uid, tty, *_, name = parts
+        if (
+            uid == str(self.env.uid())
+            and tty != "??"
+            and Path(name).name.lstrip("-") == "fish"
+        ):
+            return identity
+        return None
+
+    def blocking_fish(self, pids: set[int]) -> dict[int, str]:
+        fish = {}
+        for pid in sorted(pids):
+            if not (identity := self.fish_identity(pid)):
+                continue
+            result = self.env.probe(
+                LSOF, "-nP", "-a", "-d", "txt", "-p", str(pid), "-F0pn"
+            )
+            if any(
+                entry.name.endswith("/bin/fish")
+                and entry.name.startswith(f"{self.env.brew_prefix}/Cellar/fish/")
+                for entry in _parse_lsof(result.stdout)
+            ):
+                fish[pid] = identity
+        return fish
+
+    def _mise_install_path(self, tool: str, version: str) -> Path | None:
+        result = self.env.probe("mise", "ls", "--json", "--", tool)
+        if result.returncode:
+            return None
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            rows = data.get(tool, [])
+        elif isinstance(data, list):
+            rows = data
+        else:
+            return None
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and row.get("version") == version
+                and row.get("install_path")
+            ):
+                return Path(row["install_path"])
+        return None
+
+    def resolve_blockers(
+        self, processes: Sequence[Blocker]
+    ) -> tuple[list[tuple[Blocker, set[int] | None]], set[int], dict[int, list[str]]]:
+        resolved: list[tuple[Blocker, set[int] | None]] = []
+        blockers: set[int] = set()
+        reasons_by_pid: dict[int, list[str]] = {}
+        ps_commands: str | None = None
+        open_files: str | None = None
+
+        for item in processes:
+            pids: set[int] | None
+            if not item.truncated:
+                pids = set(item.pids) if item.pids else None
+            elif item.mise_tool is None:
+                pids = None
+            else:
+                tool, version = item.mise_tool
+                install_path = self._mise_install_path(tool, version)
+                if install_path is None:
+                    pids = None
+                else:
+                    if ps_commands is None:
+                        ps_commands = host.checked(
+                            self.env.probe("/bin/ps", "-axo", "pid=,command=")
+                        )
+                    if open_files is None:
+                        lsof_result = self.env.probe(LSOF, "-nP", "-F0pcn")
+                        if lsof_result.returncode and lsof_result.stderr:
+                            host.checked(lsof_result)
+                        open_files = lsof_result.stdout
+                    discovered = set(item.pids)
+                    discovered.update(
+                        _pids_matching_command([install_path], ps_commands)
+                    )
+                    discovered.update(
+                        entry.pid
+                        for entry in _open_file_blockers([install_path], open_files)
+                        if entry.pid
+                    )
+                    expected = len(item.pids) + item.more_count
+                    pids = discovered if len(discovered) >= expected else None
+
+            resolved.append((item, pids))
+            if pids:
+                blockers.update(pids)
+                if item.reason:
+                    for pid in pids:
+                        reasons_by_pid.setdefault(pid, []).append(item.reason)
+
+        return resolved, blockers, reasons_by_pid
+
+    def protected_pids(self, tree: Mapping[int, tuple[int, str]]) -> set[int]:
+        protected: set[int] = set()
+        pid = self.env.pid()
+        while pid > 1 and pid not in protected:
+            protected.add(pid)
+            if pid in tree:
+                pid = tree[pid][0]
+            elif pid == self.env.pid():
+                pid = self.env.ppid()
+            else:
+                break
+        return protected
+
+    def process_identity(self, pid: int) -> tuple[str, str] | None:
+        if pid <= 1:
+            return None
+        result = self.env.probe("/bin/ps", "-p", str(pid), "-o", "uid=,lstart=,comm=")
+        if result.returncode == 1 and not result.stderr:
+            return None  # Process exited.
+        identity = host.checked(result).strip()
+        if not identity:
+            return None
+        parts = identity.split(maxsplit=6)
+        if len(parts) < 7:
+            return None
+        uid, *_, comm = parts
+        if uid != str(self.env.uid()):
+            return None
+        return identity, Path(comm.strip()).name.lstrip("-")
+
+    def blocking_processes(
+        self,
+        pids: set[int],
+        tree: Mapping[int, tuple[int, str]],
+        reasons_by_pid: Mapping[int, Sequence[str]],
+        *,
+        protected: set[int],
+    ) -> list[_BlockingProcess]:
+        matched: list[_BlockingProcess] = []
+        for pid in sorted(pids):
+            if pid <= 1 or pid in protected:
+                continue
+            info = self.process_identity(pid)
+            if info is None:
+                continue
+            identity, name = info
+            parent: str | None = None
+            if pid in tree:
+                ppid = tree[pid][0]
+                if ppid > 1 and ppid in tree:
+                    parent = tree[ppid][1]
+            reasons = tuple(dict.fromkeys(reasons_by_pid.get(pid, ())))
+            matched.append(_BlockingProcess(pid, identity, name, parent, reasons))
+        return matched
+
+
+@dataclass(frozen=True)
+class _BlockerInspector:
+    """Read-only maintenance planner composed from focused domain inspectors."""
+
+    env: _ProbeHost
+    homebrew: _HomebrewInspector = field(init=False, repr=False)
+    services: _ServiceInspector = field(init=False, repr=False)
+    herdr: _HerdrInspector = field(init=False, repr=False)
+    processes: _ProcessInspector = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "homebrew", _HomebrewInspector(self.env))
+        object.__setattr__(self, "services", _ServiceInspector(self.env))
+        object.__setattr__(self, "herdr", _HerdrInspector(self.env))
+        object.__setattr__(self, "processes", _ProcessInspector(self.env))
+
+    def plan_additions(
+        self, existing_targets: Sequence[Path], *, show: bool
+    ) -> PlatformAdditions:
+        return self.homebrew.plan_additions(existing_targets, show=show)
+
+    def plan_maintenance(
+        self, processes: Sequence[Blocker], profile: str
+    ) -> _MaintenancePlan:
+        resolved, blockers, reasons_by_pid = self.processes.resolve_blockers(processes)
+        tree = self.processes.process_tree()
+        changes = tuple(self.services.changes(profile, blockers, tree))
+        fish = self.processes.blocking_fish(blockers)
+        before, after = [], []
+        covered = set(fish)
+        for change in changes:
+            if change.blocking:
+                covered.update(change.pids)
+        for session in self.herdr.stale_sessions():
+            pids = self.herdr.pids(session, tree) if blockers else set()
+            if pids & blockers:
+                before.append(session)
+                covered.update(pids)
+            else:
+                after.append(session)
+        to_terminate = tuple(
+            self.processes.blocking_processes(
+                blockers - covered,
+                tree,
+                reasons_by_pid,
+                protected=self.processes.protected_pids(tree),
+            )
+        )
+        covered.update(proc.pid for proc in to_terminate)
+        unknown = tuple(
+            item.message
+            for item, pids in resolved
+            if not pids or not pids.issubset(covered)
+        )
+        return _MaintenancePlan(
+            changes,
+            tuple(before),
+            tuple(after),
+            fish,
+            to_terminate,
+            unknown,
+            self.env.brew_prefix,
+        )
+
+
+@dataclass(frozen=True)
+class _MutationController:
+    """Side-effecting pause, restore, termination, and handoff operations."""
+
+    env: Host
+    inspector: _BlockerInspector
+
+    def _run(
+        self, command: Sequence[str], *, check: bool = True, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        kwargs: dict[str, object] = {"check": check}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if self.env.environ is not None:
+            kwargs["env"] = dict(self.env.environ)
+        return self.env.run(tuple(command), **kwargs)
+
+    def _popen(self, command: Sequence[str], **kwargs: object) -> subprocess.Popen:
+        if self.env.environ is not None and "env" not in kwargs:
+            kwargs["env"] = dict(self.env.environ)
+        return self.env.popen(tuple(command), **kwargs)
+
+    def _open_handoff(self, profile: str, worker_command: Sequence[str]) -> None:
+        # Do not start the normal login shell: Fish would attach to Herdr again.
+        # A separate Ghostty instance also lets the original window close safely.
+        prefix = self.env.brew_prefix
+        path = f"{self.env.home() / '.local/bin'}:{prefix / 'bin'}:{prefix / 'sbin'}:/usr/bin:/bin:/usr/sbin:/sbin"
+        command = shlex.join(
+            (
+                "/usr/bin/env",
+                "-u",
+                "HERDR_ENV",
+                "-u",
+                "HERDR_SOCKET_PATH",
+                "-u",
+                "HERDR_PANE_ID",
+                "-u",
+                "HERDR_BIN_PATH",
+                f"PATH={path}",
+                f"MISE_SYSTEM_BREW_PREFIX={prefix}",
+                "MISE_EXEC_AUTO_INSTALL=false",
+                "/bin/sh",
+                "-c",
+                HANDOFF_SCRIPT,
+                "cleanup-handoff",
+                "mise",
+                "--cd",
+                str(host.REPO),
+                "--env",
+                profile,
+                "exec",
+                "--",
+                *worker_command,
+            )
+        )
+        self._run(
+            (
+                "/usr/bin/open",
+                "-n",
+                "-b",
+                "com.mitchellh.ghostty",
+                "--args",
+                "--initial-window=true",
+                "--window-save-state=never",
+                "--shell-integration=none",
+                "--fullscreen=false",
+                "--maximize=false",
+                "--wait-after-command=false",
+                "--quit-after-last-window-closed=true",
+                f"--initial-command=shell:{command}",
+            ),
+            check=True,
+        )
+        print(
+            "Cleanup handed off to Ghostty; it has not finished. Read the result in that window."
+        )
+
+    def handoff_if_needed(
+        self,
+        profile: str,
+        *,
+        worker: bool,
+        worker_command: Sequence[str],
+    ) -> bool:
+        self.env.check_local_terminal()
+        if self.inspector.processes.needs_handoff():
+            if worker:
+                raise ValueError(
+                    "maintenance terminal is not independent of Fish or Herdr"
+                )
+            self._open_handoff(profile, worker_command)
+            return True
+        return False
+
+    def _launchctl(self, action: str, *args: str) -> None:
+        self._run((host.LAUNCHCTL, action, *args), check=True, timeout=90)
+
+    def _stop_colima(self, *, on_stop: Callable[[], None] = lambda: None) -> None:
+        # Do not cut power to the VM by unloading the job first, and never force stop.
+        for vm in self.inspector.services.lima_instances():
+            if vm["name"] == "colima" and vm["status"] != "Stopped":
+                on_stop()
+                self._run(
+                    (
+                        "mise",
+                        "exec",
+                        "--",
+                        str(self.env.brew_prefix / "bin/colima"),
+                        "stop",
+                        "--profile",
+                        "default",
+                    ),
+                    timeout=180,
+                    check=True,
+                )
+                break
+
+    def _stop_job(self, job: UserAgentJob) -> None:
+        self._launchctl(*job.bootout_args)
+
+    def _restore_job(self, job: UserAgentJob) -> None:
+        if not job.details(env=self.env):
+            self._launchctl(*job.bootstrap_args)
+        elif job.label == "dev.mise.colima-default":
+            # A failed bootout can leave the wrapper up even after the VM stopped.
+            self._launchctl("kickstart", "-k", job.target)
+        self.env.wait_for(
+            lambda: job.pid(env=self.env) is not None, job.target, timeout=20
+        )
+
+    def _stop_herdr(self, session: _Herdr) -> None:
+        host.checked(self.env.probe(*session.command, "server", "stop"))
+        self.env.wait_for(
+            lambda: not self.inspector.herdr.status(session)["running"],
+            f"Herdr {session.name} to exit",
+        )
+
+    def _restore_herdr(self, session: _Herdr) -> None:
+        if self.inspector.herdr.status(session)["running"]:
+            return
+        server = self._popen(
+            (*session.command, "server"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.env.wait_for(
+            lambda: (
+                self.inspector.herdr.status(session)["running"]
+                or server.poll() is not None
+            ),
+            f"Herdr {session.name} to start",
+        )
+        if not self.inspector.herdr.status(session)["running"]:
+            raise ValueError(
+                f"Herdr {session.name} failed to start; see the Herdr logs"
+            )
+
+    def _close_fish(self, fish: Mapping[int, str]) -> None:
+        # Only signal the same confirmed, same-user processes that blocked the plan.
+        for pid, identity in fish.items():
+            if self.inspector.processes.fish_identity(pid) == identity:
+                try:
+                    self.env.kill(pid, signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
+        self.env.wait_for(
+            lambda: all(
+                self.inspector.processes.fish_identity(pid) != ident
+                for pid, ident in fish.items()
+            ),
+            "old Fish shells to exit",
+        )
+
+    def _terminate_processes(self, processes: Sequence[_BlockingProcess]) -> None:
+        if not processes:
+            return
+        # Only signal the same confirmed, same-user processes that blocked the plan.
+        pending: list[_BlockingProcess] = []
+        for proc in processes:
+            current = self.inspector.processes.process_identity(proc.pid)
+            if current is not None and current[0] == proc.identity:
+                print(f"Terminating {proc.name} (PID {proc.pid})", flush=True)
+                try:
+                    self.env.kill(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    continue
+                pending.append(proc)
+        if not pending:
+            return
+
+        def exited() -> bool:
+            pending[:] = [
+                proc
+                for proc in pending
+                if (current := self.inspector.processes.process_identity(proc.pid))
+                is not None
+                and current[0] == proc.identity
+            ]
+            return not pending
+
+        try:
+            self.env.wait_for(exited, "blocking processes to exit")
+        except ValueError as exc:
+            if pending and "timed out" in str(exc):
+                remaining = ", ".join(
+                    f"{proc.name} (PID {proc.pid})" for proc in pending
+                )
+                raise ValueError(
+                    f"timed out waiting for blocking processes to exit: {remaining}"
+                ) from exc
+            raise
 
     @contextmanager
-    def paused_for_prune(self):
-        blocking_jobs = [change.job for change in self.changes if change.blocking]
-        with paused(
-            blocking_jobs, self.before, self.fish, self.processes, env=self.env
-        ):
+    def _paused(
+        self,
+        jobs_to_pause: Sequence[UserAgentJob],
+        sessions: Sequence[_Herdr],
+        fish: Mapping[int, str],
+        processes: Sequence[_BlockingProcess] = (),
+    ):
+        # Record intent before the operation: an interrupted command can still have
+        # stopped a job. Restore every attempted job, even if another restore fails.
+        attempted_jobs: list[UserAgentJob] = []
+        attempted_sessions: list[_Herdr] = []
+        failures: list[str] = []
+        def record_job(current: UserAgentJob) -> None:
+            if current not in attempted_jobs:
+                attempted_jobs.append(current)
+
+        try:
+            for session in sessions:
+                attempted_sessions.append(session)
+                self._stop_herdr(session)
+            self._close_fish(fish)
+            self._terminate_processes(processes)
+            for job in reversed(jobs_to_pause):
+                print(f"Stopping {job.label}", flush=True)
+                if job.label == "dev.mise.colima-default":
+                    self._stop_colima(on_stop=partial(record_job, job))
+                record_job(job)
+                self._stop_job(job)
+            yield
+        finally:
+            original = sys.exception()
+            restorers: list[tuple[str, Callable[[], None]]] = [
+                *(
+                    (job.label, partial(self._restore_job, job))
+                    for job in reversed(attempted_jobs)
+                ),
+                *(
+                    (f"Herdr {session.name}", partial(self._restore_herdr, session))
+                    for session in attempted_sessions
+                ),
+            ]
+            for name, restore in restorers:
+                try:
+                    print(f"Restoring {name}", flush=True)
+                    restore()
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    failures.append(f"{name}: {exc}")
+            if failures:
+                context = f"\nEarlier failure: {original}" if original else ""
+                raise ValueError(
+                    "could not restore all services:\n" + "\n".join(failures) + context
+                )
+
+    @contextmanager
+    def paused_for_prune(self, plan: _MaintenancePlan):
+        blocking_jobs = [change.job for change in plan.changes if change.blocking]
+        with self._paused(blocking_jobs, plan.before, plan.fish, plan.processes):
             yield
 
-    def refresh_deferred(self) -> None:
-        refresh_jobs = [change.job for change in self.changes if not change.blocking]
-        if refresh_jobs or self.after:
+    def refresh_deferred(self, plan: _MaintenancePlan) -> None:
+        refresh_jobs = [change.job for change in plan.changes if not change.blocking]
+        if refresh_jobs or plan.after:
             # These processes did not need to be offline while packages were pruned.
-            with paused(refresh_jobs, self.after, {}, (), env=self.env):
+            with self._paused(refresh_jobs, plan.after, {}, ()):
                 pass
-
-
-def plan_maintenance(
-    processes: Sequence[Blocker], profile: str, *, env: Host = DEFAULT_HOST
-) -> MaintenancePlan:
-    resolved, blockers, reasons_by_pid = resolve_blockers(processes, env=env)
-    tree = process_tree(env=env)
-    changes = tuple(service_changes(profile, blockers, tree, env=env))
-    fish = blocking_fish(blockers, env=env)
-    before, after = [], []
-    covered = set(fish)
-    for change in changes:
-        if change.blocking:
-            covered.update(change.pids)
-    for session in stale_herdr(env=env):
-        pids = session.pids(tree, env=env) if blockers else set()
-        if pids & blockers:
-            before.append(session)
-            covered.update(pids)
-        else:
-            after.append(session)
-    to_terminate = tuple(
-        blocking_processes(
-            blockers - covered,
-            tree,
-            reasons_by_pid,
-            protected=protected_pids(tree, env=env),
-            env=env,
-        )
-    )
-    covered.update(proc.pid for proc in to_terminate)
-    unknown = tuple(
-        item.message
-        for item, pids in resolved
-        if not pids or not pids.issubset(covered)
-    )
-    return MaintenancePlan(
-        changes, tuple(before), tuple(after), fish, to_terminate, unknown, env
-    )
 
 
 @dataclass(frozen=True)
 class MacOSMaintenance:
     host: Host = DEFAULT_HOST
+    _inspector: _BlockerInspector = field(init=False, repr=False)
+    _controller: _MutationController = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        inspector = _BlockerInspector(self.host)
+        object.__setattr__(self, "_inspector", inspector)
+        object.__setattr__(
+            self, "_controller", _MutationController(self.host, inspector)
+        )
 
     def interrupt_guard(self) -> contextlib.AbstractContextManager[None]:
         return host.interrupt_on_hangup()
@@ -1013,14 +1165,12 @@ class MacOSMaintenance:
             )
         return profile
 
-    def augment_plan(
-        self, targets: Sequence[Path], *, show: bool
-    ) -> PlatformAdditions:
-        return plan_additions(targets, show=show, env=self.host)
+    def augment_plan(self, targets: Sequence[Path], *, show: bool) -> PlatformAdditions:
+        return self._inspector.plan_additions(targets, show=show)
 
     def report_plan(self, plan: Plan, *, profile: str | None) -> list[str]:
         selected = self.validate_profile(profile)
-        maintenance = plan_maintenance(plan.processes, selected, env=self.host)
+        maintenance = self._inspector.plan_maintenance(plan.processes, selected)
         for line in maintenance.summary_lines():
             print(line)
         try:
@@ -1039,8 +1189,10 @@ class MacOSMaintenance:
         worker_command: tuple[str, ...],
     ) -> int:
         selected = self.validate_profile(profile)
-        if handoff_if_needed(
-            selected, worker=worker, worker_command=worker_command, env=self.host
+        inspector = self._inspector
+        controller = self._controller
+        if controller.handoff_if_needed(
+            selected, worker=worker, worker_command=worker_command
         ):
             return 0
         with self.host.maintenance_lock():
@@ -1048,7 +1200,7 @@ class MacOSMaintenance:
             if plan.references:
                 report("Cleanup blocked by retained environments:", plan.references)
                 return 1
-            maintenance = plan_maintenance(plan.processes, selected, env=self.host)
+            maintenance = inspector.plan_maintenance(plan.processes, selected)
             for line in maintenance.summary_lines():
                 print(line)
             if maintenance.unknown:
@@ -1070,18 +1222,14 @@ class MacOSMaintenance:
                     print("Cleanup cancelled.")
                     return 1
 
-            with maintenance.paused_for_prune():
+            with controller.paused_for_prune(maintenance):
                 final = preflight_fn(False)
                 maintenance.check_replacements(final.targets)
                 if prune_fn(final):
                     return 1
                 if final.targets:
                     remaining = preflight_fn(False)
-                    if (
-                        remaining.targets
-                        or remaining.references
-                        or remaining.processes
-                    ):
+                    if remaining.targets or remaining.references or remaining.processes:
                         report(
                             "Cleanup incomplete; the following removals or blockers remain:",
                             [
@@ -1091,6 +1239,6 @@ class MacOSMaintenance:
                             ],
                         )
                         return 1
-            maintenance.refresh_deferred()
+            controller.refresh_deferred(maintenance)
             print("Pruning verified; requested service restarts finished.")
             return 0

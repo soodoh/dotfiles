@@ -5,13 +5,14 @@ import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from cleanup_host import ProcessHost
 
@@ -90,6 +91,10 @@ class MacOSHost(ProcessHost):
 DEFAULT_MACOS_HOST = MacOSHost()
 
 
+class _Probe(Protocol):
+    def probe(self, *args: str) -> subprocess.CompletedProcess[str]: ...
+
+
 @dataclass(frozen=True)
 class LaunchdJob:
     domain: str
@@ -100,7 +105,7 @@ class LaunchdJob:
     def target(self):
         return f"{self.domain}/{self.label}"
 
-    def details(self, *, env: ProcessHost = DEFAULT_MACOS_HOST):
+    def details(self, *, env: _Probe = DEFAULT_MACOS_HOST):
         result = env.probe(LAUNCHCTL, "print", self.target)
         if result.returncode and "Could not find service" in result.stderr:
             return ""
@@ -116,7 +121,7 @@ class LaunchdJob:
             )
         return details
 
-    def pid(self, *, env: ProcessHost = DEFAULT_MACOS_HOST) -> int | None:
+    def pid(self, *, env: _Probe = DEFAULT_MACOS_HOST) -> int | None:
         match = re.search(
             r"^\s*pid = (\d+)$", self.details(env=env), re.MULTILINE
         )
