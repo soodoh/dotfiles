@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import {
+	type CodexProxyTargetBinding,
 	createProxyUsageStore,
 	type DirectProxyFallback,
 	type DirectProxyTarget,
+	type NativeProxyTargetBinding,
 	type ProxyRequestFn,
 	type ProxyUsageStore,
 } from "./cliproxy-usage";
@@ -296,7 +298,7 @@ function hydrateSharedCache(state: ProviderUsageStoreState): void {
 	if (state.cachePath !== path) {
 		state.cache.clear();
 		state.resolvedCacheKeys.clear();
-		state.proxyStore.syncLinks({ clearAll: true });
+		state.proxyStore.retainTargets([]);
 		state.resolutionIds.clear();
 		state.cachePath = path;
 	}
@@ -606,11 +608,11 @@ async function discoverProviderUsageTargetsAsyncInStore(
 	}
 	const targets = discoverProviderUsageTargets(state, ctx);
 	if (discoveryId === state.discoveryId) {
-		state.proxyStore.syncLinks({
-			retainKeys: targets.map((target) =>
+		state.proxyStore.retainTargets(
+			targets.map((target) =>
 				providerTargetKey(target.providerId, target.authKind),
 			),
-		});
+		);
 	}
 	return targets;
 }
@@ -1062,13 +1064,19 @@ async function refreshProviderUsageTarget(
 	return false;
 }
 
-async function queueProviderUsageRefresh(
+type DirectTargetResolution =
+	| { kind: "cleared"; notify: boolean }
+	| {
+			kind: "resolved";
+			access: ResolvedProviderUsageAccess;
+			mappingChanged: boolean;
+	  };
+
+async function resolveDirectTargetAccess(
 	state: ProviderUsageStoreState,
 	ctx: ProviderUsageContext,
 	target: ProviderUsageTarget,
-	onUpdate: () => void,
-	proxyRefresh: Promise<void>,
-): Promise<void> {
+): Promise<DirectTargetResolution | undefined> {
 	// Initialize the cache path before resolving the process-local cache-key map.
 	hydrateSharedCache(state);
 	const targetKey = providerTargetKey(target.providerId, target.authKind);
@@ -1083,44 +1091,32 @@ async function queueProviderUsageRefresh(
 			target,
 			error instanceof Error ? error.message : String(error),
 		);
-		if (state.resolutionIds.get(targetKey) === resolutionId) {
-			const hadProxyBinding = state.proxyStore.syncLinks({
-				targetKey,
-				identity: undefined,
-			});
-			if (state.resolvedCacheKeys.delete(targetKey) || hadProxyBinding)
-				onUpdate();
-		}
-		return;
+		if (state.resolutionIds.get(targetKey) !== resolutionId) return undefined;
+		return {
+			kind: "cleared",
+			notify: state.resolvedCacheKeys.delete(targetKey),
+		};
 	}
 
-	const isLatestResolution =
-		state.resolutionIds.get(targetKey) === resolutionId;
 	let mappingChanged = false;
-	if (isLatestResolution) {
+	if (state.resolutionIds.get(targetKey) === resolutionId) {
 		mappingChanged = state.resolvedCacheKeys.get(targetKey) !== access.cacheKey;
 		state.resolvedCacheKeys.set(targetKey, access.cacheKey);
-		if (isLegacyCodexTarget(target)) {
-			const bindingChanged = state.proxyStore.syncLinks({
-				targetKey,
-				identity: access.codexAccountId
-					? { kind: "codex", id: access.codexAccountId }
-					: undefined,
-			});
-			mappingChanged ||= bindingChanged;
-		}
 	}
+	// Superseded successes still return access (with mappingChanged=false) so concurrent
+	// refreshes for distinct credentials can still populate their own cache entries;
+	// Codex link reconciliation separately guards targetLinks via linkResolutionIds.
+	return { kind: "resolved", access, mappingChanged };
+}
 
-	if (isLegacyCodexTarget(target)) {
-		// Give the shared reader first refusal, including cold-cache refreshes.
-		await proxyRefresh;
-		if (state.resolutionIds.get(targetKey) !== resolutionId) return;
-		if (state.proxyStore.hasFreshQuota(targetKey)) {
-			onUpdate();
-			return;
-		}
-	}
-
+async function refreshResolvedDirectTarget(
+	state: ProviderUsageStoreState,
+	ctx: ProviderUsageContext,
+	target: ProviderUsageTarget,
+	access: ResolvedProviderUsageAccess,
+	onUpdate: () => void,
+	mappingChanged: boolean,
+): Promise<void> {
 	hydrateSharedCache(state);
 	if (isUsageCacheFresh(state.cache.get(access.cacheKey))) {
 		if (mappingChanged) onUpdate();
@@ -1156,6 +1152,28 @@ async function queueProviderUsageRefresh(
 	}
 }
 
+async function queueDirectProviderUsageRefresh(
+	state: ProviderUsageStoreState,
+	ctx: ProviderUsageContext,
+	target: ProviderUsageTarget,
+	onUpdate: () => void,
+): Promise<void> {
+	const resolved = await resolveDirectTargetAccess(state, ctx, target);
+	if (!resolved) return;
+	if (resolved.kind === "cleared") {
+		if (resolved.notify) onUpdate();
+		return;
+	}
+	await refreshResolvedDirectTarget(
+		state,
+		ctx,
+		target,
+		resolved.access,
+		onUpdate,
+		resolved.mappingChanged,
+	);
+}
+
 function isNativeOpenAiTarget(
 	target: Pick<ProviderUsageTarget, "providerId" | "authKind">,
 ): boolean {
@@ -1180,45 +1198,49 @@ function nativeOpenAiClientId(ctx: ProviderUsageContext): string | undefined {
 		: undefined;
 }
 
-async function refreshNativeOpenAiBinding(
+function createNativeProxyTargetBinding(
+	ctx: ProviderUsageContext,
+	target: ProviderUsageTarget,
+): NativeProxyTargetBinding {
+	return {
+		targetKey: providerTargetKey(target.providerId, target.authKind),
+		expectedId: nativeOpenAiClientId(ctx),
+		async resolveId() {
+			// Resolve through Pi (including its OAuth refresh), but never send this token to the proxy.
+			const token = await getProviderToken(ctx, "openai");
+			return token && getStoredOAuthCredential(ctx, "openai")?.access === token
+				? nativeOpenAiClientId(ctx)
+				: undefined;
+		},
+	};
+}
+
+function createCodexProxyTargetBinding(
 	state: ProviderUsageStoreState,
 	ctx: ProviderUsageContext,
 	target: ProviderUsageTarget,
-	onUpdate: () => void,
-): Promise<void> {
-	const targetKey = providerTargetKey(target.providerId, target.authKind);
-	const resolutionId = ++state.resolutionId;
-	state.resolutionIds.set(targetKey, resolutionId);
-	const expectedClientId = nativeOpenAiClientId(ctx);
-	if (
-		state.proxyStore.syncLinks({
-			targetKey,
-			identity: expectedClientId
-				? { kind: "native", id: expectedClientId }
-				: undefined,
-			clearOnlyOnMismatch: true,
-		})
-	) {
-		onUpdate();
-	}
-	let clientId: string | undefined;
-	try {
-		// Resolve through Pi (including its OAuth refresh), but never send this token to the proxy.
-		const token = await getProviderToken(ctx, "openai");
-		if (token && getStoredOAuthCredential(ctx, "openai")?.access === token)
-			clientId = nativeOpenAiClientId(ctx);
-	} catch {
-		// Runtime overrides, missing grants and failed auth resolution leave quota unavailable.
-	}
-	if (state.resolutionIds.get(targetKey) !== resolutionId) return;
-	if (
-		state.proxyStore.syncLinks({
-			targetKey,
-			identity: clientId ? { kind: "native", id: clientId } : undefined,
-		})
-	) {
-		onUpdate();
-	}
+): CodexProxyTargetBinding {
+	return {
+		targetKey: providerTargetKey(target.providerId, target.authKind),
+		async resolve() {
+			const resolved = await resolveDirectTargetAccess(state, ctx, target);
+			if (!resolved) return undefined;
+			if (resolved.kind === "cleared") return resolved;
+			return {
+				kind: "resolved",
+				codexAccountId: resolved.access.codexAccountId,
+				refreshDirect: (bindingChanged, onUpdate) =>
+					refreshResolvedDirectTarget(
+						state,
+						ctx,
+						target,
+						resolved.access,
+						onUpdate,
+						resolved.mappingChanged || bindingChanged,
+					),
+			};
+		},
+	};
 }
 
 function refreshProviderUsageInStore(
@@ -1227,42 +1249,40 @@ function refreshProviderUsageInStore(
 	targets: ProviderUsageTarget[],
 	onUpdate: () => void,
 ): Promise<void> {
-	getConfiguredModels(state, ctx, onUpdate);
+	const notify = () => {
+		try {
+			onUpdate();
+		} catch {
+			// Isolate throwing/disposed listeners so direct and proxy refreshes complete cleanly.
+		}
+	};
+	getConfiguredModels(state, ctx, notify);
 	// Initialize shared-cache state before any asynchronous auth resolution starts.
 	hydrateSharedCache(state);
-	state.proxyStore.syncLinks({
-		retainKeys: targets.map((target) =>
-			providerTargetKey(target.providerId, target.authKind),
-		),
-	});
-	const nativeTargets = targets.filter(isNativeOpenAiTarget);
-	const proxyRefresh = Promise.all(
-		nativeTargets.map((target) =>
-			refreshNativeOpenAiBinding(state, ctx, target, onUpdate),
-		),
-	).then(() =>
-		state.proxyStore.refresh(
-			onUpdate,
-			targets.some(isLegacyCodexTarget)
-				? { fallbackLookup: "codex" }
-				: undefined,
-		),
+	const nativeTargets = targets
+		.filter(isNativeOpenAiTarget)
+		.map((target) => createNativeProxyTargetBinding(ctx, target));
+	const codexTargets = targets
+		.filter(isLegacyCodexTarget)
+		.map((target) => createCodexProxyTargetBinding(state, ctx, target));
+	const directTargets = targets.filter(
+		(target) =>
+			!isNativeOpenAiTarget(target) &&
+			!isLegacyCodexTarget(target) &&
+			isProviderSupportedAuth(target.providerId, target.authKind),
 	);
 	return Promise.all([
-		proxyRefresh,
-		...targets
-			.filter(
-				(target) =>
-					!isNativeOpenAiTarget(target) &&
-					isProviderSupportedAuth(target.providerId, target.authKind),
-			)
-			.map((target) =>
-				queueProviderUsageRefresh(state, ctx, target, onUpdate, proxyRefresh),
+		state.proxyStore.refresh(notify, {
+			retainTargetKeys: targets.map((target) =>
+				providerTargetKey(target.providerId, target.authKind),
 			),
-	]).then(() => {
-		// A joined proxy refresh may belong to a disposed footer; notify this native consumer too.
-		if (nativeTargets.length > 0) onUpdate();
-	});
+			nativeTargets,
+			codexTargets,
+		}),
+		...directTargets.map((target) =>
+			queueDirectProviderUsageRefresh(state, ctx, target, notify),
+		),
+	]).then(() => undefined);
 }
 
 function buildCopilotUsageAccount(

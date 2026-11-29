@@ -2055,3 +2055,152 @@ test("cold leased refresh does not fall back to reading a different cache path w
 			?.weeklyPercentUsed,
 	).toBe(15);
 });
+
+test("codex target reconciliation preserves existing links on undefined and clears on explicit cleared or error", async () => {
+	const targetKey = "openai-codex:oauth";
+	const codexAccountId = "acct-codex-1";
+	configureProxyEnv();
+	proxyState.credentials = {
+		files: [
+			{
+				...account("codex", 22),
+				id_token: { chatgpt_account_id: codexAccountId },
+			},
+		],
+	};
+	const proxyStore = createProxyUsageStore({
+		env,
+		requestProxy,
+	});
+	const target = { targetKey, family: "openai-codex", active: true };
+
+	await proxyStore.refresh(() => {}, {
+		codexTargets: [
+			{
+				targetKey,
+				resolve: async () => ({
+					kind: "resolved",
+					codexAccountId,
+					refreshDirect: async () => {},
+				}),
+			},
+		],
+	});
+	expect(
+		proxyStore.resolveRenderEntries([target]).linkedTargetKeys.has(targetKey),
+	).toBe(true);
+
+	const onSupersededUpdate = vi.fn();
+	await proxyStore.refresh(onSupersededUpdate, {
+		codexTargets: [
+			{
+				targetKey,
+				resolve: async () => undefined,
+			},
+		],
+	});
+	expect(onSupersededUpdate).not.toHaveBeenCalled();
+	expect(
+		proxyStore.resolveRenderEntries([target]).linkedTargetKeys.has(targetKey),
+	).toBe(true);
+
+	const onClearedUpdate = vi.fn();
+	await proxyStore.refresh(onClearedUpdate, {
+		codexTargets: [
+			{
+				targetKey,
+				resolve: async () => {
+					throw new Error("boom");
+				},
+			},
+		],
+	});
+	expect(onClearedUpdate).toHaveBeenCalledTimes(1);
+	expect(
+		proxyStore.resolveRenderEntries([target]).linkedTargetKeys.has(targetKey),
+	).toBe(false);
+});
+
+test("refresh still notifies native consumers when a codex direct fallback rejects", async () => {
+	configureProxyEnv();
+	const proxyStore = createProxyUsageStore({
+		env,
+		requestProxy,
+	});
+	const nativeTarget = {
+		targetKey: "openai:oauth",
+		expectedId: "native-client-1",
+		resolveId: async () => "native-client-1",
+	};
+
+	// Warm the native binding and fresh snapshot so only the trailing native notification fires.
+	await proxyStore.refresh(() => {}, {
+		nativeTargets: [nativeTarget],
+	});
+
+	const onUpdate = vi.fn(() => {
+		throw new Error("disposed footer listener");
+	});
+	await expect(
+		proxyStore.refresh(onUpdate, {
+			nativeTargets: [nativeTarget],
+			codexTargets: [
+				{
+					targetKey: "openai-codex:oauth",
+					resolve: async () => ({
+						kind: "resolved",
+						codexAccountId: "acct-unmatched",
+						refreshDirect: async () => {
+							throw new Error("direct fallback failed");
+						},
+					}),
+				},
+			],
+		}),
+	).rejects.toThrow("direct fallback failed");
+
+	expect(onUpdate).toHaveBeenCalledTimes(1);
+});
+
+test("throwing onUpdate during native reconciliation does not abort proxy refresh or codex direct fallback", async () => {
+	configureProxyEnv();
+	proxyState.credentials = {
+		files: [account("codex", 35)],
+	};
+	const proxyStore = createProxyUsageStore({
+		env,
+		requestProxy,
+	});
+	const refreshDirect = vi.fn(async (_bindingChanged, notify) => {
+		notify();
+	});
+	const onUpdate = vi.fn(() => {
+		throw new Error("disposed footer listener");
+	});
+
+	await expect(
+		proxyStore.refresh(onUpdate, {
+			nativeTargets: [
+				{
+					targetKey: "openai:oauth",
+					expectedId: "native-client-1",
+					resolveId: async () => "native-client-1",
+				},
+			],
+			codexTargets: [
+				{
+					targetKey: "openai-codex:oauth",
+					resolve: async () => ({
+						kind: "resolved",
+						codexAccountId: "acct-unmatched",
+						refreshDirect,
+					}),
+				},
+			],
+		}),
+	).resolves.toBeUndefined();
+
+	expect(refreshDirect).toHaveBeenCalledTimes(1);
+	expect(proxyStore.resolveRenderEntries().entries).toHaveLength(1);
+	expect(onUpdate.mock.calls.length).toBeGreaterThanOrEqual(3);
+});

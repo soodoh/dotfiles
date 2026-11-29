@@ -90,7 +90,7 @@ type Snapshot = {
 	codexAccounts?: Record<string, string>;
 };
 /** Read-only view of the validated CLIProxyAPI snapshot and proxy target links. */
-export type ProxyTargetIdentity = {
+type ProxyTargetIdentity = {
 	kind: "native" | "codex";
 	id: string;
 };
@@ -123,22 +123,40 @@ export type ProxyRenderResolution = {
 	linkedTargetKeys: ReadonlySet<string>;
 };
 
-export type ProxyTargetLinkSync =
-	| { clearAll: true }
-	| { retainKeys: Iterable<string> }
+export type NativeProxyTargetBinding = {
+	targetKey: string;
+	expectedId?: string;
+	resolveId: () => Promise<string | undefined>;
+};
+
+export type CodexProxyTargetResolution =
 	| {
-			targetKey: string;
-			identity?: ProxyTargetIdentity;
-			clearOnlyOnMismatch?: boolean;
+			kind: "cleared";
+			notify: boolean;
+	  }
+	| {
+			kind: "resolved";
+			codexAccountId?: string;
+			refreshDirect: (
+				bindingChanged: boolean,
+				onUpdate: () => void,
+			) => Promise<void>;
 	  };
 
+export type CodexProxyTargetBinding = {
+	targetKey: string;
+	resolve: () => Promise<CodexProxyTargetResolution | undefined>;
+};
+
+export type ProxyRefreshPlan = {
+	retainTargetKeys?: Iterable<string>;
+	nativeTargets?: readonly NativeProxyTargetBinding[];
+	codexTargets?: readonly CodexProxyTargetBinding[];
+};
+
 export type ProxyUsageStore = {
-	syncLinks(update: ProxyTargetLinkSync): boolean;
-	refresh(
-		onUpdate: () => void,
-		options?: { fallbackLookup?: "codex" },
-	): Promise<void>;
-	hasFreshQuota(targetKey: string): boolean;
+	retainTargets(targetKeys: Iterable<string>): void;
+	refresh(onUpdate: () => void, plan?: ProxyRefreshPlan): Promise<void>;
 	resolveRenderEntries(
 		targets?: readonly DirectProxyTarget[],
 	): ProxyRenderResolution;
@@ -193,6 +211,8 @@ type ProxyState = {
 	lastAttemptLookup?: AccountLookup;
 	/** Process-local verified proxy links keyed by target; never a second quota cache. */
 	targetLinks: Map<string, ProxyTargetLink>;
+	linkResolutionId: number;
+	linkResolutionIds: Map<string, number>;
 };
 
 function parseProxySnapshot(value: unknown): Snapshot | undefined {
@@ -226,6 +246,8 @@ function createProxyState(options?: ProxyStoreOptions): ProxyState {
 		lastAttemptAt: 0,
 		lastAttemptFailed: false,
 		targetLinks: new Map(),
+		linkResolutionId: 0,
+		linkResolutionIds: new Map(),
 	};
 }
 
@@ -1370,75 +1392,191 @@ function resolveProxyRenderEntries(
 	return { entries, linkedTargetKeys };
 }
 
+function retainTargetLinks(
+	state: ProxyState,
+	targetKeys: Iterable<string>,
+): void {
+	const active = new Set(targetKeys);
+	if (active.size === 0) {
+		state.targetLinks.clear();
+		state.linkResolutionIds.clear();
+		return;
+	}
+	for (const key of state.targetLinks.keys()) {
+		if (!active.has(key)) state.targetLinks.delete(key);
+	}
+	for (const key of state.linkResolutionIds.keys()) {
+		if (!active.has(key)) state.linkResolutionIds.delete(key);
+	}
+}
+
+function updateTargetLink(
+	state: ProxyState,
+	targetKey: string,
+	identity: ProxyTargetIdentity | undefined,
+	options?: { clearOnlyOnMismatch?: boolean },
+): boolean {
+	const previous = state.targetLinks.get(targetKey);
+	const next = identity
+		? {
+				kind: identity.kind,
+				hash: hashProxyTargetIdentity(identity.kind, identity.id),
+			}
+		: undefined;
+	const same = previous?.kind === next?.kind && previous?.hash === next?.hash;
+	if (options?.clearOnlyOnMismatch) {
+		if (same || !previous) return false;
+		state.targetLinks.delete(targetKey);
+		return true;
+	}
+	if (same) return false;
+	if (!next) state.targetLinks.delete(targetKey);
+	else state.targetLinks.set(targetKey, next);
+	return true;
+}
+
+function hasFreshProxyQuota(state: ProxyState, targetKey: string): boolean {
+	const snapshot = readResolvedProxySnapshot(state);
+	if (snapshot?.freshness !== "fresh") return false;
+	const accountKey = snapshot.linkedAccountKey(targetKey);
+	if (!accountKey) return false;
+	const account = snapshot.accounts.find((entry) => entry.key === accountKey);
+	return account ? hasQuota(account.scope) : false;
+}
+
+async function reconcileNativeTarget(
+	state: ProxyState,
+	target: NativeProxyTargetBinding,
+	onUpdate: () => void,
+): Promise<void> {
+	const resolutionId = ++state.linkResolutionId;
+	state.linkResolutionIds.set(target.targetKey, resolutionId);
+	if (
+		updateTargetLink(
+			state,
+			target.targetKey,
+			target.expectedId ? { kind: "native", id: target.expectedId } : undefined,
+			{ clearOnlyOnMismatch: true },
+		)
+	) {
+		onUpdate();
+	}
+	let resolvedId: string | undefined;
+	try {
+		resolvedId = await target.resolveId();
+	} catch {
+		resolvedId = undefined;
+	}
+	if (state.linkResolutionIds.get(target.targetKey) !== resolutionId) return;
+	if (
+		updateTargetLink(
+			state,
+			target.targetKey,
+			resolvedId ? { kind: "native", id: resolvedId } : undefined,
+		)
+	) {
+		onUpdate();
+	}
+}
+
+async function reconcileCodexTarget(
+	state: ProxyState,
+	target: CodexProxyTargetBinding,
+	proxyRefresh: Promise<void>,
+	onUpdate: () => void,
+): Promise<void> {
+	const resolutionId = ++state.linkResolutionId;
+	state.linkResolutionIds.set(target.targetKey, resolutionId);
+	let resolved: CodexProxyTargetResolution | undefined;
+	try {
+		resolved = await target.resolve();
+	} catch {
+		resolved = { kind: "cleared", notify: false };
+	}
+	if (state.linkResolutionIds.get(target.targetKey) !== resolutionId) return;
+	if (!resolved) return;
+	if (resolved.kind === "cleared") {
+		const hadProxyBinding = updateTargetLink(
+			state,
+			target.targetKey,
+			undefined,
+		);
+		if (hadProxyBinding || resolved.notify) onUpdate();
+		return;
+	}
+	const bindingChanged = updateTargetLink(
+		state,
+		target.targetKey,
+		resolved.codexAccountId
+			? { kind: "codex", id: resolved.codexAccountId }
+			: undefined,
+	);
+	// Give the shared reader first refusal, including cold-cache refreshes.
+	await proxyRefresh;
+	if (state.linkResolutionIds.get(target.targetKey) !== resolutionId) return;
+	if (hasFreshProxyQuota(state, target.targetKey)) {
+		onUpdate();
+		return;
+	}
+	await resolved.refreshDirect(bindingChanged, onUpdate);
+}
+
 export function createProxyUsageStore(
 	options?: ProxyStoreOptions,
 ): ProxyUsageStore {
 	const state = createProxyState(options);
 	return {
-		syncLinks(update: ProxyTargetLinkSync): boolean {
-			if ("clearAll" in update) {
-				const hadLinks = state.targetLinks.size > 0;
-				state.targetLinks.clear();
-				return hadLinks;
-			}
-			if ("retainKeys" in update) {
-				const active = new Set(update.retainKeys);
-				let removed = false;
-				for (const key of state.targetLinks.keys()) {
-					if (!active.has(key)) {
-						state.targetLinks.delete(key);
-						removed = true;
-					}
-				}
-				return removed;
-			}
-			const previous = state.targetLinks.get(update.targetKey);
-			const next = update.identity
-				? {
-						kind: update.identity.kind,
-						hash: hashProxyTargetIdentity(
-							update.identity.kind,
-							update.identity.id,
-						),
-					}
-				: undefined;
-			const same =
-				previous?.kind === next?.kind && previous?.hash === next?.hash;
-			if (update.clearOnlyOnMismatch) {
-				if (same || !previous) return false;
-				state.targetLinks.delete(update.targetKey);
-				return true;
-			}
-			if (same) return false;
-			if (!next) state.targetLinks.delete(update.targetKey);
-			else state.targetLinks.set(update.targetKey, next);
-			return true;
+		retainTargets(targetKeys: Iterable<string>): void {
+			retainTargetLinks(state, targetKeys);
 		},
-		refresh(
+		async refresh(
 			onUpdate: () => void,
-			refreshOptions?: { fallbackLookup?: "codex" },
+			plan?: ProxyRefreshPlan,
 		): Promise<void> {
-			let hasNative = false;
-			for (const link of state.targetLinks.values()) {
-				if (link.kind === "native") {
-					hasNative = true;
-					break;
+			const notify = () => {
+				try {
+					onUpdate();
+				} catch {
+					// Isolate throwing listeners so reconciliation, snapshot refresh, and errors are never disrupted.
+				}
+			};
+			if (plan?.retainTargetKeys) {
+				retainTargetLinks(state, plan.retainTargetKeys);
+			}
+			const nativeTargets = plan?.nativeTargets ?? [];
+			const codexTargets = plan?.codexTargets ?? [];
+			const proxyRefresh = Promise.all(
+				nativeTargets.map((target) =>
+					reconcileNativeTarget(state, target, notify),
+				),
+			).then(() => {
+				let hasNative = false;
+				for (const link of state.targetLinks.values()) {
+					if (link.kind === "native") {
+						hasNative = true;
+						break;
+					}
+				}
+				const lookup: AccountLookup | undefined = hasNative
+					? "native"
+					: codexTargets.length > 0
+						? "codex"
+						: undefined;
+				return refreshProxySnapshotState(state, notify, lookup);
+			});
+			try {
+				await Promise.all([
+					proxyRefresh,
+					...codexTargets.map((target) =>
+						reconcileCodexTarget(state, target, proxyRefresh, notify),
+					),
+				]);
+			} finally {
+				// A joined proxy refresh may belong to a disposed footer; notify native consumers too.
+				if (nativeTargets.length > 0) {
+					notify();
 				}
 			}
-			const lookup: AccountLookup | undefined = hasNative
-				? "native"
-				: refreshOptions?.fallbackLookup;
-			return refreshProxySnapshotState(state, onUpdate, lookup);
-		},
-		hasFreshQuota(targetKey: string): boolean {
-			const snapshot = readResolvedProxySnapshot(state);
-			if (snapshot?.freshness !== "fresh") return false;
-			const accountKey = snapshot.linkedAccountKey(targetKey);
-			if (!accountKey) return false;
-			const account = snapshot.accounts.find(
-				(entry) => entry.key === accountKey,
-			);
-			return account ? hasQuota(account.scope) : false;
 		},
 		resolveRenderEntries(
 			targets?: readonly DirectProxyTarget[],
