@@ -54,12 +54,15 @@ struct Entry {
           fallback: environment["FRONT_APP_FALLBACK"]
         )
       case "metric":
-        guard let kind = CommandLine.arguments.dropFirst(2).first, !kind.isEmpty else {
-          throw HelperError("Usage: sketchybar-helper metric <clock|battery|volume|ram|cpu>")
+        guard let rawKind = CommandLine.arguments.dropFirst(2).first, !rawKind.isEmpty else {
+          throw HelperError("Usage: sketchybar-helper metric <\(MetricKind.usageList)>")
+        }
+        guard let kind = MetricKind(rawValue: rawKind) else {
+          throw HelperError("Unknown metric kind: \(rawKind)")
         }
         try metricsController.metric(
           kind: kind,
-          name: environment["NAME"] ?? kind,
+          name: environment["NAME"] ?? kind.rawValue,
           sender: environment["SENDER"] ?? "",
           info: environment["INFO"],
           fallbackVolume: environment["VOLUME_FALLBACK"]

@@ -90,20 +90,24 @@ struct BarController {
     for section in sections {
       let name = section.name
       c.command("--add", "item", name, "right")
-      if section.kind == .metric || section.kind == .text {
-        c.set(name, ["script=\(script("metric", name))", "update_freq=120"])
+      var properties: [String] = []
+      if let metric = section.metric {
+        properties.append("script=\(script("metric", metric.rawValue))")
       }
-      switch name {
-      case "clock": c.set(name, ["update_freq=10"])
-      case "cpu": c.set(name, ["update_freq=10", "icon=󰻠"])
-      case "battery": c.command("--subscribe", name, "system_woke", "power_source_change")
-      case "volume":
-        c.set(name, ["update_freq=0"])
-        c.command("--subscribe", name, "volume_change")
-      case "ram": c.set(name, ["icon="])
-      case "ai_usage.providers": c.set(name, ["script=", "update_freq=0", "drawing=off"])
-      case "right_separator.ai": c.set(name, ["drawing=off"])
-      default: break
+      if let updateFrequency = section.updateFrequency {
+        properties.append("update_freq=\(updateFrequency)")
+      }
+      if let icon = section.icon {
+        properties.append("icon=\(icon)")
+      }
+      if section.initiallyHidden {
+        properties.append("drawing=off")
+      }
+      if !properties.isEmpty {
+        c.set(name, properties)
+      }
+      if !section.subscriptions.isEmpty {
+        c.add(["--subscribe", name] + section.subscriptions)
       }
       c.set(name, style(section.kind))
     }

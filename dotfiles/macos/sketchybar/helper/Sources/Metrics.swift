@@ -175,22 +175,22 @@ struct MetricsController {
   }
 
   func metric(
-    kind: String,
+    kind: MetricKind,
     name: String = "",
     sender: String = "",
     info: String? = nil,
     fallbackVolume: String? = nil
   ) throws {
-    let target = name.isEmpty ? kind : name
+    let target = name.isEmpty ? kind.rawValue : name
     var c = Commands()
     switch kind {
-    case "clock":
+    case .clock:
       c.set(target, ["label=\(SystemMetrics.formatClock(metrics.now(), timeZone: timeZone))"])
-    case "battery":
+    case .battery:
       guard let state = metrics.battery() else { return }
       let icon = SystemMetrics.batteryIcon(percentage: state.percentage, charging: state.charging)
       c.set(target, ["icon=\(icon)", "label=\(state.percentage)%"])
-    case "volume":
+    case .volume:
       let resolved: Int?
       if sender == "volume_change", let info, !info.isEmpty {
         resolved = SystemMetrics.parseVolume(info)
@@ -201,14 +201,12 @@ struct MetricsController {
       }
       guard let volume = resolved else { return }
       c.set(target, ["icon=\(SystemMetrics.volumeIcon(volume: volume))", "label=\(volume)%"])
-    case "cpu":
+    case .cpu:
       guard let percent = metrics.cpuPercent() else { return }
       c.set(target, ["label=\(percent)%"])
-    case "ram":
+    case .ram:
       guard let percent = metrics.ramPercent() else { return }
       c.set(target, ["label=\(percent)%"])
-    default:
-      throw HelperError("Unknown metric kind: \(kind)")
     }
     try bar.apply(c)
   }

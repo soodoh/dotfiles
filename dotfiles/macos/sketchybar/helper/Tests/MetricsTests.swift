@@ -35,12 +35,40 @@ final class MetricsTests {
     try requireEqual(fake.subscriptions["front_app"], ["front_app_switched"])
     try require((fake.items["front_app"]?["script"] ?? "").contains("front-app"))
 
-    for metric in ["clock", "battery", "volume", "ram", "cpu"] {
-      let script = fake.items[metric]?["script"] ?? ""
-      try require(script.contains("/fixture/helper"), "\(metric) should invoke helper binary")
-      try require(script.contains("'metric' '\(metric)'"), "\(metric) should pass metric kind")
-      try requireFalse(script.contains(".sh"), "\(metric) should not invoke shell plugins")
+    for metric in MetricKind.allCases {
+      let name = metric.rawValue
+      let script = fake.items[name]?["script"] ?? ""
+      try require(script.contains("/fixture/helper"), "\(name) should invoke helper binary")
+      try require(script.contains("'metric' '\(name)'"), "\(name) should pass metric kind")
+      try requireFalse(script.contains(".sh"), "\(name) should not invoke shell plugins")
     }
+    try requireEqual(fake.items["ai_usage.providers"]?["script"], nil)
+    try requireEqual(fake.items["ai_usage.providers"]?["drawing"], "off")
+    try requireEqual(fake.items["right_separator.ai"]?["drawing"], "off")
+  }
+
+  func testSetupRendersSectionDescriptorProperties() throws {
+    let fake = FakeBar()
+    var controller = fake.controller()
+    controller.sections = [
+      Section(
+        name: "custom.metric", kind: .metric, metric: .cpu, updateFrequency: 45,
+        icon: "X", subscriptions: ["event_a", "event_b"]),
+      Section(
+        name: "custom.hidden", kind: .text, updateFrequency: 0, initiallyHidden: true),
+    ]
+
+    try controller.setup()
+    try require((fake.items["custom.metric"]?["script"] ?? "").contains("'metric' 'cpu'"))
+    try requireEqual(fake.items["custom.metric"]?["update_freq"], "45")
+    try requireEqual(fake.items["custom.metric"]?["icon"], "X")
+    try requireEqual(fake.subscriptions["custom.metric"], ["event_a", "event_b"])
+    try requireEqual(fake.items["custom.metric"]?["drawing"], nil)
+
+    try requireEqual(fake.items["custom.hidden"]?["script"], nil)
+    try requireEqual(fake.items["custom.hidden"]?["update_freq"], "0")
+    try requireEqual(fake.items["custom.hidden"]?["drawing"], "off")
+    try requireEqual(fake.subscriptions["custom.hidden"], nil)
   }
 
   func testFrontAppHandlesSwitchFallbackAndAeroSpaceQuery() throws {
@@ -73,21 +101,21 @@ final class MetricsTests {
     try fake.ready()
     let controller = MetricsController(bar: fake.client, metrics: makeMetrics(volume: 67))
 
-    try controller.metric(kind: "volume", name: "volume", sender: "volume_change", info: "34")
+    try controller.metric(kind: .volume, name: "volume", sender: "volume_change", info: "34")
     try requireEqual(fake.items["volume"]?["icon"], "󰖀")
     try requireEqual(fake.items["volume"]?["label"], "34%")
 
-    try controller.metric(kind: "volume", name: "notch.volume", fallbackVolume: "0")
+    try controller.metric(kind: .volume, name: "notch.volume", fallbackVolume: "0")
     try requireEqual(fake.items["notch.volume"]?["icon"], "󰖁")
     try requireEqual(fake.items["notch.volume"]?["label"], "0%")
 
-    try controller.metric(kind: "volume", name: "volume")
+    try controller.metric(kind: .volume, name: "volume")
     try requireEqual(fake.items["volume"]?["icon"], "󰕾")
     try requireEqual(fake.items["volume"]?["label"], "67%")
 
     fake.mutations = []
-    try controller.metric(kind: "volume", name: "volume", fallbackVolume: "101")
-    try controller.metric(kind: "volume", name: "volume", sender: "volume_change", info: "abc")
+    try controller.metric(kind: .volume, name: "volume", fallbackVolume: "101")
+    try controller.metric(kind: .volume, name: "volume", sender: "volume_change", info: "abc")
     try require(fake.mutations.isEmpty)
   }
 
@@ -106,17 +134,17 @@ final class MetricsTests {
       timeZone: utc
     )
 
-    try controller.metric(kind: "clock", name: "clock")
+    try controller.metric(kind: .clock, name: "clock")
     try requireEqual(fake.items["clock"]?["label"], "Tue 11/14 22:13")
 
-    try controller.metric(kind: "battery", name: "battery")
+    try controller.metric(kind: .battery, name: "battery")
     try requireEqual(fake.items["battery"]?["icon"], "")
     try requireEqual(fake.items["battery"]?["label"], "95%")
 
-    try controller.metric(kind: "cpu", name: "cpu")
+    try controller.metric(kind: .cpu, name: "cpu")
     try requireEqual(fake.items["cpu"]?["label"], "18%")
 
-    try controller.metric(kind: "ram", name: "ram")
+    try controller.metric(kind: .ram, name: "ram")
     try requireEqual(fake.items["ram"]?["label"], "64%")
 
     // Parsers
@@ -163,6 +191,7 @@ final class MetricsTests {
 
   static let allTests: [(String, (MetricsTests) -> () throws -> Void)] = [
     ("testAppearanceAndSetupOwnDefaultsFrontAppAndMetricScripts", testAppearanceAndSetupOwnDefaultsFrontAppAndMetricScripts),
+    ("testSetupRendersSectionDescriptorProperties", testSetupRendersSectionDescriptorProperties),
     ("testFrontAppHandlesSwitchFallbackAndAeroSpaceQuery", testFrontAppHandlesSwitchFallbackAndAeroSpaceQuery),
     ("testVolumeHandlesEventFallbackLiveProbeAndValidation", testVolumeHandlesEventFallbackLiveProbeAndValidation),
     ("testBatteryClockCpuRamFormattingAndParsers", testBatteryClockCpuRamFormattingAndParsers),

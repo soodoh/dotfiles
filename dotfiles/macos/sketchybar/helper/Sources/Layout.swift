@@ -9,21 +9,51 @@ enum BarStyle {
   static let notchInset = 8
 }
 
+enum MetricKind: String, CaseIterable {
+  case clock
+  case battery
+  case volume
+  case ram
+  case cpu
+
+  static var usageList: String {
+    allCases.map(\.rawValue).joined(separator: "|")
+  }
+}
+
 struct Section {
   enum Kind { case text, metric, separator, icon }
   enum Placement { case row, popup, hidden, besideNotch }
   var name: String
   var kind: Kind
   var placement: Placement = .row
+  var metric: MetricKind? = nil
+  var updateFrequency: Int? = nil
+  var icon: String? = nil
+  var subscriptions: [String] = []
+  var initiallyHidden: Bool = false
+
   // Native right-position items are ordered right-to-left.
   static let defaults: [Section] = [
-    Section(name: "clock", kind: .text),
+    Section(name: "clock", kind: .text, metric: .clock, updateFrequency: 10),
     Section(name: "right_separator.system", kind: .separator),
-    Section(name: "battery", kind: .metric), Section(name: "volume", kind: .metric),
-    Section(name: "ram", kind: .metric, placement: .popup),
-    Section(name: "cpu", kind: .metric, placement: .popup),
-    Section(name: "right_separator.ai", kind: .separator, placement: .hidden),
-    Section(name: "ai_usage.providers", kind: .text, placement: .besideNotch),
+    Section(
+      name: "battery", kind: .metric, metric: .battery, updateFrequency: 120,
+      subscriptions: ["system_woke", "power_source_change"]),
+    Section(
+      name: "volume", kind: .metric, metric: .volume, updateFrequency: 0,
+      subscriptions: ["volume_change"]),
+    Section(
+      name: "ram", kind: .metric, placement: .popup, metric: .ram, updateFrequency: 120,
+      icon: ""),
+    Section(
+      name: "cpu", kind: .metric, placement: .popup, metric: .cpu, updateFrequency: 10,
+      icon: "󰻠"),
+    Section(
+      name: "right_separator.ai", kind: .separator, placement: .hidden, initiallyHidden: true),
+    Section(
+      name: "ai_usage.providers", kind: .text, placement: .besideNotch, updateFrequency: 0,
+      initiallyHidden: true),
   ]
   static func reservedWidth(_ sections: [Section]) -> Int {
     var result = 0
