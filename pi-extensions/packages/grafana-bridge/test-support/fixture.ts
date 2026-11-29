@@ -17,7 +17,6 @@ export interface FixtureState {
 	expires_on: number;
 	fail?: boolean;
 	httpFailure?: boolean;
-	fragmentedText?: string;
 }
 
 export type FixtureEvent =
@@ -141,9 +140,7 @@ export async function runFixture(kind: string, args: string[]) {
 				content: [
 					{
 						type: "text",
-						text: authorized
-							? (state().fragmentedText ?? "accepted")
-							: "401 expired fixture token",
+						text: authorized ? "accepted" : "401 expired fixture token",
 					},
 				],
 				isError: !authorized,
@@ -158,14 +155,7 @@ export async function runFixture(kind: string, args: string[]) {
 			response.end(event.slice(11));
 		} else {
 			response.setHeader("Content-Type", "application/json");
-			const body = Buffer.from(JSON.stringify(reply));
-			const split = body.findIndex((byte) => byte >= 0x80) + 1;
-			if (state().fragmentedText !== undefined && split > 0) {
-				// Split inside a UTF-8 character, allowing the first bytes to arrive.
-				response.write(body.subarray(0, split));
-				await delay(100);
-				response.end(body.subarray(split));
-			} else response.end(body);
+			response.end(JSON.stringify(reply));
 		}
 	});
 	server.listen(Number(port), host);

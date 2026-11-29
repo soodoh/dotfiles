@@ -41,14 +41,67 @@ export interface RpcReply {
 	error?: { code: number; message: string };
 }
 
+export type TokenCommandRunner = (
+	file: string,
+	args: readonly string[],
+	options: {
+		env: AzureEnvironment;
+		signal?: AbortSignal;
+		timeout: number;
+		killSignal: NodeJS.Signals;
+		maxBuffer: number;
+	},
+) => Promise<{ stdout: string }>;
+
+export interface BridgeHttpRequest {
+	method?: string;
+	headers?: OutgoingHttpHeaders;
+	body?: string;
+	signal?: AbortSignal;
+}
+
+export interface BridgeHttpResponse {
+	statusCode?: number;
+	/** HTTP response headers; lookups are case-insensitive. */
+	headers: Record<string, string | string[] | undefined>;
+	body: AsyncIterable<Buffer | string>;
+	discard?: () => void;
+}
+
+export interface BridgeBackend {
+	request(
+		path: "/healthz" | "/mcp",
+		init?: BridgeHttpRequest,
+	): Promise<BridgeHttpResponse>;
+	onFailure(handler: (error: Error) => void): void;
+	stop(): Promise<void>;
+}
+
+export interface BridgeRuntime {
+	now?: () => number;
+	runTokenCommand?: TokenCommandRunner;
+	startBackend?: (options: {
+		env: NodeJS.ProcessEnv;
+	}) => Promise<BridgeBackend>;
+	input?: NodeJS.ReadableStream;
+	output?: { write(chunk: string): unknown };
+	stderr?: { write(chunk: string): unknown };
+	healthPollDelayMs?: number;
+	healthMaxAttempts?: number;
+	requestTimeoutMs?: number;
+	registerSignalHandlers?: boolean;
+}
+
 export function createTokenProvider({
 	env,
 	signal,
 	now = Date.now,
+	runTokenCommand = execute,
 }: {
 	env: AzureEnvironment;
 	signal?: AbortSignal;
 	now?: () => number;
+	runTokenCommand?: TokenCommandRunner;
 }) {
 	let cached: { token: string; expiresAt: number } | undefined;
 	let pending: Promise<string> | undefined;
@@ -58,7 +111,7 @@ export function createTokenProvider({
 				return cached.token;
 			pending ??= (async () => {
 				try {
-					const { stdout } = await execute(
+					const { stdout } = await runTokenCommand(
 						"az",
 						[
 							"account",
@@ -143,16 +196,126 @@ async function availablePort() {
 	return port;
 }
 
+async function startLoopbackBackend({
+	env,
+}: {
+	env: NodeJS.ProcessEnv;
+}): Promise<BridgeBackend> {
+	const port = await availablePort();
+	const origin = `http://127.0.0.1:${port}`;
+	const child = spawn(
+		"mcp-grafana",
+		[
+			"-t",
+			"streamable-http",
+			"--address",
+			`127.0.0.1:${port}`,
+			"--usage-stats",
+			"disabled",
+		],
+		{ env, stdio: ["ignore", "ignore", "inherit"] },
+	);
+	let stopping = false;
+	let closed = false;
+	let failure: Error | undefined;
+	let onFailureHandler: ((error: Error) => void) | undefined;
+	const notifyFailure = (error: Error) => {
+		failure ??= error;
+		onFailureHandler?.(failure);
+	};
+	child.once("close", () => {
+		closed = true;
+	});
+	child.on("error", () => {
+		if (child.pid === undefined) closed = true;
+		notifyFailure(new Error("Could not launch mcp-grafana"));
+	});
+	child.on("exit", () => {
+		if (!stopping) {
+			notifyFailure(new Error("mcp-grafana exited unexpectedly"));
+		}
+	});
+	return {
+		async request(path, init) {
+			const response = await localRequest(`${origin}${path}`, init);
+			return {
+				statusCode: response.statusCode,
+				headers: response.headers,
+				body: response,
+				discard: () => {
+					response.resume();
+				},
+			};
+		},
+		onFailure(handler) {
+			onFailureHandler = handler;
+			if (failure) handler(failure);
+		},
+		async stop() {
+			stopping = true;
+			if (
+				closed ||
+				child.pid === undefined ||
+				child.exitCode !== null ||
+				child.signalCode !== null
+			) {
+				return;
+			}
+			child.kill("SIGTERM");
+			const kill = setTimeout(() => child.kill("SIGKILL"), 2000);
+			kill.unref();
+			try {
+				await new Promise<void>((resolve) => {
+					if (closed) {
+						resolve();
+						return;
+					}
+					const done = () => {
+						child.removeListener("close", done);
+						child.removeListener("error", done);
+						resolve();
+					};
+					child.once("close", done);
+					child.once("error", done);
+				});
+			} finally {
+				clearTimeout(kill);
+			}
+		},
+	};
+}
+
+function headerValue(
+	headers: BridgeHttpResponse["headers"],
+	name: string,
+): string | string[] | undefined {
+	if (name in headers) return headers[name];
+	const target = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === target) return value;
+	}
+	return undefined;
+}
+
 async function forwardResponse(
-	response: IncomingMessage,
+	response: BridgeHttpResponse,
 	emit: (message: RpcReply) => void,
 ) {
-	response.setEncoding("utf8");
-	if (response.headers["content-type"]?.includes("text/event-stream")) {
+	const decoder = new TextDecoder("utf-8");
+	const decodeChunk = (chunk: Buffer | string) =>
+		typeof chunk === "string"
+			? decoder.decode() + chunk
+			: decoder.decode(chunk, { stream: true });
+	const contentType = headerValue(response.headers, "content-type");
+	const isEventStream = (
+		Array.isArray(contentType) ? contentType.join(",") : (contentType ?? "")
+	)
+		.toLowerCase()
+		.includes("text/event-stream");
+	if (isEventStream) {
 		let buffer = "";
 		let data: string[] = [];
-		for await (const chunk of response) {
-			buffer += chunk;
+		const drainLines = () => {
 			for (;;) {
 				const end = buffer.indexOf("\n");
 				if (end === -1) break;
@@ -165,10 +328,17 @@ async function forwardResponse(
 					data = [];
 				}
 			}
+		};
+		for await (const chunk of response.body) {
+			buffer += decodeChunk(chunk);
+			drainLines();
 		}
+		buffer += decoder.decode();
+		drainLines();
 	} else {
 		let body = "";
-		for await (const chunk of response) body += chunk;
+		for await (const chunk of response.body) body += decodeChunk(chunk);
+		body += decoder.decode();
 		if (body) emit(JSON.parse(body));
 	}
 }
@@ -185,12 +355,18 @@ function validateEnvironment(
 		if (!env[key]) throw new Error(`Missing ${key}`);
 }
 
-export async function runBridge(env: NodeJS.ProcessEnv = process.env) {
+export async function runBridge(
+	env: NodeJS.ProcessEnv = process.env,
+	runtime: BridgeRuntime = {},
+) {
 	validateEnvironment(env);
 	const controller = new AbortController();
-	const tokenProvider = createTokenProvider({ env, signal: controller.signal });
-	const port = await availablePort();
-	const origin = `http://127.0.0.1:${port}`;
+	const tokenProvider = createTokenProvider({
+		env,
+		signal: controller.signal,
+		now: runtime.now,
+		runTokenCommand: runtime.runTokenCommand,
+	});
 	const localToken = randomBytes(32).toString("hex");
 	const backendEnv: NodeJS.ProcessEnv = {
 		...env,
@@ -209,56 +385,51 @@ export async function runBridge(env: NodeJS.ProcessEnv = process.env) {
 		"GRAFANA_FORWARD_HEADERS",
 	])
 		delete backendEnv[key];
-	const backend = spawn(
-		"mcp-grafana",
-		[
-			"-t",
-			"streamable-http",
-			"--address",
-			`127.0.0.1:${port}`,
-			"--usage-stats",
-			"disabled",
-		],
-		{ env: backendEnv, stdio: ["ignore", "ignore", "inherit"] },
-	);
+	const input = runtime.input ?? process.stdin;
+	const output = runtime.output ?? process.stdout;
+	const stderr = runtime.stderr ?? process.stderr;
+	const healthPollDelayMs = runtime.healthPollDelayMs ?? 100;
+	const healthMaxAttempts = runtime.healthMaxAttempts ?? 150;
+	const requestTimeoutMs = runtime.requestTimeoutMs ?? 30_000;
+	const registerSignals =
+		runtime.registerSignalHandlers ?? runtime.input === undefined;
+	const backend = await (runtime.startBackend ?? startLoopbackBackend)({
+		env: backendEnv,
+	});
 	let backendFailure: Error | undefined;
 	let stopped = false;
 	let lines: Interface | undefined;
 	let session: string | undefined;
 	let protocol: string | undefined;
 	const emit = (message: RpcReply) =>
-		process.stdout.write(`${JSON.stringify(message)}\n`);
+		output.write(`${JSON.stringify(message)}\n`);
 	const stop = () => {
 		if (stopped) return;
 		stopped = true;
 		controller.abort();
 		lines?.close();
-		process.stdin.pause();
-		backend.kill("SIGTERM");
+		input.pause();
 	};
-	backend.on("error", () => {
-		backendFailure = new Error("Could not launch mcp-grafana");
-		stop();
-	});
-	backend.on("exit", () => {
-		if (!stopped) {
-			backendFailure = new Error("mcp-grafana exited unexpectedly");
-			stop();
-		}
-	});
-	process.once("SIGTERM", stop);
-	process.once("SIGINT", stop);
 	try {
+		backend.onFailure((error) => {
+			if (stopped) return;
+			backendFailure = error;
+			stop();
+		});
+		if (registerSignals) {
+			process.once("SIGTERM", stop);
+			process.once("SIGINT", stop);
+		}
 		let ready = false;
-		for (let attempt = 0; attempt < 150 && !stopped; attempt++) {
+		for (let attempt = 0; attempt < healthMaxAttempts && !stopped; attempt++) {
 			try {
-				const response = await localRequest(`${origin}/healthz`, {
+				const response = await backend.request("/healthz", {
 					signal: AbortSignal.any([
 						controller.signal,
 						AbortSignal.timeout(1000),
 					]),
 				});
-				response.resume();
+				response.discard?.();
 				if (response.statusCode === 200) {
 					ready = true;
 					break;
@@ -266,19 +437,24 @@ export async function runBridge(env: NodeJS.ProcessEnv = process.env) {
 			} catch {
 				/* The child has not bound its socket yet. */
 			}
-			await delay(100, undefined, { signal: controller.signal });
+			if (attempt + 1 < healthMaxAttempts && !stopped) {
+				await delay(healthPollDelayMs, undefined, {
+					signal: controller.signal,
+				}).catch(() => {});
+			}
 		}
-		if (!ready)
-			throw backendFailure ?? new Error("mcp-grafana did not become ready");
+		if (backendFailure) throw backendFailure;
+		if (stopped) return;
+		if (!ready) throw new Error("mcp-grafana did not become ready");
 		async function forward(message: RpcRequest) {
 			let token: string | undefined;
 			try {
 				token = await tokenProvider.get();
-				const response = await localRequest(`${origin}/mcp`, {
+				const response = await backend.request("/mcp", {
 					method: "POST",
 					signal: AbortSignal.any([
 						controller.signal,
-						AbortSignal.timeout(30_000),
+						AbortSignal.timeout(requestTimeoutMs),
 					]),
 					headers: {
 						Authorization: `Bearer ${localToken}`,
@@ -295,12 +471,12 @@ export async function runBridge(env: NodeJS.ProcessEnv = process.env) {
 					response.statusCode < 200 ||
 					response.statusCode >= 300
 				) {
-					response.resume();
+					response.discard?.();
 					throw new Error(
 						`Grafana MCP HTTP ${response.statusCode}; request was not retried`,
 					);
 				}
-				const nextSession = response.headers["mcp-session-id"];
+				const nextSession = headerValue(response.headers, "mcp-session-id");
 				if (typeof nextSession === "string") session = nextSession;
 				await forwardResponse(response, (reply) => {
 					if (message.method === "initialize" && reply.result?.protocolVersion)
@@ -327,10 +503,10 @@ export async function runBridge(env: NodeJS.ProcessEnv = process.env) {
 						id: message.id,
 						error: { code: -32000, message: detail },
 					});
-				else process.stderr.write(`[grafana-bridge] ${detail}\n`);
+				else stderr.write(`[grafana-bridge] ${detail}\n`);
 			}
 		}
-		lines = createInterface({ input: process.stdin });
+		lines = createInterface({ input });
 		lines.on("line", (line) => {
 			try {
 				const message: RpcRequest = JSON.parse(line);
@@ -349,12 +525,10 @@ export async function runBridge(env: NodeJS.ProcessEnv = process.env) {
 		if (backendFailure) throw backendFailure;
 	} finally {
 		stop();
-		process.removeListener("SIGTERM", stop);
-		process.removeListener("SIGINT", stop);
-		const kill = setTimeout(() => backend.kill("SIGKILL"), 2000);
-		kill.unref();
-		if (backend.exitCode === null && backend.signalCode === null)
-			await once(backend, "close");
-		clearTimeout(kill);
+		if (registerSignals) {
+			process.removeListener("SIGTERM", stop);
+			process.removeListener("SIGINT", stop);
+		}
+		await backend.stop();
 	}
 }
