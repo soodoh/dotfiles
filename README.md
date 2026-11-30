@@ -244,6 +244,7 @@ mise --env work-macos run update:acm
     - `/mcp login gws-gmail`
     - `/mcp login gws-docs`
     - `/mcp login gws-sheets`
+    - `/mcp login gws-slides`
 
 - Install the self-updating internal `msf-cli` if it is not already present, then authenticate it as needed:
 
