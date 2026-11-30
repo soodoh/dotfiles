@@ -426,6 +426,7 @@ run = [
   "python3 dotfiles/common/mise/tailscale_macos.test.py",
   "python3 dotfiles/work/agents/twg-skills.test.py",
   "python3 dotfiles/work/agents/twg-skills.py check",
+  "python3 dotfiles/personal/agents/skills/finance-review/scripts/check_archive.test.py",
   "python3 .github/workflows/mise-cache-key.test.py",
   "python3 dotfiles/common/herdr/plugin.test.py",
   "python3 dotfiles/common/herdr/process-icons/icons.test.py",
