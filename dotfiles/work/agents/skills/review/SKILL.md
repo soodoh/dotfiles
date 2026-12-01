@@ -22,9 +22,9 @@ Perform a read-only, diff-anchored code review of local changes that surfaces ve
 
 1. **Resolve and inventory the diff:**
    - Use an explicit range or flag when provided (for example `origin/main...HEAD`, `--staged`, or `HEAD`).
-   - Otherwise auto-detect using `git status --short --branch` and the repository's default base (`origin/<default>` from `git symbolic-ref refs/remotes/origin/HEAD`, falling back to `gh repo view --json defaultBranchRef -q .defaultBranchRef.name`, then `main` or `develop`):
-     - On a non-default branch (or when ahead of `origin/<default>`), review `git diff "$(git merge-base origin/<default> HEAD)"` plus relevant untracked files so both branch commits and uncommitted edits are covered together.
-     - On the default branch, review `git diff HEAD` plus relevant untracked files.
+   - Otherwise auto-detect using `git status --short --branch` and the upstream base: on a non-default branch with an open PR whose `baseRefName` resolves to `origin/<baseRefName>` (`gh pr view --json baseRefName` when available), prefer `origin/<baseRefName>`; otherwise use the repository's default base (`origin/<default>` from `git symbolic-ref refs/remotes/origin/HEAD`, falling back to `gh repo view --json defaultBranchRef -q .defaultBranchRef.name`, then `origin/main` or `origin/develop` when unambiguous):
+     - On a non-default branch (or when ahead of `origin/<base>`), review `git diff "$(git merge-base origin/<base> HEAD)"` plus relevant untracked files so both branch commits and uncommitted edits are covered together.
+     - On the default branch with no unpushed commits ahead of `origin/<default>`, review `git diff HEAD` plus relevant untracked files.
    - Run `--stat` first to inventory every changed file and line count. If the diff is empty, report that there is nothing to review and stop.
    - When the diff is large (roughly >500 lines) or includes bulky lockfiles/generated files, read `git diff ... -- <paths>` in logical file slices—keeping lockfiles in their own slice so they never truncate source diffs while still reviewing them for real issues (such as duplicate resolutions or manifest mismatches). Read every changed path or explicitly record any unread scope under `### Verification limits`.
 2. **Load repository review rules** (more specific rules win over general heuristics):
@@ -46,9 +46,9 @@ Inspect the diff and surrounding code for defects in these categories:
 1. **Correctness and regressions:** Logic bugs, broken contracts, reachable boundary/null/concurrency bugs, resource leaks, swallowed or unpropagated errors, missing tests for newly introduced failure modes, or clear mismatches with stated Jira/PR intent.
 2. **Security and data safety:** Missing authN/authZ or tenant/account scoping, PII or secret exposure in logs/responses, injection or untrusted-input bugs, unsafe migrations, or non-backward-compatible contract changes.
 3. **Repository rules:** Violations of explicit rules in the repo's Heimdall instructions, `REVIEW.md`, or `AGENTS.md`. Custom repo rules take precedence over general heuristics.
-4. **Docusign platform standards (Heimdall modes):**
-   - For specialized `docIds` configured or implied by the repo's pipeline (beyond `general-code-review`), run targeted `mcp__heimdall__heimdall_query` lookups scoped to the specific frameworks, APIs, or patterns changed in the diff so non-obvious Heimdall rules are checked.
-   - Otherwise, query `mcp__heimdall__heimdall_query` on demand whenever changed code touches Docusign platform frameworks or services (1DS, `@ds/ui`, MSF, AuthZ, telemetry, etc.) and compliance is uncertain.
+4. **Docusign platform standards (Heimdall modes):** Load `mcp__heimdall__heimdall-query` via `tool_search` if it is not yet declared, and pass `modeType` for each lookup:
+   - For specialized `docIds` configured or implied by the repo's pipeline (beyond `general-code-review`), run targeted `mcp__heimdall__heimdall-query` lookups scoped to the specific frameworks, APIs, or patterns changed in the diff so non-obvious Heimdall rules are checked.
+   - Otherwise, query `mcp__heimdall__heimdall-query` on demand whenever changed code touches Docusign platform frameworks or services (1DS, `@ds/ui`, MSF, AuthZ, telemetry, etc.) and compliance is uncertain.
 5. **Diff hygiene (anti-bloat):** Flag dead code, speculative abstractions, or out-of-scope edits introduced by the diff as a **Nit** (elevate to **Blocking** only when it breaks behavior or violates an explicit repo rule).
 
 **Mandatory verification gate before keeping any finding:**
