@@ -236,7 +236,7 @@ version = "0.13.2"
 backend = "npm:figma-developer-mcp"
 
 [[tools."pipx:azure-cli"]]
-version = "2.93.0"
+version = "2.94.0"
 backend = "pipx:azure-cli"
 
 [tools."pipx:azure-cli".options]
