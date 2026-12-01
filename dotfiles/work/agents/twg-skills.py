@@ -78,6 +78,40 @@ def check(root: Path) -> None:
         )
 
 
+def materialize_export(
+    exported: Path, managed_store: Path, sandbox_root: Path, destination: Path
+) -> Path:
+    sandbox = sandbox_root.resolve()
+    managed = managed_store.resolve()
+    managed_in_sandbox = managed.is_relative_to(sandbox)
+    destination.mkdir()
+    for path in sorted(p for p in exported.iterdir() if is_twg(p.name)):
+        if path.is_symlink():
+            try:
+                target = path.resolve(strict=True)
+            except OSError as error:
+                raise ValueError(
+                    f"TWG skill symlink has invalid target: {path}"
+                ) from error
+            expected = managed / path.name
+            if (
+                not managed_in_sandbox
+                or target != expected
+                or expected.is_symlink()
+                or not target.is_dir()
+            ):
+                raise ValueError(
+                    f"TWG skill symlink must target managed store directory: {path}"
+                )
+            source = target
+        elif path.is_dir():
+            source = path
+        else:
+            raise ValueError(f"TWG skill must be an ordinary directory: {path}")
+        shutil.copytree(source, destination / path.name, symlinks=True)
+    return destination
+
+
 def refresh(root: Path, executable: str | None = None) -> bool:
     agents = root / "dotfiles/work/agents"
     catalog = agents / "skills"
@@ -126,7 +160,14 @@ def refresh(root: Path, executable: str | None = None) -> bool:
                 f"TWG version mismatch: expected {version}, found {actual}"
             )
         run("skills", "install", "--local", "--yes", "--no-prune")
-        exported = stage / ".agents/skills"
+        # TWG >= 1.4 stores skills in XDG_CONFIG_HOME/twg/skills and symlinks
+        # .agents/skills/<name> to that managed store; older CLIs copy directly.
+        exported = materialize_export(
+            stage / ".agents/skills",
+            home / ".config/twg/skills",
+            stage,
+            stage / "materialized",
+        )
         # Validate before deleting install metadata or touching the live catalog.
         snapshot(exported, version)
         for directory in skill_directories(exported):

@@ -45,9 +45,26 @@ if args == ["--version"]:
     print(config["version"])
 else:
     assert args == ["skills", "install", "--local", "--yes", "--no-prune"]
+    managed = config.get("managed")
+    escape_dir = None
+    if config.get("escapeSymlink"):
+        escape_dir = root / "outside-skills"
+        escape_dir.mkdir(exist_ok=True)
     for name in config["names"]:
-        folder = pathlib.Path(".agents/skills") / name
-        folder.mkdir(parents=True)
+        link_path = pathlib.Path(".agents/skills") / name
+        if escape_dir is not None:
+            folder = escape_dir / name
+            folder.mkdir(parents=True, exist_ok=True)
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            link_path.symlink_to(folder, target_is_directory=True)
+        elif managed:
+            folder = pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "twg/skills" / name
+            folder.mkdir(parents=True)
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            link_path.symlink_to(folder, target_is_directory=True)
+        else:
+            folder = link_path
+            folder.mkdir(parents=True)
         (folder / "SKILL.md").write_text("---\\nname: " + name + "\\ndescription: Test fixture\\n---\\n")
         (folder / ".twg-install.json").write_text(json.dumps({
             "installedVersion": config.get("metadataVersion", config["version"]),
@@ -59,7 +76,7 @@ else:
         if config.get("symlink"):
             (folder / "outside").symlink_to(root / "export.json")
         else:
-            (folder / "references").mkdir()
+            (folder / "references").mkdir(exist_ok=True)
             (folder / "references/guide.md").write_text("Version-matched reference\\n")
     if config.get("fail"):
         raise SystemExit(23)
@@ -110,11 +127,27 @@ else:
         twg.refresh(self.root, str(self.binary))
         self.assertEqual(self.contents(), initial)
 
+    def test_refresh_materializes_managed_store_symlinks_as_ordinary_directories(self):
+        self.configure(managed=True)
+        self.assertTrue(twg.refresh(self.root, str(self.binary)))
+        for name in ("twg", "twg-example"):
+            entry = self.catalog / name
+            self.assertFalse(entry.is_symlink())
+            self.assertTrue(entry.is_dir())
+        self.assertEqual(
+            (self.catalog / "twg/references/guide.md").read_text(),
+            "Version-matched reference\n",
+        )
+        self.assertEqual(list(self.catalog.rglob(".twg-install.json")), [])
+        twg.check(self.root)
+
     def test_failed_or_incomplete_exports_leave_existing_snapshot_untouched(self):
         for config in (
             {"fail": True},
             {"names": ["twg-example"]},
             {"symlink": True},
+            {"managed": True, "symlink": True},
+            {"escapeSymlink": True},
             {"malformed": True},
             {"metadataVersion": "8.0.0"},
         ):
