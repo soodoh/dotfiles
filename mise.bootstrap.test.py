@@ -650,6 +650,8 @@ class MiseConfigurationTests(unittest.TestCase):
                         "MISE_DATA_DIR": str(home / "data"),
                         "MISE_CACHE_DIR": str(home / "cache"),
                         "MISE_STATE_DIR": str(home / "state"),
+                        # Keep bootstrap from elevating via sudo -n to write system last-applied state.
+                        "MISE_SYSTEM_PACKAGES_SUDO": "false",
                         "CALLS": str(calls),
                         **overrides,
                     }
