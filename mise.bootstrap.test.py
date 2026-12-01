@@ -797,8 +797,12 @@ class MiseConfigurationTests(unittest.TestCase):
         for profile in ("personal", "work"):
             with self.workstation_home(profile) as (home, environment):
                 identity = home / ".config/mise/age.txt"
+                # mise's Rust age 0.12 crate only reads classic X25519 identities;
+                # age 1.4.0+ defaults age-keygen to post-quantum hybrid keys.
                 subprocess.run(
-                    [keygen, "-o", str(identity)], capture_output=True, check=True,
+                    [keygen, "-pq=false", "-o", str(identity)],
+                    capture_output=True,
+                    check=True,
                 )
                 recipient = subprocess.check_output(
                     [keygen, "-y", str(identity)], text=True,
@@ -809,6 +813,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 )
                 self.assertNotEqual(wrong_identity.returncode, 0)
                 self.assertIn("Failed to decrypt", wrong_identity.stderr)
+                self.assertNotIn("No age identities found", wrong_identity.stderr)
 
                 expected = {}
                 for scope, destination in (
@@ -822,9 +827,12 @@ class MiseConfigurationTests(unittest.TestCase):
                     # Paths are also valid fixture values for the work CA setting.
                     value = str(home / f"{scope}-fixture.pem")
                     Path(value).touch()
-                    encrypted = subprocess.check_output(
-                        [age, "-r", recipient], input=value.encode(),
-                    )
+                    encrypted = subprocess.run(
+                        [age, "-r", recipient],
+                        input=value.encode(),
+                        capture_output=True,
+                        check=True,
+                    ).stdout
                     ciphertext = base64.b64encode(encrypted).decode().rstrip("=")
                     expected[scope] = {}
                     for name, specification in declarations.items():
