@@ -21,7 +21,7 @@ export function registerReviewModels(
 		name: "review_loop_models",
 		label: "Review loop models",
 		description:
-			"List enabled, available Pi models and cached quota exclusions for the review-fix-loop skill. Does not refresh quota or launch a model.",
+			"List enabled, available Pi models and cached quota exclusions for the review-and-fix skill. Does not refresh quota or launch a model.",
 		exposure: "model-only",
 		annotations: {
 			readOnlyHint: true,
