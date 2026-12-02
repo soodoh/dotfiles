@@ -1,7 +1,7 @@
 {
   "lastChangelogVersion": "1.7.0",
-  "defaultProvider": "google-vertex",
-  "defaultModel": "gemini-4-neon",
+  "defaultProvider": "github-copilot",
+  "defaultModel": "claude-opus-5.5",
   "defaultThinkingLevel": "high",
   "transport": "sse",
   "theme": "dark",
