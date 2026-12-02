@@ -64,7 +64,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:sxyazi/yazi" = "26.9.1"
 "aqua:neovim/neovim" = "0.12.7"
 "aqua:opentofu/opentofu" = "1.13.11"
-"github:docker/docker-language-server" = "v0.20.2"
+"github:docker/docker-language-server" = "0.20.2"
 "aqua:LuaLS/lua-language-server" = "3.19.2"
 "aqua:artempyanykh/marksman" = "2026-02-08"
 "aqua:astral-sh/ruff" = "0.17.6"
@@ -113,7 +113,7 @@ macos-x64 = { url = "https://storage.googleapis.com/cloud-sdk-release/google-clo
 macos-arm64 = { url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-{{ version }}-darwin-arm.tar.gz" }
 
 [tools."github:zenbu-labs/terminal-browser"]
-version = "v0.16.4"
+version = "0.16.4"
 os = ["macos"]
 strip_components = 1
 bin_path = "bin"

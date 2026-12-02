@@ -15,6 +15,12 @@
   ],
   "packageRules": [
     {
+      "description": "Write exact non-v versions for mise github tools so mise lock accepts new releases",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["/^github:/"],
+      "extractVersion": "^v?(?<version>.+)$"
+    },
+    {
       "description": "OpenTofu tags can precede binaries; only update to published releases",
       "matchManagers": ["mise"],
       "matchDepNames": ["aqua:opentofu/opentofu"],
