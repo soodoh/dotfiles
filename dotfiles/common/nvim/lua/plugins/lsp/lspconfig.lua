@@ -115,25 +115,7 @@ return {
           },
         },
         eslint = { overrides = { format = true } },
-        oxlint = {
-          overrides = { format = true },
-          -- The pinned oxlint CLI needs its LSP mode selected explicitly.
-          cmd = { "oxlint", "--lsp" },
-          -- Avoid health warnings for filetypes not registered in Neovim 0.11.
-          filetypes = {
-            "javascript",
-            "javascriptreact",
-            "typescript",
-            "typescriptreact",
-          },
-          root_markers = {
-            ".oxlintrc.json",
-            "oxlint.config.ts",
-            "oxlint.config.js",
-            "oxlint.config.mjs",
-            "oxlint.config.cjs",
-          },
-        },
+        oxlint = {},
         graphql = {},
         html = {},
         marksman = {},

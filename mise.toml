@@ -87,6 +87,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:@biomejs/biome" = "2.6.9"
 "npm:eslint_d" = "15.1.1"
 "npm:graphql-language-service-cli" = { version = "4.0.1", trust_policy_excludes = ["fastq@1.20.2"] }
+"npm:oxfmt" = "0.81.0"
 "npm:oxlint" = "1.96.0"
 "npm:prettier" = "3.10.1"
 "npm:pyright" = "1.1.414"

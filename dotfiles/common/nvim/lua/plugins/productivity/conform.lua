@@ -7,6 +7,16 @@ return {
       "biome.json",
       "biome.jsonc",
     })
+    local oxfmt_root = util.root_file({
+      ".oxfmtrc.json",
+      ".oxfmtrc.jsonc",
+      "oxfmt.config.ts",
+      "oxfmt.config.mts",
+      "oxfmt.config.cts",
+      "oxfmt.config.js",
+      "oxfmt.config.mjs",
+      "oxfmt.config.cjs",
+    })
     local prettier_root = util.root_file({
       ".prettierrc",
       ".prettierrc.json",
@@ -21,13 +31,23 @@ return {
       "prettier.config.cjs",
       "prettier.config.mjs",
     })
-    local web_formatters = { "biome", "prettier", stop_after_first = true }
+    local web_formatters = {
+      "biome",
+      "oxfmt",
+      "prettier",
+      stop_after_first = true,
+    }
+    local doc_formatters = { "oxfmt", "prettier", stop_after_first = true }
 
     conform.setup({
       formatters = {
         biome = {
           require_cwd = true,
           cwd = biome_root,
+        },
+        oxfmt = {
+          require_cwd = true,
+          cwd = oxfmt_root,
         },
         prettier = {
           require_cwd = true,
@@ -47,12 +67,16 @@ return {
         javascriptreact = web_formatters,
         typescriptreact = web_formatters,
         svelte = web_formatters,
+        vue = web_formatters,
         css = web_formatters,
+        scss = web_formatters,
+        less = web_formatters,
         html = web_formatters,
         json = web_formatters,
         jsonc = web_formatters,
-        yaml = { "prettier" },
-        markdown = { "prettier" },
+        json5 = doc_formatters,
+        yaml = doc_formatters,
+        markdown = doc_formatters,
         graphql = web_formatters,
         -- Use the "_" filetype to run formatters on filetypes that don't
         -- have other formatters configured.
