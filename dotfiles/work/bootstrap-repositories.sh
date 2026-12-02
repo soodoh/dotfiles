@@ -8,7 +8,7 @@ skipped=0
 cloned=''
 
 summarize() {
-  if (( skipped > 0 )); then
+  if ((skipped > 0)); then
     printf 'bootstrap-repositories: skipped %d repos because targets already exist\n' "$skipped" >&2
   fi
   if [[ -n $cloned ]]; then
@@ -42,6 +42,7 @@ FeaturePaywalls|git@github.docusignhq.com:Core/FeaturePaywalls.git
 in-product-communication|git@github.docusignhq.com:Core/in-product-communication.git
 InProductCommunicationAdmin|git@github.docusignhq.com:Core/InProductCommunicationAdmin.git
 InviteYourTeam|git@github.docusignhq.com:Core/InviteYourTeam.git
+ipc|git@github.docusignhq.com:Microservices/ipc.git
 ipg-engagements|git@github.docusignhq.com:Microservices/ipg-engagements.git
 ipg-engagements-infra|git@github.docusignhq.com:Microservices/ipg-engagements-infra.git
 ipg-shared|git@github.docusignhq.com:Core/ipg-shared.git
