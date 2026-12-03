@@ -173,31 +173,31 @@ checksum = "sha256:82db1bc2b466e9f46ed36d609d8c10523a425664e6e648a666df252b9502f
 url = "https://dl.k8s.io/v1.37.3/bin/darwin/amd64/kubectl"
 
 [[tools."github:grafana/mcp-grafana"]]
-version = "2.4.0"
+version = "2.5.0"
 backend = "github:grafana/mcp-grafana"
 
 [tools."github:grafana/mcp-grafana"."platforms.linux-arm64"]
-checksum = "sha256:94923a8d83c373f62117a430d372433cd2c92da99587657d7520e4c627e4dba3"
-url = "https://github.com/grafana/mcp-grafana/releases/download/v2.4.0/mcp-grafana_Linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/786626636"
+checksum = "sha256:2a511da7c2dd27ee734b4d65aae86b13551dbbdc2507554575cc6a4b8fe0643c"
+url = "https://github.com/grafana/mcp-grafana/releases/download/v2.5.0/mcp-grafana_Linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/823843775"
 provenance = "github-attestations"
 
 [tools."github:grafana/mcp-grafana"."platforms.linux-x64"]
-checksum = "sha256:6758ec29de0c300f662a4c74682048e7ab34722515296095928dd0d9c9bfc01f"
-url = "https://github.com/grafana/mcp-grafana/releases/download/v2.4.0/mcp-grafana_Linux_x86_64.tar.gz"
-url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/786626638"
+checksum = "sha256:2bea698df95be43c5e2210db3f4d085e71a1a4446f3482cbe67e0bc5cc6b1af6"
+url = "https://github.com/grafana/mcp-grafana/releases/download/v2.5.0/mcp-grafana_Linux_x86_64.tar.gz"
+url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/823844101"
 provenance = "github-attestations"
 
 [tools."github:grafana/mcp-grafana"."platforms.macos-arm64"]
-checksum = "sha256:ce4c73d650460256ff8d06e420461e55cbb0e9f70e6981219d17d6a4d62b6e45"
-url = "https://github.com/grafana/mcp-grafana/releases/download/v2.4.0/mcp-grafana_Darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/786626751"
+checksum = "sha256:145a5efc3cca0613df2833d31ecfdd9cabefce7fce316b01ba0e9d4e5b86e6d5"
+url = "https://github.com/grafana/mcp-grafana/releases/download/v2.5.0/mcp-grafana_Darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/823844084"
 provenance = "github-attestations"
 
 [tools."github:grafana/mcp-grafana"."platforms.macos-x64"]
-checksum = "sha256:d031d2bfecf3581a5540329930a65b3cd5648c1cd106adeb6819fc56ea00bd0d"
-url = "https://github.com/grafana/mcp-grafana/releases/download/v2.4.0/mcp-grafana_Darwin_x86_64.tar.gz"
-url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/786626783"
+checksum = "sha256:ddf13d0b774d2f0438607706f144172ac4c37063484fffd3205f458ca5ca6933"
+url = "https://github.com/grafana/mcp-grafana/releases/download/v2.5.0/mcp-grafana_Darwin_x86_64.tar.gz"
+url_api = "https://api.github.com/repos/grafana/mcp-grafana/releases/assets/823844090"
 provenance = "github-attestations"
 
 [[tools."http:twg"]]
