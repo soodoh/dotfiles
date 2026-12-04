@@ -22,12 +22,12 @@ output=$(
   PATH="$work/bin:$PATH" \
   GOST_AUTH_USERNAME=gost-proxy-user \
   GOST_AUTH_PASSWORD=test-app-password \
-  HTTP_PROXY=http://127.0.0.1:1056 \
-  HTTPS_PROXY=http://127.0.0.1:1056 \
-  ALL_PROXY=http://127.0.0.1:1056 \
-  http_proxy=http://127.0.0.1:1056 \
-  https_proxy=http://127.0.0.1:1056 \
-  all_proxy=http://127.0.0.1:1056 \
+  HTTP_PROXY=http://127.0.0.1:1055 \
+  HTTPS_PROXY=http://127.0.0.1:1055 \
+  ALL_PROXY=http://127.0.0.1:1055 \
+  http_proxy=http://127.0.0.1:1055 \
+  https_proxy=http://127.0.0.1:1055 \
+  all_proxy=http://127.0.0.1:1055 \
     bash "$root/dotfiles/work/gost-tailscale-control.sh"
 )
 expected=$(printf '%s' 'gost-proxy-user:test-app-password' | base64 | tr -d '\n')
@@ -60,25 +60,45 @@ def split_items(section: str) -> dict[str, str]:
 
 services = split_items("services")
 chains = split_items("chains")
+bypasses = split_items("bypasses")
 
-assert len(services) == 1, f"expected one proxy listener, got {services}"
-service_name, service_body = next(iter(services.items()))
-assert f'addr: "{proxy.netloc}"' in service_body, f"{service_name} must listen on {proxy.netloc}"
+assert set(services) == {"tailscale-control-local", "browser-relay-local"}, services
+assert f'addr: "{proxy.netloc}"' in services["tailscale-control-local"]
+assert "chain: tailscale-control-relay" in services["tailscale-control-local"]
 
-assert len(chains) == 1, f"expected one relay chain, got {chains}"
-chain_name, chain_body = next(iter(chains.items()))
-assert f"chain: {chain_name}" in service_body
-assert "bypass:" not in chain_body, f"{chain_name} must route all traffic without a direct bypass"
-assert not re.search(r"(?m)^bypasses:", rendered), "unexpected bypasses section"
+browser_addr_match = re.search(r'addr: "([^"]+)"', services["browser-relay-local"])
+assert browser_addr_match, "browser-relay-local missing addr"
+browser_addr = browser_addr_match.group(1)
+assert browser_addr.startswith("127.0.0.1:"), f"expected loopback browser listener, got {browser_addr}"
+assert browser_addr != proxy.netloc, "browser listener must not collide with HTTP_PROXY listener"
+assert "chain: browser-relay" in services["browser-relay-local"]
 
-for expected_line in (
-    'addr: "gost.diloreto.com:443"',
-    "path: /tailscale-control",
-    "host: gost.diloreto.com",
-    "serverName: gost.diloreto.com",
-    f'Authorization: "Basic {expected_auth}"',
-):
-    assert expected_line in chain_body, f"{chain_name} missing {expected_line}"
+assert set(chains) == {"tailscale-control-relay", "browser-relay"}, chains
+assert "bypass: relay-destinations" in chains["tailscale-control-relay"]
+assert "bypass:" not in chains["browser-relay"], "browser-relay must not bypass to direct"
+
+for name, body in chains.items():
+    for expected_line in (
+        'addr: "gost.diloreto.com:443"',
+        "path: /tailscale-control",
+        "host: gost.diloreto.com",
+        "serverName: gost.diloreto.com",
+        f'Authorization: "Basic {expected_auth}"',
+    ):
+        assert expected_line in body, f"{name} missing {expected_line}"
+
+relay_bypass = bypasses["relay-destinations"]
+assert "whitelist: true" in relay_bypass
+actual_matchers = re.findall(r'^      - "([^"]+)"$', relay_bypass, re.MULTILINE)
+expected_matchers = [
+    "tailscale.com:80",
+    "tailscale.com:443",
+    "*.tailscale.com:80",
+    "*.tailscale.com:443",
+    "*.ts.diloreto.com:443",
+]
+if actual_matchers != expected_matchers:
+    raise SystemExit(f"work proxy relay destinations differ from the approved whitelist: {actual_matchers}")
 PY
 
 if env -u GOST_AUTH_PASSWORD PATH="$work/bin:$PATH" GOST_AUTH_USERNAME=gost-proxy-user \
