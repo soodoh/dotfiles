@@ -2,5 +2,11 @@
 self_update.auto = true
 
 # Credential commands are global-only in mise; keep this file linked from shared bootstrap.
+# mise omits shims here, so a just-bumped, not-yet-installed gh is absent from PATH;
+# fall back to any installed gh to avoid unauthenticated, rate-limited upgrades.
 [settings.github]
-credential_command = 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'
+credential_command = '''
+gh auth token --hostname "$MISE_CREDENTIAL_HOST" 2>/dev/null ||
+  for gh in "${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}"/installs/aqua-cli-cli/*/*/bin/gh; do
+    "$gh" auth token --hostname "$MISE_CREDENTIAL_HOST" && break
+  done'''

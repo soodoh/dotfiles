@@ -1089,13 +1089,16 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_workstation_global_settings_work_without_shell_exports(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
+        credential_command = load_toml(
+            str(ROOT / self.base["dotfiles"]["~/.config/mise/config.toml"])
+        )["settings"]["github"]["credential_command"]
         for profile in ("personal", "work"):
             with self.workstation_home(profile) as (home, environment):
                 for cwd in (home, ROOT):
                     for setting, expected in (
                         ("self_update.auto", "true"),
                         ("age.strict", "true"),
-                        ("github.credential_command", 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'),
+                        ("github.credential_command", credential_command),
                     ):
                         with self.subTest(profile=profile, cwd=cwd, setting=setting):
                             result = subprocess.run(
