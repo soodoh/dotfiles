@@ -1148,22 +1148,12 @@ class MiseConfigurationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [str(ROOT), f"{profile}-macos"])
 
-    def test_google_cloud_configuration_stays_in_shared_scope(self) -> None:
-        google_env = {
-            name
-            for name in self.shared_environment
-            if name.startswith("GOOGLE_CLOUD_")
-        }
-        self.assertTrue(google_env.isdisjoint(self.work_environment))
-        self.assertTrue(google_env.isdisjoint(self.personal_environment))
-
-    def test_gcloud_archives_are_verified_on_each_supported_platform(self) -> None:
-        # The native archive backend must retain a Python runtime and verified
-        # downloads on both workstation architectures and the shared Linux layer.
+    def test_work_gcloud_archives_are_verified_on_each_supported_platform(self) -> None:
+        # MSF's Google Cloud CLI needs a Python runtime and verified downloads.
         tool = "http:gcloud"
-        self.assertIn("python", self.base["tools"][tool]["depends"])
-        entry, = load_toml("mise.lock")["tools"][tool]
-        self.assertEqual(entry["version"], tool_version(self.base["tools"][tool]))
+        self.assertIn("python", self.work["tools"][tool]["depends"])
+        entry, = load_toml("mise.work-macos.lock")["tools"][tool]
+        self.assertEqual(entry["version"], tool_version(self.work["tools"][tool]))
         for platform in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64"):
             with self.subTest(platform=platform):
                 artifact = entry[f"platforms.{platform}"]

@@ -1632,29 +1632,6 @@ url = "https://dl.google.com/go/go1.27.4.darwin-amd64.tar.gz"
 version = "0.24.0"
 backend = "go:golang.org/x/tools/gopls"
 
-[[tools."http:gcloud"]]
-version = "583.0.0"
-backend = "http:gcloud"
-
-[tools."http:gcloud".options]
-strip_components = "1"
-
-[tools."http:gcloud"."platforms.linux-arm64"]
-checksum = "sha256:b73fcd8cff75c5df56e1dc6dca02c883687b71fd8671244c14660a2da09a9832"
-url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-583.0.0-linux-arm.tar.gz"
-
-[tools."http:gcloud"."platforms.linux-x64"]
-checksum = "sha256:0b2b8243561a9b5d1974c71709ee1ec11d63ea2544b287232aa35166f426b177"
-url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-583.0.0-linux-x86_64.tar.gz"
-
-[tools."http:gcloud"."platforms.macos-arm64"]
-checksum = "sha256:d2fce00d0ad59ebecfe2b8184765d6eab041ec9f415ef52573aae85fc04be79f"
-url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-583.0.0-darwin-arm.tar.gz"
-
-[tools."http:gcloud"."platforms.macos-x64"]
-checksum = "sha256:44c73d179d9e61aa3a191bedb852d580d78049c35134749755abd21b9bd4bdf0"
-url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-583.0.0-darwin-x86_64.tar.gz"
-
 [[tools.node]]
 version = "26.14.0"
 backend = "core:node"

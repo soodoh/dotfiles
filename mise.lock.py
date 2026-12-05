@@ -31,8 +31,7 @@ from mise_resolution import (
 
 ROOT = Path(__file__).resolve().parent
 UNSUPPORTED_TOOLS = {
-    "personal-macos": ("http:gcloud",),
-    "work-macos": ("http:twg",),
+    "work-macos": ("http:gcloud", "http:twg"),
 }
 # Atuin no longer publishes Intel macOS binaries; its other targets remain required.
 UNAVAILABLE_ARCHIVES = {"aqua:atuinsh/atuin": {"macos-x64"}}

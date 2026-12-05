@@ -61,12 +61,6 @@ CI pins mise 2026.10.20, which fixes lock generation in locked configurations
 cooldown and keeps validation and repository updates on the same CLI. Workstation
 auto-updates still honor the release-age policy.
 
-Google Cloud CLI uses mise's native HTTP backend with checksummed official SDK
-archives, avoiding the bundled vfox plugin's Lua module-loading failure. It uses
-the managed Python runtime without running Google's system-wide installer. The
-repository-updates workflow maintains this HTTP tool alongside TWG; Renovate
-continues to maintain supported tools and refresh their lock entries in safe mode.
-
 - Clone this repo
 
 ```bash
@@ -225,18 +219,7 @@ for installation and usage.
 mise --env work-macos run update:acm
 ```
 
-- Authenticate gcloud:
-
-  ```bash
-  gcloud auth application-default login
-
-  # Use these values with `/login google-vertex` in Pi
-  echo $GOOGLE_CLOUD_PROJECT
-  echo $GOOGLE_CLOUD_LOCATION
-  ```
-
 - Open `pi` for the first time:
-    - `/login google-vertex` (see previous step)
     - `/login github-copilot`
     - `/mcp login glean`
     - `/mcp login mixpanel`
@@ -246,7 +229,8 @@ mise --env work-macos run update:acm
     - `/mcp login gws-sheets`
     - `/mcp login gws-slides`
 
-- Install the self-updating internal `msf-cli` if it is not already present, then authenticate it as needed:
+- The work profile includes Google Cloud CLI for MSF GKE authentication. Install the
+  self-updating internal `msf-cli` if it is not already present, then authenticate it as needed:
 
   ```bash
   curl -sSL https://artifactory.docusigntest.com/artifactory/github-releases-local/msf-cli/install.sh | zsh

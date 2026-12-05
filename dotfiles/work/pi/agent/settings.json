@@ -50,7 +50,7 @@
   "steeringMode": "all",
   "autoSessionName": {
     "titleModel": [
-      "google-vertex/gemini-4-carbon"
+      "github-copilot/claude-haiku-5.5"
     ]
   },
   "enabledModels": [
@@ -63,10 +63,6 @@
     "github-copilot/gpt-6-luna",
     "github-copilot/claude-opus-5.5",
     "github-copilot/claude-sonnet-5.5",
-    "github-copilot/claude-haiku-5.5",
-    "google-vertex/gemini-4-neon",
-    "google-vertex/gemini-4-carbon",
-    "google-vertex/gemini-4-hydrogen",
-    "google-vertex/gemini-4-argon"
+    "github-copilot/claude-haiku-5.5"
   ]
 }
