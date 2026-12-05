@@ -1,7 +1,7 @@
 {
   "lastChangelogVersion": "1.8.0",
-  "defaultProvider": "google-vertex",
-  "defaultModel": "gemini-4-neon",
+  "defaultProvider": "cliproxyapi",
+  "defaultModel": "gpt-6.2-sol",
   "defaultThinkingLevel": "high",
   "transport": "sse",
   "theme": "dark",
