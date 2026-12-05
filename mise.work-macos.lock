@@ -251,7 +251,7 @@ backend = "npm:@azure-devops/mcp"
 allow_builds = '["keytar"]'
 
 [[tools."npm:@azure/mcp"]]
-version = "3.0.0"
+version = "3.0.1"
 backend = "npm:@azure/mcp"
 
 [[tools."npm:figma-developer-mcp"]]
