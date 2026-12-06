@@ -96,6 +96,22 @@ expected_matchers = [
     "*.tailscale.com:80",
     "*.tailscale.com:443",
     "*.ts.diloreto.com:443",
+    "anthropic.com:443",
+    "*.anthropic.com:443",
+    "claude.ai:443",
+    "*.claude.ai:443",
+    "claude.com:443",
+    "*.claude.com:443",
+    "*.claudeusercontent.com:443",
+    "*.claudemcpcontent.com:443",
+    "http-intake.logs.us5.datadoghq.com:443",
+    "browser-intake-us5-datadoghq.com:443",
+    "chatgpt.com:443",
+    "*.chatgpt.com:443",
+    "openai.com:443",
+    "*.openai.com:443",
+    "*.oaistatic.com:443",
+    "o33249.ingest.us.sentry.io:443",
 ]
 if actual_matchers != expected_matchers:
     raise SystemExit(f"work proxy relay destinations differ from the approved whitelist: {actual_matchers}")

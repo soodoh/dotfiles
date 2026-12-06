@@ -81,6 +81,26 @@ bypasses:
       - "*.tailscale.com:80"
       - "*.tailscale.com:443"
       - "*.ts.diloreto.com:443"
+      # Claude Code subscription: inference, OAuth, connectors, updates, and bridges.
+      - "anthropic.com:443"
+      - "*.anthropic.com:443"
+      - "claude.ai:443"
+      - "*.claude.ai:443"
+      - "claude.com:443"
+      - "*.claude.com:443"
+      - "*.claudeusercontent.com:443"
+      - "*.claudemcpcontent.com:443"
+      # Claude Code's own telemetry and error-report intake (not all of Datadog).
+      - "http-intake.logs.us5.datadoghq.com:443"
+      - "browser-intake-us5-datadoghq.com:443"
+      # Codex ChatGPT subscription: inference, auth, Statsig, cloud, and assets.
+      - "chatgpt.com:443"
+      - "*.chatgpt.com:443"
+      - "openai.com:443"
+      - "*.openai.com:443"
+      - "*.oaistatic.com:443"
+      # Codex /feedback uploads (OpenAI's Sentry project, not all of Sentry).
+      - "o33249.ingest.us.sentry.io:443"
 EOF
 }
 
