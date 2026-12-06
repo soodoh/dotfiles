@@ -750,6 +750,8 @@ class MiseConfigurationTests(unittest.TestCase):
                         for destination, source in (
                             self.base["dotfiles"] | profile_config["dotfiles"]
                         ).items():
+                            if destination.startswith("~/.claude/"):
+                                continue  # Tested separately against an existing Claude home.
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict):
                                 self.assertEqual(source["mode"], "template")
@@ -765,6 +767,59 @@ class MiseConfigurationTests(unittest.TestCase):
                                 self.assertEqual({command["key"] for command in commands} & {"prefix+b", "prefix+shift+b"}, {"prefix+b", "prefix+shift+b"})
                             else:
                                 self.assertEqual(target.resolve(), (ROOT / source).resolve())
+
+    def test_claude_profile_switch_reconciles_skills_without_overwriting_local_state(self) -> None:
+        mise = shutil.which("mise")
+        self.assertIsNotNone(mise)
+        with self.workstation_home("personal") as (home, environment):
+            claude = home / ".claude"
+            skills = claude / "skills"
+            local_skill = skills / "local-only/SKILL.md"
+            local_skill.parent.mkdir(parents=True)
+            local_skill.write_text("local instructions\n")
+            settings = claude / "settings.json"
+            existing = {
+                "enabledPlugins": {"local@my-marketplace": True},
+                "env": {"LOCAL_APP_SETTING": "keep"},
+            }
+            settings.write_text(json.dumps(existing))
+            for profile, config in (("work", self.work), ("personal", self.personal)):
+                with self.subTest(profile=profile):
+                    result = subprocess.run(
+                        [mise, "--env", f"{profile}-macos", "dot", "apply", "--yes",
+                         "~/.claude/settings.json", "~/.claude/skills",
+                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents"],
+                        cwd=home,
+                        env=environment | {"MISE_AGE_STRICT": "false"},
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    applied = json.loads(settings.read_text())
+                    self.assertFalse(settings.is_symlink())
+                    self.assertEqual(applied["enabledPlugins"], existing["enabledPlugins"])
+                    self.assertEqual(applied["env"]["LOCAL_APP_SETTING"], "keep")
+                    self.assertEqual(applied["env"]["DISABLE_AUTOUPDATER"], "1")
+                    self.assertEqual(local_skill.read_text(), "local instructions\n")
+                    catalog = ROOT / config["dotfiles"]["~/.agents"] / "skills"
+                    expected = {path.parent.name: path.resolve() for path in catalog.glob("*/SKILL.md")}
+                    self.assertTrue(expected)
+                    actual = {
+                        path.parent.name: path.resolve()
+                        for path in skills.glob("*/SKILL.md") if path != local_skill
+                    }
+                    self.assertEqual(actual, expected)
+                    profile_dir = home / ".config/claude-code/profile"
+                    self.assertEqual(profile_dir.resolve().relative_to(ROOT).parts[:2], ("dotfiles", profile))
+                    rule = claude / "rules/dotfiles-profile.md"
+                    self.assertEqual(rule.resolve(), ROOT / config["dotfiles"]["~/.claude/rules/dotfiles-profile.md"])
+                    self.assertTrue(rule.read_text().strip())
+                    if profile == "work":
+                        self.assertTrue(rule.samefile(home / ".agents/work-services.md"))
+                    else:
+                        workspace = json.loads((ROOT / "dotfiles/work/claude/workspace-mcp.json").read_text())
+                        session = json.loads((profile_dir / "session-settings.json").read_text())
+                        denied = {entry["serverName"] for entry in session["deniedMcpServers"]}
+                        self.assertTrue(workspace["mcpServers"].keys() <= denied)
 
     def test_workstation_profiles_require_age_keys(self) -> None:
         mise = shutil.which("mise")

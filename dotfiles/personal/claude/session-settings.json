@@ -1,0 +1,26 @@
+{
+  "deniedMcpServers": [
+    { "serverName": "gws-calendar" },
+    { "serverName": "gws-gmail" },
+    { "serverName": "gws-docs" },
+    { "serverName": "gws-sheets" },
+    { "serverName": "gws-slides" }
+  ],
+  "permissions": {
+    "ask": [
+      "mcp__ynab__create_*",
+      "mcp__ynab__update_*",
+      "mcp__ynab__delete_*",
+      "mcp__ynab__approve_transactions",
+      "mcp__ynab__reassign_payee_transactions",
+      "mcp__ynab__ynab_write_tool_execute",
+      "mcp__ynab__import_transactions",
+      "mcp__ynab__move_category_budget",
+      "mcp__ynab__resume_operation",
+      "mcp__ynab__merge_category",
+      "mcp__ynab__retire_category",
+      "mcp__ynab__prepare_split_for_matching",
+      "mcp__ynab__undo_operation"
+    ]
+  }
+}

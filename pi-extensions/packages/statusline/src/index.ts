@@ -17,6 +17,7 @@ import {
 	type SpeedReader,
 	subscribeSpeedReader,
 } from "../../shared/cliproxyapi-speed";
+import { formatContextUsage } from "./format";
 import {
 	defaultGitStatusStore,
 	GIT_REFRESH_INTERVAL_MS,
@@ -181,14 +182,6 @@ function color(theme: Theme, semantic: SemanticColor, text: string): string {
 	return applyColor(theme, COLORS[semantic], text);
 }
 
-function formatTokens(n: number): string {
-	if (n < 1000) return n.toString();
-	if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
-	if (n < 1000000) return `${Math.round(n / 1000)}k`;
-	if (n < 10000000) return `${(n / 1000000).toFixed(1)}M`;
-	return `${Math.round(n / 1000000)}M`;
-}
-
 function displayLength(text: string): number {
 	return visibleWidth(text);
 }
@@ -255,8 +248,7 @@ function renderContext(
 	// null is intentional after compaction: pre-compaction usage is not valid.
 	const pct = contextUsage?.percent;
 	const autoIcon = autoCompactEnabled ? ` ${ICONS.auto}` : "";
-	const percentage = pct == null ? "?" : `${pct.toFixed(1)}%`;
-	const text = `${percentage}/${formatTokens(contextWindow)}${autoIcon}`;
+	const text = `${formatContextUsage(pct, contextWindow)}${autoIcon}`;
 	const semantic =
 		pct != null && pct > 90
 			? "contextError"

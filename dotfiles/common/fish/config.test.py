@@ -117,5 +117,49 @@ class AutostartTests(unittest.TestCase):
                 )
 
 
+class ClaudeShortcutTests(unittest.TestCase):
+    def test_claude_alias_uses_installed_profile_and_preserves_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            bin_dir = home / "bin"
+            bin_dir.mkdir()
+            claude = bin_dir / "claude"
+            claude.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            claude.chmod(0o755)
+            config = home / ".config/claude-code"
+            (config / "common").mkdir(parents=True)
+            (config / "common/mcp.json").touch()
+            aliases = CONFIG.parent / "custom/conf.d/abbreviations.fish"
+
+            def run():
+                return subprocess.run(
+                    [FISH, "--no-config", "--command",
+                     'source "$ABBREVIATIONS"; functions -q cc; and cc --resume "a session"'],
+                    env={"HOME": str(home), "PATH": str(bin_dir), "ABBREVIATIONS": str(aliases)},
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+
+            self.assertNotEqual(run().returncode, 0)  # Leave the compiler alone without a profile.
+            link = config / "profile"
+            for name in ("personal", "work"):
+                with self.subTest(profile=name):
+                    profile = home / f"{name} checkout"
+                    profile.mkdir()
+                    (profile / "mcp.json").touch()
+                    (profile / "session-settings.json").touch()
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(profile, target_is_directory=True)
+                    launched = run()
+                    self.assertEqual(launched.returncode, 0, launched.stderr)
+                    args = launched.stdout.splitlines()
+                    self.assertTrue(Path(args[2]).samefile(profile / "mcp.json"))
+                    self.assertTrue(Path(args[4]).samefile(profile / "session-settings.json"))
+                    self.assertEqual(args, [
+                        "--mcp-config", str(config / "common/mcp.json"), str(link / "mcp.json"),
+                        "--settings", str(link / "session-settings.json"),
+                        "--permission-mode", "bypassPermissions", "--resume", "a session",
+                    ])
+
+
 if __name__ == "__main__":
     unittest.main()

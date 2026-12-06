@@ -258,10 +258,13 @@ class BrowserTests(unittest.TestCase):
         ok = FakeHost(self.root, browser_bin=browser_bin)
         self.assertEqual(browser.main(["configure-skill"], host=ok.host()), 0)
         choice = ok.state_dir / "terminal-browser/skills-choice"
-        target = ok.home_dir / ".pi/agent/skills/terminal-browser"
         self.assertEqual(choice.read_text(), "no\n")
-        self.assertTrue(target.is_symlink())
-        self.assertEqual(Path(os.readlink(target)), bundle_skill)
+        for target in (
+            ok.home_dir / ".pi/agent/skills/terminal-browser",
+            ok.home_dir / ".claude/skills/terminal-browser",
+        ):
+            self.assertTrue(target.is_symlink())
+            self.assertEqual(Path(os.readlink(target)), bundle_skill)
         # Idempotent repeat run succeeds.
         self.assertEqual(browser.main(["configure-skill"], host=ok.host()), 0)
 
@@ -283,12 +286,13 @@ class BrowserTests(unittest.TestCase):
             browser_bin=browser_bin,
             env={"XDG_STATE_HOME": "relative/ignored"},
         )
-        real_dir = non_sym.home_dir / ".pi/agent/skills/terminal-browser"
+        real_dir = non_sym.home_dir / ".claude/skills/terminal-browser"
         real_dir.mkdir(parents=True)
         (real_dir / "local.txt").write_text("local\n")
         self.assertEqual(browser.main(["configure-skill"], host=non_sym.host()), 1)
         self.assertIn("Refusing to replace", non_sym.stderr.getvalue())
         self.assertTrue((real_dir / "local.txt").is_file())
+        self.assertFalse((non_sym.home_dir / ".pi/agent/skills/terminal-browser").exists())
         self.assertFalse(
             (non_sym.home_dir / ".local/state/terminal-browser/skills-choice").exists()
         )

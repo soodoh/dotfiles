@@ -5,7 +5,7 @@ This repository is the canonical configuration for two explicit macOS profiles:
 - `personal-macos`
 - `work-macos`
 
-The shared mise layer owns pinned runtimes, portable tools, common dotfiles, macOS defaults, packages, LaunchAgents, and lifecycle tasks. Each profile owns its identity, Pi configuration, complete agent skill catalog, applications, and credential policy.
+The shared mise layer owns pinned runtimes, portable tools, common dotfiles, macOS defaults, packages, LaunchAgents, and lifecycle tasks. Each profile owns its identity, agent configuration, complete skill catalog, applications, and credential policy.
 
 Shared, locally authored skills live in `dotfiles/common/agents/skills/` and are
 linked into both profile catalogs with relative symlinks. Edit the shared source
@@ -148,6 +148,80 @@ global-config link installed by `mise dot apply` lets bootstrap reuse that login
 no `MISE_GLOBAL_CONFIG_FILE` override or new GitHub token is needed. A fresh machine
 without `gh` may need to wait for the unauthenticated rate limit to reset before
 bootstrap can install it.
+
+### Claude Code
+
+Both profiles install the same mise-pinned Claude Code. On an already configured
+Mac, run these from your home directory (use `work-macos` on the work Mac):
+
+```bash
+mise --env personal-macos install aqua:anthropics/claude-code
+mise --env personal-macos dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
+  '~/.claude/settings.json' '~/.claude/skills' '~/.claude/rules/dotfiles-profile.md'
+mise --env personal-macos run configure:terminal-browser-skill
+```
+
+Open a fresh Fish shell and run `claude auth login` with the account approved
+for that Mac.
+Use `cc` to launch with the installed profile’s connectors and skip routine tool
+approvals. Claude can run commands with your account’s access; use it only in
+trusted workspaces, ideally isolated. YNAB mutations still require explicit
+approval, and first-run, trust, and managed-policy prompts can still apply.
+Use `cc --permission-mode default` for the same connectors with routine approvals,
+or `command cc` for the C compiler in Fish.
+
+Mise merges the UI defaults and statusline into `~/.claude/settings.json`
+without replacing unrelated preferences, hooks, or plugins. The statusline
+shows model, effort, Git status, context, and quota when Claude provides it.
+Update Claude through mise, not its self-updater.
+Each profile’s tracked skills are linked into `~/.claude/skills` (check `/skills`),
+with a profile-specific rule under `~/.claude/rules/`. Back up or move conflicting local
+skill files rather than applying with `--force`. Profile switches change the managed
+skills and rule, not Claude’s sign-in, session history, or plugin state in the
+same macOS user account.
+
+Use native Claude sign-in, web search, subagents, and session history. After
+[Moshi pairing](#other-manual-steps), run `mise run configure:claude-hooks` once to
+install the native Herdr pane-state and Moshi notification hooks.
+
+**MCP access**
+
+- Both profiles reuse the Context7 key from mise. Personal also uses the pinned,
+  write-enabled YNAB server. Preview the exact changes and approve the mutation
+  prompt; reads and previews do not prompt. When updating YNAB, review its
+  mutation catalog against `dotfiles/personal/claude/session-settings.json`.
+- On work, authenticate Glean and Mixpanel from `/mcp` inside `cc`. Azure and
+  Azure Test retain separate logins and read-only mode; Grafana dev/prod retain
+  their existing bridge and write access. Azure DevOps keeps the existing PAT
+  and pipeline capabilities, and Figma uses the work API key.
+- Work `cc` uses native Claude deny rules for [documented Mixpanel mutations](https://docs.mixpanel.com/docs/mcp#available-tools),
+  not Pi's tool allowlists. New tools can be available unless a deny rule or the
+  server's own access controls block them. These rules apply to the configured
+  Mixpanel connector, not shell access. Both agents use the same work routing
+  guidance in `dotfiles/work/agents/work-services.md`. ACM still owns native
+  1DS/Heimdall registration; check `/mcp` and `/skills` after `update:acm`.
+
+**Google Workspace on the work Mac**
+
+Register each service once using Claude’s native user-scope OAuth storage.
+Run from a fresh work-profile shell with mise credentials loaded. The task uses
+`GWS_MCP_CLIENT_SECRET` without passing its value on the command line. It does
+not overwrite an existing server; if one needs replacement, inspect it and use
+`claude mcp remove --scope user <name>` before rerunning.
+
+```fish
+for server in gws-calendar gws-gmail gws-docs gws-sheets gws-slides
+    mise --env work-macos run configure:claude-workspace "$server"
+end
+```
+
+In `cc`, use `/mcp` to authorize each service separately. The OAuth app must
+allow `http://localhost:8080/callback`; connect one service at a time so they don't
+compete for port 8080. Gmail requests only `gmail.readonly`. The other servers
+request event or document read/write scopes, plus calendar-list lookup for
+Calendar. Check the consent screen before granting scopes. Claude stores the
+registrations locally; the personal launcher excludes these five server names
+if you use both profiles on the same macOS account.
 
 ### Browser automation (terminal-browser)
 

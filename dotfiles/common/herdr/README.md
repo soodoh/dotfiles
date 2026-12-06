@@ -35,8 +35,8 @@ a workstation bootstrap or upstream integration installer for this change.
 ## Browser panes (macOS)
 
 Renovate updates the mise-pinned browser release and archive checksums.
-Bootstrap and the grouped update link the bundled skill into Pi, so it follows
-the browser rather than the separate `npx skills` catalog.
+Bootstrap and the grouped update link the bundled skill into Pi and Claude
+Code, so it follows the browser rather than the separate `npx skills` catalog.
 
 On an existing workstation, run these from the checkout with the installed
 macOS profile (or select it with `--env`):
@@ -52,8 +52,10 @@ If mise reports a Herdr config conflict, verify that the old file is the
 repo-managed symlink before applying with `--force`. The skill task opts out of
 upstream's automatic installer on first use to keep it out of the tracked
 profile catalog. If you previously opted in, run `terminal-browser setup` and
-answer **n** to installing agent skills, then rerun the skill task. Restart Pi
-and use `/skill:terminal-browser`. No upstream Herdr plugin is needed.
+answer **n** to installing agent skills, then rerun the skill task. Use
+`/skill:terminal-browser` in Pi or `/terminal-browser` in Claude Code. The task
+refuses to replace an existing real skill directory. No upstream Herdr plugin
+is needed.
 
 - **Ctrl+Space, then b** opens a new Herdr tab named **Browser**.
 - **Ctrl+Space, then Shift+b** opens a new browser split on the right.

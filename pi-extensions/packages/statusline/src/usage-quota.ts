@@ -1,3 +1,5 @@
+import { formatPercent } from "./format";
+
 export const PROVIDER_BADGE_SEPARATOR = " · ";
 
 export type ProviderUsageScope = {
@@ -208,14 +210,6 @@ export function parseOpenAiResetCreditsBody(
 		: [];
 	credits.sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
 	return { count: Math.max(0, Math.floor(count)), credits };
-}
-
-function formatPercentValue(percent: number): string {
-	return Math.round(percent).toString();
-}
-
-function formatPercent(percent: number): string {
-	return `${formatPercentValue(percent)}%`;
 }
 
 function formatMoney(value: number): string {

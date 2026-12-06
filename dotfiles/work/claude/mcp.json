@@ -1,0 +1,100 @@
+{
+  "mcpServers": {
+    "mixpanel": {
+      "type": "http",
+      "url": "https://mcp.mixpanel.com/mcp"
+    },
+    "glean": {
+      "type": "http",
+      "url": "https://docusign-prod-be.glean.com/mcp/default",
+      "oauth": {
+        "callbackPort": 19876
+      }
+    },
+    "azure": {
+      "type": "stdio",
+      "command": "azmcp",
+      "args": [
+        "server",
+        "start",
+        "--read-only"
+      ],
+      "env": {
+        "HOME": "${HOME}/.azure/prod",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/prod/.azure",
+        "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
+      }
+    },
+    "azure-test": {
+      "type": "stdio",
+      "command": "/usr/bin/env",
+      "args": [
+        "-u",
+        "AZURE_SUBSCRIPTION_ID",
+        "azmcp",
+        "server",
+        "start",
+        "--read-only"
+      ],
+      "env": {
+        "HOME": "${HOME}/.azure/dev",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/dev/.azure",
+        "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
+      }
+    },
+    "grafana-prod": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${HOME}/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts"
+      ],
+      "env": {
+        "HOME": "${HOME}/.azure/prod",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/prod/.azure",
+        "GRAFANA_AZURE_TENANT": "${AZURE_PROD_TENANT_ID}",
+        "GRAFANA_AZURE_RESOURCE": "${GRAFANA_PROD_AZURE_RESOURCE}",
+        "GRAFANA_URL": "${GRAFANA_PROD_URL}"
+      }
+    },
+    "grafana-dev": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${HOME}/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts"
+      ],
+      "env": {
+        "HOME": "${HOME}/.azure/dev",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/dev/.azure",
+        "GRAFANA_AZURE_TENANT": "${AZURE_DEV_TENANT_ID}",
+        "GRAFANA_AZURE_RESOURCE": "${GRAFANA_DEV_AZURE_RESOURCE}",
+        "GRAFANA_URL": "${GRAFANA_DEV_URL}"
+      }
+    },
+    "azure-devops": {
+      "type": "stdio",
+      "command": "mcp-server-azuredevops",
+      "args": [
+        "DocusignOrg",
+        "--authentication",
+        "pat",
+        "--domains",
+        "core",
+        "--domains",
+        "pipelines"
+      ],
+      "env": {
+        "PERSONAL_ACCESS_TOKEN": "${ADO_MCP_PAT_BASIC}"
+      }
+    },
+    "figma": {
+      "type": "stdio",
+      "command": "figma-developer-mcp",
+      "args": [
+        "--stdio"
+      ],
+      "env": {
+        "FIGMA_API_KEY": "${FIGMA_API_KEY}"
+      }
+    }
+  }
+}

@@ -106,6 +106,20 @@ bash "$repo/dotfiles/work/bootstrap-repositories.sh"
 "~/.pi/agent/models.json" = "dotfiles/work/pi/agent/models.json"
 "~/.pi/agent/AGENTS.md" = "dotfiles/work/pi/agent/AGENTS.md"
 "~/.agents" = "dotfiles/work/agents"
+"~/.config/claude-code/profile" = "dotfiles/work/claude"
+"~/.claude/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
+"~/.claude/rules/dotfiles-profile.md" = "dotfiles/work/agents/work-services.md"
+
+[tasks."configure:claude-workspace"]
+description = "Register one Google Workspace server with Claude's native OAuth credential store"
+run = '''
+#!/bin/sh
+set -eu
+name=${1:?Pass a server name: gws-calendar, gws-gmail, gws-docs, gws-sheets, or gws-slides}
+config="$(jq -ce --arg name "$name" '.mcpServers[$name] // error("Unknown Workspace server")' dotfiles/work/claude/workspace-mcp.json)"
+MCP_CLIENT_SECRET="${GWS_MCP_CLIENT_SECRET:?Load the work mise credentials first}" \
+  claude mcp add-json --scope user --client-secret "$name" "$config"
+'''
 
 [tasks."update:twg-skills"]
 description = "Refresh committed TWG skills from the pinned CLI without workstation setup"

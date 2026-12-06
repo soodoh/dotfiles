@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
 	createGitStatusStore,
 	GIT_REFRESH_INTERVAL_MS,
-	type GitCommandRunner,
+	readGitStatus,
 	runGitProcess,
 } from "./git-status";
 
@@ -39,7 +39,7 @@ async function initRepo(dir: string): Promise<void> {
 	);
 }
 
-function createDeferred<T>() {
+function deferred<T>() {
 	let resolve!: (value: T) => void;
 	const promise = new Promise<T>((res) => {
 		resolve = res;
@@ -47,17 +47,9 @@ function createDeferred<T>() {
 	return { promise, resolve };
 }
 
-function waitForUpdates(count: number) {
-	let seen = 0;
-	let done!: () => void;
-	const ready = new Promise<void>((resolve) => {
-		done = resolve;
-	});
-	const onUpdate = vi.fn(() => {
-		seen++;
-		if (seen >= count) done();
-	});
-	return { onUpdate, ready };
+function waitForUpdate() {
+	const ready = deferred<void>();
+	return { onUpdate: vi.fn(() => ready.resolve()), ready: ready.promise };
 }
 
 function flushTurn(): Promise<void> {
@@ -72,251 +64,95 @@ afterEach(async () => {
 	);
 });
 
-describe("statusline git status store", () => {
-	test("reports branch and leading-column porcelain counts for staged, unstaged, and untracked files", async () => {
-		const calls: Array<{ cwd: string; args: readonly string[] }> = [];
-		const runGit: GitCommandRunner = async (cwd, args) => {
-			calls.push({ cwd, args });
-			if (args[0] === "branch") return "main";
-			if (args.includes("--porcelain")) {
-				return [" M tracked.txt", "A  staged.txt", "?? untracked.txt"].join(
-					"\n",
-				);
-			}
-			return null;
-		};
-		const store = createGitStatusStore({ runGit, now: () => 1_000 });
-		const { onUpdate, ready } = waitForUpdates(2);
+describe("one-shot Git status", () => {
+	test("reads tracked, staged, and untracked counts in a real repository, including detached HEAD", async () => {
+		const cwd = await tempDir();
+		await initRepo(cwd);
+		await execFileAsync("git", ["branch", "upstream"], { cwd });
+		await execFileAsync("git", ["branch", "--set-upstream-to=upstream"], {
+			cwd,
+		});
+		await writeFile(join(cwd, "tracked.txt"), "modified\n");
+		await writeFile(join(cwd, "staged.txt"), "staged\n");
+		await execFileAsync("git", ["add", "staged.txt"], { cwd });
+		await writeFile(join(cwd, "untracked.txt"), "new\n");
 
-		expect(store.getStatus("/repo", "fallback", onUpdate)).toEqual({
-			branch: "fallback",
-			staged: 0,
-			unstaged: 0,
-			untracked: 0,
+		const counts = { staged: 1, unstaged: 1, untracked: 1 };
+		await expect(readGitStatus(cwd)).resolves.toEqual({
+			branch: "main",
+			...counts,
 		});
 
-		await ready;
-		expect(store.getStatus("/repo", "fallback", vi.fn())).toEqual({
-			branch: "main",
-			staged: 1,
-			unstaged: 1,
-			untracked: 1,
+		await execFileAsync("git", ["switch", "--detach"], { cwd });
+		const { stdout: oid } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+			cwd,
 		});
-		expect(calls).toEqual([
-			{ cwd: "/repo", args: ["branch", "--show-current"] },
-			{ cwd: "/repo", args: ["--no-optional-locks", "status", "--porcelain"] },
-		]);
-	});
-
-	test("preserves leading porcelain space when the first entry is unstaged only", async () => {
-		const runGit: GitCommandRunner = async (_cwd, args) => {
-			if (args[0] === "branch") return "main";
-			if (args.includes("--porcelain")) return " M tracked.txt";
-			return null;
-		};
-		const store = createGitStatusStore({ runGit, now: () => 1_000 });
-		const { onUpdate, ready } = waitForUpdates(2);
-
-		store.getStatus("/repo", null, onUpdate);
-		await ready;
-
-		expect(store.getStatus("/repo", null, vi.fn())).toEqual({
-			branch: "main",
-			staged: 0,
-			unstaged: 1,
-			untracked: 0,
+		await expect(readGitStatus(cwd)).resolves.toEqual({
+			branch: `${oid.slice(0, 7)} (detached)`,
+			...counts,
 		});
 	});
 
-	test("formats detached HEAD with short SHA and falls back to bare detached when SHA fails", async () => {
-		let sha: string | null = "abc1234";
-		const runGit: GitCommandRunner = async (_cwd, args) => {
-			if (args[0] === "branch") return "";
-			if (args[0] === "rev-parse") return sha;
-			return "";
-		};
-		let clock = 1_000;
-		const store = createGitStatusStore({ runGit, now: () => clock });
-
-		const first = waitForUpdates(2);
-		store.getStatus("/repo", null, first.onUpdate);
-		await first.ready;
-		expect(store.getStatus("/repo", null, vi.fn()).branch).toBe(
-			"abc1234 (detached)",
+	test("keeps counts for a large staged change set", async () => {
+		const cwd = await tempDir();
+		await initRepo(cwd);
+		const { stdout: oid } = await execFileAsync(
+			"git",
+			["rev-parse", "HEAD:tracked.txt"],
+			{ cwd },
 		);
-
-		sha = null;
-		clock += GIT_REFRESH_INTERVAL_MS;
-		const second = waitForUpdates(2);
-		store.getStatus("/repo", null, second.onUpdate);
-		await second.ready;
-		expect(store.getStatus("/repo", null, vi.fn()).branch).toBe("detached");
-	});
-
-	test("coalesces concurrent callers on one in-flight fetch and isolates throwing listeners", async () => {
-		const branchGate = createDeferred<string | null>();
-		const statusGate = createDeferred<string | null>();
-		let invocations = 0;
-		const runGit: GitCommandRunner = async (_cwd, args) => {
-			invocations++;
-			return args[0] === "branch" ? branchGate.promise : statusGate.promise;
-		};
-		const store = createGitStatusStore({ runGit, now: () => 1_000 });
-
-		const failingUpdate = vi.fn(() => {
-			throw new Error("boom");
+		const count = 5_000;
+		const hash = oid.trim();
+		// Populate the real index in one operation. The files are not yet in the
+		// worktree, so each is both staged as added and unstaged as deleted.
+		const entries = Array.from(
+			{ length: count },
+			(_, i) => `100644 ${hash}\tfile-${i}\n`,
+		).join("");
+		execFileSync("git", ["update-index", "--index-info"], {
+			cwd,
+			input: entries,
 		});
-		const healthy = waitForUpdates(2);
-		store.getStatus("/repo", null, failingUpdate);
-		store.getStatus("/repo", null, healthy.onUpdate);
 
-		branchGate.resolve("main");
-		statusGate.resolve(" M tracked.txt");
-		await healthy.ready;
-
-		expect(invocations).toBe(2);
-		expect(failingUpdate).toHaveBeenCalledTimes(2);
-		expect(healthy.onUpdate).toHaveBeenCalledTimes(2);
-		expect(store.getStatus("/repo", null, vi.fn())).toEqual({
+		await expect(readGitStatus(cwd)).resolves.toEqual({
 			branch: "main",
-			staged: 0,
-			unstaged: 1,
+			staged: count,
+			unstaged: count,
 			untracked: 0,
 		});
 	});
 
-	test("invalidate suppresses superseded in-flight callbacks without affecting other stores", async () => {
-		const branchGateA = createDeferred<string | null>();
-		const statusGateA = createDeferred<string | null>();
-		let phaseA = 0;
-		const storeA = createGitStatusStore({
-			now: () => 1_000,
-			runGit: async (_cwd, args) => {
-				if (phaseA === 0) {
-					return args[0] === "branch"
-						? branchGateA.promise
-						: statusGateA.promise;
-				}
-				return args[0] === "branch" ? "main" : "?? after-invalidate.txt";
-			},
-		});
-		const storeB = createGitStatusStore({
-			now: () => 1_000,
-			runGit: async (_cwd, args) => (args[0] === "branch" ? "main" : ""),
-		});
+	test("shows the branch even if the worktree status command fails", async () => {
+		const cwd = await tempDir();
+		await initRepo(cwd);
+		const { stdout: git } = await execFileAsync("sh", ["-c", "command -v git"]);
+		const binDir = await tempDir();
+		const fakeGit = join(binDir, "git");
+		await writeFile(
+			fakeGit,
+			'#!/bin/sh\nfor arg; do [ "$arg" != status ] || exit 1; done\nexec "$TEST_GIT" "$@"\n',
+		);
+		await chmod(fakeGit, 0o755);
+		vi.stubEnv("TEST_GIT", git.trim());
+		vi.stubEnv("PATH", `${binDir}${delimiter}${process.env.PATH ?? ""}`);
 
-		const readyB = waitForUpdates(2);
-		storeB.getStatus("/repo", null, readyB.onUpdate);
-		await readyB.ready;
-		expect(storeB.getStatus("/repo", "fallback", vi.fn()).branch).toBe("main");
-
-		const staleUpdate = vi.fn();
-		storeA.getStatus("/repo", null, staleUpdate);
-		await Promise.resolve();
-		storeA.invalidate();
-
-		branchGateA.resolve("stale-branch");
-		statusGateA.resolve(" M stale.txt");
-		await flushTurn();
-		expect(staleUpdate).not.toHaveBeenCalled();
-
-		// Invalidating storeA leaves storeB's cached branch intact.
-		const cachedB = vi.fn();
-		expect(storeB.getStatus("/repo", "fallback", cachedB).branch).toBe("main");
-		expect(cachedB).not.toHaveBeenCalled();
-
-		phaseA = 1;
-		const fresh = waitForUpdates(2);
-		storeA.getStatus("/repo", null, fresh.onUpdate);
-		await fresh.ready;
-		expect(storeA.getStatus("/repo", null, vi.fn())).toEqual({
+		await expect(readGitStatus(cwd)).resolves.toEqual({
 			branch: "main",
-			staged: 0,
-			unstaged: 0,
-			untracked: 1,
-		});
-	});
-
-	test("honors TTL cache, refreshes after expiry, and retains prior counts when status fails", async () => {
-		let clock = 100_000;
-		let statusOutput: string | null = "M  staged.txt";
-		let calls = 0;
-		const store = createGitStatusStore({
-			now: () => clock,
-			runGit: async (_cwd, args) => {
-				calls++;
-				if (args[0] === "branch") return "main";
-				return statusOutput;
-			},
-		});
-
-		const first = waitForUpdates(2);
-		store.getStatus("/repo", "provider-branch", first.onUpdate);
-		await first.ready;
-		expect(store.getStatus("/repo", "provider-branch", vi.fn())).toEqual({
-			branch: "main",
-			staged: 1,
-			unstaged: 0,
-			untracked: 0,
-		});
-		expect(calls).toBe(2);
-
-		// Within TTL, no new refresh triggers.
-		const cachedUpdate = vi.fn();
-		clock += GIT_REFRESH_INTERVAL_MS - 1;
-		store.getStatus("/repo", "provider-branch", cachedUpdate);
-		await flushTurn();
-		expect(cachedUpdate).not.toHaveBeenCalled();
-		expect(calls).toBe(2);
-
-		// After TTL expiry, a failed status command preserves the previous counts.
-		clock += 1;
-		statusOutput = null;
-		const refreshed = waitForUpdates(2);
-		store.getStatus("/repo", "provider-branch", refreshed.onUpdate);
-		await refreshed.ready;
-		expect(calls).toBe(4);
-		expect(store.getStatus("/repo", "provider-branch", vi.fn())).toEqual({
-			branch: "main",
-			staged: 1,
-			unstaged: 0,
-			untracked: 0,
-		});
-	});
-
-	test("live git adapter parses a real repository end-to-end without polling", async () => {
-		const dir = await tempDir();
-		await initRepo(dir);
-		await writeFile(join(dir, "tracked.txt"), "modified\n");
-		await writeFile(join(dir, "staged.txt"), "staged\n");
-		await execFileAsync("git", ["add", "staged.txt"], { cwd: dir });
-		await writeFile(join(dir, "untracked.txt"), "new\n");
-
-		const store = createGitStatusStore();
-		const { onUpdate, ready } = waitForUpdates(2);
-		expect(store.getStatus(dir, "fallback", onUpdate)).toEqual({
-			branch: "fallback",
 			staged: 0,
 			unstaged: 0,
 			untracked: 0,
 		});
-
-		await ready;
-		expect(store.getStatus(dir, "fallback", vi.fn())).toEqual({
-			branch: "main",
-			staged: 1,
-			unstaged: 1,
-			untracked: 1,
-		});
 	});
 
-	test("live git adapter returns null on non-zero exit, timeout, stdout cap overflow, and synchronous spawn error", async () => {
-		const dir = await tempDir();
+	test("returns no result outside a repository or for an invalid directory", async () => {
+		await expect(readGitStatus(await tempDir())).resolves.toBeNull();
+		await expect(readGitStatus("invalid\0cwd")).resolves.toBeNull();
+	});
 
-		await expect(runGitProcess(dir, ["status"])).resolves.toBeNull();
-
+	test("bounds Git subprocess duration and stdout size", async () => {
+		const cwd = await tempDir();
 		await expect(
-			runGitProcess(dir, ["--version"], {
+			runGitProcess(cwd, ["--version"], {
 				maxStdoutBytes: 4,
 				timeoutMs: 1_000,
 			}),
@@ -327,27 +163,109 @@ describe("statusline git status store", () => {
 		await writeFile(fakeGit, "#!/bin/sh\nexec sleep 5\n");
 		await chmod(fakeGit, 0o755);
 		vi.stubEnv("PATH", `${binDir}${delimiter}${process.env.PATH ?? ""}`);
-		try {
-			await expect(
-				runGitProcess(dir, ["status"], { timeoutMs: 30 }),
-			).resolves.toBeNull();
-		} finally {
-			vi.unstubAllEnvs();
-		}
+		await expect(
+			runGitProcess(cwd, ["status"], { timeoutMs: 30 }),
+		).resolves.toBeNull();
+	});
+});
 
-		const store = createGitStatusStore();
-		const { onUpdate, ready } = waitForUpdates(2);
-		expect(store.getStatus("invalid\0cwd", "fallback", onUpdate)).toEqual({
+describe("Pi Git status cache", () => {
+	test("uses the footer branch immediately and coalesces concurrent callers", async () => {
+		const gate = deferred<string>();
+		const runGit = vi.fn(() => gate.promise);
+		const store = createGitStatusStore({ runGit, now: () => 1_000 });
+		const failingUpdate = vi.fn(() => {
+			throw new Error("boom");
+		});
+		const healthy = waitForUpdate();
+		expect(store.getStatus("/repo", "fallback", failingUpdate)).toEqual({
 			branch: "fallback",
 			staged: 0,
 			unstaged: 0,
 			untracked: 0,
 		});
-		await ready;
-		expect(store.getStatus("invalid\0cwd", "fallback", vi.fn())).toEqual({
-			branch: null,
+		store.getStatus("/repo", null, healthy.onUpdate);
+		gate.resolve("## main\n?? untracked.txt");
+		await healthy.ready;
+
+		expect(runGit).toHaveBeenCalledOnce();
+		expect(failingUpdate).toHaveBeenCalledOnce();
+		expect(healthy.onUpdate).toHaveBeenCalledOnce();
+		expect(store.getStatus("/repo", null, vi.fn())).toEqual({
+			branch: "main",
 			staged: 0,
 			unstaged: 0,
+			untracked: 1,
+		});
+	});
+
+	test("invalidation ignores stale in-flight results and leaves other stores alone", async () => {
+		const gate = deferred<string>();
+		const store = createGitStatusStore({
+			now: () => 1_000,
+			runGit: vi
+				.fn()
+				.mockReturnValueOnce(gate.promise)
+				.mockResolvedValue("## fresh"),
+		});
+		const other = createGitStatusStore({
+			runGit: async () => "## other",
+		});
+		const otherUpdate = waitForUpdate();
+		other.getStatus("/repo", null, otherUpdate.onUpdate);
+		await otherUpdate.ready;
+
+		const staleUpdate = vi.fn();
+		store.getStatus("/repo", null, staleUpdate);
+		await Promise.resolve();
+		store.invalidate();
+		gate.resolve("## stale");
+		await flushTurn();
+		expect(staleUpdate).not.toHaveBeenCalled();
+		expect(other.getStatus("/repo", null, vi.fn()).branch).toBe("other");
+
+		const fresh = waitForUpdate();
+		expect(store.getStatus("/repo", null, fresh.onUpdate).branch).toBeNull();
+		await fresh.ready;
+		expect(store.getStatus("/repo", null, vi.fn()).branch).toBe("fresh");
+	});
+
+	test("keeps the last counts on status failure, but not after a branch change", async () => {
+		let clock = 100_000;
+		const runGit = vi
+			.fn()
+			.mockResolvedValueOnce("## main\n?? untracked.txt")
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce("main")
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce("changed-branch");
+		const store = createGitStatusStore({ runGit, now: () => clock });
+		const first = waitForUpdate();
+		store.getStatus("/repo", null, first.onUpdate);
+		await first.ready;
+		const snapshot = { branch: "main", staged: 0, unstaged: 0, untracked: 1 };
+		expect(store.getStatus("/repo", null, vi.fn())).toEqual(snapshot);
+
+		clock += GIT_REFRESH_INTERVAL_MS - 1;
+		const cacheHit = vi.fn();
+		store.getStatus("/repo", null, cacheHit);
+		await flushTurn();
+		expect(cacheHit).not.toHaveBeenCalled();
+		expect(runGit).toHaveBeenCalledOnce();
+
+		clock += 1;
+		const refreshed = waitForUpdate();
+		store.getStatus("/repo", null, refreshed.onUpdate);
+		await refreshed.ready;
+		expect(store.getStatus("/repo", null, vi.fn())).toEqual(snapshot);
+
+		clock += GIT_REFRESH_INTERVAL_MS;
+		const changed = waitForUpdate();
+		store.getStatus("/repo", null, changed.onUpdate);
+		await changed.ready;
+		expect(store.getStatus("/repo", null, vi.fn())).toEqual({
+			...snapshot,
+			branch: "changed-branch",
 			untracked: 0,
 		});
 	});

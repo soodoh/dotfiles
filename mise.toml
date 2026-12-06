@@ -81,6 +81,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "cargo:taplo-cli" = "0.10.0"
 "go:golang.org/x/tools/gopls" = "v0.24.0"
 "pipx:yamllint" = "1.38.0"
+"aqua:anthropics/claude-code" = "2.1.332"
 "npm:@earendil-works/pi-coding-agent" = "1.8.0"
 "npm:awk-language-server" = "0.10.6"
 "npm:bash-language-server" = { version = "5.8.1", trust_policy_excludes = ["fastq@1.20.2"] }
@@ -296,6 +297,9 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.pi/agent/web-search.json" = "dotfiles/common/pi/agent/web-search.json"
 "~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
 "~/.pi/agent/pi-extensions" = "pi-extensions"
+"~/.config/claude-code/common" = "dotfiles/common/claude"
+# Claude Code also writes user settings (including plugins and hooks).
+"~/.claude/settings.json/dotfiles" = { source = "dotfiles/common/claude/settings.json", merge = true }
 
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"
@@ -340,8 +344,12 @@ run = "python3 dotfiles/common/mise/tailscale_macos.py"
 [tasks."bootstrap:pi"]
 run = "bun ci --cwd pi-extensions"
 
+[tasks."configure:claude-hooks"]
+description = "Install native Claude Code integrations after pairing Moshi"
+run = ["herdr integration install claude", "moshi-hook install --target claude"]
+
 [tasks."configure:terminal-browser-skill"]
-description = "Link terminal-browser's bundled skill into Pi on macOS"
+description = "Link terminal-browser's bundled skill into Pi and Claude Code on macOS"
 run = '[ "$(uname -s)" != Darwin ] || python3 dotfiles/macos/herdr/browser.py configure-skill'
 
 [tasks."bootstrap:herdr-plugins"]

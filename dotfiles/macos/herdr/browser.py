@@ -134,11 +134,16 @@ def _configure_skill(env: Mapping[str, str], choice: Path, host: Host) -> int:
         skill = browser_path.parents[1] / "skills/default/terminal-browser"
     else:
         skill = browser_path / "skills/default/terminal-browser"
-    target = host.home() / ".pi/agent/skills/terminal-browser"
+    home = host.home()
+    targets = [
+        home / ".pi/agent/skills/terminal-browser",
+        home / ".claude/skills/terminal-browser",
+    ]
     if not (skill / "SKILL.md").is_file():
         raise BrowserError(f"Missing bundled skill: {skill}")
-    if target.exists() and not target.is_symlink():
-        raise BrowserError(f"Refusing to replace {target}")
+    for target in targets:
+        if target.exists() and not target.is_symlink():
+            raise BrowserError(f"Refusing to replace {target}")
     # The CLI otherwise installs into ~/.agents/skills on first use.
     if not choice.exists() and not choice.is_symlink():
         created = False
@@ -164,7 +169,8 @@ def _configure_skill(env: Mapping[str, str], choice: Path, host: Host) -> int:
         raise BrowserError(
             "Run terminal-browser setup and decline agent skill installation."
         )
-    _atomic_symlink(target, skill)
+    for target in targets:
+        _atomic_symlink(target, skill)
     return 0
 
 

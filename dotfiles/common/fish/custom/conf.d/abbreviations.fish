@@ -3,6 +3,10 @@ abbr -a vim        nvim
 abbr -a v          nvim
 abbr -a l          ls -lAFh
 
+if test -L ~/.config/claude-code/profile
+    alias cc 'claude --mcp-config ~/.config/claude-code/{common,profile}/mcp.json --settings ~/.config/claude-code/profile/session-settings.json --permission-mode bypassPermissions'
+end
+
 ########### START Git abbreviations
 # Core
 abbr -a g          git

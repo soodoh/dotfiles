@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ynab": {
+      "type": "stdio",
+      "command": "mcp-server-for-ynab",
+      "env": {
+        "YNAB_API_TOKEN": "${YNAB_API_TOKEN}",
+        "YNAB_ALLOW_WRITES": "1",
+        "YNAB_DISABLE_AGENT_CONFIG_FALLBACK": "1"
+      }
+    }
+  }
+}

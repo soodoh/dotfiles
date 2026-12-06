@@ -1,0 +1,49 @@
+{
+  "mcpServers": {
+    "gws-calendar": {
+      "type": "http",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1",
+      "oauth": {
+        "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
+        "callbackPort": 8080,
+        "scopes": "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+      }
+    },
+    "gws-gmail": {
+      "type": "http",
+      "url": "https://gmailmcp.googleapis.com/mcp/v1",
+      "oauth": {
+        "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
+        "callbackPort": 8080,
+        "scopes": "https://www.googleapis.com/auth/gmail.readonly"
+      }
+    },
+    "gws-docs": {
+      "type": "http",
+      "url": "https://docsmcp.googleapis.com/mcp/v1",
+      "oauth": {
+        "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
+        "callbackPort": 8080,
+        "scopes": "https://www.googleapis.com/auth/documents"
+      }
+    },
+    "gws-sheets": {
+      "type": "http",
+      "url": "https://sheetsmcp.googleapis.com/mcp/v1",
+      "oauth": {
+        "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
+        "callbackPort": 8080,
+        "scopes": "https://www.googleapis.com/auth/spreadsheets"
+      }
+    },
+    "gws-slides": {
+      "type": "http",
+      "url": "https://slidesmcp.googleapis.com/mcp/v1",
+      "oauth": {
+        "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
+        "callbackPort": 8080,
+        "scopes": "https://www.googleapis.com/auth/presentations"
+      }
+    }
+  }
+}
