@@ -614,7 +614,7 @@ await test("local package declares host-provided dependencies as peers", () => {
 	}
 });
 
-await test("actual host: profile filters expose the review command", async (t) => {
+await test("actual host: profile filters load their declared extensions", async (t) => {
 	for (const profile of ["personal", "work"]) {
 		await t.test(profile, () => {
 			const settings = JSON.parse(
@@ -638,13 +638,12 @@ await test("actual host: profile filters expose the review command", async (t) =
 				packageFilters: { extensions: entry.extensions },
 			});
 			assertLoaded(report, profile);
-			const commands = report.extensions.flatMap(
-				(extension) => extension.commands,
-			);
-			assert.equal(
-				commands.filter((command) => command === "plannotator-review").length,
-				1,
-				`${profile}: requires exactly one /plannotator-review command`,
+			assert.deepEqual(
+				new Set(report.extensions.map(({ path }) => realpathSync(path))),
+				new Set(
+					entry.extensions.map((path) => realpathSync(join(packageRoot, path))),
+				),
+				`${profile}: loaded extensions differ from the profile selection`,
 			);
 		});
 	}
