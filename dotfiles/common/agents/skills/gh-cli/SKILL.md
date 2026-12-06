@@ -13,17 +13,17 @@ compatibility: Requires git and an authenticated GitHub CLI (gh).
   once the task targets a known GitHub repository or resource.
 - Identify the host and repository from the supplied URL or local remotes. In a
   checkout, inspect `git remote -v`; confirm the chosen target with `gh repo view
-  --repo "$repo" --json nameWithOwner,url,defaultBranchRef`. Resolve conflicting
+  "$repo" --json nameWithOwner,url,defaultBranchRef`. Resolve conflicting
   targets before acting.
 - Check `gh auth status --hostname "$host"` and, when identity matters, `gh api
   --hostname "$host" user --jq .login`. Token environment overrides can supersede
   the selected account; check their presence without printing values. Stop on
   missing access or the wrong identity; ask the user to resolve authentication
   rather than switching accounts, credentials, or access paths automatically.
-- Bind subsequent commands explicitly: `--repo "$repo"` for repository commands
-  (`OWNER/REPO`, or `HOST/OWNER/REPO` for Enterprise), and `--hostname "$host"`
-  with an explicit repository endpoint for `gh api`. Do not infer identity from
-  a workstation username or assume the default branch is `main`.
+- Bind subsequent commands explicitly: pass `--repo "$repo"` where supported
+  or the positional repository otherwise (`OWNER/REPO` or `HOST/OWNER/REPO`).
+  For `gh api`, pass `--hostname "$host"` and a repository endpoint. Do not infer
+  identity from a workstation username or assume the default branch is `main`.
 
 ## Read narrowly, then expand
 
