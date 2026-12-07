@@ -13,5 +13,10 @@
   },
   "attribution": {
     "commit": ""
-  }
+  },
+  "permissions": {
+    "defaultMode": "bypassPermissions"
+  },
+  "disableAutoMode": "disable",
+  "skipDangerousModePermissionPrompt": true
 }

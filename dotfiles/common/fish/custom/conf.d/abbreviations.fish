@@ -14,7 +14,7 @@ if test -L ~/.config/claude-code/profile
             set settings (jq -c -s '.[0] * .[1]' $settings $launcher_settings); or return 1
         end
         printf '%s\n' --mcp-config ~/.config/claude-code/{common,profile}/mcp.json \
-            --settings $settings --permission-mode auto
+            --settings $settings
     end
     test -f ~/.config/claude-code/profile/launchers.fish
     and source ~/.config/claude-code/profile/launchers.fish

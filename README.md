@@ -180,8 +180,8 @@ mise --env personal-macos run configure:terminal-browser-skill
 Open a fresh Fish shell and run `claude auth login` with the account approved
 for that Mac.
 Each profile defines its launchers in `dotfiles/{personal,work}/claude/launchers.fish`.
-They all start Claude with the installed profile’s connectors in auto mode, where a
-classifier reviews each action instead of prompting for routine approvals:
+They all start Claude with the installed profile’s connectors in bypass-permissions
+mode, which each profile's `settings.json` sets as the default:
 
 | Profile  | Launcher | Endpoint and default model                                                                |
 | -------- | -------- | ----------------------------------------------------------------------------------------- |
@@ -207,14 +207,17 @@ follow the model and endpoint. Update the model ids in those files when provider
 ship newer models. Launchers replace any inherited `ANTHROPIC_*` endpoint, key, and
 model, so the statusline always matches the account that bills the session.
 
-Auto mode blocks actions its classifier judges risky or out of scope, and falls
-back to prompting after repeated blocks; a model it doesn't support starts the
-session in Manual. YNAB mutations still require explicit approval, and first-run,
-trust, and managed-policy prompts can still apply. Pass `--permission-mode manual`
+Bypass mode runs tools without routine approval prompts; auto mode is disabled.
+Deny and `ask` rules still apply, so Mixpanel mutations stay blocked on work and
+YNAB mutations still require explicit approval. Pass `--permission-mode default`
 to any launcher for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
 
-Mise merges the UI defaults and statusline into `~/.claude/settings.json`
-without replacing unrelated preferences, hooks, or plugins. The statusline
+`~/.claude/settings.json` links to the profile's tracked
+`dotfiles/{personal,work}/claude/settings.json`, so changes made inside Claude
+Code (effort, plugins, hooks) land in the checkout; review or revert them with Git
+as with Pi. Model defaults and the `/model` picker belong in the launcher settings
+files, which outrank it. When moving from an older checkout, move the previous
+regular file aside first; `mise dot apply` refuses to overwrite it. The statusline
 shows the billing provider's icon and usage beside the model, then effort, Git
 status, and context. Usage comes from the shared [`ai-usage`](ai-usage/README.md)
 snapshot that SketchyBar keeps current; through CLIProxyAPI, the session's model

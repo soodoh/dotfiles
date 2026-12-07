@@ -768,7 +768,7 @@ class MiseConfigurationTests(unittest.TestCase):
                             else:
                                 self.assertEqual(target.resolve(), (ROOT / source).resolve())
 
-    def test_claude_profile_switch_reconciles_skills_without_overwriting_local_state(self) -> None:
+    def test_claude_profile_switch_reconciles_skills_without_overwriting_local_skills(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
         with self.workstation_home("personal") as (home, environment):
@@ -777,12 +777,6 @@ class MiseConfigurationTests(unittest.TestCase):
             local_skill = skills / "local-only/SKILL.md"
             local_skill.parent.mkdir(parents=True)
             local_skill.write_text("local instructions\n")
-            settings = claude / "settings.json"
-            existing = {
-                "enabledPlugins": {"local@my-marketplace": True},
-                "env": {"LOCAL_APP_SETTING": "keep"},
-            }
-            settings.write_text(json.dumps(existing))
             for profile, config in (("work", self.work), ("personal", self.personal)):
                 with self.subTest(profile=profile):
                     result = subprocess.run(
@@ -794,11 +788,6 @@ class MiseConfigurationTests(unittest.TestCase):
                         capture_output=True, text=True, timeout=30, check=False,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    applied = json.loads(settings.read_text())
-                    self.assertFalse(settings.is_symlink())
-                    self.assertEqual(applied["enabledPlugins"], existing["enabledPlugins"])
-                    self.assertEqual(applied["env"]["LOCAL_APP_SETTING"], "keep")
-                    self.assertEqual(applied["env"]["DISABLE_AUTOUPDATER"], "1")
                     self.assertEqual(local_skill.read_text(), "local instructions\n")
                     catalog = ROOT / config["dotfiles"]["~/.agents"] / "skills"
                     expected = {path.parent.name: path.resolve() for path in catalog.glob("*/SKILL.md")}

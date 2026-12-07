@@ -228,7 +228,7 @@ class ClaudeLauncherTests(unittest.TestCase):
                     self.assertEqual(args[:settings_at] + args[settings_at + 1:], [
                         "--mcp-config", str(self.config / "common/mcp.json"), str(link / "mcp.json"),
                         "--settings",
-                        "--permission-mode", "auto", "--resume", "a session",
+                        "--resume", "a session",
                     ])
                     # Launcher settings never drop the profile's own (MCP permissions).
                     self.assertEqual(self.settings(args)["permissions"], self.SESSION["permissions"])

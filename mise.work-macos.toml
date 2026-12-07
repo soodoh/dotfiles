@@ -108,6 +108,7 @@ bash "$repo/dotfiles/work/bootstrap-repositories.sh"
 "~/.pi/agent/AGENTS.md" = "dotfiles/work/pi/agent/AGENTS.md"
 "~/.agents" = "dotfiles/work/agents"
 "~/.config/claude-code/profile" = "dotfiles/work/claude"
+"~/.claude/settings.json" = "dotfiles/work/claude/settings.json"
 "~/.claude/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
 "~/.claude/rules/dotfiles-profile.md" = "dotfiles/work/agents/work-services.md"
 

@@ -298,8 +298,6 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
 "~/.pi/agent/pi-extensions" = "pi-extensions"
 "~/.config/claude-code/common" = "dotfiles/common/claude"
-# Claude Code also writes user settings (including plugins and hooks).
-"~/.claude/settings.json/dotfiles" = { source = "dotfiles/common/claude/settings.json", merge = true }
 
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"

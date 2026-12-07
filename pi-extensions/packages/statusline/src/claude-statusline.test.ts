@@ -15,12 +15,21 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
 const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
-const command = JSON.parse(
-	await readFile(
-		join(checkout, "dotfiles/common/claude/settings.json"),
-		"utf8",
+// Each profile links its own Claude settings, so each configures the command.
+const commands: Record<string, string> = Object.fromEntries(
+	await Promise.all(
+		["personal", "work"].map(async (profile) => [
+			profile,
+			JSON.parse(
+				await readFile(
+					join(checkout, `dotfiles/${profile}/claude/settings.json`),
+					"utf8",
+				),
+			).statusLine.command,
+		]),
 	),
-).statusLine.command;
+);
+const command = commands.work;
 let home: string;
 
 beforeEach(async () => {
@@ -37,7 +46,11 @@ afterEach(async () => {
 const SEP = " \uE0B1 ";
 const CTX = "\uE70F";
 
-function run(input: string, extra: Record<string, string> = {}): string {
+function run(
+	input: string,
+	extra: Record<string, string> = {},
+	shell = command,
+): string {
 	const env: Record<string, string | undefined> = {
 		...process.env,
 		HOME: home,
@@ -55,7 +68,7 @@ function run(input: string, extra: Record<string, string> = {}): string {
 		if (!(key in extra)) delete env[key];
 	}
 	if (!("ANTHROPIC_BASE_URL" in extra)) delete env.ANTHROPIC_BASE_URL;
-	return execFileSync("sh", ["-c", command], {
+	return execFileSync("sh", ["-c", shell], {
 		cwd: home,
 		env,
 		encoding: "utf8",
@@ -63,6 +76,14 @@ function run(input: string, extra: Record<string, string> = {}): string {
 		timeout: 5000,
 	}).trim();
 }
+
+test.each(Object.entries(commands))(
+	"the %s profile's configured command renders",
+	(_, shell) => {
+		const input = JSON.stringify({ model: { display_name: "Opus" } });
+		expect(stripVTControlCharacters(run(input, {}, shell))).toContain("Opus");
+	},
+);
 
 test("the configured command renders Claude input and reads the current workspace, not its launch cwd", async () => {
 	const cwd = join(home, "repo with spaces");
