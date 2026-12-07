@@ -6,10 +6,15 @@ abbr -a l          ls -lAFh
 # Claude Code launchers wrap the installed profile's connectors; each profile
 # defines its own launcher names in launchers.fish.
 if test -L ~/.config/claude-code/profile
-    function __claude_code_args
+    # A launcher may pass its own settings file (model, picker). Claude Code
+    # honors only the last --settings, so it is merged into the profile's.
+    function __claude_code_args --argument-names launcher_settings
+        set -l settings ~/.config/claude-code/profile/session-settings.json
+        if test -n "$launcher_settings"
+            set settings (jq -c -s '.[0] * .[1]' $settings $launcher_settings); or return 1
+        end
         printf '%s\n' --mcp-config ~/.config/claude-code/{common,profile}/mcp.json \
-            --settings ~/.config/claude-code/profile/session-settings.json \
-            --permission-mode bypassPermissions
+            --settings $settings --permission-mode bypassPermissions
     end
     test -f ~/.config/claude-code/profile/launchers.fish
     and source ~/.config/claude-code/profile/launchers.fish

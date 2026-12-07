@@ -18,8 +18,6 @@ MISE_BREW_CASK_OPT_APPDIR = "{{ env.HOME }}/Applications"
 "npm:@azure/mcp" = "3.0.0"
 "npm:@azure-devops/mcp" = { version = "2.11.1", allow_builds = ["keytar"] }
 "npm:figma-developer-mcp" = "0.13.2"
-# Local Anthropic-compatible gateway for Claude Code on the work Copilot seat.
-"npm:@jeffreycao/copilot-api" = "2.10.10"
 "github:grafana/mcp-grafana" = "2.5.0"
 
 # MSF GKE contexts use Google Cloud authentication. Pin official SDK archives
@@ -85,31 +83,6 @@ working_directory = "~/.local/share/dotfiles"
 environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", MISE_EXEC_AUTO_INSTALL = "false" }
 stdout_path = "~/Library/Logs/tailscale-control-proxy.log"
 stderr_path = "~/Library/Logs/tailscale-control-proxy.error.log"
-
-# Serves `ccc` on loopback only; outbound requests follow the work proxy.
-# Until `copilot-api auth login` signs in and it restarts, it serves only setup.
-[bootstrap.macos.launchd.agents.copilot-api]
-program = "~/.local/bin/mise"
-args = [
-  "--env",
-  "work-macos",
-  "exec",
-  "--",
-  "copilot-api",
-  "start",
-  "--host",
-  "127.0.0.1",
-  "--port",
-  "4141",
-  "--proxy-env",
-]
-run_at_load = true
-keep_alive = true
-throttle_interval = 30
-working_directory = "~/.local/share/dotfiles"
-environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", MISE_EXEC_AUTO_INSTALL = "false" }
-stdout_path = "~/Library/Logs/copilot-api.log"
-stderr_path = "~/Library/Logs/copilot-api.error.log"
 
 [bootstrap.user]
 login_shell = "/opt/homebrew/bin/fish"

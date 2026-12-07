@@ -167,28 +167,29 @@ Each profile defines its launchers in `dotfiles/{personal,work}/claude/launchers
 They all start Claude with the installed profile’s connectors and skip routine tool
 approvals:
 
-| Profile  | Launcher | Billing provider                                     |
-| -------- | -------- | ---------------------------------------------------- |
-| personal | `cc`     | Anthropic subscription                               |
-| work     | `ccp`    | Anthropic subscription                               |
-| work     | `ccl`    | LLM Hub, using `LLM_HUB_BASE_URL` and `LLM_HUB_API_KEY` from mise secrets |
-| work     | `ccc`    | GitHub Copilot, through the local `copilot-api` gateway |
+| Profile  | Launcher | Endpoint and default model                                                                |
+| -------- | -------- | ----------------------------------------------------------------------------------------- |
+| personal | `cc`     | Native Claude sign-in (never a gateway); the account's default model                      |
+| work     | `cc`     | CLIProxyAPI; Opus 5.5 on the Copilot seat, with the Claude subscription's models in `/model` |
+| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus 5.5                                  |
 
-Work launchers replace any inherited `ANTHROPIC_*` endpoint and key, so the
-statusline icon and usage always match the provider that bills the session.
-Before the first `ccc`, sign the gateway in to the GitHub account with the Copilot
-seat (a device-code flow), then restart its LaunchAgent so it serves more than setup:
+Each work launcher merges its own settings file (`dotfiles/work/claude/cc.settings.json`
+or `ccl.settings.json`) into the profile's session settings. Claude Code honors
+only the last `--settings`, and settings passed this way outrank a model saved by
+`/model`, so every launch starts on its launcher's default and its `/model` picker
+lists only models that endpoint serves:
 
-```bash
-copilot-api auth login --provider copilot
-launchctl kickstart -k "gui/$(id -u)/dev.mise.copilot-api"
-```
+- **`cc`** points Claude at CLIProxyAPI (`CLIPROXYAPI_BASE_URL` with
+  `CLIPROXYAPI_API_KEY`), which chooses the upstream by model id. The default and
+  the Opus/Sonnet/Haiku aliases (used by subagents and background tasks) are
+  `copilot/…` ids. The picker labels each row by upstream, such as `Opus 5.5 ·
+  Copilot` and `Opus 5.5 · Claude subscription`; Fable is subscription-only.
+- **`ccl`** offers LLM Hub's Opus, Sonnet, and Haiku 5.5.
 
-The gateway listens only on `127.0.0.1:4141`, without gateway keys, and sends
-Copilot traffic through the work proxy. Its sign-in, generated `config.json`, and
-usage database stay in `~/.local/share/copilot-api`; logs are in
-`~/Library/Logs/copilot-api*.log`. It calls an unofficial Copilot API, so keep
-usage interactive: GitHub may flag excessive automated traffic.
+Switching models in `/model` lasts for the session; the statusline icon and usage
+follow the model and endpoint. Update the model ids in those files when providers
+ship newer models. Launchers replace any inherited `ANTHROPIC_*` endpoint, key, and
+model, so the statusline always matches the account that bills the session.
 
 Claude can run commands with your account’s access; use it only in
 trusted workspaces, ideally isolated. YNAB mutations still require explicit

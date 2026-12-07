@@ -254,10 +254,6 @@ allow_builds = '["keytar"]'
 version = "3.0.0"
 backend = "npm:@azure/mcp"
 
-[[tools."npm:@jeffreycao/copilot-api"]]
-version = "2.10.10"
-backend = "npm:@jeffreycao/copilot-api"
-
 [[tools."npm:figma-developer-mcp"]]
 version = "0.13.2"
 backend = "npm:figma-developer-mcp"
