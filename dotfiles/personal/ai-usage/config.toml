@@ -1,3 +1,3 @@
 # Providers shown by Sketchybar and agent statuslines, in display order.
 # CLIProxyAPI holds every sign-in, including OpenRouter's key.
-providers = ["openai", "anthropic", "openrouter"]
+providers = ["anthropic", "openrouter"]
