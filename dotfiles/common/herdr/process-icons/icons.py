@@ -16,6 +16,9 @@ from pathlib import Path
 ICONS = {
     "neovim": "\uf36f",  # nf-linux-neovim
     "pi": "\U000f03ff",  # nf-md-pi
+    "claude": "\uec82",  # nf-cod-claude (Nerd Fonts 3.5+)
+    "codex": "\uec81",  # nf-cod-openai (Nerd Fonts 3.5+)
+    "antigravity": "\U000f02ad",  # nf-md-google
     "browser": "\U000f059f",  # nf-md-web
     "git": "\U000f02a2",  # nf-md-git
     "ssh": "\U000f08c0",  # nf-md-ssh
@@ -32,6 +35,9 @@ ICONS = {
 EXECUTABLES = {
     "neovim": ("nvim", "vim", "vi", "view", "vimdiff"),
     "pi": ("pi",),
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "antigravity": ("agy",),
     "browser": ("terminal-browser",),
     "git": ("git", "lazygit", "tig", "gitui"),
     "ssh": ("ssh", "mosh", "mosh-client", "autossh"),
