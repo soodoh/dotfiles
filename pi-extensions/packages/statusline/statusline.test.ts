@@ -435,7 +435,7 @@ describe("statusline extension", () => {
 		});
 		expect(h.render()).toContain("\uEC81 GPT-6.2 Sol (12%)");
 		h.ctx.model = {
-			name: "GPT-6.2 Sol",
+			name: "GPT-6.2 Sol (Copilot)",
 			id: "copilot/gpt-6.2-sol",
 			provider: "proxy-anthropic",
 			baseUrl: "https://proxy.example",

@@ -188,6 +188,9 @@ function renderModel(
 	if (modelName.startsWith("Claude ")) modelName = modelName.slice(7);
 
 	const view = usageForPiModel(usage, ctx.model, usingSubscription(ctx));
+	// CLIProxyAPI suffixes Copilot names; the Copilot icon already says so.
+	if (view?.id === "copilot")
+		modelName = modelName.replace(/ \(Copilot\)$/, "");
 	const model = color(theme, "model", formatModelUsage(modelName, view));
 	return boltCount > 0
 		? `${model} ${theme.fg("warning", ICONS.bolt.repeat(boltCount))}`
