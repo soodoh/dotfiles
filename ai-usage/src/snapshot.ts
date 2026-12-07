@@ -82,14 +82,18 @@ function primaryWindows(data: ProviderData | undefined): UsageWindow[] {
 	return (data?.windows ?? []).filter((window) => !window.scoped);
 }
 
+/** Unspent, unexpired resets, soonest expiry first (no expiry last). */
 function availableResets(
 	data: ProviderData | undefined,
 	now: number,
 ): ResetItem[] {
-	return (data?.resets?.items ?? []).filter(
-		(item) =>
-			item.count > 0 && (item.expiresAt === undefined || item.expiresAt > now),
-	);
+	return (data?.resets?.items ?? [])
+		.filter(
+			(item) =>
+				item.count > 0 &&
+				(item.expiresAt === undefined || item.expiresAt > now),
+		)
+		.sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
 }
 
 function resetCount(items: ResetItem[]): number {
@@ -416,14 +420,15 @@ function resetRows(
 			}`,
 		},
 	];
-	for (const item of items) {
+	for (const [index, item] of items.entries()) {
 		const label = RESET_KINDS[item.kind ?? "full"] ?? "Reset";
 		const expires =
 			item.expiresAt !== undefined
 				? `expires ${f.date(item.expiresAt)}`
 				: "no expiry";
 		const multiple = item.count > 1 ? ` ×${item.count}` : "";
-		if (item.usable && auth === "ok") {
+		// Only the soonest-expiring reset is spendable; later ones would waste it.
+		if (index === 0 && item.usable && auth === "ok") {
 			rows.push({
 				kind: "action",
 				title: "Use reset",

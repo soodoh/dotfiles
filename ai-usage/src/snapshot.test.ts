@@ -236,6 +236,58 @@ describe("snapshot", () => {
 		});
 	});
 
+	test("only the soonest-expiring reset is offered, even if stored out of order", () => {
+		const data: ProviderData = {
+			windows: [],
+			resets: {
+				observedAt: NOW,
+				items: [
+					{ id: "never", count: 1, kind: "full", usable: true },
+					{
+						id: "later",
+						count: 1,
+						kind: "full",
+						expiresAt: NOW + 48 * hour,
+						usable: true,
+					},
+					{
+						id: "soon",
+						count: 1,
+						kind: "full",
+						expiresAt: NOW + hour,
+						usable: true,
+					},
+				],
+			},
+		};
+		const snapshot = buildSnapshot({
+			config: {
+				providers: ["openai"],
+				refreshMinutes: 5,
+				settings: {},
+				warnings: [],
+			},
+			state: {
+				version: 1,
+				providers: { openai: { data, fetchedAt: NOW - 60_000 } },
+			},
+			availability: () => ({ ready: true }),
+			now: NOW,
+			timeZone: "UTC",
+		});
+		const popup = snapshot.providers[0]?.popup ?? [];
+		expect(
+			popup.flatMap((row) =>
+				row.action?.type === "reset" ? [row.action.id] : [],
+			),
+		).toEqual(["soon"]);
+		expect(popup).toContainEqual({
+			kind: "detail",
+			title: "Limit resets",
+			value: "3 available",
+		});
+	});
+
 	test("missing API keys explain the fix instead of offering sign-in", () => {
 		const snapshot = buildSnapshot({
 			config: {

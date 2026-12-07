@@ -393,10 +393,16 @@ export const openai: Provider = {
 		}
 	},
 	async reset(ctx, id) {
-		// Re-list first: never spend a credit the server no longer offers.
+		// Re-list first: never spend a credit the server no longer offers, nor one
+		// while another expires sooner.
 		const available = await fetchResetCredits(ctx);
-		if (!available.some((credit) => credit.id === id)) {
+		const credit = available.find((item) => item.id === id);
+		if (!credit) {
 			return { ok: false, message: "That reset is no longer available" };
+		}
+		const expiry = (item: ResetItem) => item.expiresAt ?? Infinity;
+		if (available.some((item) => expiry(item) < expiry(credit))) {
+			return { ok: false, message: "Use your earlier-expiring reset first" };
 		}
 		const { response } = await authorized(ctx, (credential) =>
 			send(ctx.fetch, CONSUME_URL, {

@@ -303,6 +303,42 @@ describe("reset", () => {
 		expect(h.notifications).toContain("ChatGPT: ChatGPT limits reset");
 	});
 
+	test("refuses a credit while another expires sooner", async () => {
+		const consumed: unknown[] = [];
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 3_600_000),
+			routes: {
+				[USAGE]: () => json(usageBody),
+				[CREDITS]: () =>
+					json({
+						credits: [
+							{
+								id: "later",
+								status: "available",
+								expires_at: NOW / 1000 + 2 * 86400,
+							},
+							{
+								id: "sooner",
+								status: "available",
+								expires_at: NOW / 1000 + 86400,
+							},
+						],
+					}),
+				[CONSUME]: async (request) => {
+					consumed.push(await request.json());
+					return json({ code: "reset" });
+				},
+			},
+		});
+		const { outcome } = await h.service.reset("openai", "later");
+		expect(outcome).toEqual({
+			ok: false,
+			message: "Use your earlier-expiring reset first",
+		});
+		expect(consumed).toHaveLength(0);
+	});
+
 	test("a spent reset is not offered again when the follow-up read fails", async () => {
 		let consumed = false;
 		const credit = (id: string) => ({

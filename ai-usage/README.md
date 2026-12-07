@@ -74,9 +74,11 @@ ai-usage reset <id> <reset-id>
 ```
 
 `refresh` without `--wait` returns current data immediately when another
-refresh holds the lock. `reset` spends one reset (ChatGPT re-lists its credits
-first; Claude's claim rejects unknown grants itself, sparing the hourly grant
-read), drops it from stored data, then refreshes that provider. `line` prints
+refresh holds the lock. `reset` spends one reset, always the soonest-expiring
+one: the popover offers only that one, ChatGPT re-lists its credits first and
+refuses a later one, and Claude's claim rejects unknown or out-of-order grants
+itself, sparing the hourly grant read. It then drops the spent reset from stored
+data and refreshes that provider. `line` prints
 statusline text from the cached snapshot for harnesses without a richer
 adapter.
 
