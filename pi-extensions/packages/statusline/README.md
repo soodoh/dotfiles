@@ -116,9 +116,9 @@ Or to put git on a separate line from the model:
 
 ## OpenAI speed
 
-Both profiles bundle [`@nothumanwork/pi-fast`](https://www.npmjs.com/package/@nothumanwork/pi-fast). On `openai` or `openai-codex`, run `/fast` or `/ultrafast`; repeat the active command to return to Standard. The package applies changes to the current Pi instance and saves the last selection for new launches in `$PI_CODING_AGENT_DIR/fast-state.json` (default agent directory: `~/.pi/agent`). Already-open instances keep their own selections until reloaded.
+The personal profile enables [`@nothumanwork/pi-fast`](https://www.npmjs.com/package/@nothumanwork/pi-fast). On `openai` or `openai-codex`, run `/fast` or `/ultrafast`; repeat the active command to return to Standard. The package applies changes to the current Pi instance and saves the last selection for new launches in `$PI_CODING_AGENT_DIR/fast-state.json` (default agent directory: `~/.pi/agent`). Already-open instances keep their own selections until reloaded.
 
-The model row shows one bolt for Fast and two for Ultrafast, based on the package's live footer status. No bolts appear for Standard or an inactive tier. Both profiles configure the Ultrafast model list via `fast.ultrafastModels`. Fast has no model allowlist in this package; check [OpenAI's model and account rules](https://learn.chatgpt.com/docs/agent-configuration/speed) before enabling a paid tier. The bolts indicate the requested speed, not the tier OpenAI actually delivered or billed.
+The model row shows one bolt for Fast and two for Ultrafast, based on the package's live footer status. No bolts appear for Standard or an inactive tier. Personal configures the Ultrafast model list via `fast.ultrafastModels`. Fast has no model allowlist in this package; check [OpenAI's model and account rules](https://learn.chatgpt.com/docs/agent-configuration/speed) before enabling a paid tier. The bolts indicate the requested speed, not the tier OpenAI actually delivered or billed.
 
 ## Subscription usage
 

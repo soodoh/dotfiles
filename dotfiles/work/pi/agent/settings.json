@@ -1,7 +1,7 @@
 {
   "lastChangelogVersion": "1.8.0",
-  "defaultProvider": "github-copilot",
-  "defaultModel": "claude-opus-5.5",
+  "defaultProvider": "cliproxyapi",
+  "defaultModel": "copilot/claude-opus-5.5",
   "defaultThinkingLevel": "high",
   "transport": "sse",
   "theme": "dark",
@@ -39,37 +39,38 @@
         "packages/statusline/index.ts",
         "packages/aidev-track/index.ts",
         "node_modules/pi-vim/index.ts",
-        "node_modules/@nothumanwork/pi-fast/index.ts",
+        "node_modules/@router-for-me/pi-cliproxyapi-provider/extensions/index.ts",
         "node_modules/pi-web-access/index.ts",
         "node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
         "node_modules/pi-subagents/index.js"
       ]
     }
   ],
-  "fast": {
-    "ultrafastModels": [
-      "gpt-6-astra",
-      "gpt-6.1-sol",
-      "gpt-6.2-astra",
-      "gpt-6.2-sol"
-    ]
-  },
   "steeringMode": "all",
   "autoSessionName": {
     "titleModel": [
-      "github-copilot/claude-haiku-5.5"
+      "cliproxyapi/copilot/claude-haiku-5.5"
     ]
   },
   "enabledModels": [
-    "github-copilot/gemini-4-neon",
-    "github-copilot/gemini-4-carbon",
-    "github-copilot/gemini-4-hydrogen",
-    "github-copilot/gemini-4-argon",
-    "github-copilot/gpt-6.2-sol",
-    "github-copilot/gpt-6.1-terra",
-    "github-copilot/gpt-6-luna",
-    "github-copilot/claude-opus-5.5",
-    "github-copilot/claude-sonnet-5.5",
-    "github-copilot/claude-haiku-5.5"
-  ]
+    "cliproxyapi/copilot/gemini-4-neon",
+    "cliproxyapi/copilot/gemini-4-carbon",
+    "cliproxyapi/copilot/gemini-4-hydrogen",
+    "cliproxyapi/copilot/gemini-4-argon",
+    "cliproxyapi/copilot/gpt-6.2-sol",
+    "cliproxyapi/copilot/gpt-6.1-terra",
+    "cliproxyapi/copilot/gpt-6-luna",
+    "cliproxyapi/copilot/claude-opus-5.5",
+    "cliproxyapi/copilot/claude-sonnet-5.5",
+    "cliproxyapi/copilot/claude-haiku-5.5"
+  ],
+  "subagents": {
+    "modelScope": {
+      "enforce": true,
+      "strict": true,
+      "allow": [
+        "scoped"
+      ]
+    }
+  }
 }

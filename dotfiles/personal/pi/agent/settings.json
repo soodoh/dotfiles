@@ -60,5 +60,14 @@
     "openai/gpt-6.1-terra",
     "openai/gpt-6-luna"
   ],
+  "subagents": {
+    "modelScope": {
+      "enforce": true,
+      "strict": true,
+      "allow": [
+        "scoped"
+      ]
+    }
+  },
   "deviceId": "0fa6f9d1-cc90-494b-ba38-317f2e095668"
 }

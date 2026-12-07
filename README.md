@@ -149,6 +149,22 @@ no `MISE_GLOBAL_CONFIG_FILE` override or new GitHub token is needed. A fresh mac
 without `gh` may need to wait for the unauthenticated rate limit to reset before
 bootstrap can install it.
 
+### Pi models
+
+Each profile's `enabledModels` decides what Pi offers for startup, model cycling,
+session titles, and `review_loop_models`, and `subagents.modelScope`
+(`allow: ["scoped"]`, strict) rejects any subagent model outside that set:
+
+| Profile  | Enabled models                                                                              |
+| -------- | ------------------------------------------------------------------------------------------- |
+| personal | ChatGPT subscription via native OpenAI provider: `openai/gpt-*` (with `@nothumanwork/pi-fast`) |
+| work     | GitHub Copilot seat via CLIProxyAPI (`CLIPROXYAPI_BASE_URL` + `CLIPROXYAPI_API_KEY`): `cliproxyapi/copilot/*` |
+
+CLIProxyAPI's catalog overstates Copilot context windows, so work `models.json` caps
+each enabled Copilot model at Copilot's reported prompt limit. `/model` still lists
+every CLIProxyAPI model on work; only enabled ones are cycled or used by subagents.
+Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
+
 ### Claude Code
 
 Both profiles install the same mise-pinned Claude Code. On an already configured
@@ -324,7 +340,6 @@ mise --env work-macos run update:acm
 ```
 
 - Open `pi` for the first time:
-    - `/login github-copilot`
     - `/mcp login glean`
     - `/mcp login mixpanel`
     - `/mcp login gws-calendar`
