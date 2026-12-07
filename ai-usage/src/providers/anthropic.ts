@@ -69,7 +69,13 @@ async function get(
 	);
 }
 
-/** "claude_max" + "default_claude_max_20x" → "Max 20x". */
+// Anthropic renamed Max 5x to Max and Max 20x to Ultra; credentials keep the old tiers.
+const RENAMED_MAX_TIERS: Record<string, string> = {
+	"5x": "Max",
+	"20x": "Ultra",
+};
+
+/** "claude_max" + "default_claude_max_20x" → "Ultra". */
 export function claudePlan(
 	organizationType: string | undefined,
 	rateLimitTier: string | undefined,
@@ -78,7 +84,10 @@ export function claudePlan(
 	if (!type) return undefined;
 	const base = type.charAt(0).toUpperCase() + type.slice(1).toLowerCase();
 	const multiplier = rateLimitTier?.match(/\d+x/)?.[0];
-	return multiplier && base !== "Ultra" ? `${base} ${multiplier}` : base;
+	if (!multiplier || base === "Ultra") return base;
+	return (
+		(base === "Max" && RENAMED_MAX_TIERS[multiplier]) || `${base} ${multiplier}`
+	);
 }
 
 const WINDOW_LABELS: Record<string, [string, UsageWindow["kind"], boolean]> = {

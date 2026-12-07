@@ -81,7 +81,9 @@ describe("OpenAI usage", () => {
 
 describe("Anthropic usage", () => {
 	test("plan names come from CLIProxyAPI's organization fields", () => {
-		expect(claudePlan("claude_max", "default_claude_max_20x")).toBe("Max 20x");
+		// Legacy Max tiers carry Anthropic's current plan names.
+		expect(claudePlan("claude_max", "default_claude_max_20x")).toBe("Ultra");
+		expect(claudePlan("claude_max", "default_claude_max_5x")).toBe("Max");
 		expect(claudePlan("claude_pro", undefined)).toBe("Pro");
 		expect(claudePlan(undefined, "default_claude_max_5x")).toBeUndefined();
 	});
