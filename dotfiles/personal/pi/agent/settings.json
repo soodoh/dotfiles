@@ -1,7 +1,7 @@
 {
   "lastChangelogVersion": "1.8.0",
-  "defaultProvider": "openai",
-  "defaultModel": "gpt-6.2-sol",
+  "defaultProvider": "cliproxyapi",
+  "defaultModel": "copilot/gemini-4-neon",
   "defaultThinkingLevel": "high",
   "transport": "sse",
   "theme": "dark",
@@ -40,25 +40,18 @@
       ]
     }
   ],
-  "fast": {
-    "ultrafastModels": [
-      "gpt-6-astra",
-      "gpt-6.1-sol",
-      "gpt-6.2-astra",
-      "gpt-6.2-sol"
-    ]
-  },
   "steeringMode": "all",
   "autoSessionName": {
     "titleModel": [
-      "openai/gpt-6-luna"
+      "cliproxyapi/copilot/claude-haiku-5.5"
     ]
   },
   "enabledModels": [
-    "openai/gpt-6.2-astra",
-    "openai/gpt-6.2-sol",
-    "openai/gpt-6.1-terra",
-    "openai/gpt-6-luna"
+    "cliproxyapi/copilot/gemini-4-neon",
+    "cliproxyapi/copilot/gpt-6.2-sol",
+    "cliproxyapi/copilot/claude-opus-5.5",
+    "cliproxyapi/copilot/claude-sonnet-5.5",
+    "cliproxyapi/copilot/claude-haiku-5.5"
   ],
   "subagents": {
     "modelScope": {
