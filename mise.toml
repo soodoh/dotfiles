@@ -1,5 +1,5 @@
 # Compatibility floor; raise only when configuration requires newer features or fixes.
-min_version = "2026.10.20"
+min_version = "2026.10.23"
 
 [settings]
 experimental = true

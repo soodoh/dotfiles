@@ -56,10 +56,9 @@ update it. The global `self_update.auto = true` setting keeps workstations curre
 mise checks before eligible interactive commands, at most once every seven days
 by default (not on shell activation or a background schedule). Both automatic
 updates and unpinned `mise self-update` honor mise's release-age policy.
-CI pins mise 2026.10.20, which fixes lock generation in locked configurations
-(regressed in 2026.10.19). This explicit pin intentionally bypasses the release
-cooldown and keeps validation and repository updates on the same CLI. Workstation
-auto-updates still honor the release-age policy.
+CI pins mise explicitly in `.github/workflows/`. That pin intentionally bypasses
+the release cooldown and keeps validation and repository updates on the same CLI.
+Workstation auto-updates still honor the release-age policy.
 
 - Clone this repo
 
@@ -99,9 +98,9 @@ same file is a different path through the global `conf.d/dotfiles` link
 ([jdx/mise#16614](https://github.com/jdx/mise/issues/16614)). An apply from a
 different directory than the previous one deletes every `symlink-each` link (skill
 catalogs and Claude agents), and the next apply from that directory restores them.
-`mise run upgrade` already bootstraps from the checkout. The locked-install bug that
-once required bootstrapping from outside the checkout (`No lockfile URL found`) is
-fixed in mise 2026.10.23.
+`mise run upgrade` already bootstraps from the checkout. The `min_version` floor
+includes the fix for the locked-install bug (`No lockfile URL found`) that once
+required bootstrapping from outside the checkout.
 
 On macOS, the pre-packages hook installs the pinned Ruby before inspecting
 third-party casks. Cask inspection needs Ruby >= 3, but the normal tools phase
@@ -191,8 +190,8 @@ mode, which each profile's `settings.json` sets as the default:
 | Profile  | Launcher | Endpoint and default model                                                                |
 | -------- | -------- | ----------------------------------------------------------------------------------------- |
 | personal | `cc`     | Native Claude sign-in (never a gateway); the account's default model                      |
-| work     | `cc`     | CLIProxyAPI; Opus 5.5 on the Copilot seat, with curated Copilot and Claude subscription models in `/model` |
-| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus 5.5, with whatever LLM Hub serves in `/model` |
+| work     | `cc`     | CLIProxyAPI; Opus on the Copilot seat, with curated Copilot and Claude subscription models in `/model` |
+| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus, with whatever LLM Hub serves in `/model` |
 
 Each work launcher merges its own settings file (`dotfiles/work/claude/cc.settings.json`
 or `ccl.settings.json`) into the profile's session settings. Claude Code honors
@@ -203,11 +202,11 @@ only the last `--settings`, and settings passed this way outrank a model saved b
   `CLIPROXYAPI_API_KEY`), which chooses the upstream by model id. The default and
   the Opus/Sonnet/Haiku aliases (used by subagents and background tasks) are
   `copilot/…` ids. Its `/model` picker is a curated list that replaces the built-in
-  one: labels are plain model names (`Opus 5.5`) and each row's description names
+  one: labels are plain model names (`Opus`, not a provider-qualified id) and each row's description names
   the upstream (`GitHub Copilot`, `Claude subscription`); Fable is subscription-only.
   Gateway discovery stays off because CLIProxyAPI's Claude Code catalog lists
   hundreds of models (every OpenRouter and ChatGPT model, image models) and `/model`
-  has no search. Add rows by their plain CLIProxyAPI ids (`copilot/gpt-6.2-sol`)
+  has no search. Add rows by their plain CLIProxyAPI ids (`copilot/<model>`)
   when providers ship newer models.
   Its `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
   as work Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
