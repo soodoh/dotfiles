@@ -18,6 +18,9 @@ from urllib.parse import urlsplit
 from mise_resolution import CONFIG_FILES, LOCK_FILES, read_tool_declarations
 
 ROOT = Path(__file__).resolve().parent
+# A disposable HOME demotes the developer's real ~/.config/mise to an ancestor
+# project config of a checkout under that home; stop discovery at the checkout.
+MISE_CEILING_PATHS = str(ROOT.parent)
 
 
 def load_toml(name: str) -> dict:
@@ -701,6 +704,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 "MISE_CACHE_DIR": str(home / "cache"),
                 "MISE_STATE_DIR": str(home / "state"),
                 "MISE_TRUSTED_CONFIG_PATHS": f"{ROOT}:{home}",
+                "MISE_CEILING_PATHS": MISE_CEILING_PATHS,
                 "MISE_YES": "1",
             }
 
@@ -912,6 +916,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 "CI": "1",
                 "HOME": home,
                 "MISE_TRUSTED_CONFIG_PATHS": str(ROOT),
+                "MISE_CEILING_PATHS": MISE_CEILING_PATHS,
                 "MISE_YES": "1",
                 "PATH": os.defpath,
             }
