@@ -18,6 +18,9 @@ from urllib.parse import urlsplit
 from mise_resolution import CONFIG_FILES, LOCK_FILES, read_tool_declarations
 
 ROOT = Path(__file__).resolve().parent
+# A disposable HOME demotes the developer's real ~/.config/mise to an ancestor
+# project config of a checkout under that home; stop discovery at the checkout.
+MISE_CEILING_PATHS = str(ROOT.parent)
 
 
 def load_toml(name: str) -> dict:
@@ -701,6 +704,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 "MISE_CACHE_DIR": str(home / "cache"),
                 "MISE_STATE_DIR": str(home / "state"),
                 "MISE_TRUSTED_CONFIG_PATHS": f"{ROOT}:{home}",
+                "MISE_CEILING_PATHS": MISE_CEILING_PATHS,
                 "MISE_YES": "1",
             }
 
@@ -750,8 +754,8 @@ class MiseConfigurationTests(unittest.TestCase):
                         for destination, source in (
                             self.base["dotfiles"] | profile_config["dotfiles"]
                         ).items():
-                            if destination.startswith("~/.claude/"):
-                                continue  # Tested separately against an existing Claude home.
+                            if destination.startswith("~/.claude/") or destination == "~/.pi/agent/skills":
+                                continue  # Skill catalogs are tested separately against an existing home.
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict):
                                 self.assertEqual(source["mode"], "template")
@@ -768,7 +772,7 @@ class MiseConfigurationTests(unittest.TestCase):
                             else:
                                 self.assertEqual(target.resolve(), (ROOT / source).resolve())
 
-    def test_claude_profile_switch_reconciles_skills_without_overwriting_local_state(self) -> None:
+    def test_claude_profile_switch_reconciles_skills_without_overwriting_local_skills(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
         with self.workstation_home("personal") as (home, environment):
@@ -777,37 +781,39 @@ class MiseConfigurationTests(unittest.TestCase):
             local_skill = skills / "local-only/SKILL.md"
             local_skill.parent.mkdir(parents=True)
             local_skill.write_text("local instructions\n")
-            settings = claude / "settings.json"
-            existing = {
-                "enabledPlugins": {"local@my-marketplace": True},
-                "env": {"LOCAL_APP_SETTING": "keep"},
-            }
-            settings.write_text(json.dumps(existing))
             for profile, config in (("work", self.work), ("personal", self.personal)):
                 with self.subTest(profile=profile):
                     result = subprocess.run(
                         [mise, "--env", f"{profile}-macos", "dot", "apply", "--yes",
-                         "~/.claude/settings.json", "~/.claude/skills",
-                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents"],
+                         "~/.claude/settings.json", "~/.claude/skills", "~/.claude/agents",
+                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents",
+                         "~/.pi/agent/skills"],
                         cwd=home,
                         env=environment | {"MISE_AGE_STRICT": "false"},
                         capture_output=True, text=True, timeout=30, check=False,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    applied = json.loads(settings.read_text())
-                    self.assertFalse(settings.is_symlink())
-                    self.assertEqual(applied["enabledPlugins"], existing["enabledPlugins"])
-                    self.assertEqual(applied["env"]["LOCAL_APP_SETTING"], "keep")
-                    self.assertEqual(applied["env"]["DISABLE_AUTOUPDATER"], "1")
                     self.assertEqual(local_skill.read_text(), "local instructions\n")
                     catalog = ROOT / config["dotfiles"]["~/.agents"] / "skills"
                     expected = {path.parent.name: path.resolve() for path in catalog.glob("*/SKILL.md")}
                     self.assertTrue(expected)
+                    # The profile plugin's Claude-only skills are invoked by bare name,
+                    # which a shared skill of the same name would take over.
+                    plugin_skills = ROOT / config["dotfiles"]["~/.config/claude-code/profile"] / "plugin/skills"
+                    self.assertFalse({path.parent.name for path in plugin_skills.glob("*/SKILL.md")} & expected.keys())
                     actual = {
                         path.parent.name: path.resolve()
                         for path in skills.glob("*/SKILL.md") if path != local_skill
                     }
                     self.assertEqual(actual, expected)
+                    pi_only = ROOT / config["dotfiles"]["~/.pi/agent/skills"]["source"]
+                    self.assertEqual(
+                        {path.parent.name: path.resolve() for path in (home / ".pi/agent/skills").glob("*/SKILL.md")},
+                        {path.parent.name: path.resolve() for path in pi_only.glob("*/SKILL.md")},
+                    )
+                    agents = ROOT / self.base["dotfiles"]["~/.claude/agents"]["source"]
+                    for agent in agents.glob("*.md"):
+                        self.assertEqual((claude / "agents" / agent.name).resolve(), agent.resolve())
                     profile_dir = home / ".config/claude-code/profile"
                     self.assertEqual(profile_dir.resolve().relative_to(ROOT).parts[:2], ("dotfiles", profile))
                     rule = claude / "rules/dotfiles-profile.md"
@@ -923,6 +929,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 "CI": "1",
                 "HOME": home,
                 "MISE_TRUSTED_CONFIG_PATHS": str(ROOT),
+                "MISE_CEILING_PATHS": MISE_CEILING_PATHS,
                 "MISE_YES": "1",
                 "PATH": os.defpath,
             }

@@ -177,9 +177,8 @@ class MiseLockTests(unittest.TestCase):
                 timeout=10, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                result.stdout.strip(), 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'
-            )
+            declared = tomllib.loads(shared_settings.read_text())["settings"]["github"]
+            self.assertEqual(result.stdout.strip(), declared["credential_command"].strip())
 
     def test_check_accepts_pinned_artifacts_offline_without_refreshing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

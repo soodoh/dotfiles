@@ -5,13 +5,7 @@
         "copilot/gpt-6.2-astra": {
           "contextWindow": 272000
         },
-        "copilot/gpt-6-astra": {
-          "contextWindow": 272000
-        },
         "copilot/gpt-6.2-sol": {
-          "contextWindow": 272000
-        },
-        "copilot/gpt-6.1-sol": {
           "contextWindow": 272000
         },
         "copilot/gpt-6.1-terra": {
@@ -20,26 +14,20 @@
         "copilot/gpt-6-luna": {
           "contextWindow": 272000
         },
-        "copilot/gpt-6-sol": {
-          "contextWindow": 272000
-        },
-        "copilot/claude-opus-5.5": {
-          "contextWindow": 200000
-        },
         "copilot/claude-sonnet-5.5": {
-          "contextWindow": 200000
+          "contextWindow": 936000
         },
         "copilot/claude-haiku-5.5": {
           "contextWindow": 100000
         },
         "copilot/gemini-4-neon": {
-          "contextWindow": 200000
+          "contextWindow": 983040
         },
         "copilot/gemini-4-carbon": {
-          "contextWindow": 200000
+          "contextWindow": 936000
         },
         "copilot/gemini-4-argon": {
-          "contextWindow": 200000
+          "contextWindow": 983040
         },
         "copilot/gemini-4-hydrogen": {
           "contextWindow": 983040

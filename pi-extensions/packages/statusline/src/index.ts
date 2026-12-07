@@ -25,6 +25,7 @@ import { registerReviewModels } from "./review-models";
 import {
 	createUsageSnapshotReader,
 	formatModelUsage,
+	modelLabel,
 	type UsageSnapshotView,
 	usageForPiModel,
 } from "./usage-snapshot";
@@ -123,13 +124,12 @@ function renderModel(
 	usage: UsageSnapshotView | undefined,
 	boltCount: number,
 ): string {
-	let modelName = ctx.model?.name || ctx.model?.id || "no-model";
-	if (modelName.startsWith("Claude ")) modelName = modelName.slice(7);
-
 	const view = usageForPiModel(usage, ctx.model, usingSubscription(ctx));
-	// CLIProxyAPI suffixes Copilot names; the Copilot icon already says so.
-	if (view?.id === "copilot")
-		modelName = modelName.replace(/ \(Copilot\)$/, "");
+	// CLIProxyAPI suffixes names such as ` (Copilot)`; the icon already says so.
+	const modelName = modelLabel(
+		ctx.model?.name || ctx.model?.id || "no-model",
+		view,
+	);
 	return renderModelSection(
 		theme,
 		formatModelUsage(modelName, view),

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseConfig } from "./config";
 import { Formatter } from "./format";
 import {
 	briefFor,
@@ -10,7 +11,7 @@ import {
 	providerUsedPercent,
 } from "./snapshot";
 import { NOW } from "./test-support";
-import type { AccountData, ProviderData } from "./types";
+import { type AccountData, PROVIDER_IDS, type ProviderData } from "./types";
 
 const f = new Formatter(NOW, "UTC");
 const hour = 3_600_000;
@@ -361,6 +362,31 @@ describe("snapshot", () => {
 			title: "Limit resets",
 			value: "3 available",
 		});
+	});
+
+	test("a provider that is not shown still has an identity, so a session it bills gets its icon", () => {
+		const config = parseConfig(
+			'providers = ["copilot"]\n[llm-hub]\nbase_url = "https://hub.example/"\n',
+		);
+		const snapshot = buildSnapshot({
+			config,
+			state: { version: 1, providers: {} },
+			availability: () => ({ ready: true }),
+			now: NOW,
+		});
+		expect(snapshot.providers.map((view) => view.id)).toEqual(["copilot"]);
+		expect(snapshot.identities.map((identity) => identity.id).sort()).toEqual(
+			[...PROVIDER_IDS].sort(),
+		);
+		// An unlisted provider's endpoint still attributes a harness pointed at it.
+		expect(
+			snapshot.identities.find((identity) => identity.id === "llm-hub")
+				?.baseUrls,
+		).toEqual(["https://hub.example"]);
+		const shown = snapshot.providers[0];
+		expect(
+			snapshot.identities.find((identity) => identity.id === shown?.id)?.icon,
+		).toBe(shown?.icon);
 	});
 
 	test("missing API keys explain the fix instead of offering sign-in", () => {

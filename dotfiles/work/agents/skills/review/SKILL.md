@@ -46,9 +46,9 @@ Inspect the diff and surrounding code for defects in these categories:
 1. **Correctness and regressions:** Logic bugs, broken contracts, reachable boundary/null/concurrency bugs, resource leaks, swallowed or unpropagated errors, missing tests for newly introduced failure modes, or clear mismatches with stated Jira/PR intent.
 2. **Security and data safety:** Missing authN/authZ or tenant/account scoping, PII or secret exposure in logs/responses, injection or untrusted-input bugs, unsafe migrations, or non-backward-compatible contract changes.
 3. **Repository rules:** Violations of explicit rules in the repo's Heimdall instructions, `REVIEW.md`, or `AGENTS.md`. Custom repo rules take precedence over general heuristics.
-4. **Docusign platform standards (Heimdall modes):** Load `mcp__heimdall__heimdall-query` via `tool_search` if it is not yet declared, and pass `modeType` for each lookup:
-   - For specialized `docIds` configured or implied by the repo's pipeline (beyond `general-code-review`), run targeted `mcp__heimdall__heimdall-query` lookups scoped to the specific frameworks, APIs, or patterns changed in the diff so non-obvious Heimdall rules are checked.
-   - Otherwise, query `mcp__heimdall__heimdall-query` on demand whenever changed code touches Docusign platform frameworks or services (1DS, `@ds/ui`, MSF, AuthZ, telemetry, etc.) and compliance is uncertain.
+4. **Docusign platform standards (Heimdall modes):** Use the Heimdall MCP `heimdall-query` tool (Pi: `mcp__heimdall__heimdall-query`; Claude Code: `mcp__plugin_1ds_ds-heimdall-1ds__heimdall-query`), loading it through tool search when deferred, and pass `modeType` for each lookup:
+   - For specialized `docIds` configured or implied by the repo's pipeline (beyond `general-code-review`), run targeted `heimdall-query` lookups scoped to the specific frameworks, APIs, or patterns changed in the diff so non-obvious Heimdall rules are checked.
+   - Otherwise, query `heimdall-query` on demand whenever changed code touches Docusign platform frameworks or services (1DS, `@ds/ui`, MSF, AuthZ, telemetry, etc.) and compliance is uncertain.
 5. **Diff hygiene (anti-bloat):** Flag dead code, speculative abstractions, or out-of-scope edits introduced by the diff as a **Nit** (elevate to **Blocking** only when it breaks behavior or violates an explicit repo rule).
 
 **Mandatory verification gate before keeping any finding:**

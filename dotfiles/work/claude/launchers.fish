@@ -1,6 +1,8 @@
 # Each launcher pins one endpoint for its Claude process, and its own settings
-# file (cc.settings.json, ccl.settings.json) pins the default model and the
-# /model picker to models that endpoint serves. Settings passed this way outrank
+# file (cc.settings.json, ccl.settings.json) pins the default model and how
+# /model lists what that endpoint serves: a curated picker for CLIProxyAPI, whose
+# catalog is too large to browse, and gateway discovery for LLM Hub. Settings
+# passed this way outrank
 # a model saved by /model, so each launch starts on its launcher's default. The
 # statusline attributes usage from the endpoint and the session's model id, so
 # inherited endpoint, key, and model variables are always replaced or removed.
@@ -23,7 +25,8 @@ end
 
 # CLIProxyAPI holds the Copilot seat and the Claude subscription; the requested
 # model id selects the upstream. Sessions and the opus/sonnet/haiku aliases
-# default to Copilot; the picker also offers the subscription's models.
+# default to Copilot; the picker also offers other Copilot models and the
+# subscription's.
 function cc --wraps claude --description 'Claude Code via CLIProxyAPI (Copilot, or the Claude subscription)'
     __claude_code_require cc CLIPROXYAPI_BASE_URL CLIPROXYAPI_API_KEY; or return 1
     set -l args (__claude_code_args ~/.config/claude-code/profile/cc.settings.json); or return 1

@@ -2,14 +2,15 @@ import type { UsageConfig } from "./config";
 import { Formatter, type Level, levelForUsed, money, quantity } from "./format";
 import { PROVIDERS } from "./providers";
 import type { Availability } from "./providers/types";
-import type {
-	AccountData,
-	ProviderData,
-	ProviderId,
-	ProviderState,
-	ResetItem,
-	UsageState,
-	UsageWindow,
+import {
+	type AccountData,
+	PROVIDER_IDS,
+	type ProviderData,
+	type ProviderId,
+	type ProviderState,
+	type ResetItem,
+	type UsageState,
+	type UsageWindow,
 } from "./types";
 
 export const SNAPSHOT_SCHEMA = 1;
@@ -47,16 +48,23 @@ export type Row = {
 
 export type AuthStatus = "ok" | "signed_out" | "reauth_required";
 
-/** Credential-free contract read by Sketchybar and every harness adapter. */
-export type ProviderView = {
+/**
+ * Who a provider is, whether or not it is shown: enough for a statusline to
+ * draw the icon of whichever provider bills a session.
+ */
+export type ProviderIdentity = {
 	id: ProviderId;
 	name: string;
 	icon: string;
+	/** Hosts a harness can point at to bill through this provider. */
+	baseUrls: string[];
+};
+
+/** Credential-free contract read by Sketchybar and every harness adapter. */
+export type ProviderView = ProviderIdentity & {
 	auth: AuthStatus;
 	stale: boolean;
 	fetchedAt?: number;
-	/** Hosts a harness can point at to bill through this provider. */
-	baseUrls: string[];
 	/** Highest used % across unscoped windows (for quota gating). */
 	usedPercent?: number;
 	/** Statusline text: `briefParts` joined by spaces. */
@@ -76,7 +84,10 @@ export type SnapshotRoutes = {
 export type Snapshot = {
 	schema: typeof SNAPSHOT_SCHEMA;
 	generatedAt: number;
+	/** Enabled providers, in display order, with their usage. */
 	providers: ProviderView[];
+	/** Every known provider, shown or not. */
+	identities: ProviderIdentity[];
 	routes?: SnapshotRoutes;
 };
 
@@ -794,6 +805,12 @@ export function buildSnapshot(options: {
 	now: number;
 	timeZone?: string;
 }): Snapshot {
+	const identity = (id: ProviderId): ProviderIdentity => ({
+		id,
+		name: PROVIDERS[id].name,
+		icon: PROVIDERS[id].icon,
+		baseUrls: PROVIDERS[id].baseUrls?.(options.config.settings[id] ?? {}) ?? [],
+	});
 	const f = new Formatter(options.now, options.timeZone);
 	const staleAfter = Math.max(
 		STALE_MIN_MS,
@@ -803,7 +820,6 @@ export function buildSnapshot(options: {
 		schema: SNAPSHOT_SCHEMA,
 		generatedAt: options.now,
 		providers: options.config.providers.map((id) => {
-			const provider = PROVIDERS[id];
 			const state = options.state.providers[id];
 			const availability = options.availability(id);
 			const auth = providerAuth(availability, state);
@@ -814,13 +830,10 @@ export function buildSnapshot(options: {
 				options.now - state.fetchedAt > staleAfter;
 			const briefParts = providerBriefParts(accounts, auth, f, stale);
 			return {
-				id,
-				name: provider.name,
-				icon: provider.icon,
+				...identity(id),
 				auth,
 				stale,
 				fetchedAt: state?.fetchedAt,
-				baseUrls: provider.baseUrls?.(options.config.settings[id] ?? {}) ?? [],
 				usedPercent: providerUsedPercent(accounts, options.now),
 				brief: briefParts.map((part) => part.text).join(" "),
 				briefParts,
@@ -828,6 +841,7 @@ export function buildSnapshot(options: {
 				popup: popupFor(id, state, availability, auth, stale, f),
 			};
 		}),
+		identities: PROVIDER_IDS.map(identity),
 		...(options.routes ? { routes: options.routes } : {}),
 	};
 }

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import {
 	mkdir,
 	mkdtemp,
@@ -15,12 +15,21 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
 const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
-const command = JSON.parse(
-	await readFile(
-		join(checkout, "dotfiles/common/claude/settings.json"),
-		"utf8",
+// Each profile links its own Claude settings, so each configures the command.
+const commands: Record<string, string> = Object.fromEntries(
+	await Promise.all(
+		["personal", "work"].map(async (profile) => [
+			profile,
+			JSON.parse(
+				await readFile(
+					join(checkout, `dotfiles/${profile}/claude/settings.json`),
+					"utf8",
+				),
+			).statusLine.command,
+		]),
 	),
-).statusLine.command;
+);
+const command = commands.work;
 let home: string;
 
 beforeEach(async () => {
@@ -29,7 +38,10 @@ beforeEach(async () => {
 	await symlink(checkout, join(home, ".local/share/dotfiles"));
 });
 
+const children: ChildProcess[] = [];
+
 afterEach(async () => {
+	for (const child of children.splice(0)) child.kill();
 	await rm(home, { recursive: true, force: true });
 });
 
@@ -37,7 +49,11 @@ afterEach(async () => {
 const SEP = " \uE0B1 ";
 const CTX = "\uE70F";
 
-function run(input: string, extra: Record<string, string> = {}): string {
+function run(
+	input: string,
+	extra: Record<string, string> = {},
+	shell = command,
+): string {
 	const env: Record<string, string | undefined> = {
 		...process.env,
 		HOME: home,
@@ -51,11 +67,15 @@ function run(input: string, extra: Record<string, string> = {}): string {
 		"CLAUDE_CODE_USE_BEDROCK",
 		"CLAUDE_CODE_USE_VERTEX",
 		"CLAUDE_CODE_USE_FOUNDRY",
+		// A session running these tests must not lend its own settings.
+		"CLAUDE_PID",
+		"CLAUDE_CONFIG_DIR",
+		"CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 	]) {
 		if (!(key in extra)) delete env[key];
 	}
 	if (!("ANTHROPIC_BASE_URL" in extra)) delete env.ANTHROPIC_BASE_URL;
-	return execFileSync("sh", ["-c", command], {
+	return execFileSync("sh", ["-c", shell], {
 		cwd: home,
 		env,
 		encoding: "utf8",
@@ -63,6 +83,14 @@ function run(input: string, extra: Record<string, string> = {}): string {
 		timeout: 5000,
 	}).trim();
 }
+
+test.each(Object.entries(commands))(
+	"the %s profile's configured command renders",
+	(_, shell) => {
+		const input = JSON.stringify({ model: { display_name: "Opus" } });
+		expect(stripVTControlCharacters(run(input, {}, shell))).toContain("Opus");
+	},
+);
 
 test("the configured command renders Claude input and reads the current workspace, not its launch cwd", async () => {
 	const cwd = join(home, "repo with spaces");
@@ -120,13 +148,14 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 				provider("llm-hub", "\u{F01D7}", "$4.50 spent", [
 					"https://hub.example",
 				]),
-				provider("copilot", "\uF09B", "31%"),
+				provider("copilot", "\uF09B", "31%", [], { name: "Copilot" }),
 			],
 			routes: {
 				baseUrls: ["https://proxy.example"],
 				models: {
 					"claude-opus-5-5": "anthropic",
 					"copilot/claude-opus-5.5": "copilot",
+					"copilot/gpt-6.2-sol": "copilot",
 				},
 			},
 		}),
@@ -153,6 +182,21 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 	expect(
 		stripVTControlCharacters(run(model("claude-opus-5-5[1m]"), proxy)),
 	).toBe(`\uEC82 Opus 5.5 (27% 61%)${SEP}${CTX} ?`);
+	// Picker labels carry no provider; a provider suffix the icon repeats goes.
+	expect(
+		stripVTControlCharacters(
+			run(
+				JSON.stringify({
+					model: {
+						id: "copilot/gpt-6.2-sol",
+						display_name: "GPT-6.2 Sol (Copilot)",
+					},
+					context_window: null,
+				}),
+				proxy,
+			),
+		),
+	).toBe(`\uF09B GPT-6.2 Sol (31%)${SEP}${CTX} ?`);
 	// A model the proxy catalog doesn't list is never guessed.
 	expect(stripVTControlCharacters(run(model("unknown"), proxy))).toBe(
 		`\uEC19 Opus 5.5${SEP}${CTX} ?`,
@@ -167,6 +211,39 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 			`\uEC19 Opus 5.5${SEP}${CTX} ?`,
 		);
 	}
+});
+
+test("a gateway Sketchybar does not show still draws its provider's icon", async () => {
+	await mkdir(join(home, ".cache/ai-usage"), { recursive: true });
+	await writeFile(
+		join(home, ".cache/ai-usage/snapshot.json"),
+		JSON.stringify({
+			schema: 1,
+			generatedAt: Date.now(),
+			providers: [
+				{
+					id: "copilot",
+					icon: "\uF09B",
+					auth: "ok",
+					brief: "31%",
+					baseUrls: [],
+				},
+			],
+			identities: [
+				{ id: "copilot", icon: "\uF09B", baseUrls: [] },
+				{ id: "llm-hub", icon: "\u{F01D7}", baseUrls: ["https://hub.example"] },
+			],
+		}),
+	);
+	const input = JSON.stringify({
+		model: { id: "claude-opus-5-5", display_name: "Opus 5.5" },
+		context_window: null,
+	});
+	expect(
+		stripVTControlCharacters(
+			run(input, { ANTHROPIC_BASE_URL: "https://hub.example" }),
+		),
+	).toBe(`\u{F01D7} Opus 5.5${SEP}${CTX} ?`);
 });
 
 test("missing context is not treated as zero; invalid JSON is quiet", () => {
@@ -216,4 +293,94 @@ test("rows wrap between sections to fit COLUMNS, since Claude truncates them", (
 	expect(
 		stripVTControlCharacters(run(input, { COLUMNS: "500" })).split("\n"),
 	).toEqual([oneRow]);
+});
+
+test("context is measured against the auto-compact window the session's settings resolve", async () => {
+	// A stand-in for the Claude process: its argv carries `--settings` the way
+	// the launchers pass it, inline JSON (work) or a path (personal).
+	const claude = (settings: string, ...extra: string[]) => {
+		const child = spawn(
+			process.execPath,
+			[
+				"-e",
+				"setInterval(() => {}, 1000)",
+				"--",
+				...extra,
+				"--settings",
+				settings,
+			],
+			{ stdio: "ignore" },
+		);
+		children.push(child);
+		return String(child.pid);
+	};
+	const status = (id: string, extra: Record<string, string>) =>
+		stripVTControlCharacters(
+			run(
+				JSON.stringify({
+					model: { id, display_name: "M" },
+					workspace: { current_dir: home, project_dir: home },
+					context_window: {
+						used_percentage: 13.6,
+						context_window_size: 1000000,
+						current_usage: {
+							input_tokens: 6000,
+							cache_creation_input_tokens: 0,
+							cache_read_input_tokens: 130000,
+						},
+					},
+				}),
+				extra,
+			),
+		).split(SEP)[1];
+	const user = (settings: object) =>
+		writeFile(join(home, ".claude/settings.json"), JSON.stringify(settings));
+	await mkdir(join(home, ".claude"), { recursive: true });
+	await user({ modelSettings: { "claude-opus-5-5": { effortLevel: "high" } } });
+
+	// Work `cc`: inline JSON whose strings hold spaces and option-like text.
+	const work = claude(
+		JSON.stringify({
+			modelPicker: {
+				options: [{ model: "x", description: "Not --settings {" }],
+			},
+			modelSettings: {
+				"copilot/gpt-6.2-sol": { autoCompactWindow: 272000 },
+				"claude-haiku-5-5": { autoCompactWindow: 100000 },
+			},
+		}),
+	);
+	expect(status("copilot/gpt-6.2-sol", { CLAUDE_PID: work })).toBe(
+		`${CTX} 50.0%/272k`,
+	);
+	// A gateway's dotted Claude id resolves to the canonical entry.
+	expect(status("copilot/claude-haiku-5.5", { CLAUDE_PID: work })).toBe(
+		`${CTX} 136.0%/100k`,
+	);
+	// No entry for the model: the reported window stands.
+	expect(status("copilot/claude-opus-5.5", { CLAUDE_PID: work })).toBe(
+		`${CTX} 13.6%/1.0M`,
+	);
+	// The environment variable outranks every settings file.
+	expect(
+		status("copilot/gpt-6.2-sol", {
+			CLAUDE_PID: work,
+			CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200k",
+		}),
+	).toBe(`${CTX} 68.0%/200k`);
+
+	// Personal `cc`: a settings path; a higher file's top-level window beats a
+	// lower file's per-model entry, and values under 100k are ignored.
+	const session = join(home, "session-settings.json");
+	await writeFile(session, JSON.stringify({ autoCompactWindow: 400000 }));
+	await user({
+		modelSettings: { "claude-opus-5-5": { autoCompactWindow: 300000 } },
+	});
+	const personal = claude(session);
+	expect(status("claude-opus-5-5", { CLAUDE_PID: personal })).toBe(
+		`${CTX} 34.0%/400k`,
+	);
+	expect(status("claude-opus-5-5", {})).toBe(`${CTX} 45.3%/300k`);
+	await user({ autoCompactWindow: 50000 });
+	expect(status("claude-opus-5-5", {})).toBe(`${CTX} 13.6%/1.0M`);
 });

@@ -56,10 +56,9 @@ update it. The global `self_update.auto = true` setting keeps workstations curre
 mise checks before eligible interactive commands, at most once every seven days
 by default (not on shell activation or a background schedule). Both automatic
 updates and unpinned `mise self-update` honor mise's release-age policy.
-CI pins mise 2026.10.20, which fixes lock generation in locked configurations
-(regressed in 2026.10.19). This explicit pin intentionally bypasses the release
-cooldown and keeps validation and repository updates on the same CLI. Workstation
-auto-updates still honor the release-age policy.
+CI pins mise explicitly in `.github/workflows/`. That pin intentionally bypasses
+the release cooldown and keeps validation and repository updates on the same CLI.
+Workstation auto-updates still honor the release-age policy.
 
 - Clone this repo
 
@@ -85,7 +84,6 @@ chmod 600 ~/.config/mise/age.txt
 ```bash
 mise --env personal-macos dot apply --yes
 # Or on the work Mac: mise --env work-macos dot apply --yes
-cd ~
 mise bootstrap
 ```
 
@@ -93,18 +91,21 @@ Global `miserc.toml` now selects the profile for plain `mise bootstrap`; no Fish
 profile or `MISE_ENV` export is needed. `mise --env personal-macos bootstrap` (or
 `work-macos`) also works when you want to select the profile explicitly.
 
-Run bootstrap from outside this checkout (for example, `cd ~`) with mise
-2026.10.20. When the same configuration is discovered both locally and through
-its global folder link, mise can discard the local lockfile's download URLs and
-report `No lockfile URL found` even though the committed entry is complete.
-Global-only discovery avoids this upstream trust-resolution bug; keep locked mode
-on and do not regenerate the locks to work around it.
+Run `mise dot apply` and `mise bootstrap` (which applies dotfiles too) from this
+checkout, `~/Projects/dotfiles`, not from `~` or through `~/.local/share/dotfiles`.
+mise records each `symlink-each` source by the path it was reached through, and the
+same file is a different path through the global `conf.d/dotfiles` link
+([jdx/mise#16614](https://github.com/jdx/mise/issues/16614)). An apply from a
+different directory than the previous one deletes every `symlink-each` link (skill
+catalogs and Claude agents), and the next apply from that directory restores them.
+`mise run upgrade` already bootstraps from the checkout. The `min_version` floor
+includes the fix for the locked-install bug (`No lockfile URL found`) that once
+required bootstrapping from outside the checkout.
 
 On macOS, the pre-packages hook installs the pinned Ruby before inspecting
 third-party casks. Cask inspection needs Ruby >= 3, but the normal tools phase
 runs after packages; macOS's system Ruby is too old. For a read-only status/plan
-check before the first bootstrap, run `mise install ruby` from outside the
-checkout first.
+check before the first bootstrap, run `mise install ruby` from this checkout first.
 
 The shared bootstrap links `dotfiles/common/mise/config.toml` as mise's global
 config so bootstrap can use the existing host-specific `gh` login, including
@@ -160,69 +161,104 @@ session titles, and `review_loop_models`, and `subagents.modelScope`
 | personal | ChatGPT subscription via native OpenAI provider: `openai/gpt-*` (with `@nothumanwork/pi-fast`) |
 | work     | GitHub Copilot seat via CLIProxyAPI (`CLIPROXYAPI_BASE_URL` + `CLIPROXYAPI_API_KEY`): `cliproxyapi/copilot/*` |
 
-CLIProxyAPI's catalog overstates Copilot context windows, so work `models.json` caps
-each enabled Copilot model at Copilot's reported prompt limit. `/model` still lists
-every CLIProxyAPI model on work; only enabled ones are cycled or used by subagents.
+Work `models.json` caps Copilot models that bill input above a threshold at a higher
+rate (GPT-6.x above 272K, Haiku above 100K) at that threshold. It also lowers any
+other model whose CLIProxyAPI catalog window exceeds Copilot's reported prompt limit
+to that limit. Copilot reports current limits only to recent `X-GitHub-Api-Version`
+values; older versions return smaller, legacy limits. `/model` still lists every
+CLIProxyAPI model on work; only enabled ones are cycled or used by subagents.
 Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
 
 ### Claude Code
 
 Both profiles install the same mise-pinned Claude Code. On an already configured
-Mac, run these from your home directory (use `work-macos` on the work Mac):
+Mac, run these from this checkout (use `work-macos` on the work Mac):
 
 ```bash
 mise --env personal-macos install aqua:anthropics/claude-code
 mise --env personal-macos dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
-  '~/.claude/settings.json' '~/.claude/skills' '~/.claude/rules/dotfiles-profile.md'
+  '~/.claude/settings.json' '~/.claude/skills' '~/.claude/agents' '~/.claude/rules/dotfiles-profile.md'
 mise --env personal-macos run configure:terminal-browser-skill
 ```
 
 Open a fresh Fish shell and run `claude auth login` with the account approved
 for that Mac.
 Each profile defines its launchers in `dotfiles/{personal,work}/claude/launchers.fish`.
-They all start Claude with the installed profile’s connectors in auto mode, where a
-classifier reviews each action instead of prompting for routine approvals:
+They all start Claude with the installed profile’s connectors in bypass-permissions
+mode, which each profile's `settings.json` sets as the default:
 
 | Profile  | Launcher | Endpoint and default model                                                                |
 | -------- | -------- | ----------------------------------------------------------------------------------------- |
 | personal | `cc`     | Native Claude sign-in (never a gateway); the account's default model                      |
-| work     | `cc`     | CLIProxyAPI; Opus 5.5 on the Copilot seat, with the Claude subscription's models in `/model` |
-| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus 5.5                                  |
+| work     | `cc`     | CLIProxyAPI; Opus on the Copilot seat, with curated Copilot and Claude subscription models in `/model` |
+| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus, with whatever LLM Hub serves in `/model` |
 
 Each work launcher merges its own settings file (`dotfiles/work/claude/cc.settings.json`
 or `ccl.settings.json`) into the profile's session settings. Claude Code honors
 only the last `--settings`, and settings passed this way outrank a model saved by
-`/model`, so every launch starts on its launcher's default and its `/model` picker
-lists only models that endpoint serves:
+`/model`, so every launch starts on its launcher's default:
 
 - **`cc`** points Claude at CLIProxyAPI (`CLIPROXYAPI_BASE_URL` with
   `CLIPROXYAPI_API_KEY`), which chooses the upstream by model id. The default and
   the Opus/Sonnet/Haiku aliases (used by subagents and background tasks) are
-  `copilot/…` ids. The picker labels each row by upstream, such as `Opus 5.5 ·
-  Copilot` and `Opus 5.5 · Claude subscription`; Fable is subscription-only.
-- **`ccl`** offers LLM Hub's Opus, Sonnet, and Haiku 5.5.
+  `copilot/…` ids. Its `/model` picker is a curated list that replaces the built-in
+  one: labels are plain model names (`Opus`, not a provider-qualified id) and each row's description names
+  the upstream (`GitHub Copilot`, `Claude subscription`); Fable is subscription-only.
+  Gateway discovery stays off because CLIProxyAPI's Claude Code catalog lists
+  hundreds of models (every OpenRouter and ChatGPT model, image models) and `/model`
+  has no search. Add rows by their plain CLIProxyAPI ids (`copilot/<model>`)
+  when providers ship newer models.
+  Its `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
+  as work Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
+  (GPT, Gemini), and those entries use the exact `copilot/…` id. Claude ids are
+  recognized, and Claude Code resolves them to one canonical entry
+  (`claude-haiku-5-5`) shared by the Copilot and subscription rows. So the Haiku
+  and Sonnet caps also apply to the subscription's Haiku and Sonnet. Check a
+  session's window with `/autocompact`.
+- **`ccl`** turns on gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`),
+  so `/model` lists Claude Code's built-in rows followed by every model LLM Hub
+  serves, named by their LLM Hub ids. The built-in Fable row is not served by LLM Hub.
 
-Switching models in `/model` lasts for the session; the statusline icon and usage
-follow the model and endpoint. Update the model ids in those files when providers
-ship newer models. Launchers replace any inherited `ANTHROPIC_*` endpoint, key, and
-model, so the statusline always matches the account that bills the session.
+Switching models in `/model` lasts for the session. Launchers replace any inherited
+`ANTHROPIC_*` endpoint, key, and model, so the statusline always matches the account
+that bills the session: it shows the same provider icon Sketchybar uses, from the
+usage snapshot, even for a provider (such as LLM Hub) the bar does not show, in which
+case there is no usage number.
 
-Auto mode blocks actions its classifier judges risky or out of scope, and falls
-back to prompting after repeated blocks; a model it doesn't support starts the
-session in Manual. YNAB mutations still require explicit approval, and first-run,
-trust, and managed-policy prompts can still apply. Pass `--permission-mode manual`
+Bypass mode runs tools without routine approval prompts; auto mode is disabled.
+Deny and `ask` rules still apply, so Mixpanel mutations stay blocked on work and
+YNAB mutations still require explicit approval. Pass `--permission-mode default`
 to any launcher for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
 
-Mise merges the UI defaults and statusline into `~/.claude/settings.json`
-without replacing unrelated preferences, hooks, or plugins. The statusline
+`~/.claude/settings.json` links to the profile's tracked
+`dotfiles/{personal,work}/claude/settings.json`, so changes made inside Claude
+Code (effort, plugins, hooks) land in the checkout; review or revert them with Git
+as with Pi. Model defaults and the `/model` picker belong in the launcher settings
+files, which outrank it. When moving from an older checkout, move the previous
+regular file aside first; `mise dot apply` refuses to overwrite it. The statusline
 shows the billing provider's icon and usage beside the model, then effort, Git
 status, and context. Usage comes from the shared [`ai-usage`](ai-usage/README.md)
 snapshot that SketchyBar keeps current; through CLIProxyAPI, the session's model
 id decides which upstream account's icon and usage appear.
 Update Claude through mise, not its self-updater.
 Each profile’s tracked skills are linked into `~/.claude/skills` (check `/skills`),
-with a profile-specific rule under `~/.claude/rules/`. Back up or move conflicting local
-skill files rather than applying with `--force`. Profile switches change the managed
+with a profile-specific rule under `~/.claude/rules/`. `dotfiles/{personal,work}/agents/skills`
+is the catalog both harnesses share (Pi reads it through `~/.agents`). A skill whose
+mechanics differ by harness keeps a Pi copy in `dotfiles/{personal,work}/pi/agent/skills`
+(linked into `~/.pi/agent/skills`) and a Claude Code copy in
+the profile's Claude Code plugin (`dotfiles/{personal,work}/claude/plugin/skills`,
+loaded from `~/.config/claude-code/profile/plugin` through `CLAUDE_CODE_PLUGIN_DIRS`,
+so a profile switch swaps it with the profile link). Its skills keep their bare names
+(`/review-and-fix`) unless another command takes one; `review-and-fix` and work's
+`heimdall-loop` are the current pairs. Claude's
+`review-and-fix` runs its subagents through the shared `review-reader` and
+`review-writer` agents in `dotfiles/common/claude/agents` (linked into `~/.claude/agents`)
+and picks their models with the `model-router` mod in `dotfiles/common/claude/mods`, which
+each profile loads through `CLAUDE_CODE_PLUGIN_DIRS`. The Agent tool accepts only model
+aliases, so the mod runs a subagent whose prompt starts with `Model: <id>` on that exact
+id; `pi-extensions/packages/statusline/src/claude-review-models.ts` lists the ids the
+session's picker offers, gated by ai-usage like Pi's `review_loop_models`.
+Back up or move conflicting local skill files rather than applying with `--force`. Profile switches change the managed
 skills and rule, not Claude’s sign-in, session history, or plugin state in the
 same macOS user account.
 
