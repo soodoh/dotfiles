@@ -75,6 +75,13 @@ final class ReaderTests {
       environment: ["PATH": "/usr/bin:/bin"])
     try requireEqual(streams.output.count, 131072)
     try requireEqual(streams.diagnostics.count, 131072)
+    // Callers gate on status; a long action redraws while it runs.
+    try requireEqual(try runProcess("/bin/sh", ["-c", "exit 3"], environment: [:]).status, 3)
+    var ticks = 0
+    let watched = try runProcess(
+      "/bin/sleep", ["0.3"], environment: [:], every: 0.05, tick: { ticks += 1 })
+    try requireEqual(watched.status, 0)
+    try require(ticks >= 2, "tick ran \(ticks) times while the child ran")
     try withTemporaryDirectory { root in
       let path = root.appendingPathComponent("usage.log").path
       appendDiagnostics(Data(repeating: 65, count: 70000), path: path)

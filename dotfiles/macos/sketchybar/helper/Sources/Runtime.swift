@@ -26,42 +26,78 @@ func runProcess(
   _ executable: String, _ arguments: [String], environment: [String: String],
   every interval: TimeInterval?, tick: () -> Void
 ) throws -> ProcessResult {
-  let process = Process()
-  process.executableURL = URL(fileURLWithPath: executable)
-  process.arguments = arguments
-  process.environment = environment
-  let output = Pipe()
+  // posix_spawn/waitpid, not Foundation.Process: waitUntilExit polls its run
+  // loop and added ~70ms to every Sketchybar call (a popover click makes
+  // several), while the call itself takes ~3ms.
   let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(
     "sketchybar-\(UUID().uuidString)")
-  guard
-    FileManager.default.createFile(
-      atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600])
-  else {
-    throw HelperError("Cannot create diagnostics file")
+  let diagnostics = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+  guard diagnostics >= 0 else { throw HelperError("Cannot create diagnostics file") }
+  defer {
+    close(diagnostics)
+    unlink(temporary.path)
   }
-  defer { try? FileManager.default.removeItem(at: temporary) }
-  let diagnostics = try FileHandle(forWritingTo: temporary)
-  defer { try? diagnostics.close() }
-  process.standardOutput = output
-  process.standardError = diagnostics
-  try process.run()
+  var pipeEnds: [Int32] = [0, 0]
+  guard pipe(&pipeEnds) == 0 else { throw HelperError("Cannot create output pipe") }
+  let reading = FileHandle(fileDescriptor: pipeEnds[0], closeOnDealloc: true)
+  var writing: Int32? = pipeEnds[1]
+  defer { if let writing { close(writing) } }
+
+  var attributes: posix_spawnattr_t?
+  posix_spawnattr_init(&attributes)
+  defer { posix_spawnattr_destroy(&attributes) }
+  // Only the three standard streams reach the child.
+  posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+  var actions: posix_spawn_file_actions_t?
+  posix_spawn_file_actions_init(&actions)
+  defer { posix_spawn_file_actions_destroy(&actions) }
+  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+  posix_spawn_file_actions_adddup2(&actions, pipeEnds[1], 1)
+  posix_spawn_file_actions_adddup2(&actions, diagnostics, 2)
+  let argv = ([executable] + arguments).map { strdup($0) } + [nil]
+  let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+  defer {
+    for pointer in argv { free(pointer) }
+    for pointer in envp { free(pointer) }
+  }
+  var pid: pid_t = 0
+  let spawned = posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
+  close(pipeEnds[1])
+  writing = nil
+  guard spawned == 0 else { throw HelperError("Cannot start \(executable)") }
+
   var data = Data()
   let reader = DispatchGroup()
   reader.enter()
   DispatchQueue.global().async {
-    data = output.fileHandleForReading.readDataToEndOfFile()
+    data = reading.readDataToEndOfFile()
     reader.leave()
   }
+  var status: Int32 = 0
+  var exited = false
+  func reap(_ options: Int32) throws {
+    while true {
+      let result = waitpid(pid, &status, options)
+      if result == pid { exited = true }
+      if result >= 0 { return }
+      if errno != EINTR { throw HelperError("Cannot wait for \(executable)") }
+    }
+  }
   if let interval {
-    while process.isRunning {
+    try reap(WNOHANG)
+    while !exited {
       Thread.sleep(forTimeInterval: interval)
       tick()
+      try reap(WNOHANG)
     }
   }
   reader.wait()
-  process.waitUntilExit()
+  if !exited { try reap(0) }
+  // Exit code, or 128 + signal like a shell.
+  let signal = status & 0x7f
   return ProcessResult(
-    status: process.terminationStatus, output: data, diagnostics: try Data(contentsOf: temporary))
+    status: signal == 0 ? (status >> 8) & 0xff : 128 + signal, output: data,
+    diagnostics: (try? Data(contentsOf: temporary)) ?? Data())
 }
 
 /// Start a process in its own session so it outlives Sketchybar's 60-second
