@@ -76,11 +76,17 @@ async function tokenRequest(
 	body: Record<string, string>,
 	previous?: OAuthCredential,
 ): Promise<OAuthCredential> {
-	const response = await send(ctx.fetch, TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams(body),
-	});
+	const response = await send(
+		ctx.fetch,
+		TOKEN_URL,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams(body),
+		},
+		// Codes and rotating refresh tokens are single-use.
+		{ retry: false },
+	);
 	const json: unknown = await response.json().catch(() => undefined);
 	if (!response.ok) {
 		const error = isRecord(json)

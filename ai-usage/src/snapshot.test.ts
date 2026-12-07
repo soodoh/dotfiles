@@ -145,6 +145,8 @@ describe("compact display", () => {
 
 	test("statusline brief uses the tightest unscoped window", () => {
 		expect(briefFor(anthropicData(10, 80), "ok", f)).toBe("80%");
+		// Stale numbers stay visible but marked, as in the bar.
+		expect(briefFor(anthropicData(10, 80), "ok", f, true)).toBe("80% !");
 		expect(
 			briefFor({ windows: [], balance: { kind: "left", usd: 12.4 } }, "ok", f),
 		).toBe("$12.40");

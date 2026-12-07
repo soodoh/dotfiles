@@ -369,6 +369,17 @@ export class UsageService {
 				}
 				outcome = { ok: false, message: describeError(error) };
 			}
+			// Drop the spent reset now, so a failed re-read never offers it again.
+			const resets = state.providers[id]?.data?.resets;
+			if (outcome.ok && resets) {
+				resets.items = resets.items.flatMap((item) =>
+					item.id !== resetId
+						? [item]
+						: item.count > 1
+							? [{ ...item, count: item.count - 1 }]
+							: [],
+				);
+			}
 			writeJsonAtomic(this.paths.state, state, 0o600);
 			const snapshot = await this.refreshLocked({ force: true, only: [id] });
 			this.effects.notify(provider.name, outcome.message);

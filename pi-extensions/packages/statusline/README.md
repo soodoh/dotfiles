@@ -129,9 +129,9 @@ The number belongs to whoever bills the request, not the model's maker:
 | `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used and days to reset, `(0% · 25d)`; `$X spent` without a budget |
 | Anthropic API key, CLIProxyAPI, Vertex, others                                   | Nothing (chip icon)                                                                 |
 
-When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. Resets and other detail stay in Sketchybar.
+When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Resets and other detail stay in Sketchybar.
 
-The `review_loop_models` tool reads the same snapshot: a provider whose highest recorded window is at or above 95% used is excluded; missing values do not exclude a model.
+The `review_loop_models` tool reads the same snapshot: a provider whose highest recorded window is at or above 95% used is excluded; missing values do not exclude a model. Providers the snapshot does not track, such as CLIProxyAPI or Vertex, are never excluded.
 
 ## Notes
 

@@ -272,6 +272,13 @@ describe("API-key balances", () => {
 			windows: [],
 			balance: { kind: "spent", usd: 2, resetAt: Date.UTC(2027, 0, 1) },
 		});
+		// A team default budget without your membership has no known spend.
+		expect(
+			parseLiteLlmUsage(key(null), {
+				team_info: { team_member_budget_table: { max_budget: 20 } },
+				team_memberships: [{ user_id: "someone", spend: 19 }],
+			}),
+		).toMatchObject({ windows: [], balance: { kind: "spent", usd: 2 } });
 		expect(
 			parseLiteLlmBudgetExceeded({
 				error: {

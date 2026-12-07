@@ -188,6 +188,24 @@ describe("refresh", () => {
 		expect(h.calls).toHaveLength(0);
 		expect(h.mode(h.paths.snapshot)).toBe(0o600);
 	});
+	test("a failed token refresh is not retried with the same refresh token", async () => {
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 60_000),
+			routes: {
+				// The server may have rotated the token before the response failed.
+				[TOKEN]: () => json({ error: "upstream" }, 502),
+			},
+		});
+		await h.service.refresh();
+		expect(
+			h.calls.filter((call) => `${call.method} ${call.url}` === TOKEN),
+		).toHaveLength(1);
+		const state = JSON.parse(readFileSync(h.paths.state, "utf8"));
+		expect(state.providers.openai.lastError).toBe(
+			"Token request failed (HTTP 502)",
+		);
+	});
 });
 
 describe("login", () => {
@@ -283,5 +301,43 @@ describe("reset", () => {
 			value: "None available",
 		});
 		expect(h.notifications).toContain("ChatGPT: ChatGPT limits reset");
+	});
+
+	test("a spent reset is not offered again when the follow-up read fails", async () => {
+		let consumed = false;
+		const credit = (id: string) => ({
+			id,
+			status: "available",
+			expires_at: NOW / 1000 + 86400,
+		});
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 3_600_000),
+			routes: {
+				[USAGE]: () => json(usageBody),
+				[CREDITS]: () =>
+					consumed
+						? json({ error: "unavailable" }, 503)
+						: json({ credits: [credit("credit_1"), credit("credit_2")] }),
+				[CONSUME]: () => {
+					consumed = true;
+					return json({ code: "reset" });
+				},
+			},
+		});
+		await h.service.refresh();
+		const { outcome, snapshot } = await h.service.reset("openai", "credit_1");
+		expect(outcome.ok).toBe(true);
+		const popup = snapshot.providers[0]?.popup ?? [];
+		expect(popup).toContainEqual({
+			kind: "detail",
+			title: "Limit resets",
+			value: "1 available · last observed",
+		});
+		expect(
+			popup.flatMap((row) =>
+				row.action?.type === "reset" ? [row.action.id] : [],
+			),
+		).toEqual(["credit_2"]);
 	});
 });

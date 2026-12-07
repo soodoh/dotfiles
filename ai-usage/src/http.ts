@@ -43,27 +43,35 @@ export function retryAfterMs(
 	return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
-/** One bounded retry for network failures and transient 5xx; never for 4xx/429. */
+/**
+ * One bounded retry for network failures and transient 5xx; never for 4xx/429.
+ * Pass `retry: false` for requests that consume a single-use input (OAuth
+ * codes, rotating refresh tokens): a timed-out first attempt may already have
+ * spent it.
+ */
 export async function send(
 	fetchImpl: FetchLike,
 	url: string,
 	init: RequestInit = {},
-	timeoutMs = REQUEST_TIMEOUT_MS,
+	options: { timeoutMs?: number; retry?: boolean } = {},
 ): Promise<Response> {
+	const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+	const attempts = options.retry === false ? 1 : 2;
 	for (let attempt = 0; ; attempt++) {
+		const last = attempt + 1 >= attempts;
 		try {
 			const response = await fetchImpl(url, {
 				...init,
 				signal: AbortSignal.timeout(timeoutMs),
 			});
-			if (attempt === 0 && TRANSIENT_STATUSES.has(response.status)) {
+			if (!last && TRANSIENT_STATUSES.has(response.status)) {
 				await response.body?.cancel().catch(() => undefined);
 				await Bun.sleep(250);
 				continue;
 			}
 			return response;
 		} catch (error) {
-			if (attempt > 0) throw error;
+			if (last) throw error;
 			await Bun.sleep(250);
 		}
 	}

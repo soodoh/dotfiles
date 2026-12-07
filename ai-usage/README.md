@@ -11,21 +11,22 @@ only Sketchybar and desktop notifications are macOS-specific.
 
 ## Providers
 
-| Provider     | Sign-in                                                    | Shows                                                                                        | Resets         |
-| ------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------- |
-| `copilot`    | GitHub device code (`ai-usage login copilot`)              | Premium quota % used, days to monthly reset                                                  | —              |
-| `openai`     | ChatGPT browser sign-in (device code if port 1455 is busy) | Reported windows (5-hour, weekly…) % used, credits                                           | List and spend |
-| `anthropic`  | claude.ai browser sign-in (`user:profile user:inference`)  | 5-hour over weekly % used, model-scoped weeklies in the popover                              | List and spend |
-| `openrouter` | `OPENROUTER_API_KEY` from mise secrets                     | Credits left                                                                                 | —              |
-| `llm-hub`    | `LLM_HUB_API_KEY` from mise secrets + `base_url`           | % of budget used and days to reset (key budget, else your team-member budget); spend if none | —              |
+| Provider     | Sign-in                                                    | Shows                                                                                                   | Resets         |
+| ------------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
+| `copilot`    | GitHub device code (`ai-usage login copilot`)              | Premium quota % used, days to monthly reset                                                             | —              |
+| `openai`     | ChatGPT browser sign-in (device code if port 1455 is busy) | Reported windows (5-hour, weekly…) % used, credits                                                      | List and spend |
+| `anthropic`  | claude.ai browser sign-in (`user:profile user:inference`)  | 5-hour over weekly % used, model-scoped weeklies in the popover                                         | List and spend |
+| `openrouter` | `OPENROUTER_API_KEY` from mise secrets                     | Credits left                                                                                            | —              |
+| `llm-hub`    | `LLM_HUB_API_KEY` from mise secrets + `base_url`           | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies | —              |
 
 Each sign-in is this service's own session. OpenAI and Anthropic rotate
 renewal tokens, so sharing Pi's, Codex's, or Claude Code's login would sign one
 of them out. Only one ai-usage process renews tokens at a time (a kernel
-`flock`), and a rotated token is saved before it is used. Usage and reset
-endpoints for ChatGPT and Claude are unofficial (as used by the Codex desktop
-app and Claude Code); the Claude client is Claude Code's public client, as Pi
-already uses.
+`flock`), a rotated token is saved before it is used, and token requests are
+never retried (a timed-out attempt may already have spent the old token).
+Usage and reset endpoints for ChatGPT and Claude are unofficial (as used by the
+Codex desktop app and Claude Code); the Claude client is Claude Code's public
+client, as Pi already uses.
 
 ## Configuration
 
@@ -73,9 +74,11 @@ ai-usage reset <id> <reset-id>
 ```
 
 `refresh` without `--wait` returns current data immediately when another
-refresh holds the lock. `reset` re-lists the provider's resets before spending
-one, then refreshes that provider. `line` prints statusline text from the
-cached snapshot for harnesses without a richer adapter.
+refresh holds the lock. `reset` spends one reset (ChatGPT re-lists its credits
+first; Claude's claim rejects unknown grants itself, sparing the hourly grant
+read), drops it from stored data, then refreshes that provider. `line` prints
+statusline text from the cached snapshot for harnesses without a richer
+adapter.
 
 ## Files
 
@@ -93,9 +96,9 @@ Overrides for tests and experiments: `AI_USAGE_CONFIG`, `AI_USAGE_STATE_DIR`,
 Per provider: `id`, `name`, `icon`, `auth` (`ok`, `signed_out`,
 `reauth_required`), `stale`, `fetchedAt`, `baseUrls` (endpoints a harness may
 point at), `usedPercent` (highest unscoped window, unrounded), `brief`
-(statusline text: one number, `!` for sign-in problems), `compact` (Sketchybar:
-one-line text, or a 5-hour/weekly `fraction` with per-line levels and a `↻n`
-suffix), and `popup` rows. Action rows carry `reset`, `login`, or `retry` with
+(statusline text: one number, `!` for sign-in problems, a trailing ` !` when
+stale), `compact` (Sketchybar: one-line text, or a 5-hour/weekly `fraction`
+with per-line levels and a `↻n` suffix), and `popup` rows. Action rows carry `reset`, `login`, or `retry` with
 validated ids. Monthly quotas and dollar budgets add days to reset, as
 `73% (20d)` in Sketchybar and `73% · 20d` in statuslines. LLM Hub's budget is
 the key's own `max_budget`, else the user's team-member budget from

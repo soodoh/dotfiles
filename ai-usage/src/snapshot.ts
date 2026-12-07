@@ -170,12 +170,15 @@ export function compactFor(
 	return { kind: "text", text: `?${staleMark}`, level: "dim" };
 }
 
+/** Statusline text: one number, `!` for sign-in problems, ` !` when stale. */
 export function briefFor(
 	data: ProviderData | undefined,
 	auth: AuthStatus,
 	f: Formatter,
+	stale = false,
 ): string {
 	if (auth !== "ok") return "!";
+	const mark = stale ? " !" : "";
 	const windows = primaryWindows(data);
 	if (windows.length > 0) {
 		const tightest = windows.reduce((a, b) =>
@@ -185,13 +188,13 @@ export function briefFor(
 		return showsCountdown(tightest) &&
 			tightest.resetAt &&
 			tightest.resetAt > f.now
-			? `${used} · ${f.countdown(tightest.resetAt)}`
-			: used;
+			? `${used} · ${f.countdown(tightest.resetAt)}${mark}`
+			: `${used}${mark}`;
 	}
 	if (data?.balance) {
 		return data.balance.kind === "spent"
-			? `${money(data.balance.usd)} spent`
-			: money(data.balance.usd);
+			? `${money(data.balance.usd)} spent${mark}`
+			: `${money(data.balance.usd)}${mark}`;
 	}
 	return "?";
 }
@@ -625,7 +628,7 @@ export function buildSnapshot(options: {
 				fetchedAt: state?.fetchedAt,
 				baseUrls: provider.baseUrls?.(options.config.settings[id] ?? {}) ?? [],
 				usedPercent: used.length ? Math.max(...used) : undefined,
-				brief: briefFor(data, auth, f),
+				brief: briefFor(data, auth, f, stale),
 				// While a device sign-in is pending, the bar shows its code.
 				compact: pending
 					? { kind: "text", text: pending.code, level: "warn" }

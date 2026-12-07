@@ -74,11 +74,20 @@ async function tokenRequest(
 	body: Record<string, string>,
 	previous?: OAuthCredential,
 ): Promise<OAuthCredential> {
-	const response = await send(ctx.fetch, TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/json", Accept: "application/json" },
-		body: JSON.stringify(body),
-	});
+	const response = await send(
+		ctx.fetch,
+		TOKEN_URL,
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+			},
+			body: JSON.stringify(body),
+		},
+		// Codes and rotating refresh tokens are single-use.
+		{ retry: false },
+	);
 	const json: unknown = await response.json().catch(() => undefined);
 	if (!response.ok) {
 		const error = isRecord(json) ? nonEmptyString(json.error) : undefined;
@@ -399,10 +408,8 @@ export const anthropic: Provider = {
 		}
 	},
 	async reset(ctx, id) {
-		const grants = await readGrants(ctx);
-		const grant = grants.find((item) => item.id === id);
-		if (!grant)
-			return { ok: false, message: "That reset is no longer available" };
+		// No grant re-read first: that endpoint is read at most hourly, and the
+		// claim itself rejects unknown or out-of-order grants.
 		const credential = await ensureProfile(ctx);
 		if (!credential.organizationId) {
 			return { ok: false, message: "Claude did not report your organization" };
@@ -419,7 +426,7 @@ export const anthropic: Provider = {
 					request_id: crypto.randomUUID(),
 				}),
 			},
-			25_000,
+			{ timeoutMs: 25_000 },
 		);
 		if (response.status === 403) {
 			const text = await response.text().catch(() => "");

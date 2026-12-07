@@ -117,11 +117,17 @@ export function parseLiteLlmUsage(
 			entry.user_id !== undefined &&
 			entry.user_id === info.user_id,
 	);
-	const memberTable = isRecord(membership?.litellm_budget_table)
-		? membership.litellm_budget_table
-		: isRecord(teamInfo.team_member_budget_table)
-			? teamInfo.team_member_budget_table
-			: undefined;
+	// Only a matched membership reports your spend; without it a member budget
+	// would show a confident 0%.
+	const memberSpend = finite(membership?.spend);
+	const memberTable =
+		memberSpend === undefined
+			? undefined
+			: isRecord(membership?.litellm_budget_table)
+				? membership.litellm_budget_table
+				: isRecord(teamInfo.team_member_budget_table)
+					? teamInfo.team_member_budget_table
+					: undefined;
 	const memberLimit = finite(memberTable?.max_budget);
 	let budget: Budget | undefined;
 	if (keyLimit !== undefined && keyLimit > 0) {
@@ -132,10 +138,14 @@ export function parseLiteLlmUsage(
 			resetAt: timestamp(info.budget_reset_at),
 			seconds: liteLlmDuration(info.budget_duration),
 		};
-	} else if (memberLimit !== undefined && memberLimit > 0) {
+	} else if (
+		memberSpend !== undefined &&
+		memberLimit !== undefined &&
+		memberLimit > 0
+	) {
 		budget = {
 			scope: "member",
-			spend: finite(membership?.spend) ?? 0,
+			spend: memberSpend,
 			limit: memberLimit,
 			resetAt: timestamp(memberTable?.budget_reset_at),
 			seconds: liteLlmDuration(memberTable?.budget_duration),
