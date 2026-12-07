@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import {
 	mkdir,
 	mkdtemp,
@@ -38,7 +38,10 @@ beforeEach(async () => {
 	await symlink(checkout, join(home, ".local/share/dotfiles"));
 });
 
+const children: ChildProcess[] = [];
+
 afterEach(async () => {
+	for (const child of children.splice(0)) child.kill();
 	await rm(home, { recursive: true, force: true });
 });
 
@@ -64,6 +67,10 @@ function run(
 		"CLAUDE_CODE_USE_BEDROCK",
 		"CLAUDE_CODE_USE_VERTEX",
 		"CLAUDE_CODE_USE_FOUNDRY",
+		// A session running these tests must not lend its own settings.
+		"CLAUDE_PID",
+		"CLAUDE_CONFIG_DIR",
+		"CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 	]) {
 		if (!(key in extra)) delete env[key];
 	}
@@ -286,4 +293,94 @@ test("rows wrap between sections to fit COLUMNS, since Claude truncates them", (
 	expect(
 		stripVTControlCharacters(run(input, { COLUMNS: "500" })).split("\n"),
 	).toEqual([oneRow]);
+});
+
+test("context is measured against the auto-compact window the session's settings resolve", async () => {
+	// A stand-in for the Claude process: its argv carries `--settings` the way
+	// the launchers pass it, inline JSON (work) or a path (personal).
+	const claude = (settings: string, ...extra: string[]) => {
+		const child = spawn(
+			process.execPath,
+			[
+				"-e",
+				"setInterval(() => {}, 1000)",
+				"--",
+				...extra,
+				"--settings",
+				settings,
+			],
+			{ stdio: "ignore" },
+		);
+		children.push(child);
+		return String(child.pid);
+	};
+	const status = (id: string, extra: Record<string, string>) =>
+		stripVTControlCharacters(
+			run(
+				JSON.stringify({
+					model: { id, display_name: "M" },
+					workspace: { current_dir: home, project_dir: home },
+					context_window: {
+						used_percentage: 13.6,
+						context_window_size: 1000000,
+						current_usage: {
+							input_tokens: 6000,
+							cache_creation_input_tokens: 0,
+							cache_read_input_tokens: 130000,
+						},
+					},
+				}),
+				extra,
+			),
+		).split(SEP)[1];
+	const user = (settings: object) =>
+		writeFile(join(home, ".claude/settings.json"), JSON.stringify(settings));
+	await mkdir(join(home, ".claude"), { recursive: true });
+	await user({ modelSettings: { "claude-opus-5-5": { effortLevel: "high" } } });
+
+	// Work `cc`: inline JSON whose strings hold spaces and option-like text.
+	const work = claude(
+		JSON.stringify({
+			modelPicker: {
+				options: [{ model: "x", description: "Not --settings {" }],
+			},
+			modelSettings: {
+				"copilot/gpt-6.2-sol": { autoCompactWindow: 272000 },
+				"claude-haiku-5-5": { autoCompactWindow: 100000 },
+			},
+		}),
+	);
+	expect(status("copilot/gpt-6.2-sol", { CLAUDE_PID: work })).toBe(
+		`${CTX} 50.0%/272k`,
+	);
+	// A gateway's dotted Claude id resolves to the canonical entry.
+	expect(status("copilot/claude-haiku-5.5", { CLAUDE_PID: work })).toBe(
+		`${CTX} 136.0%/100k`,
+	);
+	// No entry for the model: the reported window stands.
+	expect(status("copilot/claude-opus-5.5", { CLAUDE_PID: work })).toBe(
+		`${CTX} 13.6%/1.0M`,
+	);
+	// The environment variable outranks every settings file.
+	expect(
+		status("copilot/gpt-6.2-sol", {
+			CLAUDE_PID: work,
+			CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200k",
+		}),
+	).toBe(`${CTX} 68.0%/200k`);
+
+	// Personal `cc`: a settings path; a higher file's top-level window beats a
+	// lower file's per-model entry, and values under 100k are ignored.
+	const session = join(home, "session-settings.json");
+	await writeFile(session, JSON.stringify({ autoCompactWindow: 400000 }));
+	await user({
+		modelSettings: { "claude-opus-5-5": { autoCompactWindow: 300000 } },
+	});
+	const personal = claude(session);
+	expect(status("claude-opus-5-5", { CLAUDE_PID: personal })).toBe(
+		`${CTX} 34.0%/400k`,
+	);
+	expect(status("claude-opus-5-5", {})).toBe(`${CTX} 45.3%/300k`);
+	await user({ autoCompactWindow: 50000 });
+	expect(status("claude-opus-5-5", {})).toBe(`${CTX} 13.6%/1.0M`);
 });

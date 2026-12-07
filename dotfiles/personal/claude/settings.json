@@ -6,6 +6,10 @@
   "attribution": {
     "commit": ""
   },
+  "permissions": {
+    "defaultMode": "bypassPermissions"
+  },
+  "model": "opus",
   "hooks": {
     "SessionStart": [
       {
@@ -134,7 +138,6 @@
     "command": "bun \"$HOME/.local/share/dotfiles/pi-extensions/packages/statusline/src/claude-statusline.ts\"",
     "hideVimModeIndicator": true
   },
-  "model": "opus",
   "enabledPlugins": {
     "swift-lsp@claude-plugins-official": true
   },
@@ -146,10 +149,7 @@
   },
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
+  "disableAutoMode": "disable",
   "theme": "dark",
-  "editorMode": "vim",
-  "permissions": {
-    "defaultMode": "bypassPermissions"
-  },
-  "disableAutoMode": "disable"
+  "editorMode": "vim"
 }

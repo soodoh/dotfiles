@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { claudeAutoCompactWindow, effectiveContext } from "./claude-context";
 import { readGitStatus } from "./git-status";
 import {
 	hexToAnsi,
@@ -91,9 +92,15 @@ async function main(): Promise<void> {
 		data.fast_mode === true ? 1 : 0,
 	);
 	const effort = nestedRecord(data, "effort")?.level;
-	const context = nestedRecord(data, "context_window");
-	const percent = context?.used_percentage;
-	const window = context?.context_window_size;
+	const projectDir =
+		nestedRecord(data, "workspace")?.project_dir ?? cwd ?? process.cwd();
+	const { percent, window } = effectiveContext(
+		nestedRecord(data, "context_window"),
+		claudeAutoCompactWindow(
+			typeof modelInfo?.id === "string" ? modelInfo.id : undefined,
+			typeof projectDir === "string" ? projectDir : process.cwd(),
+		),
+	);
 	const vimMode = nestedRecord(data, "vim")?.mode;
 	const lines = wrapLineParts(
 		[
@@ -105,13 +112,7 @@ async function main(): Promise<void> {
 				? renderThinking(theme, effort)
 				: undefined,
 			git ? renderGit(theme, git) : undefined,
-			// Claude Code does not report its auto-compact setting to statuslines.
-			renderContext(
-				theme,
-				typeof percent === "number" ? percent : undefined,
-				typeof window === "number" ? window : undefined,
-				false,
-			),
+			renderContext(theme, percent, window, false),
 		],
 		rowWidth(process.env.COLUMNS),
 	);
