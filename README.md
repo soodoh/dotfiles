@@ -208,9 +208,9 @@ skill files rather than applying with `--force`. Profile switches change the man
 skills and rule, not Claude’s sign-in, session history, or plugin state in the
 same macOS user account.
 
-Use native Claude sign-in, web search, subagents, and session history. After
-[Moshi pairing](#other-manual-steps), run `mise run configure:claude-hooks` once to
-install the native Herdr pane-state and Moshi notification hooks.
+Use native Claude sign-in, web search, subagents, and session history. Bootstrap and
+update install the native Herdr pane-state and Moshi notification hooks into
+`~/.claude`; Pi gets the same state from the local `agent-state` extension.
 
 **MCP access**
 
@@ -289,10 +289,10 @@ for installation and usage.
 
       ```bash
       moshi-hook pair --token "$(pbpaste)"
-      moshi-hook install
       moshi-hook status
       ```
 
+    - Bootstrap already installs the Claude hooks, and Pi uses its local extension, so do not run a bare `moshi-hook install`; it also generates Pi hooks that this setup disables.
     - If the running daemon does not pick up the new pairing, restart it with `launchctl kickstart -k "gui/$(id -u)/dev.mise.moshi-hook"`, then check `moshi-hook status` again. This is a troubleshooting restart, not a required service-start step after bootstrap.
 
 ### Manual steps for Work macOS

@@ -305,6 +305,7 @@ description = "Install repository dependencies and configure managed integration
 run = [
   { task = "bootstrap:pi" },
   { task = "configure:terminal-browser-skill" },
+  { task = "configure:claude-hooks" },
   { task = "bootstrap:herdr-plugins" },
   { task = "configure:docker-compose-plugin" },
 ]
@@ -343,9 +344,15 @@ run = "python3 dotfiles/common/mise/tailscale_macos.py"
 [tasks."bootstrap:pi"]
 run = "bun ci --cwd pi-extensions"
 
+# Pi reports Herdr and Moshi state through pi-extensions/packages/agent-state.
+# Claude uses the vendor hooks; both installers are idempotent and need no pairing.
 [tasks."configure:claude-hooks"]
-description = "Install native Claude Code integrations after pairing Moshi"
-run = ["herdr integration install claude", "moshi-hook install --target claude"]
+description = "Install Herdr pane-state and (on macOS) Moshi hooks into Claude Code"
+run = '''
+set -e
+herdr integration install claude
+[ "$(uname -s)" != Darwin ] || moshi-hook install --target claude
+'''
 
 [tasks."configure:terminal-browser-skill"]
 description = "Link terminal-browser's bundled skill into Pi and Claude Code on macOS"
@@ -503,6 +510,7 @@ fi''',
   { task = "update:neovim" },
   { task = "update:packages" },
   { task = "update:herdr-plugins" },
+  { task = "configure:claude-hooks" },
 ]
 
 [tasks."update:tools"]
