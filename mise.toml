@@ -113,6 +113,8 @@ bin_path = "bin"
 "brew:colima" = { version = "latest", os = "macos" }
 "brew:tailscale" = { version = "latest", os = "macos" }
 "brew:mas" = { version = "latest", os = "macos" }
+# home-lab's pinned Komodo km macOS release binary loads libssl from this keg.
+"brew:openssl@3" = { version = "latest", os = "macos" }
 "mas:937984704" = { version = "latest", os = "macos" }
 "mas:1474276998" = { version = "latest", os = "macos" }
 # Ordinary third-party taps are resolved natively by the minimum mise version.
