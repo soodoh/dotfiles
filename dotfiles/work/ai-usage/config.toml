@@ -2,6 +2,10 @@
 # Sign-ins: the Sketchybar popover. API keys: mise secrets.
 providers = ["copilot", "llm-hub", "openai", "anthropic"]
 
+# The local copilot-api gateway used by `ccc`; attributes its usage to Copilot.
+[copilot]
+base_url = "http://127.0.0.1:4141"
+
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
 api_key_env = "LLM_HUB_API_KEY"

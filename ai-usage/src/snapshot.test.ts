@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseConfig } from "./config";
 import { Formatter } from "./format";
 import { briefFor, briefPartsFor, buildSnapshot, compactFor } from "./snapshot";
 import { NOW } from "./test-support";
@@ -337,6 +338,23 @@ describe("snapshot", () => {
 			title: "Limit resets",
 			value: "3 available",
 		});
+	});
+
+	test("a configured local gateway attributes harness sessions to Copilot", () => {
+		const snapshot = buildSnapshot({
+			config: parseConfig(
+				'providers = ["copilot"]\n[copilot]\nbase_url = "http://127.0.0.1:4141/"\n',
+			),
+			state: { version: 1, providers: {} },
+			availability: () => ({
+				ready: false,
+				reason: "Not signed in",
+				fix: "Sign in",
+				signIn: true,
+			}),
+			now: NOW,
+		});
+		expect(snapshot.providers[0]?.baseUrls).toEqual(["http://127.0.0.1:4141"]);
 	});
 
 	test("missing API keys explain the fix instead of offering sign-in", () => {

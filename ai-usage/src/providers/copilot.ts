@@ -136,6 +136,8 @@ export const copilot: Provider = {
 	icon: "\uF09B",
 	auth: "login",
 	availability: (ctx) => signedIn(ctx, "copilot"),
+	// Optional local gateway (copilot-api) that bills harness requests here.
+	baseUrls: (settings) => (settings.baseUrl ? [settings.baseUrl] : []),
 	async fetch(ctx) {
 		const response = await send(
 			ctx.fetch,

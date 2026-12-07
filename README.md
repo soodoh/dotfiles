@@ -163,12 +163,38 @@ mise --env personal-macos run configure:terminal-browser-skill
 
 Open a fresh Fish shell and run `claude auth login` with the account approved
 for that Mac.
-Use `cc` to launch with the installed profile’s connectors and skip routine tool
-approvals. Claude can run commands with your account’s access; use it only in
+Each profile defines its launchers in `dotfiles/{personal,work}/claude/launchers.fish`.
+They all start Claude with the installed profile’s connectors and skip routine tool
+approvals:
+
+| Profile  | Launcher | Billing provider                                     |
+| -------- | -------- | ---------------------------------------------------- |
+| personal | `cc`     | Anthropic subscription                               |
+| work     | `ccp`    | Anthropic subscription                               |
+| work     | `ccl`    | LLM Hub, using `LLM_HUB_BASE_URL` and `LLM_HUB_API_KEY` from mise secrets |
+| work     | `ccc`    | GitHub Copilot, through the local `copilot-api` gateway |
+
+Work launchers replace any inherited `ANTHROPIC_*` endpoint and key, so the
+statusline icon and usage always match the provider that bills the session.
+Before the first `ccc`, sign the gateway in to the GitHub account with the Copilot
+seat (a device-code flow), then restart its LaunchAgent so it serves more than setup:
+
+```bash
+copilot-api auth login --provider copilot
+launchctl kickstart -k "gui/$(id -u)/dev.mise.copilot-api"
+```
+
+The gateway listens only on `127.0.0.1:4141`, without gateway keys, and sends
+Copilot traffic through the work proxy. Its sign-in, generated `config.json`, and
+usage database stay in `~/.local/share/copilot-api`; logs are in
+`~/Library/Logs/copilot-api*.log`. It calls an unofficial Copilot API, so keep
+usage interactive: GitHub may flag excessive automated traffic.
+
+Claude can run commands with your account’s access; use it only in
 trusted workspaces, ideally isolated. YNAB mutations still require explicit
 approval, and first-run, trust, and managed-policy prompts can still apply.
-Use `cc --permission-mode default` for the same connectors with routine approvals,
-or `command cc` for the C compiler in Fish.
+Pass `--permission-mode default` to any launcher for the same connectors with
+routine approvals. In Fish, `command cc` still runs the C compiler.
 
 Mise merges the UI defaults and statusline into `~/.claude/settings.json`
 without replacing unrelated preferences, hooks, or plugins. The statusline
@@ -192,11 +218,11 @@ install the native Herdr pane-state and Moshi notification hooks.
   write-enabled YNAB server. Preview the exact changes and approve the mutation
   prompt; reads and previews do not prompt. When updating YNAB, review its
   mutation catalog against `dotfiles/personal/claude/session-settings.json`.
-- On work, authenticate Glean and Mixpanel from `/mcp` inside `cc`. Azure and
+- On work, authenticate Glean and Mixpanel from `/mcp` inside a work launcher. Azure and
   Azure Test retain separate logins and read-only mode; Grafana dev/prod retain
   their existing bridge and write access. Azure DevOps keeps the existing PAT
   and pipeline capabilities, and Figma uses the work API key.
-- Work `cc` uses native Claude deny rules for [documented Mixpanel mutations](https://docs.mixpanel.com/docs/mcp#available-tools),
+- Work launchers use native Claude deny rules for [documented Mixpanel mutations](https://docs.mixpanel.com/docs/mcp#available-tools),
   not Pi's tool allowlists. New tools can be available unless a deny rule or the
   server's own access controls block them. These rules apply to the configured
   Mixpanel connector, not shell access. Both agents use the same work routing
@@ -217,7 +243,7 @@ for server in gws-calendar gws-gmail gws-docs gws-sheets gws-slides
 end
 ```
 
-In `cc`, use `/mcp` to authorize each service separately. The OAuth app must
+In a work launcher, use `/mcp` to authorize each service separately. The OAuth app must
 allow `http://localhost:8080/callback`; connect one service at a time so they don't
 compete for port 8080. Gmail requests only `gmail.readonly`. The other servers
 request event or document read/write scopes, plus calendar-list lookup for

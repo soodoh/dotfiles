@@ -3,8 +3,16 @@ abbr -a vim        nvim
 abbr -a v          nvim
 abbr -a l          ls -lAFh
 
+# Claude Code launchers wrap the installed profile's connectors; each profile
+# defines its own launcher names in launchers.fish.
 if test -L ~/.config/claude-code/profile
-    alias cc 'claude --mcp-config ~/.config/claude-code/{common,profile}/mcp.json --settings ~/.config/claude-code/profile/session-settings.json --permission-mode bypassPermissions'
+    function __claude_code_args
+        printf '%s\n' --mcp-config ~/.config/claude-code/{common,profile}/mcp.json \
+            --settings ~/.config/claude-code/profile/session-settings.json \
+            --permission-mode bypassPermissions
+    end
+    test -f ~/.config/claude-code/profile/launchers.fish
+    and source ~/.config/claude-code/profile/launchers.fish
 end
 
 ########### START Git abbreviations

@@ -3,10 +3,14 @@
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CONFIG = Path(__file__).with_name("config.fish").resolve()
+ABBREVIATIONS = CONFIG.parent / "custom/conf.d/abbreviations.fish"
+PROFILES = CONFIG.parents[2]
 FISH = shutil.which("fish")
 
 
@@ -117,48 +121,124 @@ class AutostartTests(unittest.TestCase):
                 )
 
 
-class ClaudeShortcutTests(unittest.TestCase):
-    def test_claude_alias_uses_installed_profile_and_preserves_arguments(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp).resolve()
-            bin_dir = home / "bin"
-            bin_dir.mkdir()
-            claude = bin_dir / "claude"
-            claude.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
-            claude.chmod(0o755)
-            config = home / ".config/claude-code"
-            (config / "common").mkdir(parents=True)
-            (config / "common/mcp.json").touch()
-            aliases = CONFIG.parent / "custom/conf.d/abbreviations.fish"
+class ClaudeLauncherTests(unittest.TestCase):
+    PROVIDER_VARIABLES = (
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+    )
+    # A shell that previously targeted another provider must not leak into a launch.
+    STALE = {
+        "ANTHROPIC_BASE_URL": "https://stale.example",
+        "ANTHROPIC_AUTH_TOKEN": "stale-token",
+        "ANTHROPIC_API_KEY": "stale-api-key",
+    }
+    HUB = {"LLM_HUB_BASE_URL": "https://hub.example", "LLM_HUB_API_KEY": "hub-key"}
 
-            def run():
-                return subprocess.run(
-                    [FISH, "--no-config", "--command",
-                     'source "$ABBREVIATIONS"; functions -q cc; and cc --resume "a session"'],
-                    env={"HOME": str(home), "PATH": str(bin_dir), "ABBREVIATIONS": str(aliases)},
-                    capture_output=True, text=True, check=False, timeout=5,
-                )
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        claude = bin_dir / "claude"
+        names = " ".join(self.PROVIDER_VARIABLES)
+        claude.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@"\nprintf "%s\\n" --env\n'
+            f"for name in {names}; do\n"
+            '  eval "value=\\${$name-<unset>}"; printf "%s=%s\\n" "$name" "$value"\n'
+            "done\n"
+        )
+        claude.chmod(0o755)
+        self.path = f"{bin_dir}:/usr/bin:/bin"
+        self.config = self.home / ".config/claude-code"
+        (self.config / "common").mkdir(parents=True)
+        (self.config / "common/mcp.json").touch()
 
-            self.assertNotEqual(run().returncode, 0)  # Leave the compiler alone without a profile.
-            link = config / "profile"
-            for name in ("personal", "work"):
-                with self.subTest(profile=name):
-                    profile = home / f"{name} checkout"
-                    profile.mkdir()
-                    (profile / "mcp.json").touch()
-                    (profile / "session-settings.json").touch()
-                    link.unlink(missing_ok=True)
-                    link.symlink_to(profile, target_is_directory=True)
-                    launched = run()
-                    self.assertEqual(launched.returncode, 0, launched.stderr)
-                    args = launched.stdout.splitlines()
-                    self.assertTrue(Path(args[2]).samefile(profile / "mcp.json"))
-                    self.assertTrue(Path(args[4]).samefile(profile / "session-settings.json"))
+    def install_profile(self, name):
+        # A path with spaces proves launcher arguments stay intact.
+        profile = self.home / f"{name} checkout"
+        profile.mkdir()
+        (profile / "mcp.json").touch()
+        (profile / "session-settings.json").touch()
+        (profile / "launchers.fish").symlink_to(PROFILES / name / "claude/launchers.fish")
+        link = self.config / "profile"
+        link.unlink(missing_ok=True)
+        link.symlink_to(profile, target_is_directory=True)
+
+    def run_fish(self, command, extra=None):
+        return subprocess.run(
+            [FISH, "--no-config", "--command", f'source "$ABBREVIATIONS"; {command}'],
+            env={"HOME": str(self.home), "PATH": self.path,
+                 "ABBREVIATIONS": str(ABBREVIATIONS), **(extra or {})},
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+
+    def launch(self, launcher, extra=None):
+        result = self.run_fish(f'{launcher} --resume "a session"', extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.splitlines()
+        split = output.index("--env")
+        environment = dict(line.split("=", 1) for line in output[split + 1:])
+        return output[:split], {k: v for k, v in environment.items() if v != "<unset>"}
+
+    def defined(self):
+        result = self.run_fish("for f in cc ccp ccl ccc; functions -q $f; and echo $f; end")
+        return result.stdout.split()
+
+    def test_no_launchers_without_an_installed_profile(self):
+        self.assertEqual(self.defined(), [])  # Leave the C compiler alone.
+
+    def test_launchers_use_installed_profile_and_preserve_arguments(self):
+        link = self.config / "profile"
+        for profile, launchers in (("personal", ["cc"]), ("work", ["ccp", "ccl", "ccc"])):
+            self.install_profile(profile)
+            with self.subTest(profile=profile):
+                self.assertEqual(self.defined(), launchers)
+            for launcher in launchers:
+                with self.subTest(profile=profile, launcher=launcher):
+                    args, _ = self.launch(launcher, self.HUB)
+                    self.assertTrue(Path(args[2]).samefile(link / "mcp.json"))
                     self.assertEqual(args, [
-                        "--mcp-config", str(config / "common/mcp.json"), str(link / "mcp.json"),
+                        "--mcp-config", str(self.config / "common/mcp.json"), str(link / "mcp.json"),
                         "--settings", str(link / "session-settings.json"),
                         "--permission-mode", "bypassPermissions", "--resume", "a session",
                     ])
+
+    def test_work_launchers_select_one_billing_provider(self):
+        self.install_profile("work")
+        _, environment = self.launch("ccp", self.STALE)
+        self.assertEqual(environment, {})
+
+        _, environment = self.launch("ccl", {**self.STALE, **self.HUB})
+        self.assertEqual(environment, {
+            "ANTHROPIC_BASE_URL": "https://hub.example",
+            "ANTHROPIC_AUTH_TOKEN": "hub-key",
+        })
+
+        _, environment = self.launch("ccc", self.STALE)
+        self.assertNotIn("ANTHROPIC_API_KEY", environment)
+        self.assertNotEqual(environment["ANTHROPIC_AUTH_TOKEN"], "stale-token")
+        gateway = urlsplit(environment["ANTHROPIC_BASE_URL"])
+
+        # The statusline attributes a session by matching its endpoint host to
+        # ai-usage's base_url, and ccc needs the gateway the LaunchAgent serves.
+        usage = tomllib.loads((PROFILES / "work/ai-usage/config.toml").read_text())
+        self.assertEqual(gateway.netloc, urlsplit(usage["copilot"]["base_url"]).netloc)
+        work = tomllib.loads((PROFILES.parent / "mise.work-macos.toml").read_text())
+        args = work["bootstrap"]["macos"]["launchd"]["agents"]["copilot-api"]["args"]
+        self.assertEqual(args[args.index("--host") + 1], gateway.hostname)
+        self.assertEqual(int(args[args.index("--port") + 1]), gateway.port)
+
+    def test_llm_hub_launcher_requires_its_endpoint_and_key(self):
+        self.install_profile("work")
+        for missing in self.HUB:
+            with self.subTest(missing=missing):
+                result = self.run_fish("ccl", {**self.STALE, **self.HUB, missing: ""})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("--env", result.stdout)  # Claude never started.
+                self.assertIn(missing, result.stderr)
 
 
 if __name__ == "__main__":

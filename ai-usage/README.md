@@ -37,10 +37,17 @@ Each profile links its own `~/.config/ai-usage/config.toml` (see
 providers = ["copilot", "llm-hub", "openai", "anthropic"]   # display order
 refresh_minutes = 5                                          # optional
 
+[copilot]
+base_url = "http://127.0.0.1:4141"                           # optional local gateway
+
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
 api_key_env = "LLM_HUB_API_KEY"                              # default
 ```
+
+Statuslines attribute a harness to the provider whose `base_url` host matches
+its endpoint. Copilot's `base_url` is only for attribution: name the local
+gateway (such as `copilot-api`) that a harness uses to bill the Copilot seat.
 
 Unlisted providers are never contacted. Listed providers without a sign-in or
 key show as signed out, which is the remaining setup.
