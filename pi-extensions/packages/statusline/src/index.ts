@@ -6,11 +6,7 @@ import type {
 
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 
-import {
-	truncateToWidth,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import {
 	defaultGitStatusStore,
 	GIT_REFRESH_INTERVAL_MS,
@@ -18,12 +14,12 @@ import {
 	type GitStatusStore,
 } from "./git-status";
 import {
-	formatLine,
 	renderContext as renderContextSection,
 	renderGit,
 	renderModel as renderModelSection,
 	renderThinking,
 	type Theme,
+	wrapLineParts,
 } from "./render";
 import { registerReviewModels } from "./review-models";
 import {
@@ -121,10 +117,6 @@ function usingSubscription(ctx: ExtensionContext): boolean {
 		: true;
 }
 
-function displayLength(text: string): number {
-	return visibleWidth(text);
-}
-
 function renderModel(
 	ctx: ExtensionContext,
 	theme: Theme,
@@ -162,41 +154,6 @@ function renderContext(
 		contextWindow,
 		autoCompactEnabled,
 	);
-}
-
-function wrapLineParts(parts: (string | undefined)[], width: number): string[] {
-	const visibleParts = parts.filter((part): part is string => Boolean(part));
-	if (visibleParts.length === 0) return [];
-	if (!width) return [formatLine(visibleParts)];
-
-	const lines: string[] = [];
-	let currentParts: string[] = [];
-
-	for (const part of visibleParts) {
-		const candidateParts = [...currentParts, part];
-		if (displayLength(formatLine(candidateParts)) <= width) {
-			currentParts = candidateParts;
-			continue;
-		}
-
-		if (currentParts.length > 0) {
-			lines.push(formatLine(currentParts));
-			currentParts = [];
-		}
-
-		const standaloneLine = formatLine([part]);
-		if (displayLength(standaloneLine) > width) {
-			lines.push(...wrapTextWithAnsi(standaloneLine, width));
-		} else {
-			currentParts = [part];
-		}
-	}
-
-	if (currentParts.length > 0) {
-		lines.push(formatLine(currentParts));
-	}
-
-	return lines;
 }
 
 function sessionCwd(ctx: ExtensionContext): string {
@@ -238,15 +195,7 @@ function buildStatusLines(
 
 	const lines: string[] = [];
 	for (const lineSections of layout) {
-		const parts = renderSectionParts(lineSections);
-		const fullLine = formatLine(parts);
-		const rowLines =
-			displayLength(fullLine) <= width
-				? fullLine
-					? [fullLine]
-					: []
-				: wrapLineParts(parts, width);
-		lines.push(...rowLines);
+		lines.push(...wrapLineParts(renderSectionParts(lineSections), width));
 	}
 
 	return lines;

@@ -1,3 +1,4 @@
+import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatContextUsage } from "./format";
 import type { GitStatus } from "./git-status";
 
@@ -15,6 +16,7 @@ const ICONS = {
 	branch: "",
 	context: "",
 	auto: "\u{F0068}",
+	vim: "\uE62B",
 };
 
 type SemanticColor =
@@ -23,7 +25,10 @@ type SemanticColor =
 	| "gitClean"
 	| "context"
 	| "contextWarn"
-	| "contextError";
+	| "contextError"
+	| "vimNormal"
+	| "vimInsert"
+	| "vimVisual";
 type ColorValue = string;
 
 const COLORS: Record<SemanticColor, ColorValue> = {
@@ -33,6 +38,17 @@ const COLORS: Record<SemanticColor, ColorValue> = {
 	context: "dim",
 	contextWarn: "warning",
 	contextError: "error",
+	vimNormal: "success",
+	vimInsert: "dim",
+	vimVisual: "#9776e5",
+};
+
+/** Claude Code's `vim.mode` values; each is a lone glyph, as in an editor's mode chip. */
+const VIM_MODES: Record<string, { icon: string; color: SemanticColor }> = {
+	NORMAL: { icon: ICONS.vim, color: "vimNormal" },
+	INSERT: { icon: "\u{F03EB}", color: "vimInsert" },
+	VISUAL: { icon: "\u{F0489}", color: "vimVisual" },
+	"VISUAL LINE": { icon: "\u{F0486}", color: "vimVisual" },
 };
 
 function withIcon(icon: string, text: string): string {
@@ -73,6 +89,14 @@ export function renderModel(
 export function renderThinking(theme: Theme, level: string): string {
 	const token = `thinking${level.charAt(0).toUpperCase()}${level.slice(1)}`;
 	return theme.fg(token, withIcon(ICONS.thinking, level));
+}
+
+/** Unknown modes keep the vim glyph and show their name rather than disappearing. */
+export function renderVimMode(theme: Theme, mode: string): string {
+	const known = VIM_MODES[mode];
+	return known
+		? color(theme, known.color, known.icon)
+		: theme.fg("dim", withIcon(ICONS.vim, mode.toLowerCase()));
 }
 
 export function renderGit(theme: Theme, git: GitStatus): string | undefined {
@@ -120,4 +144,47 @@ export function formatLine(parts: (string | undefined)[]): string {
 	const visibleParts = parts.filter((part): part is string => Boolean(part));
 	if (visibleParts.length === 0) return "";
 	return ` ${visibleParts.join(` ${SEPARATOR_COLOR}${POWERLINE_THIN_LEFT}${ANSI_RESET} `)}${ANSI_RESET} `;
+}
+
+/**
+ * Packs sections onto as few rows of `width` columns as possible, breaking only
+ * between sections; a section wider than a row is wrapped by itself. A `width`
+ * of 0 means unknown and yields one row.
+ */
+export function wrapLineParts(
+	parts: (string | undefined)[],
+	width: number,
+): string[] {
+	const visibleParts = parts.filter((part): part is string => Boolean(part));
+	if (visibleParts.length === 0) return [];
+	if (!width) return [formatLine(visibleParts)];
+
+	const lines: string[] = [];
+	let currentParts: string[] = [];
+
+	for (const part of visibleParts) {
+		const candidateParts = [...currentParts, part];
+		if (visibleWidth(formatLine(candidateParts)) <= width) {
+			currentParts = candidateParts;
+			continue;
+		}
+
+		if (currentParts.length > 0) {
+			lines.push(formatLine(currentParts));
+			currentParts = [];
+		}
+
+		const standaloneLine = formatLine([part]);
+		if (visibleWidth(standaloneLine) > width) {
+			lines.push(...wrapTextWithAnsi(standaloneLine, width));
+		} else {
+			currentParts = [part];
+		}
+	}
+
+	if (currentParts.length > 0) {
+		lines.push(formatLine(currentParts));
+	}
+
+	return lines;
 }

@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { readGitStatus } from "./git-status";
 import {
-	formatLine,
 	hexToAnsi,
 	renderContext,
 	renderGit,
 	renderModel,
 	renderThinking,
+	renderVimMode,
 	type Theme,
+	wrapLineParts,
 } from "./render";
 import {
 	formatModelUsage,
@@ -39,6 +40,17 @@ const theme: Theme = {
 		return hex ? `${hexToAnsi(hex)}${text}\x1b[39m` : text;
 	},
 };
+
+/**
+ * Claude Code truncates each statusline row instead of wrapping it, so rows are
+ * packed to the terminal width it passes as `COLUMNS`, less the prompt's inset.
+ */
+const ROW_INSET = 2;
+
+function rowWidth(columns: string | undefined): number {
+	const width = Number(columns) - ROW_INSET;
+	return Number.isFinite(width) && width > 0 ? width : 0;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -83,9 +95,13 @@ async function main(): Promise<void> {
 	const context = nestedRecord(data, "context_window");
 	const percent = context?.used_percentage;
 	const window = context?.context_window_size;
-	console.log(
-		formatLine([
-			model,
+	const vimMode = nestedRecord(data, "vim")?.mode;
+	const lines = wrapLineParts(
+		[
+			// The vim chip leads the model section without a separator.
+			typeof vimMode === "string" && vimMode
+				? `${renderVimMode(theme, vimMode)}  ${model}`
+				: model,
 			typeof effort === "string" && effort
 				? renderThinking(theme, effort)
 				: undefined,
@@ -97,8 +113,10 @@ async function main(): Promise<void> {
 				typeof window === "number" ? window : undefined,
 				false,
 			),
-		]).trim(),
+		],
+		rowWidth(process.env.COLUMNS),
 	);
+	console.log(lines.map((line) => line.trim()).join("\n"));
 }
 
 await main();

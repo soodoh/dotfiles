@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
 const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -46,6 +47,7 @@ function run(input: string, extra: Record<string, string> = {}): string {
 	};
 	for (const key of [
 		"AI_USAGE_SNAPSHOT",
+		"COLUMNS",
 		"CLAUDE_CODE_USE_BEDROCK",
 		"CLAUDE_CODE_USE_VERTEX",
 		"CLAUDE_CODE_USE_FOUNDRY",
@@ -172,4 +174,46 @@ test("missing context is not treated as zero; invalid JSON is quiet", () => {
 		`\uEC19 Claude${SEP}${CTX} ?`,
 	);
 	expect(run("{")).toBe("");
+});
+
+test("vim modes render as distinct chips leading the model, and only when vim is on", () => {
+	const render = (vim?: { mode: string }) =>
+		stripVTControlCharacters(
+			run(JSON.stringify({ model: { display_name: "Opus" }, vim })),
+		);
+	const plain = render();
+	const chips = ["NORMAL", "INSERT", "VISUAL", "VISUAL LINE"].map((mode) => {
+		const line = render({ mode });
+		// Two spaces, not a separator, between the chip and the model.
+		expect(line.endsWith(`  ${plain}`)).toBe(true);
+		const chip = line.slice(0, -`  ${plain}`.length);
+		expect(chip).not.toContain(SEP.trim());
+		return chip;
+	});
+	expect(new Set(chips).size).toBe(chips.length);
+	// A mode Claude adds later still shows, by name.
+	expect(render({ mode: "REPLACE" })).toContain("replace");
+});
+
+test("rows wrap between sections to fit COLUMNS, since Claude truncates them", () => {
+	const input = JSON.stringify({
+		model: { display_name: "Opus" },
+		effort: { level: "high" },
+		vim: { mode: "NORMAL" },
+		context_window: { used_percentage: 12.3, context_window_size: 200000 },
+	});
+	const oneRow = stripVTControlCharacters(run(input));
+	const sections = oneRow.split(SEP);
+	for (const columns of [20, 26, 32]) {
+		const rows = stripVTControlCharacters(
+			run(input, { COLUMNS: String(columns) }),
+		).split("\n");
+		expect(rows.length).toBeGreaterThan(1);
+		for (const row of rows) expect(visibleWidth(row)).toBeLessThan(columns);
+		// Every section survives whole and in order.
+		expect(rows.flatMap((row) => row.split(SEP))).toEqual(sections);
+	}
+	expect(
+		stripVTControlCharacters(run(input, { COLUMNS: "500" })).split("\n"),
+	).toEqual([oneRow]);
 });
