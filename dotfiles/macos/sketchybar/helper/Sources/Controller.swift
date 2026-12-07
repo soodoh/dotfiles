@@ -1,4 +1,3 @@
-import CoreGraphics
 import Foundation
 
 struct BarController {
@@ -8,11 +7,9 @@ struct BarController {
   var palette: Palette
   var sections = Section.defaults
   var notches: () throws -> [NotchedDisplay] = nativeNotches
-  /// Pin/arm state for usage popovers; never credentials.
+  /// Open-popover and reset-arm state; never credentials.
   var stateDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
-  var pointer: () -> CGPoint? = { CGEvent(source: nil)?.location }
-  var pause: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }
-  /// Starts `sketchybar-helper run-action …` outside Sketchybar's script limit.
+  /// Starts `sketchybar-helper run-action|popup-watch …` outside Sketchybar's script limit.
   var launch: ([String]) throws -> Void = { _ in }
 
   func script(_ arguments: String...) -> String {
@@ -22,14 +19,6 @@ struct BarController {
       palette: palette,
       arguments: arguments
     )
-  }
-  func popupProperties(height: Int) -> [String] {
-    [
-      "script=\(script("popup"))", "popup.align=center", "popup.height=\(height)",
-      "popup.y_offset=-1",
-      "popup.background.color=\(palette.background)", "popup.background.corner_radius=5",
-      "popup.background.border_color=\(palette.border)", "popup.background.border_width=1",
-    ]
   }
   func style(_ kind: Section.Kind) -> [String] {
     let outer = kind == .separator ? BarStyle.separatorGutter : 0
@@ -146,9 +135,8 @@ struct BarController {
       c.command("--add", "item", "notch.stats", "right")
       c.set(
         "notch.stats",
-        ["display=0", "icon=", "icon.font=FiraCode Nerd Font:Bold:14.0"]
-          + popupProperties(height: 30) + style(.icon))
-      c.command("--subscribe", "notch.stats", "mouse.entered", "mouse.exited")
+        ["display=0", "icon=", "icon.font=FiraCode Nerd Font:Bold:14.0"] + style(.icon))
+      addPopupHost("notch.stats", height: 30, to: &c)
       c.command("--move", "notch.stats", "before", first)
       for (index, name) in popupItems.enumerated() {
         c.set(

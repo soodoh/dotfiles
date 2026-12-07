@@ -17,20 +17,24 @@ shell plugins.
   rows, computes stacked-number geometry, and invokes the CLI through the
   installed native mise profile. It never parses credentials or contacts
   providers itself.
-- `UsageBar.swift`: provider items, stacked 5-hour/weekly overlays, hover and
-  click-to-pin popovers, two-click reset confirmation, detached sign-in/reset
-  actions, and the notch fit (stacked, then one line, then shrink/scroll).
+- `UsageBar.swift`: provider items, stacked 5-hour/weekly overlays, two-click
+  reset confirmation, detached sign-in/reset actions, and the notch fit
+  (stacked, then one line, then shrink/scroll).
+- `Popups.swift`: the one click-to-open popover implementation shared by the
+  notch statistics item and provider items, plus the detached outside-click
+  watcher.
 - `Controller.swift`: bar appearance and `--default` styling, `front_app`
   registration, the single right-section declaration, and native item
-  lifecycle. Updates existing objects without closing hovered popups; removes
+  lifecycle. Updates existing objects without closing open popups; removes
   obsolete children before parents. Maps stable display IDs to arrangement IDs.
 - `Native.swift`: AppKit safe areas and CoreText glyph sizing. Chooses the largest
   fitting font, then proportionally bounded scrolling for combined usage.
 - `Runtime.swift`: typed Sketchybar queries, argv-based subprocesses, and bounded
   diagnostics. `BarClient` is the process seam used by both native and fake tests.
-- `Entry.swift`: event dispatch. `popup` toggles existing popovers (an exit may
-  query item geometry); it never invokes mise/Bun or compiles anything.
-  `action` handles popover rows; `run-action` is the detached worker.
+- `Entry.swift`: event dispatch. `popup` toggles existing popovers; it never
+  invokes mise/Bun or compiles anything. `popup-watch` is the detached
+  outside-click watcher. `action` handles popover rows; `run-action` is the
+  detached usage worker.
 
 Fetching, caching, resets, and all usage text (compact values, statusline
 numbers, popover rows) belong to [`ai-usage`](../../../../ai-usage/README.md);
@@ -48,10 +52,15 @@ The helper draws what the snapshot says:
 - **Notch fit:** stacked numbers when everything fits at 12pt; otherwise those
   providers switch to `73% (2h)/26% (3d) ↻2` and the existing shrink/scroll applies.
   Refreshes keep the layout's choice.
-- **Popovers:** hover shows a provider's popover. It stays open while the
-  pointer is over the item, the popover, or the gap between (checked after a
-  short settle), so action rows are reachable. Clicking the item pins it until
-  clicked again. Rows come from the snapshot.
+- **Popovers:** the notch statistics item and every provider item share one
+  implementation. Clicking a host toggles its popover and closes any other;
+  hovering does nothing. Sketchybar only sees clicks on its own windows, so
+  opening a popover records it under `~/.cache/sketchybar/popup-open` and
+  starts `sketchybar-helper popup-watch`. That detached watcher uses a global
+  mouse monitor (no accessibility or input-monitoring grant) and closes the
+  popover on the first click outside its host, the popover, or the gap
+  between, anywhere on screen. It exits once nothing is open; a file lock
+  keeps one watcher at a time. Provider rows come from the snapshot.
 - **Actions:** **Use reset** needs a second click within eight seconds and
   names the CLIProxyAPI account it spends from. **Open CLIProxyAPI…** and
   **Retry** start immediately. All run `sketchybar-helper run-action` in its own
@@ -107,14 +116,16 @@ Tests compile the production source with a small throwing-assertion runner;
 no separately installed test framework or XCTest/Xcode is required. Fixtures
 exercise meaningful behavior through the real renderer and process seam:
 snapshot validation, item order and overlay anchoring per layout direction,
-removal of obsolete and legacy items, hover containment and pinning, reset
+removal of obsolete and legacy items, click-to-open and outside-click
+dismissal, reset
 arming and detached launches, notch stacking with one-line fallback, native
 mise invocation, failure preservation, and a TypeScript → Swift contract that
 runs the real `ai-usage` CLI against a temporary state directory.
 
 Live checks use the same native APIs directly, with no embedded Swift/Python
 probes. They verify actual glyph containment, event delivery, popup geometry,
-refresh/reflow while hovering, and notch overflow/recovery. Input checks require
+refresh/reflow with a popover open, click-to-open and outside-click dismissal,
+and notch overflow/recovery. Input checks require
 existing permission (never request it), restore the pointer and timers on exit,
 and skip notch checks without a notched display. CI runs only the fast checks;
 the mise macOS validation task gates the Swift checks on Darwin.

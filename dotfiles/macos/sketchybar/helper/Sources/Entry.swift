@@ -61,6 +61,7 @@ struct Entry {
         try controller.render(snapshot)
       case "popup":
         try controller.popup(name: environment["NAME"] ?? "", sender: environment["SENDER"] ?? "")
+      case "popup-watch": try controller.watchPopups()
       case "guard": try controller.guardClick(name: environment["NAME"] ?? "")
       case "front-app":
         try metricsController.frontApp(
@@ -97,7 +98,7 @@ struct Entry {
         )
       default:
         throw HelperError(
-          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|action|run-action|guard|front-app|metric|workspaces-setup|workspaces-refresh"
+          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|popup-watch|action|run-action|guard|front-app|metric|workspaces-setup|workspaces-refresh"
         )
       }
     } catch {
@@ -113,7 +114,7 @@ struct Entry {
       }
       let message =
         (error as? HelperError)?.description ?? "Sketchybar helper \(mode) failed: \(detail)"
-      if ["refresh", "action", "run-action"].contains(mode) {
+      if ["refresh", "action", "run-action", "popup-watch"].contains(mode) {
         appendDiagnostics(
           Data("\(ISO8601DateFormatter().string(from: Date())) \(message)\n".utf8),
           path: cli.diagnosticsPath)

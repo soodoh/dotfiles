@@ -34,13 +34,20 @@ final class NativeTests {
       .post(tap: .cghidEventTap)
     Thread.sleep(forTimeInterval: 0.2)
   }
-  func hover(_ point: CGPoint, display: Display) {
-    // Reveal then leave the native menu so it can auto-hide before hover.
-    move(CGPoint(x: point.x, y: display.frame.y))
-    Thread.sleep(forTimeInterval: 1.2)
-    move(CGPoint(x: point.x, y: point.y + 350))
-    Thread.sleep(forTimeInterval: 1.2)
+  func click(_ point: CGPoint) {
     move(point)
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+      CGEvent(
+        mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)?
+        .post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+  }
+  /// Click a host open and give its detached outside-click watcher time to start.
+  func open(_ bar: BarClient, _ name: String, at point: CGPoint) throws {
+    click(point)
+    try waitPopup(bar, name, "on")
+    Thread.sleep(forTimeInterval: 0.5)
   }
   func center(_ rect: ItemState.Rect) -> CGPoint {
     CGPoint(x: rect.origin[0] + rect.size[0] / 2, y: rect.origin[1] + rect.size[1] / 2)
@@ -97,7 +104,7 @@ final class NativeTests {
           continue
         }
         // Sketchybar attaches popups to the active display. Discover it
-        // before choosing the hover target rather than assuming screen 1.
+        // before choosing the click target rather than assuming screen 1.
         try set(bar, name, ["popup.drawing=on"])
         Thread.sleep(forTimeInterval: 0.2)
         let rowName = try unwrap(try bar.query(name, as: ItemState.self).popup?.items?.first)
@@ -107,15 +114,14 @@ final class NativeTests {
         let display = try unwrap(displays.first { "display-\($0.arrangementId)" == key })
         let rect = try unwrap(try bar.query(name, as: ItemState.self).boundingRects?[key])
         let point = center(rect)
-        print("Checking account \(checked + 1) hover on display \(display.arrangementId)")
-        hover(point, display: display)
-        try waitPopup(bar, name, "on")
+        print("Checking account \(checked + 1) popup on display \(display.arrangementId)")
+        try open(bar, name, at: point)
         for other in names where other != name {
           try requireEqual(try bar.query(other, as: ItemState.self).popup?.drawing, "off")
         }
         let first: ItemState = try bar.query(rowName)
         let bounds = try unwrap(first.boundingRects?[key])
-        try require(bounds.origin[0] > -9000, "Popup is not rendered on the hover display")
+        try require(bounds.origin[0] > -9000, "Popup is not rendered on the clicked display")
         try requireEqual(first.label?.align, "right")
         try requireEqual(
           (first.icon?.width ?? 0) + (first.label?.width ?? 0), first.geometry?.width)
@@ -126,11 +132,16 @@ final class NativeTests {
         try controller.render(usage)
         try controller.layout()
         try waitPopup(bar, name, "on")
-        // Moving into the popover keeps it open so its action rows are clickable.
-        move(CGPoint(x: point.x, y: center(bounds).y))
-        Thread.sleep(forTimeInterval: 0.5)
+        // Clicks inside the popover keep it open; the host toggles it closed.
+        click(CGPoint(x: point.x, y: center(bounds).y))
+        Thread.sleep(forTimeInterval: 0.3)
         try waitPopup(bar, name, "on")
-        move(CGPoint(x: point.x, y: point.y + 700))
+        click(point)
+        try waitPopup(bar, name, "off")
+        // A click on another bar item closes it.
+        try open(bar, name, at: point)
+        let clock = name.hasPrefix("notch.") ? "notch.clock" : "clock"
+        click(center(try unwrap(try bar.query(clock, as: ItemState.self).boundingRects?[key])))
         try waitPopup(bar, name, "off")
         checked += 1
       }
@@ -182,10 +193,7 @@ final class NativeTests {
     }
     for open in [false, true] {
       for target in ["notch.clock", "notch.volume", "background", "left-edge", "right-edge"] {
-        if open {
-          hover(point, display: display)
-          try waitPopup(bar, "notch.stats", "on")
-        }
+        if open { try self.open(bar, "notch.stats", at: point) }
         let x: Double
         switch target {
         case "background": x = display.frame.x + 500
@@ -194,14 +202,8 @@ final class NativeTests {
         default:
           x = center(try unwrap(try bar.query(target, as: ItemState.self).boundingRects?[key])).x
         }
-        let click = CGPoint(x: x, y: point.y)
-        move(click)
-        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-          CGEvent(
-            mouseEventSource: nil, mouseType: type, mouseCursorPosition: click, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
-        }
-        Thread.sleep(forTimeInterval: 0.2)
+        // Any click outside the open popover closes it.
+        click(CGPoint(x: x, y: point.y))
         try waitPopup(bar, "notch.stats", "off")
         try requireEqual(try bar.query("bar", as: BarState.self).topmost, "off")
         let windows =
@@ -243,8 +245,7 @@ final class NativeTests {
       let point = center(rect)
       defer { try? set(bar, "notch.stats", ["popup.drawing=off"]) }
       try checkGuardLayering(controller, display: display, key: key, point: point)
-      hover(point, display: display)
-      try waitPopup(bar, "notch.stats", "on")
+      try open(bar, "notch.stats", at: point)
       let row: ItemState = try bar.query("notch.cpu")
       try requireEqual(row.icon?.font, row.label?.font)
       try requireEqual((row.icon?.width ?? 0) + (row.label?.width ?? 0), row.geometry?.width)
@@ -255,7 +256,10 @@ final class NativeTests {
         "Stats popup is not centered/rendered")
       try controller.layout()
       try waitPopup(bar, "notch.stats", "on")
-      move(CGPoint(x: point.x, y: center(rowRect).y))
+      click(CGPoint(x: point.x, y: center(rowRect).y))
+      Thread.sleep(forTimeInterval: 0.3)
+      try waitPopup(bar, "notch.stats", "on")
+      click(point)
       try waitPopup(bar, "notch.stats", "off")
       let provider: ItemState = try bar.query("notch.ai_usage.providers")
       let state: BarState = try bar.query("bar")
@@ -305,7 +309,7 @@ final class NativeTests {
     }
   }
   static var allTests = [
-    ("native independent account hover", testAccountPopups),
+    ("native click-to-open account popups", testAccountPopups),
     ("native glyph bounds", testGlyphBounds),
     ("native notch stats and overflow", testNotchStatsAndOverflow),
   ]

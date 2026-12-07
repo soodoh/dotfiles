@@ -83,7 +83,7 @@ final class ReaderTests {
       try require(try String(contentsOfFile: path, encoding: .utf8).hasSuffix("latest\n"))
     }
   }
-  func testScriptQuotingAndCachedHover() throws {
+  func testScriptQuotingAndNameGuards() throws {
     let fake = FakeBar()
     try fake.ready()
     var controller = fake.controller()
@@ -91,12 +91,8 @@ final class ReaderTests {
     let encoded = shellQuote(controller.binary)
     let result = try runProcess("/bin/sh", ["-c", "printf '%s' " + encoded], environment: [:])
     try requireEqual(String(decoding: result.output, as: UTF8.self), controller.binary)
-    let queries = fake.queries.count
-    try controller.popup(name: "notch.stats", sender: "mouse.entered")
-    try requireEqual(fake.queries.count, queries)
-    try requireEqual(fake.items["notch.stats"]?["popup.drawing"], "on")
     let count = fake.mutations.count
-    try controller.popup(name: "--remove", sender: "mouse.entered")
+    try controller.popup(name: "--remove", sender: "mouse.clicked")
     try controller.guardClick(name: "--remove")
     try requireEqual(fake.mutations.count, count)
   }
@@ -184,7 +180,7 @@ final class ReaderTests {
     ("mise and Bun discovery", testNativeMiseExecutionAndBunDiscovery),
     ("standalone and failure preservation", testStandaloneAndFailureDoNotEraseBar),
     ("argv and bounded diagnostics", testProcessArgumentsAndDiagnostics),
-    ("script quoting and cached hover", testScriptQuotingAndCachedHover),
+    ("script quoting and name guards", testScriptQuotingAndNameGuards),
     ("helper command env marshaling", testHelperCommandMarshaling),
     ("native query timeouts", testEmptyNativeRepliesRetryButMalformedRepliesDoNot),
     ("live cleanup after failure", testLiveCleanupSurvivesFailures),

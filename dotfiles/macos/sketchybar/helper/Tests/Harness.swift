@@ -61,7 +61,6 @@ final class FakeBar {
   var queries: [String] = []
   var failQuery: String?
   var rects: [String: [Double]] = [:]
-  var pointer: CGPoint?
   var launched: [[String]] = []
   let stateDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
     "bar-state-\(UUID().uuidString)")
@@ -72,8 +71,6 @@ final class FakeBar {
       bar: client, configDirectory: "/fixture/bar", binary: "/fixture/helper",
       palette: Palette(environment: [:]), notches: { [] })
     controller.stateDirectory = stateDirectory
-    controller.pointer = { [unowned self] in self.pointer }
-    controller.pause = { _ in }
     controller.launch = { [unowned self] in self.launched.append($0) }
     return controller
   }

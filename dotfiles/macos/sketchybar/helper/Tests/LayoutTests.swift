@@ -73,7 +73,7 @@ final class LayoutTests {
     try requireThrows(try controller.layout())
     try require(fake.mutations.isEmpty)
   }
-  func testRefreshPreservesNotchCapsAndHover() throws {
+  func testRefreshPreservesNotchCapsAndOpenPopup() throws {
     let fake = FakeBar()
     try fake.ready()
     var controller = fake.controller()
@@ -93,7 +93,7 @@ final class LayoutTests {
     let caps = names.map { fake.items[$0]?["label.max_chars"] }
     try require(caps.contains { $0 != "0" })
     let host = try unwrap(names.first(where: accountItem))
-    try controller.popup(name: host, sender: "mouse.entered")
+    try controller.popup(name: host, sender: "mouse.clicked")
     try controller.render(usage, now: testNow)
     try requireEqual(names.map { fake.items[$0]?["label.max_chars"] }, caps)
     try controller.layout()
@@ -160,7 +160,7 @@ final class LayoutTests {
     ("independent native widths", testMeasuredIndependentWindows),
     ("font selection and scroll recovery", testFontAndScrollRecovery),
     ("display mapping and guards", testDisplayMappingGuardsAndFailureAtomicity),
-    ("refresh preserves bounded hover", testRefreshPreservesNotchCapsAndHover),
+    ("refresh preserves caps and open popup", testRefreshPreservesNotchCapsAndOpenPopup),
     ("section geometry and membership", testSectionGeometryAndMembership),
   ]
 }

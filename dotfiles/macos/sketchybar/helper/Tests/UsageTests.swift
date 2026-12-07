@@ -113,44 +113,60 @@ final class UsageTests {
     try requireEqual(fake.items["ai_usage.anthropic.top"]?["drawing"], "on")
   }
 
-  func testHoverPinAndPointerContainment() throws {
+  func testClickToOpenAndOutsideDismissal() throws {
     let fake = FakeBar()
     try fake.ready()
     let controller = fake.controller()
     try controller.render(snapshot(), now: testNow)
     let claude = "ai_usage.anthropic"
-    let copilot = "ai_usage.copilot"
+    let stats = "notch.stats"
+    func drawing(_ name: String) -> String { fake.items[name]?["popup.drawing"] ?? "off" }
+    // Statistics and provider popovers are wired to the same click handler.
+    for host in [claude, stats] {
+      try requireEqual(fake.subscriptions[host], ["mouse.clicked"])
+      try requireEqual(fake.items[host]?["script"], fake.items[stats]?["script"])
+    }
+    // Hover no longer opens anything (older subscriptions persist until reload).
+    let before = fake.mutations.count
+    for sender in ["mouse.entered", "mouse.exited", "routine"] {
+      try controller.popup(name: claude, sender: sender)
+    }
+    try requireEqual(drawing(claude), "off")
+    try requireEqual(fake.mutations.count, before)
+    // Clicking opens and starts the outside-click watcher; one popover at a time.
+    try controller.popup(name: claude, sender: "mouse.clicked")
+    try requireEqual(drawing(claude), "on")
+    try requireEqual(fake.launched, [["popup-watch"]])
+    try controller.popup(name: stats, sender: "mouse.clicked")
+    try requireEqual(drawing(claude), "off")
+    try requireEqual(drawing(stats), "on")
+    // Clicking the host again closes it.
+    try controller.popup(name: stats, sender: "mouse.clicked")
+    try requireEqual(drawing(stats), "off")
+    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 0, y: 0)))
+
     fake.rects[claude] = [100, 0, 80, 32]
     fake.rects[claude + ".detail.0"] = [50, 40, 380, 26]
     fake.rects[claude + ".detail.4"] = [50, 144, 380, 26]
-    try controller.popup(name: claude, sender: "mouse.entered")
-    try requireEqual(fake.items[claude]?["popup.drawing"], "on")
-    // Leaving the item for its popover (or the gap above it) keeps it open.
-    for point in [CGPoint(x: 300, y: 150), CGPoint(x: 120, y: 36)] {
-      fake.pointer = point
-      try controller.popup(name: claude, sender: "mouse.exited")
-      try requireEqual(fake.items[claude]?["popup.drawing"], "on")
-    }
-    fake.pointer = CGPoint(x: 600, y: 10)
-    try controller.popup(name: claude + ".detail.2", sender: "mouse.exited")
-    try requireEqual(fake.items[claude]?["popup.drawing"], "off")
-    // Click pins: exits and other hovers no longer close or replace it.
     try controller.popup(name: claude, sender: "mouse.clicked")
-    try controller.popup(name: claude, sender: "mouse.exited")
-    try controller.popup(name: copilot, sender: "mouse.entered")
-    try requireEqual(fake.items[claude]?["popup.drawing"], "on")
-    try requireEqual(fake.items[copilot]?["popup.drawing"] ?? "off", "off")
-    // Clicking another item moves the pin; clicking again releases it.
-    try controller.popup(name: copilot, sender: "mouse.clicked")
-    try requireEqual(fake.items[claude]?["popup.drawing"], "off")
-    try requireEqual(fake.items[copilot]?["popup.drawing"], "on")
-    try controller.popup(name: copilot, sender: "mouse.clicked")
-    try requireEqual(fake.items[copilot]?["popup.drawing"], "off")
-    try controller.popup(name: claude, sender: "mouse.entered")
-    try requireEqual(fake.items[claude]?["popup.drawing"], "on")
-    let queries = fake.queries.count
-    try controller.popup(name: claude, sender: "routine")
-    try requireEqual(fake.queries.count, queries, "Non-hover events must not query or fetch")
+    // Clicks on the host, the popover, or the gap above it leave it open.
+    for point in [CGPoint(x: 120, y: 10), CGPoint(x: 300, y: 150), CGPoint(x: 60, y: 36)] {
+      try require(try controller.dismissPopup(at: point))
+      try requireEqual(drawing(claude), "on")
+    }
+    // Any click elsewhere, including beside the host on the bar, closes it.
+    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 60, y: 10)))
+    try requireEqual(drawing(claude), "off")
+    // A popover closed some other way (layout, reload) ends the watcher untouched.
+    try controller.popup(name: claude, sender: "mouse.clicked")
+    fake.items[claude]?["popup.drawing"] = "off"
+    let count = fake.mutations.count
+    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 900, y: 900)))
+    try requireEqual(fake.mutations.count, count)
+    // The record is never trusted as a command argument.
+    try "--remove".write(to: controller.openPopupFile, atomically: true, encoding: .utf8)
+    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 900, y: 900)))
+    try requireEqual(fake.mutations.count, count)
   }
 
   func testActionsArmResetsAndLaunchDetached() throws {
@@ -318,7 +334,7 @@ final class UsageTests {
     ("large render within argument limit", testLargeRenderStaysWithinProcessArgumentLimit),
     ("render order, overlays, and removal", testRenderOrderOverlaysAndRemoval),
     ("empty reset suffix hidden", testEmptySuffixIsHidden),
-    ("hover, pin, and pointer containment", testHoverPinAndPointerContainment),
+    ("click to open and outside dismissal", testClickToOpenAndOutsideDismissal),
     ("popover actions arm and launch", testActionsArmResetsAndLaunchDetached),
     ("notch stacking and one-line fallback", testNotchStacksWhenRoomAndFallsBackToOneLine),
     ("TS -> Swift snapshot contract", testCliSnapshotContract),

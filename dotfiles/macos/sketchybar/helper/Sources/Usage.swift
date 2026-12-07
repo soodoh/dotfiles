@@ -32,7 +32,7 @@ func usageOwned(_ name: String) -> Bool {
   return !reservedUsageNames.contains(String(name[range.upperBound...]))
 }
 
-/// The hover/click target that owns a provider's popup.
+/// The click target that owns a provider's popup.
 func accountItem(_ name: String) -> Bool { usageComponents(name)?.part == "" }
 /// Any item rendered for a provider (target, overlays, popup rows).
 func accountOrRow(_ name: String) -> Bool { usageComponents(name) != nil }
@@ -159,12 +159,10 @@ struct PopupRow: Equatable {
       action: row.action)
   }
 
-  func properties(palette: Palette, clickScript: String = "", hoverScript: String = "")
-    -> [String]
-  {
+  func properties(palette: Palette, clickScript: String = "") -> [String] {
     var p = [
       "drawing=on", "width=380", "padding_left=0", "padding_right=0", "update_freq=0",
-      "updates=on", "script=\(hoverScript)", "click_script=\(clickScript)",
+      "updates=on", "script=", "click_script=\(clickScript)",
       "background.drawing=off",
       "icon=\(title)", "icon.drawing=on", "icon.font=FiraCode Nerd Font:Bold:12.0",
       "icon.color=\(palette.dimmed)", "icon.width=130", "icon.align=left", "icon.padding_left=12",

@@ -1,4 +1,3 @@
-import CoreGraphics
 import Foundation
 
 /// A notch-side usage item plus its stacked-number overlays, as currently drawn.
@@ -24,8 +23,6 @@ struct NotchUsageGroup {
 }
 
 extension BarController {
-  var hoverScript: String { script("popup") }
-  var pinnedFile: URL { stateDirectory.appendingPathComponent("ai-usage-pinned") }
   var armedFile: URL { stateDirectory.appendingPathComponent("ai-usage-armed") }
 
   // MARK: Rendering
@@ -61,7 +58,7 @@ extension BarController {
             "label.drawing=on", "label.width=dynamic",
             "label.padding_left=\(separator ? 0 : BarStyle.gutter)", "update_freq=0",
             "updates=on", "click_script=",
-          ] + popupProperties(height: 26)
+          ]
         // Notch font size and scroll caps belong to layout; keep them across refreshes.
         if !notch || !state.items.contains(name) {
           properties += [
@@ -115,7 +112,7 @@ extension BarController {
           ]
         }
         c.set(name, properties)
-        c.command("--subscribe", name, "mouse.entered", "mouse.exited", "mouse.clicked")
+        addPopupHost(name, height: 26, to: &c)
         for item in sequence {
           c.command("--move", item, notch ? "after" : "before", previous)
           previous = item
@@ -126,8 +123,7 @@ extension BarController {
           wanted.insert(detail)
           if !state.items.contains(detail) { c.command("--add", "item", detail, "popup." + name) }
           let click = row.action.map { script(["action"] + $0.arguments) } ?? ""
-          c.set(detail, row.properties(palette: palette, clickScript: click, hoverScript: hoverScript))
-          c.command("--subscribe", detail, "mouse.exited")
+          c.set(detail, row.properties(palette: palette, clickScript: click))
           if rowIndex > 0 { c.command("--move", detail, "after", name + ".detail.\(rowIndex - 1)") }
         }
       }
@@ -150,94 +146,6 @@ extension BarController {
   func script(_ arguments: [String]) -> String {
     helperCommand(
       binary: binary, configDirectory: configDirectory, palette: palette, arguments: arguments)
-  }
-
-  // MARK: Hover and pinning
-
-  private func readFile(_ url: URL) -> String? {
-    (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(
-      in: .whitespacesAndNewlines)
-  }
-  private func writeFile(_ url: URL, _ value: String?) {
-    if let value {
-      try? FileManager.default.createDirectory(
-        at: stateDirectory, withIntermediateDirectories: true)
-      try? value.write(to: url, atomically: true, encoding: .utf8)
-    } else {
-      try? FileManager.default.removeItem(at: url)
-    }
-  }
-
-  private func visible(_ item: ItemState) -> [ItemState.Rect] {
-    (item.boundingRects ?? [:]).values.filter { $0.origin[0] > -9000 }
-  }
-
-  /// The pointer is over the item, its open popover, or the gap between them.
-  func pointerInside(_ parent: String) throws -> Bool {
-    guard let point = pointer() else { return false }
-    let item: ItemState = try bar.query(parent)
-    var areas = visible(item).map {
-      CGRect(x: $0.origin[0], y: $0.origin[1], width: $0.size[0], height: $0.size[1])
-    }
-    if item.popup?.drawing == "on", let rows = item.popup?.items, let first = rows.first,
-      let last = rows.last
-    {
-      let rects = try [first, last].flatMap { visible(try bar.query($0)) }.map {
-        CGRect(x: $0.origin[0], y: $0.origin[1], width: $0.size[0], height: $0.size[1])
-      }
-      if let popup = rects.dropFirst().reduce(rects.first, { $0?.union($1) }) {
-        areas.append(popup)
-        for anchor in areas.prefix(areas.count - 1) {
-          areas.append(
-            CGRect(x: anchor.minX, y: anchor.maxY, width: anchor.width, height: max(0, popup.minY - anchor.maxY)))
-        }
-      }
-    }
-    return areas.contains { $0.insetBy(dx: -3, dy: -3).contains(point) }
-  }
-
-  func popup(name: String, sender: String) throws {
-    if name == "notch.stats" {
-      guard sender == "mouse.entered" || sender == "mouse.exited" else { return }
-      var c = Commands()
-      c.set(name, ["popup.drawing=\(sender == "mouse.entered" ? "on" : "off")"])
-      try bar.apply(c)
-      return
-    }
-    guard let parent = usageParent(name) else { return }
-    let pinned = readFile(pinnedFile).flatMap { $0.isEmpty ? nil : $0 }
-    var c = Commands()
-    switch sender {
-    case "mouse.entered":
-      guard accountItem(name) else { return }
-      if let pinned, pinned != parent {
-        // A pinned popover stays until clicked; recover if its item disappeared.
-        let open = try? bar.query(pinned, as: ItemState.self).popup?.drawing == "on"
-        if open == true { return }
-        writeFile(pinnedFile, nil)
-      }
-      c.set(parent, ["popup.drawing=on"])
-    case "mouse.exited":
-      if pinned == parent { return }
-      // Let the pointer settle so moving into the popover keeps it open.
-      pause(0.15)
-      if try pointerInside(parent) { return }
-      c.set(parent, ["popup.drawing=off"])
-    case "mouse.clicked":
-      guard accountItem(name) else { return }
-      if pinned == parent {
-        writeFile(pinnedFile, nil)
-        c.set(parent, ["popup.drawing=off"])
-      } else {
-        if let pinned, (try? bar.query(pinned, as: ItemState.self)) != nil {
-          c.set(pinned, ["popup.drawing=off"])
-        }
-        writeFile(pinnedFile, parent)
-        c.set(parent, ["popup.drawing=on"])
-      }
-    default: return
-    }
-    try bar.apply(c)
   }
 
   // MARK: Popover actions
