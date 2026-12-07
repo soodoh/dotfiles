@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Formatter } from "./format";
-import { briefFor, buildSnapshot, compactFor } from "./snapshot";
+import { briefFor, briefPartsFor, buildSnapshot, compactFor } from "./snapshot";
 import { NOW } from "./test-support";
 import type { ProviderData } from "./types";
 
@@ -50,9 +50,9 @@ describe("compact display", () => {
 	test("5-hour over weekly fraction with per-line levels and live resets", () => {
 		expect(compactFor(anthropicData(73, 26), "ok", false, f)).toEqual({
 			kind: "fraction",
-			top: "73%",
+			top: "73% (2h)",
 			topLevel: "warn",
-			bottom: "26%",
+			bottom: "26% (3d)",
 			bottomLevel: "ok",
 			suffix: "↻2",
 		});
@@ -61,26 +61,65 @@ describe("compact display", () => {
 	test("a used-up window shows when it recovers", () => {
 		const compact = compactFor(anthropicData(100, 95), "ok", true, f);
 		expect(compact).toMatchObject({
-			top: "2h",
-			topLevel: "warn",
-			bottom: "95%",
+			top: "100% (2h)",
+			topLevel: "error",
+			bottom: "95% (3d)",
 			bottomLevel: "error",
 			suffix: "↻2 !",
 		});
+		// One line: a used-up 5-hour window shows its recovery time too.
+		const session = anthropicData(100, 0).windows.slice(0, 1);
+		expect(compactFor({ windows: session }, "ok", false, f)).toEqual({
+			kind: "text",
+			text: "100% (2h)",
+			level: "error",
+		});
+		expect(
+			compactFor(
+				{ windows: [{ ...session[0], usedPercent: 99.6 }] } as ProviderData,
+				"ok",
+				false,
+				f,
+			),
+		).toMatchObject({ text: "100%" });
 	});
 
 	test("single windows, monthly countdown, balances, and sign-in problems", () => {
 		const weekly: ProviderData = {
 			windows: [
-				{ id: "weekly", label: "Weekly", kind: "weekly", usedPercent: 39 },
+				{
+					id: "weekly",
+					label: "Weekly",
+					kind: "weekly",
+					usedPercent: 39,
+					resetAt: NOW + 3 * 24 * hour,
+				},
 			],
 			resets: { observedAt: NOW, items: [{ id: "x", count: 1, usable: true }] },
 		};
 		expect(compactFor(weekly, "ok", false, f)).toEqual({
 			kind: "text",
-			text: "39% (↻1)",
+			text: "39% (3d ↻1)",
 			level: "ok",
 		});
+		// Statuslines show the number alone, without time to reset.
+		expect(briefFor(weekly, "ok", f)).toBe("39%");
+		// Short windows (5-hour) show the number alone.
+		const session: ProviderData = {
+			windows: [
+				{
+					id: "session",
+					label: "5-hour",
+					kind: "session",
+					usedPercent: 39,
+					resetAt: NOW + 2 * hour,
+				},
+			],
+		};
+		expect(compactFor(session, "ok", false, f)).toMatchObject({
+			text: "39%",
+		});
+		expect(briefFor(session, "ok", f)).toBe("39%");
 		const monthly: ProviderData = {
 			windows: [
 				{
@@ -97,7 +136,7 @@ describe("compact display", () => {
 			text: "73% (20d)",
 			level: "warn",
 		});
-		expect(briefFor(monthly, "ok", f)).toBe("73% · 20d");
+		expect(briefFor(monthly, "ok", f)).toBe("73%");
 		expect(
 			compactFor(
 				{ windows: [], balance: { kind: "spent", usd: 42 } },
@@ -132,21 +171,33 @@ describe("compact display", () => {
 			text: "0% (26d)",
 			level: "ok",
 		});
-		expect(briefFor(budget, "ok", f)).toBe("0% · 26d");
-		// Windows without a countdown (e.g. ChatGPT weekly) show the number alone.
-		const weekly: ProviderData = {
+		expect(briefFor(budget, "ok", f)).toBe("0%");
+		// Other windows without a countdown flag show the number alone.
+		const unflagged: ProviderData = {
 			windows: budget.windows.map((window) => ({
 				...window,
 				countdown: undefined,
 			})),
 		};
-		expect(briefFor(weekly, "ok", f)).toBe("0%");
+		expect(compactFor(unflagged, "ok", false, f)).toMatchObject({ text: "0%" });
 	});
 
-	test("statusline brief uses the tightest unscoped window", () => {
-		expect(briefFor(anthropicData(10, 80), "ok", f)).toBe("80%");
+	test("statusline brief: 5-hour then dimmed weekly, else the tightest window", () => {
+		// Model-scoped weeklies (99% here) stay out of the statusline.
+		expect(briefPartsFor(anthropicData(10, 80), "ok", f)).toEqual([
+			{ text: "10%" },
+			{ text: "80%", dim: true },
+		]);
+		expect(briefFor(anthropicData(10, 80), "ok", f)).toBe("10% 80%");
 		// Stale numbers stay visible but marked, as in the bar.
-		expect(briefFor(anthropicData(10, 80), "ok", f, true)).toBe("80% !");
+		expect(briefFor(anthropicData(10, 80), "ok", f, true)).toBe("10% 80% !");
+		const weeklyAndBudget: ProviderData = {
+			windows: [
+				{ id: "weekly", label: "Weekly", kind: "weekly", usedPercent: 30 },
+				{ id: "budget", label: "Budget", kind: "other", usedPercent: 60 },
+			],
+		};
+		expect(briefFor(weeklyAndBudget, "ok", f)).toBe("60%");
 		expect(
 			briefFor({ windows: [], balance: { kind: "left", usd: 12.4 } }, "ok", f),
 		).toBe("$12.40");
@@ -177,7 +228,7 @@ describe("compact display", () => {
 			],
 		};
 		expect(compactFor(almost, "ok", false, f)).toMatchObject({
-			text: "100%",
+			text: "100% (1h)",
 			level: "error",
 		});
 	});

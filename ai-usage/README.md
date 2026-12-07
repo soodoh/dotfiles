@@ -14,8 +14,8 @@ only Sketchybar and desktop notifications are macOS-specific.
 | Provider     | Sign-in                                                    | Shows                                                                                                   | Resets         |
 | ------------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
 | `copilot`    | GitHub device code (`ai-usage login copilot`)              | Premium quota % used, days to monthly reset                                                             | —              |
-| `openai`     | ChatGPT browser sign-in (device code if port 1455 is busy) | Reported windows (5-hour, weekly…) % used, credits                                                      | List and spend |
-| `anthropic`  | claude.ai browser sign-in (`user:profile user:inference`)  | 5-hour over weekly % used, model-scoped weeklies in the popover                                         | List and spend |
+| `openai`     | ChatGPT browser sign-in (device code if port 1455 is busy) | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                | List and spend |
+| `anthropic`  | claude.ai browser sign-in (`user:profile user:inference`)  | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                 | List and spend |
 | `openrouter` | `OPENROUTER_API_KEY` from mise secrets                     | Credits left                                                                                            | —              |
 | `llm-hub`    | `LLM_HUB_API_KEY` from mise secrets + `base_url`           | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies | —              |
 
@@ -98,16 +98,20 @@ Overrides for tests and experiments: `AI_USAGE_CONFIG`, `AI_USAGE_STATE_DIR`,
 Per provider: `id`, `name`, `icon`, `auth` (`ok`, `signed_out`,
 `reauth_required`), `stale`, `fetchedAt`, `baseUrls` (endpoints a harness may
 point at), `usedPercent` (highest unscoped window, unrounded), `brief`
-(statusline text: one number, `!` for sign-in problems, a trailing ` !` when
-stale), `compact` (Sketchybar: one-line text, or a 5-hour/weekly `fraction`
-with per-line levels and a `↻n` suffix), and `popup` rows. Action rows carry `reset`, `login`, or `retry` with
-validated ids. Monthly quotas and dollar budgets add days to reset, as
-`73% (20d)` in Sketchybar and `73% · 20d` in statuslines. LLM Hub's budget is
+(statusline text without reset times: 5-hour then weekly, `73% 26%`, else one
+number; `!` for sign-in problems, a trailing ` !` when stale), `briefParts`
+(the same text in parts; `dim` marks the weekly % for statuslines to draw
+faint), `compact` (Sketchybar: one-line text, or a
+5-hour/weekly `fraction` with per-line levels, each line with its time to
+reset as `73% (2h)` over `26% (3d)`, and a `↻n` suffix), and `popup` rows. Action rows carry `reset`, `login`, or `retry` with
+validated ids. In one-line Sketchybar text, weekly and monthly limits and
+dollar budgets add time to reset, as `73% (3d)` (5-hour windows show the number
+alone). LLM Hub's budget is
 the key's own `max_budget`, else the user's team-member budget from
 `/team/info` (what LiteLLM enforces on team keys by default); the team pool is
 popover context only. Percentages are % used (warning above 70%, error above
 90%). A window whose reset time has passed counts as unused; a used-up window
-shows its reset countdown instead of `100%`.
+always shows when it recovers, as `100% (2h)`.
 
 ## Development
 

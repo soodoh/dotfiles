@@ -38,13 +38,13 @@ The helper draws what the snapshot says:
 
 - **Compact items:** one item per provider, with its glyph and middot
   separators. Providers reporting both a 5-hour and a weekly window show a
-  stacked fraction (5-hour % used over weekly % used, each colored by level,
-  then `↻n` resets). Zero-width overlays draw the numbers: on the regular
+  stacked fraction (5-hour % used over weekly % used, each with its time to
+  reset, as `73% (2h)` over `26% (3d)`, and colored by level, then `↻n` resets). Zero-width overlays draw the numbers: on the regular
   right side they anchor to the item's right edge, in the left-to-right notch
   area to its left edge; the item reserves label space for them. Others show
   one line, such as `73% (20d)` or `$12.40`. A lock means a sign-in is needed.
 - **Notch fit:** stacked numbers when everything fits at 12pt; otherwise those
-  providers switch to `73%/26% ↻2` and the existing shrink/scroll applies.
+  providers switch to `73% (2h)/26% (3d) ↻2` and the existing shrink/scroll applies.
   Refreshes keep the layout's choice.
 - **Popovers:** hover shows a provider's popover. It stays open while the
   pointer is over the item, the popover, or the gap between (checked after a

@@ -120,16 +120,16 @@ The statusline never fetches usage, resolves credentials, or coordinates with ot
 
 The number belongs to whoever bills the request, not the model's maker:
 
-| Pi provider                                                                      | Usage shown                                                                         |
-| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `anthropic` (OAuth)                                                              | Claude subscription: % used in the tightest window                                  |
-| `openai-codex`                                                                   | ChatGPT subscription: % used in the tightest window                                 |
-| `github-copilot`                                                                 | Copilot premium quota: % used and days to reset, `(73% · 20d)`                      |
-| `openrouter`                                                                     | Credits left                                                                        |
-| `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used and days to reset, `(0% · 25d)`; `$X spent` without a budget |
-| Anthropic API key, CLIProxyAPI, Vertex, others                                   | Nothing (chip icon)                                                                 |
+| Pi provider                                                                      | Usage shown                                                                  |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `anthropic` (OAuth)                                                              | Claude subscription: 5-hour % used, then weekly % used faint, `(73% 26%)`    |
+| `openai-codex`                                                                   | ChatGPT subscription: 5-hour then faint weekly, else the tightest window's % |
+| `github-copilot`                                                                 | Copilot premium quota: % used, `(73%)`                                       |
+| `openrouter`                                                                     | Credits left                                                                 |
+| `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used, `(0%)`; `$X spent` without a budget                  |
+| Anthropic API key, CLIProxyAPI, Vertex, others                                   | Nothing (chip icon)                                                          |
 
-When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Resets and other detail stay in Sketchybar.
+When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Times to reset, resets, and other detail stay in Sketchybar.
 
 The `review_loop_models` tool reads the same snapshot: a provider whose highest recorded window is at or above 95% used is excluded; missing values do not exclude a model. Providers the snapshot does not track, such as CLIProxyAPI or Vertex, are never excluded.
 

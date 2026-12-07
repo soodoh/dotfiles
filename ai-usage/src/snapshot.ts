@@ -60,8 +60,10 @@ export type ProviderView = {
 	baseUrls: string[];
 	/** Highest used % across unscoped windows (for quota gating). */
 	usedPercent?: number;
-	/** Statusline text: one number only. */
+	/** Statusline text: `briefParts` joined by spaces. */
 	brief: string;
+	/** Statusline text in parts; `dim` parts are secondary (weekly beside 5-hour). */
+	briefParts: BriefPart[];
 	compact: Compact;
 	popup: Row[];
 };
@@ -100,24 +102,20 @@ function resetCount(items: ResetItem[]): number {
 	return items.reduce((sum, item) => sum + item.count, 0);
 }
 
-/** Long billing periods and budgets show when they reset. */
+/** Weekly and longer limits, and budgets, show when they reset. */
 function showsCountdown(window: UsageWindow): boolean {
-	return window.countdown === true || window.kind === "monthly";
+	return (
+		window.countdown === true ||
+		window.kind === "weekly" ||
+		window.kind === "monthly"
+	);
 }
 
-function cell(
-	window: UsageWindow,
-	f: Formatter,
-): { text: string; level: Level } {
-	const used = usedPercent(window, f.now);
-	if (
-		used === 100 &&
-		window.usedPercent >= 100 &&
-		window.resetAt !== undefined
-	) {
-		return { text: f.countdown(window.resetAt), level: "warn" };
-	}
-	return { text: `${used}%`, level: levelForUsed(used) };
+/** Time to reset for a window that has not rolled over yet. */
+function timeToReset(window: UsageWindow, f: Formatter): string | undefined {
+	return window.resetAt !== undefined && window.resetAt > f.now
+		? f.countdown(window.resetAt)
+		: undefined;
 }
 
 export function compactFor(
@@ -136,8 +134,17 @@ export function compactFor(
 	const session = windows.find((window) => window.kind === "session");
 	const weekly = windows.find((window) => window.kind === "weekly");
 	if (session && weekly) {
-		const top = cell(session, f);
-		const bottom = cell(weekly, f);
+		// Each line: % used, then its time to reset in parentheses.
+		const line = (window: UsageWindow) => {
+			const used = usedPercent(window, f.now);
+			const time = timeToReset(window, f);
+			return {
+				text: time ? `${used}% (${time})` : `${used}%`,
+				level: levelForUsed(used),
+			};
+		};
+		const top = line(session);
+		const bottom = line(weekly);
 		return {
 			kind: "fraction",
 			top: top.text,
@@ -152,17 +159,21 @@ export function compactFor(
 		const tightest = windows.reduce((a, b) =>
 			usedPercent(b, f.now) > usedPercent(a, f.now) ? b : a,
 		);
-		const value = cell(tightest, f);
-		const details = [
-			showsCountdown(tightest) && tightest.resetAt && value.text.endsWith("%")
-				? f.countdown(tightest.resetAt)
-				: "",
-			resets > 0 ? `↻${resets}` : "",
-		].filter(Boolean);
+		const used = usedPercent(tightest, f.now);
+		// A used-up window always shows when it recovers.
+		const time =
+			showsCountdown(tightest) || tightest.usedPercent >= 100
+				? timeToReset(tightest, f)
+				: undefined;
+		const details = [time, resets > 0 ? `↻${resets}` : ""].filter(Boolean);
 		const text = details.length
-			? `${value.text} (${details.join(" ")})`
-			: value.text;
-		return { kind: "text", text: `${text}${staleMark}`, level: value.level };
+			? `${used}% (${details.join(" ")})`
+			: `${used}%`;
+		return {
+			kind: "text",
+			text: `${text}${staleMark}`,
+			level: levelForUsed(used),
+		};
 	}
 	if (data.balance) {
 		const text =
@@ -174,33 +185,57 @@ export function compactFor(
 	return { kind: "text", text: `?${staleMark}`, level: "dim" };
 }
 
-/** Statusline text: one number, `!` for sign-in problems, ` !` when stale. */
+export type BriefPart = { text: string; dim?: boolean };
+
+/**
+ * Statusline parts, without reset times: 5-hour then a dimmed weekly %
+ * (`73% 26%`), else the tightest window's %; `!` for sign-in problems, a
+ * trailing `!` when stale.
+ */
+export function briefPartsFor(
+	data: ProviderData | undefined,
+	auth: AuthStatus,
+	f: Formatter,
+	stale = false,
+): BriefPart[] {
+	if (auth !== "ok") return [{ text: "!" }];
+	const mark = stale ? [{ text: "!" }] : [];
+	const windows = primaryWindows(data);
+	const session = windows.find((window) => window.kind === "session");
+	const weekly = windows.find((window) => window.kind === "weekly");
+	if (session && weekly) {
+		return [
+			{ text: `${usedPercent(session, f.now)}%` },
+			{ text: `${usedPercent(weekly, f.now)}%`, dim: true },
+			...mark,
+		];
+	}
+	if (windows.length > 0) {
+		const tightest = windows.reduce((a, b) =>
+			usedPercent(b, f.now) > usedPercent(a, f.now) ? b : a,
+		);
+		return [{ text: `${usedPercent(tightest, f.now)}%` }, ...mark];
+	}
+	if (data?.balance) {
+		const text =
+			data.balance.kind === "spent"
+				? `${money(data.balance.usd)} spent`
+				: money(data.balance.usd);
+		return [{ text }, ...mark];
+	}
+	return [{ text: "?" }];
+}
+
+/** Plain statusline text: the parts joined by spaces. */
 export function briefFor(
 	data: ProviderData | undefined,
 	auth: AuthStatus,
 	f: Formatter,
 	stale = false,
 ): string {
-	if (auth !== "ok") return "!";
-	const mark = stale ? " !" : "";
-	const windows = primaryWindows(data);
-	if (windows.length > 0) {
-		const tightest = windows.reduce((a, b) =>
-			usedPercent(b, f.now) > usedPercent(a, f.now) ? b : a,
-		);
-		const used = `${usedPercent(tightest, f.now)}%`;
-		return showsCountdown(tightest) &&
-			tightest.resetAt &&
-			tightest.resetAt > f.now
-			? `${used} · ${f.countdown(tightest.resetAt)}${mark}`
-			: `${used}${mark}`;
-	}
-	if (data?.balance) {
-		return data.balance.kind === "spent"
-			? `${money(data.balance.usd)} spent${mark}`
-			: `${money(data.balance.usd)}${mark}`;
-	}
-	return "?";
+	return briefPartsFor(data, auth, f, stale)
+		.map((part) => part.text)
+		.join(" ");
 }
 
 const RESET_KINDS: Record<string, string> = {
@@ -634,6 +669,7 @@ export function buildSnapshot(options: {
 				baseUrls: provider.baseUrls?.(options.config.settings[id] ?? {}) ?? [],
 				usedPercent: used.length ? Math.max(...used) : undefined,
 				brief: briefFor(data, auth, f, stale),
+				briefParts: briefPartsFor(data, auth, f, stale),
 				// While a device sign-in is pending, the bar shows its code.
 				compact: pending
 					? { kind: "text", text: pending.code, level: "warn" }

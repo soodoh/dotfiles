@@ -80,19 +80,21 @@ test("the configured command renders Claude input and reads the current workspac
 	]);
 });
 
-test("shows the billing provider's single number from the shared snapshot", async () => {
+test("shows the billing provider's usage from the shared snapshot", async () => {
 	await mkdir(join(home, ".cache/ai-usage"), { recursive: true });
 	const provider = (
 		id: string,
 		icon: string,
 		brief: string,
 		baseUrls: string[] = [],
+		extra: Record<string, unknown> = {},
 	) => ({
 		id,
 		icon,
 		auth: "ok",
 		brief,
 		baseUrls,
+		...extra,
 	});
 	await writeFile(
 		join(home, ".cache/ai-usage/snapshot.json"),
@@ -100,7 +102,9 @@ test("shows the billing provider's single number from the shared snapshot", asyn
 			schema: 1,
 			generatedAt: Date.now(),
 			providers: [
-				provider("anthropic", "\uEC82", "27%"),
+				provider("anthropic", "\uEC82", "27% 61%", [], {
+					briefParts: [{ text: "27%" }, { text: "61%", dim: true }],
+				}),
 				provider("llm-hub", "\u{F01D7}", "$4.50 spent", [
 					"https://hub.example",
 				]),
@@ -109,7 +113,8 @@ test("shows the billing provider's single number from the shared snapshot", asyn
 	);
 	const input =
 		'{"model":{"display_name":"Claude Opus 5.5"},"context_window":null}';
-	expect(run(input)).toBe("\uEC82 Opus 5.5 (27%) | ctx ?");
+	// 5-hour, then the weekly % faint in the same color.
+	expect(run(input)).toBe("\uEC82 Opus 5.5 (27% \x1b[2m61%\x1b[22m) | ctx ?");
 	expect(run(input, { ANTHROPIC_BASE_URL: "https://hub.example/v1" })).toBe(
 		"\u{F01D7} Opus 5.5 ($4.50 spent) | ctx ?",
 	);

@@ -11,6 +11,8 @@ export type UsageView = {
 	icon: string;
 	auth: string;
 	brief: string;
+	/** `brief` in parts; `dim` parts (weekly beside 5-hour) render faint. */
+	briefParts?: { text: string; dim?: boolean }[];
 	usedPercent?: number;
 	baseUrls: string[];
 };
@@ -48,6 +50,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function parseBriefParts(value: unknown): UsageView["briefParts"] {
+	if (!Array.isArray(value)) return undefined;
+	const parts = value.flatMap((part) =>
+		isRecord(part) && typeof part.text === "string" && part.text
+			? [{ text: part.text, dim: part.dim === true }]
+			: [],
+	);
+	return parts.length ? parts : undefined;
+}
+
 export function parseUsageSnapshot(
 	value: unknown,
 	now = Date.now(),
@@ -78,6 +90,7 @@ export function parseUsageSnapshot(
 				icon: item.icon,
 				auth: item.auth,
 				brief: item.brief,
+				briefParts: parseBriefParts(item.briefParts),
 				usedPercent:
 					typeof item.usedPercent === "number" ? item.usedPercent : undefined,
 				baseUrls: Array.isArray(item.baseUrls)
@@ -190,10 +203,13 @@ export function usageForClaudeCode(
 	return snapshot.providers.find((view) => view.id === "anthropic");
 }
 
+/** Faint on, then off (SGR 22), leaving the surrounding color intact. */
+const DIM = (text: string) => `\x1b[2m${text}\x1b[22m`;
+
 /**
- * `<icon> <model> (<one number>)`. Without usable data (signed out, sign-in
- * expired, or not yet fetched) only the provider icon and model remain;
- * Sketchybar carries the reason.
+ * `<icon> <model> (<usage>)`, with secondary usage (Claude's weekly %) faint.
+ * Without usable data (signed out, sign-in expired, or not yet fetched) only
+ * the provider icon and model remain; Sketchybar carries the reason.
  */
 export function formatModelUsage(
 	model: string,
@@ -201,7 +217,11 @@ export function formatModelUsage(
 ): string {
 	if (!view) return `${MODEL_ICON} ${model}`;
 	const available = view.auth === "ok" && view.brief && view.brief !== "?";
-	return available
-		? `${view.icon} ${model} (${view.brief})`
-		: `${view.icon} ${model}`;
+	if (!available) return `${view.icon} ${model}`;
+	const usage = view.briefParts
+		? view.briefParts
+				.map((part) => (part.dim ? DIM(part.text) : part.text))
+				.join(" ")
+		: view.brief;
+	return `${view.icon} ${model} (${usage})`;
 }
