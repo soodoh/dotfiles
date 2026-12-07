@@ -1,8 +1,8 @@
 # Providers shown by Sketchybar and agent statuslines, in display order.
-# CLIProxyAPI holds the Copilot, ChatGPT, and Claude sign-ins; LLM Hub uses a
-# mise secret.
-providers = ["copilot", "llm-hub", "openai", "anthropic"]
+# CLIProxyAPI holds the Copilot and Claude sign-ins.
+providers = ["copilot", "anthropic"]
 
+# Inactive while llm-hub is not listed above; kept for re-enabling.
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
 api_key_env = "LLM_HUB_API_KEY"
