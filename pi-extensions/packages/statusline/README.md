@@ -138,6 +138,8 @@ The number belongs to whoever bills the request, not the model's maker:
 
 The subscription rows read the accounts CLIProxyAPI holds. CLIProxyAPI chooses the upstream by model id, and the snapshot's `routes` map each catalog model id to its provider, so a proxied model shows that account's icon. For direct `openai` ChatGPT sign-in, use the same ChatGPT account and workspace that CLIProxyAPI holds. A plan without a 5-hour limit shows only its weekly %. Several accounts of one provider appear comma-separated, as `(45%, 100%)`.
 
+A billing provider that `ai-usage` knows but does not show (not listed in its config) keeps its icon, from the snapshot's `identities`, without a number. A name suffix that repeats the provider the icon shows, such as CLIProxyAPI's ` (Copilot)`, is dropped.
+
 When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Open CLIProxyAPI…** or **Retry** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Times to reset, resets, and other detail stay in Sketchybar.
 
 The `review_loop_models` tool reads the same snapshot and gates each model by the account that bills it: when that provider's least-used account has a window at or above 95% used, the model is excluded and `blockedProviders` names the billing provider (for example `openai`). Missing values, unknown proxy models, and providers the snapshot does not track (such as Vertex) are never excluded.

@@ -187,10 +187,11 @@ async function writeSnapshot(
 	providers: Record<string, unknown>[],
 	generatedAt = Date.now(),
 	routes?: Record<string, unknown>,
+	identities?: Record<string, unknown>[],
 ) {
 	await writeFile(
 		snapshotPath,
-		JSON.stringify({ schema: 1, generatedAt, providers, routes }),
+		JSON.stringify({ schema: 1, generatedAt, providers, identities, routes }),
 	);
 }
 
@@ -416,7 +417,7 @@ describe("statusline extension", () => {
 		await writeSnapshot(
 			[
 				usageView("openai", "\uEC81", "12%"),
-				usageView("copilot", "\uF09B", "31%"),
+				usageView("copilot", "\uF09B", "31%", { name: "Copilot" }),
 			],
 			Date.now(),
 			{
@@ -487,6 +488,40 @@ describe("statusline extension", () => {
 		isUsingOAuth.mockReturnValue(false);
 		expect(h.render()).toContain("\uEC19 Opus 5.5");
 		expect(h.render()).not.toContain("27%");
+	});
+
+	test("a provider Sketchybar does not show still gets its icon, without a number", async () => {
+		await writeSnapshot(
+			[usageView("anthropic", "\uEC82", "27%")],
+			Date.now(),
+			{
+				baseUrls: ["https://proxy.example"],
+				models: { "z-ai/glm-5.4": "openrouter" },
+			},
+			[
+				{ id: "anthropic", icon: "\uEC82", baseUrls: [] },
+				{
+					id: "openrouter",
+					icon: "\u{F0469}",
+					baseUrls: ["https://openrouter.ai/api"],
+				},
+			],
+		);
+		const h = harness({
+			settings: settings(["model"]),
+			model: { name: "GLM 5.4", id: "z-ai/glm-5.4", provider: "openrouter" },
+		});
+		expect(h.render()).toContain("\u{F0469} GLM 5.4");
+		expect(h.render()).not.toContain("(");
+		// Routed through the proxy, the catalog names the same provider.
+		h.ctx.model = {
+			name: "GLM 5.4",
+			id: "z-ai/glm-5.4",
+			provider: "cliproxyapi",
+			baseUrl: "https://proxy.example/v1",
+		};
+		h.emit("model_select");
+		expect(h.render()).toContain("\u{F0469} GLM 5.4");
 	});
 
 	test("shows OpenAI plan usage for ChatGPT sign-in, not API-key billing", async () => {

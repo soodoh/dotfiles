@@ -12,6 +12,7 @@ import {
 } from "./render";
 import {
 	formatModelUsage,
+	modelLabel,
 	readUsageSnapshot,
 	usageForClaudeCode,
 } from "./usage-snapshot";
@@ -79,16 +80,14 @@ async function main(): Promise<void> {
 	const displayName = modelInfo?.display_name;
 	const name =
 		typeof displayName === "string" && displayName ? displayName : "Claude";
+	const usage = usageForClaudeCode(
+		readUsageSnapshot(),
+		process.env,
+		typeof modelInfo?.id === "string" ? modelInfo.id : undefined,
+	);
 	const model = renderModel(
 		theme,
-		formatModelUsage(
-			name.replace(/^Claude /, ""),
-			usageForClaudeCode(
-				readUsageSnapshot(),
-				process.env,
-				typeof modelInfo?.id === "string" ? modelInfo.id : undefined,
-			),
-		),
+		formatModelUsage(modelLabel(name, usage), usage),
 		data.fast_mode === true ? 1 : 0,
 	);
 	const effort = nestedRecord(data, "effort")?.level;

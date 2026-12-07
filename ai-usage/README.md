@@ -52,7 +52,8 @@ base_url = "https://llm-hub.docusignhq.com"
 api_key_env = "LLM_HUB_API_KEY"                              # default
 ```
 
-Unlisted providers are never contacted.
+Unlisted providers are never contacted; their icons still reach statuslines
+through the snapshot's `identities`.
 
 ## Which provider bills a harness
 
@@ -140,8 +141,14 @@ Overrides for tests and experiments: `AI_USAGE_CONFIG`, `AI_USAGE_STATE_DIR`,
 
 ## Snapshot contract
 
-Top level: `schema`, `generatedAt`, `providers`, and `routes` (`baseUrls` of
-CLIProxyAPI and `models`, model id → provider id) when CLIProxyAPI is configured.
+Top level: `schema`, `generatedAt`, `providers` (the enabled ones, in display
+order), `identities`, and `routes` (`baseUrls` of CLIProxyAPI and `models`, model
+id → provider id) when CLIProxyAPI is configured.
+
+`identities` lists every known provider, enabled or not, as `id`, `name`, `icon`,
+and `baseUrls`, so a statusline draws the same icon as Sketchybar for whichever
+provider bills a session. A provider that is not enabled still gets the
+`base_url` of its config section (LLM Hub), but no usage.
 
 Per provider: `id`, `name`, `icon`, `auth` (`ok`, `signed_out` for missing
 configuration or no account, `reauth_required` for a rejected key or when every

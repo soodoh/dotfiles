@@ -186,26 +186,33 @@ mode, which each profile's `settings.json` sets as the default:
 | Profile  | Launcher | Endpoint and default model                                                                |
 | -------- | -------- | ----------------------------------------------------------------------------------------- |
 | personal | `cc`     | Native Claude sign-in (never a gateway); the account's default model                      |
-| work     | `cc`     | CLIProxyAPI; Opus 5.5 on the Copilot seat, with the Claude subscription's models in `/model` |
-| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus 5.5                                  |
+| work     | `cc`     | CLIProxyAPI; Opus 5.5 on the Copilot seat, with curated Copilot and Claude subscription models in `/model` |
+| work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus 5.5, with whatever LLM Hub serves in `/model` |
 
 Each work launcher merges its own settings file (`dotfiles/work/claude/cc.settings.json`
 or `ccl.settings.json`) into the profile's session settings. Claude Code honors
 only the last `--settings`, and settings passed this way outrank a model saved by
-`/model`, so every launch starts on its launcher's default and its `/model` picker
-lists only models that endpoint serves:
+`/model`, so every launch starts on its launcher's default:
 
 - **`cc`** points Claude at CLIProxyAPI (`CLIPROXYAPI_BASE_URL` with
   `CLIPROXYAPI_API_KEY`), which chooses the upstream by model id. The default and
   the Opus/Sonnet/Haiku aliases (used by subagents and background tasks) are
-  `copilot/…` ids. The picker labels each row by upstream, such as `Opus 5.5 ·
-  Copilot` and `Opus 5.5 · Claude subscription`; Fable is subscription-only.
-- **`ccl`** offers LLM Hub's Opus, Sonnet, and Haiku 5.5.
+  `copilot/…` ids. Its `/model` picker is a curated list that replaces the built-in
+  one: labels are plain model names (`Opus 5.5`) and each row's description names
+  the upstream (`GitHub Copilot`, `Claude subscription`); Fable is subscription-only.
+  Gateway discovery stays off because CLIProxyAPI's Claude Code catalog lists
+  hundreds of models (every OpenRouter and ChatGPT model, image models) and `/model`
+  has no search. Add rows by their plain CLIProxyAPI ids (`copilot/gpt-6.2-sol`)
+  when providers ship newer models.
+- **`ccl`** turns on gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`),
+  so `/model` lists Claude Code's built-in rows followed by every model LLM Hub
+  serves, named by their LLM Hub ids. The built-in Fable row is not served by LLM Hub.
 
-Switching models in `/model` lasts for the session; the statusline icon and usage
-follow the model and endpoint. Update the model ids in those files when providers
-ship newer models. Launchers replace any inherited `ANTHROPIC_*` endpoint, key, and
-model, so the statusline always matches the account that bills the session.
+Switching models in `/model` lasts for the session. Launchers replace any inherited
+`ANTHROPIC_*` endpoint, key, and model, so the statusline always matches the account
+that bills the session: it shows the same provider icon Sketchybar uses, from the
+usage snapshot, even for a provider (such as LLM Hub) the bar does not show, in which
+case there is no usage number.
 
 Bypass mode runs tools without routine approval prompts; auto mode is disabled.
 Deny and `ask` rules still apply, so Mixpanel mutations stay blocked on work and

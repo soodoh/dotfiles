@@ -8,12 +8,22 @@ import { join } from "node:path";
  */
 export type UsageView = {
 	id: string;
+	name?: string;
 	icon: string;
+	/** ai-usage's auth status, or `untracked` for a provider it does not show. */
 	auth: string;
 	brief: string;
 	/** `brief` in parts; `dim` parts (weekly beside 5-hour) render faint. */
 	briefParts?: { text: string; dim?: boolean }[];
 	usedPercent?: number;
+	baseUrls: string[];
+};
+
+/** Who a provider is, whether or not Sketchybar shows its usage. */
+export type ProviderIdentity = {
+	id: string;
+	name?: string;
+	icon: string;
 	baseUrls: string[];
 };
 
@@ -25,7 +35,10 @@ export type UsageRoutes = {
 
 export type UsageSnapshotView = {
 	generatedAt: number;
+	/** Shown providers, with usage. */
 	providers: UsageView[];
+	/** Every provider a session may bill, shown or not. */
+	identities: ProviderIdentity[];
 	routes?: UsageRoutes;
 };
 
@@ -95,21 +108,55 @@ export function parseUsageSnapshot(
 		return [
 			{
 				id: item.id,
+				name: typeof item.name === "string" ? item.name : undefined,
 				icon: item.icon,
 				auth: item.auth,
 				brief: item.brief,
 				briefParts: parseBriefParts(item.briefParts),
 				usedPercent:
 					typeof item.usedPercent === "number" ? item.usedPercent : undefined,
-				baseUrls: Array.isArray(item.baseUrls)
-					? item.baseUrls.filter(
-							(url): url is string => typeof url === "string",
-						)
-					: [],
+				baseUrls: strings(item.baseUrls),
 			},
 		];
 	});
-	return { generatedAt, providers, routes: parseRoutes(value.routes) };
+	const identities = (
+		Array.isArray(value.identities) ? value.identities : []
+	).flatMap((item): ProviderIdentity[] =>
+		isRecord(item) &&
+		typeof item.id === "string" &&
+		typeof item.icon === "string"
+			? [
+					{
+						id: item.id,
+						name: typeof item.name === "string" ? item.name : undefined,
+						icon: item.icon,
+						baseUrls: strings(item.baseUrls),
+					},
+				]
+			: [],
+	);
+	// Snapshots before `identities` only describe the shown providers.
+	for (const view of providers) {
+		if (!identities.some((identity) => identity.id === view.id))
+			identities.push({
+				id: view.id,
+				name: view.name,
+				icon: view.icon,
+				baseUrls: view.baseUrls,
+			});
+	}
+	return {
+		generatedAt,
+		providers,
+		identities,
+		routes: parseRoutes(value.routes),
+	};
+}
+
+function strings(value: unknown): string[] {
+	return Array.isArray(value)
+		? value.filter((item): item is string => typeof item === "string")
+		: [];
 }
 
 function parseRoutes(value: unknown): UsageRoutes | undefined {
@@ -120,12 +167,7 @@ function parseRoutes(value: unknown): UsageRoutes | undefined {
 			if (typeof provider === "string") models[model] = provider;
 		}
 	}
-	return {
-		baseUrls: value.baseUrls.filter(
-			(url): url is string => typeof url === "string",
-		),
-		models,
-	};
+	return { baseUrls: strings(value.baseUrls), models };
 }
 
 export function readUsageSnapshot(
@@ -186,11 +228,11 @@ function host(url: string | undefined): string | undefined {
  * the Claude subscription). Undefined when the endpoint is not the proxy;
  * null when it is, but the model is unknown.
  */
-function usageForRoute(
+function routedProvider(
 	snapshot: UsageSnapshotView,
 	baseUrl: string | undefined,
 	modelId: string | undefined,
-): UsageView | null | undefined {
+): string | null | undefined {
 	const routes = snapshot.routes;
 	const target = host(baseUrl);
 	if (
@@ -201,9 +243,43 @@ function usageForRoute(
 		return undefined;
 	// Claude Code marks extended context as `model[1m]`.
 	const id = modelId?.trim().replace(/\[[^\]]*\]$/, "");
-	const provider = id ? routes.models[id] : undefined;
-	if (!provider) return null;
-	return snapshot.providers.find((view) => view.id === provider) ?? null;
+	return (id && routes.models[id]) || null;
+}
+
+/** The provider whose endpoint a harness points at (LLM Hub, OpenRouter). */
+function endpointProvider(
+	snapshot: UsageSnapshotView,
+	baseUrl: string | undefined,
+): string | undefined {
+	const target = host(baseUrl);
+	if (!target) return undefined;
+	return snapshot.identities.find((identity) =>
+		identity.baseUrls.some((url) => host(url) === target),
+	)?.id;
+}
+
+/**
+ * The billing provider's usage when Sketchybar shows it; otherwise its icon
+ * alone, so every surface draws the same icon for the same provider.
+ */
+function viewFor(
+	snapshot: UsageSnapshotView,
+	id: string | null | undefined,
+): UsageView | undefined {
+	if (!id) return undefined;
+	const shown = snapshot.providers.find((view) => view.id === id);
+	if (shown) return shown;
+	const identity = snapshot.identities.find((item) => item.id === id);
+	return identity
+		? {
+				id,
+				name: identity.name,
+				icon: identity.icon,
+				auth: "untracked",
+				brief: "",
+				baseUrls: identity.baseUrls,
+			}
+		: undefined;
 }
 
 /** Match a harness endpoint to the provider that bills it. */
@@ -211,11 +287,7 @@ export function usageForBaseUrl(
 	snapshot: UsageSnapshotView | undefined,
 	baseUrl: string | undefined,
 ): UsageView | undefined {
-	const target = host(baseUrl);
-	if (!snapshot || !target) return undefined;
-	return snapshot.providers.find((view) =>
-		view.baseUrls.some((url) => host(url) === target),
-	);
+	return snapshot && viewFor(snapshot, endpointProvider(snapshot, baseUrl));
 }
 
 export function usageForPiModel(
@@ -224,17 +296,16 @@ export function usageForPiModel(
 	usingSubscription = true,
 ): UsageView | undefined {
 	if (!snapshot || !model?.provider) return undefined;
-	const routed = usageForRoute(snapshot, model.baseUrl, model.id);
-	if (routed !== undefined) return routed ?? undefined;
+	const routed = routedProvider(snapshot, model.baseUrl, model.id);
+	if (routed !== undefined) return viewFor(snapshot, routed);
 	const id = PI_PROVIDERS[model.provider];
-	if (id) {
-		// An Anthropic/OpenAI API key bills per token, not the subscription.
-		if ((id === "anthropic" || id === "openai") && !usingSubscription)
-			return undefined;
-		const view = snapshot.providers.find((item) => item.id === id);
-		if (view) return view;
-	}
-	return usageForBaseUrl(snapshot, model.baseUrl);
+	// An Anthropic/OpenAI API key bills per token, not the subscription.
+	if ((id === "anthropic" || id === "openai") && !usingSubscription)
+		return undefined;
+	return (
+		viewFor(snapshot, id) ??
+		viewFor(snapshot, endpointProvider(snapshot, model.baseUrl))
+	);
 }
 
 /** Claude Code bills one provider per process, chosen by its environment. */
@@ -252,12 +323,24 @@ export function usageForClaudeCode(
 		return undefined;
 	}
 	const baseUrl = env.ANTHROPIC_BASE_URL?.trim();
-	if (baseUrl) {
-		const routed = usageForRoute(snapshot, baseUrl, modelId);
-		if (routed !== undefined) return routed ?? undefined;
-		return usageForBaseUrl(snapshot, baseUrl);
-	}
-	return snapshot.providers.find((view) => view.id === "anthropic");
+	if (!baseUrl) return viewFor(snapshot, "anthropic");
+	const routed = routedProvider(snapshot, baseUrl, modelId);
+	return viewFor(
+		snapshot,
+		routed === undefined ? endpointProvider(snapshot, baseUrl) : routed,
+	);
+}
+
+/**
+ * The model's name as a statusline shows it: without the `Claude ` family
+ * prefix, or a ` (Copilot)`-style suffix naming the provider its icon shows.
+ */
+export function modelLabel(name: string, view: UsageView | undefined): string {
+	const label = name.replace(/^Claude /, "");
+	const suffix = view?.name && ` (${view.name})`;
+	return suffix && label.endsWith(suffix)
+		? label.slice(0, -suffix.length)
+		: label;
 }
 
 /** Faint on, then off (SGR 22), leaving the surrounding color intact. */

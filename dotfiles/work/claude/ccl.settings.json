@@ -1,23 +1,6 @@
 {
   "model": "claude-opus-5-5",
-  "modelPicker": {
-    "replaceBuiltInOptions": true,
-    "options": [
-      {
-        "model": "claude-opus-5-5",
-        "label": "Opus 5.5 · LLM Hub",
-        "description": "Work LLM Hub budget"
-      },
-      {
-        "model": "claude-sonnet-5-5",
-        "label": "Sonnet 5.5 · LLM Hub",
-        "description": "Work LLM Hub budget"
-      },
-      {
-        "model": "claude-haiku-5-5",
-        "label": "Haiku 5.5 · LLM Hub",
-        "description": "Work LLM Hub budget"
-      }
-    ]
+  "env": {
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
   }
 }

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isRecord, nonEmptyString } from "./store";
-import { isProviderId, type ProviderId } from "./types";
+import { isProviderId, PROVIDER_IDS, type ProviderId } from "./types";
 
 export type ProviderSettings = {
 	apiKeyEnv?: string;
@@ -11,6 +11,10 @@ export type UsageConfig = {
 	/** Enabled providers, in display order. */
 	providers: ProviderId[];
 	refreshMinutes: number;
+	/**
+	 * Enabled providers' settings, and any other provider's that has a section:
+	 * a harness may still bill a provider that is not shown (by its endpoint).
+	 */
 	settings: Partial<Record<ProviderId, ProviderSettings>>;
 	warnings: string[];
 };
@@ -48,7 +52,8 @@ export function parseConfig(text: string): UsageConfig {
 			? minutes
 			: DEFAULT_REFRESH_MINUTES;
 	const settings: UsageConfig["settings"] = {};
-	for (const id of providers) {
+	for (const id of PROVIDER_IDS) {
+		if (!providers.includes(id) && !isRecord(root[id])) continue;
 		const section = isRecord(root[id]) ? root[id] : {};
 		settings[id] = {
 			apiKeyEnv: nonEmptyString(section.api_key_env) ?? DEFAULT_KEY_ENV[id],

@@ -266,9 +266,11 @@ class ClaudeLauncherTests(unittest.TestCase):
         })
         # LLM Hub serves Anthropic ids only; a CLIProxyAPI id would fail there.
         settings = self.settings(args)
-        for model in [settings["model"], *(o["model"] for o in settings["modelPicker"]["options"])]:
-            with self.subTest(model=model):
-                self.assertFalse(model.startswith("copilot/"), model)
+        self.assertFalse(settings["model"].startswith("copilot/"), settings["model"])
+        # ccl lists what LLM Hub serves through gateway discovery, which a
+        # picker that replaces the built-in rows would hide.
+        self.assertEqual(settings.get("env", {}).get(self.DISCOVERY), "1")
+        self.assertFalse(settings.get("modelPicker", {}).get("replaceBuiltInOptions"))
 
     def test_launchers_require_their_endpoint_and_key(self):
         self.install_profile("work")
