@@ -277,14 +277,15 @@ struct FractionGeometry {
         "label.padding_left=\(rtl ? 0 : offset)", "label.padding_right=\(rtl ? offset : 0)",
       ]
     } else {
-      // Fixed label boxes clip and ignore leading padding: span the box from
-      // the anchored edge through the number column, right-aligned. RTL insets
-      // the text from its anchored right edge.
+      // Each item's window is its fixed label box, so the box spans from the
+      // anchored edge through the number column. Both lines start at the
+      // column's left edge so their percentages align whatever follows them:
+      // LTR insets that edge from the box start; RTL's box starts there.
       p += [
         "label.font=FiraCode Nerd Font:Bold:\(Self.numberSize).0",
-        "label.y_offset=\(part == "top" ? 5 : -5)", "label.align=right",
-        "label.width=\(offset + numberWidth)", "label.padding_left=0",
-        "label.padding_right=\(rtl ? offset : 0)",
+        "label.y_offset=\(part == "top" ? 5 : -5)", "label.align=left",
+        "label.width=\(offset + numberWidth)", "label.padding_left=\(rtl ? 0 : offset)",
+        "label.padding_right=0",
       ]
     }
     return p

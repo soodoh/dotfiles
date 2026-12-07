@@ -113,6 +113,32 @@ final class UsageTests {
     try requireEqual(fake.items["ai_usage.anthropic.top"]?["drawing"], "on")
   }
 
+  func testStackedNumbersShareLeftEdge() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    var fixture = fractionFixture()
+    fixture["compact"] = [
+      "kind": "fraction", "top": "100% (2h)", "topLevel": "error", "bottom": "6% (13h)",
+      "bottomLevel": "ok", "suffix": "↻2",
+    ]
+    try fake.controller().render(snapshot([fixture]), now: testNow)
+    for prefix in ["", "notch."] {
+      // Where SketchyBar draws each line inside its fixed label box.
+      func start(_ part: String) throws -> Int {
+        let p = try unwrap(fake.items["\(prefix)ai_usage.anthropic.\(part)"])
+        let box = Int(p["label.width"] ?? "") ?? 0
+        let left = Int(p["label.padding_left"] ?? "0") ?? 0
+        let right = Int(p["label.padding_right"] ?? "0") ?? 0
+        switch p["label.align"] {
+        case "right": return box - right - textWidth(p["label"] ?? "", size: FractionGeometry.numberSize)
+        case "center": return (box - left - right - textWidth(p["label"] ?? "", size: FractionGeometry.numberSize)) / 2 + left
+        default: return left
+        }
+      }
+      try requireEqual(try start("top"), try start("bottom"))
+    }
+  }
+
   func testClickToOpenAndOutsideDismissal() throws {
     let fake = FakeBar()
     try fake.ready()
@@ -334,6 +360,7 @@ final class UsageTests {
     ("large render within argument limit", testLargeRenderStaysWithinProcessArgumentLimit),
     ("render order, overlays, and removal", testRenderOrderOverlaysAndRemoval),
     ("empty reset suffix hidden", testEmptySuffixIsHidden),
+    ("stacked numbers share a left edge", testStackedNumbersShareLeftEdge),
     ("click to open and outside dismissal", testClickToOpenAndOutsideDismissal),
     ("popover actions arm and launch", testActionsArmResetsAndLaunchDetached),
     ("notch stacking and one-line fallback", testNotchStacksWhenRoomAndFallsBackToOneLine),

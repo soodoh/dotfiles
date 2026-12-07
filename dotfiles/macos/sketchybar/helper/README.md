@@ -44,7 +44,7 @@ The helper draws what the snapshot says:
 - **Compact items:** one item per provider, with its glyph and middot
   separators. Providers reporting both a 5-hour and a weekly window show a
   stacked fraction (5-hour % used over weekly % used, each with its time to
-  reset, as `73% (2h)` over `26% (3d)`, and colored by level, then `↻n` resets). Zero-width overlays draw the numbers: on the regular
+  reset, as `73% (2h)` over `26% (3d)`, left-aligned and colored by level, then `↻n` resets). Zero-width overlays draw the numbers: on the regular
   right side they anchor to the item's right edge, in the left-to-right notch
   area to its left edge; the item reserves label space for them. Others show
   one line, such as `73% (20d)` or `$12.40`. Several accounts of one provider
