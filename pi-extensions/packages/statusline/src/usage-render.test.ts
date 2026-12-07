@@ -42,7 +42,7 @@ describe("usage-render", () => {
 				activeFamilyOverride: "anthropic",
 			}),
 		).toBe(
-			"<dim>LLMHub $4.50 !</dim><dim> · </dim><active>Anthropic 12%</active>",
+			"<dim>LLMHub $4.50 !</dim><dim> · </dim><active>\uEC82 12%</active>",
 		);
 
 		expect(
@@ -52,7 +52,7 @@ describe("usage-render", () => {
 				renderActive: (text) => `<active>${text}</active>`,
 				activeFamilyOverride: "anthropic",
 			}),
-		).toBe("<active>Anthropic 12%</active>");
+		).toBe("<active>\uEC82 12%</active>");
 	});
 
 	test("renders alwaysShow entries with their summary when present and ? when missing", () => {
@@ -82,7 +82,7 @@ describe("usage-render", () => {
 				theme: styledTheme,
 				activeOnly: false,
 			}),
-		).toBe("<dim>󰀄 ?</dim><dim> · </dim><dim>Anthropic 33% !</dim>");
+		).toBe("<dim> ?</dim><dim> · </dim><dim>\uEC82 33% !</dim>");
 	});
 
 	test("builds CLI snapshot with compact +N proxy overflow and separates Copilot from directText", () => {
@@ -149,7 +149,7 @@ describe("usage-render", () => {
 		};
 
 		const cli = buildProviderUsageCliSnapshot(snapshot);
-		expect(cli.directText).toBe("Anthropic 15%");
+		expect(cli.directText).toBe("\uEC82 15%");
 		expect(cli.copilot).toMatchObject({
 			summary: "40%",
 			state: "ready",

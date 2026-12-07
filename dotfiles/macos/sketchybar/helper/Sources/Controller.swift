@@ -312,7 +312,7 @@ struct BarController {
     }
     accounts += usage.proxyAccounts.map {
       (
-        "ai_usage.proxy." + $0.key, "  \($0.summary)\($0.stale == true ? " !" : "")",
+        "ai_usage.proxy." + $0.key, "\u{EC81}  \($0.summary)\($0.stale == true ? " !" : "")",
         $0.disabled == true, formatter.rows($0)
       )
     }

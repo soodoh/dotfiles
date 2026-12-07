@@ -461,13 +461,11 @@ describe("statusline extension", () => {
 						}
 					: undefined,
 		});
-		await vi.waitFor(() => expect(h.render()).toContain("Anthropic 10%"));
+		await vi.waitFor(() => expect(h.render()).toContain("\uEC82 10%"));
 		const lines = h.footer().render(120);
 		expect(lines).toHaveLength(2);
 		expect(lines[0]).toContain("Sonnet Test");
-		expect(lines[1]).toContain(
-			"\u001b[38;2;215;135;175mAnthropic 10%\u001b[0m",
-		);
+		expect(lines[1]).toContain("\u001b[38;2;215;135;175m\uEC82 10%\u001b[0m");
 		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 
@@ -656,7 +654,7 @@ describe("statusline extension", () => {
 		await vi.advanceTimersByTimeAsync(60_000);
 		// Cache I/O uses real filesystem promises, not fake timers.
 		vi.useRealTimers();
-		await vi.waitFor(() => expect(h.render()).toContain("Anthropic 12%"));
+		await vi.waitFor(() => expect(h.render()).toContain("\uEC82 12%"));
 		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 
@@ -735,12 +733,12 @@ describe("statusline extension", () => {
 				"",
 			);
 		await vi.advanceTimersByTimeAsync(0);
-		expect(stripAnsi(h.render())).toContain("\u{F0004} \uF120 47%");
+		expect(stripAnsi(h.render())).toContain("\uEC81 47%");
 
 		await vi.advanceTimersByTimeAsync(60_000);
 		// Rediscovery must keep the grouped badge while the follow-up auth verification is still pending.
 		expect(authCalls).toBe(2);
-		expect(stripAnsi(h.render())).toContain("\u{F0004} \uF120 47%");
+		expect(stripAnsi(h.render())).toContain("\uEC81 47%");
 		expect(stripAnsi(h.render())).not.toContain("?");
 		resolveSecondAuth?.({ auth: { apiKey: "native-token" } });
 		await vi.advanceTimersByTimeAsync(0);

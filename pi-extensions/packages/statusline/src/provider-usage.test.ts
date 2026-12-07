@@ -44,7 +44,7 @@ function resetStore(clearDisk = true, lock?: SharedCacheLockFn): void {
 }
 
 const theme = { fg: (_color: string, text: string) => text };
-const OPENAI_LOGO = "\u{F0004}";
+const OPENAI_LOGO = "\uEC81";
 const OPENROUTER_LOGO = "\u{F0469}";
 const styledTheme = {
 	fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
@@ -284,9 +284,9 @@ describe("provider usage", () => {
 
 		expect(fetchMock).not.toHaveBeenCalled();
 		expect(renderProviderUsage(targets, { theme, activeOnly: false })).toBe(
-			"Anthropic S12%/W55%",
+			"\uEC82 S12%/W55%",
 		);
-		expect(render(targets)).toBe("Anthropic S12%/W55%");
+		expect(render(targets)).toBe("\uEC82 S12%/W55%");
 	});
 
 	test.each([0, 6])(
@@ -372,7 +372,7 @@ describe("provider usage", () => {
 				targets,
 			);
 			expect(fetchMock).toHaveBeenCalledTimes(1);
-			expect(render(targets)).toBe("Anthropic 25%");
+			expect(render(targets)).toBe("\uEC82 25%");
 		},
 	);
 
@@ -390,13 +390,13 @@ describe("provider usage", () => {
 		});
 
 		await refreshAndWait(contextForToken("first-token"), targets);
-		expect(render(targets)).toContain("Anthropic 10%");
+		expect(render(targets)).toContain("\uEC82 10%");
 
 		percentUsed = 20;
 		await refreshAndWait(contextForToken("second-token"), targets);
 
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(render(targets)).toContain("Anthropic 20%");
+		expect(render(targets)).toContain("\uEC82 20%");
 	});
 
 	test("uses one resolved credential for both the cache key and request", async () => {
@@ -436,7 +436,7 @@ describe("provider usage", () => {
 		expect(headersRecord(calls[0].init.headers).Authorization).toBe(
 			"Bearer token-a",
 		);
-		expect(render(targets)).toContain("Anthropic 10%");
+		expect(render(targets)).toContain("\uEC82 10%");
 	});
 
 	test("does not coalesce concurrent refreshes for different credentials", async () => {
@@ -502,7 +502,7 @@ describe("provider usage", () => {
 		await firstRefresh;
 
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(render(targets)).toContain("Anthropic 20%");
+		expect(render(targets)).toContain("\uEC82 20%");
 	});
 	test("resolves async available models before discovering provider targets", async () => {
 		const { fetchMock } = fetchCalls(() =>
@@ -607,7 +607,7 @@ describe("provider usage", () => {
 		await refreshAndWait(ctx, targets);
 
 		expect(fetchMock).toHaveBeenCalledTimes(3);
-		expect(render(targets)).toContain("Anthropic 10%");
+		expect(render(targets)).toContain("\uEC82 10%");
 	});
 
 	test("does not retry non-transient provider responses", async () => {
@@ -628,7 +628,7 @@ describe("provider usage", () => {
 		await refreshAndWait(ctx, targets);
 
 		expect(fetchMock).toHaveBeenCalledOnce();
-		expect(render(targets)).toContain("Anthropic ?");
+		expect(render(targets)).toContain("\uEC82 ?");
 	});
 
 	test("keeps routine refreshes quiet but warns if a pending refresh outlasts the grace period", async () => {
@@ -657,16 +657,16 @@ describe("provider usage", () => {
 		try {
 			await refreshAndWait(ctx, targets);
 			vi.setSystemTime(start + 5 * 60_000 + 1);
-			expect(render(targets)).toBe("Anthropic 42%");
+			expect(render(targets)).toBe("\uEC82 42%");
 			refreshing = refreshAndWait(ctx, targets);
 			await started.promise;
-			expect(render(targets)).toBe("Anthropic 42%");
+			expect(render(targets)).toBe("\uEC82 42%");
 
 			vi.setSystemTime(start + 8 * 60_000 + 1);
-			expect(render(targets)).toBe("Anthropic 42% !");
+			expect(render(targets)).toBe("\uEC82 42% !");
 			response.resolve(Response.json({ five_hour: { used_percent: 43 } }));
 			await refreshing;
-			expect(render(targets)).toBe("Anthropic 43%");
+			expect(render(targets)).toBe("\uEC82 43%");
 			// Both fetchedAt and lastAttemptAt reflect completion time, not when the slow request started.
 			vi.setSystemTime(start + 12 * 60_000);
 			await refreshAndWait(ctx, targets);
@@ -703,20 +703,20 @@ describe("provider usage", () => {
 			];
 
 			await refreshAndWait(ctx, targets);
-			expect(render(targets)).toContain("Anthropic 42%");
+			expect(render(targets)).toContain("\uEC82 42%");
 
 			responseKind = "error";
 			vi.setSystemTime(start + 5 * 60 * 1000 + 1);
 			await refreshAndWait(ctx, targets);
-			expect(render(targets)).toContain("Anthropic 42% !");
+			expect(render(targets)).toContain("\uEC82 42% !");
 
 			responseKind = "unknown";
 			vi.setSystemTime(start + 6 * 60 * 1000 + 2);
 			await refreshAndWait(ctx, targets);
-			expect(render(targets)).toContain("Anthropic 42% !");
+			expect(render(targets)).toContain("\uEC82 42% !");
 
 			vi.setSystemTime(start + 15 * 60 * 1000 + 1);
-			expect(render(targets)).toContain("Anthropic ?");
+			expect(render(targets)).toContain("\uEC82 ?");
 			expect(render([{ ...targets[0], active: false }])).toBe("");
 		} finally {
 			vi.useRealTimers();
@@ -794,7 +794,7 @@ describe("provider usage", () => {
 			await vi.advanceTimersByTimeAsync(1);
 			await refreshing;
 			expect(fetchMock).toHaveBeenCalledTimes(2);
-			expect(render(targets)).toContain("Anthropic 10%");
+			expect(render(targets)).toContain("\uEC82 10%");
 		} finally {
 			vi.useRealTimers();
 		}
@@ -829,7 +829,7 @@ describe("provider usage", () => {
 		expect(headersRecord(calls[0].init.headers)).toMatchObject({
 			Authorization: "Bearer refreshed-anthropic-token",
 		});
-		expect(render(targets)).toContain("Anthropic S12%/W55%");
+		expect(render(targets)).toContain("\uEC82 S12%/W55%");
 	});
 
 	test("uses OpenAI Codex JWT account header and renders credit balance", async () => {
@@ -1143,8 +1143,8 @@ describe("provider usage", () => {
 		];
 
 		await refreshAndWait(anthropicCtx, anthropicTargets);
-		expect(render(anthropicTargets)).toContain("Anthropic ?");
-		expect(renderStyled(anthropicTargets)).toBe("<model>Anthropic ?</model>");
+		expect(render(anthropicTargets)).toContain("\uEC82 ?");
+		expect(renderStyled(anthropicTargets)).toBe("<model>\uEC82 ?</model>");
 	});
 
 	test("renders multiple provider badges and filters active-only output", async () => {
@@ -1169,21 +1169,21 @@ describe("provider usage", () => {
 		await refreshAndWait(ctx, targets);
 
 		expect(renderProviderUsage(targets, { theme, activeOnly: false })).toBe(
-			`${OPENROUTER_LOGO} $2.50 · Anthropic 10%`,
+			`${OPENROUTER_LOGO} $2.50 · \uEC82 10%`,
 		);
-		expect(render(targets)).toBe(`${OPENROUTER_LOGO} $2.50 · Anthropic 10%`);
-		expect(render(targets, true)).toBe("Anthropic 10%");
+		expect(render(targets)).toBe(`${OPENROUTER_LOGO} $2.50 · \uEC82 10%`);
+		expect(render(targets, true)).toBe("\uEC82 10%");
 		expect(renderStyled(targets)).toBe(
-			`<dim>${OPENROUTER_LOGO} $2.50</dim><dim> · </dim><model>Anthropic 10%</model>`,
+			`<dim>${OPENROUTER_LOGO} $2.50</dim><dim> · </dim><model>\uEC82 10%</model>`,
 		);
-		expect(renderStyled(targets, true)).toBe("<model>Anthropic 10%</model>");
+		expect(renderStyled(targets, true)).toBe("<model>\uEC82 10%</model>");
 
 		const noActiveTargets = targets.map((target) => ({
 			...target,
 			active: false,
 		}));
 		expect(renderStyled(noActiveTargets)).toBe(
-			`<dim>${OPENROUTER_LOGO} $2.50</dim><dim> · </dim><dim>Anthropic 10%</dim>`,
+			`<dim>${OPENROUTER_LOGO} $2.50</dim><dim> · </dim><dim>\uEC82 10%</dim>`,
 		);
 	});
 
@@ -1762,7 +1762,7 @@ describe("provider usage", () => {
 				}),
 			);
 			// Simulate a concurrent render hydrating the peer cache mid-flight.
-			expect(render(targets)).toBe("Anthropic 27%");
+			expect(render(targets)).toBe("\uEC82 27%");
 			options.onCompromised(
 				Object.assign(new Error("lock compromised"), {
 					code: "ECOMPROMISED",
@@ -1773,7 +1773,7 @@ describe("provider usage", () => {
 		const onUpdate = vi.fn();
 		await refreshProviderUsage(ctx, targets, onUpdate);
 		expect(onUpdate).toHaveBeenCalled();
-		expect(render(targets)).toBe("Anthropic 27%");
+		expect(render(targets)).toBe("\uEC82 27%");
 		expect(errors).toEqual([
 			"Provider usage (anthropic): refresh lease was compromised: lock compromised",
 		]);

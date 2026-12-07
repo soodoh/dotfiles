@@ -76,8 +76,8 @@ export const PROVIDER_FAMILY_ORDER = [
 	"openrouter",
 ];
 
-const OPENAI_LOGO = "\u{F0004}";
-const CODEX_PROXY_LOGO = "\uF120"; // nf-fa-terminal
+const OPENAI_LOGO = "\uEC81"; // nf-cod-openai (Nerd Fonts 3.5+)
+const ANTHROPIC_LOGO = "\uEC82"; // nf-cod-claude (Nerd Fonts 3.5+)
 const OPENROUTER_LOGO = "\u{F0469}";
 const GITHUB_LOGO = "\uF09B";
 
@@ -97,7 +97,7 @@ function providerDisplayLabel(family: string, providerId: string): string {
 		case LLMHUB_USAGE_PROVIDER_ID:
 			return "LLMHub";
 		case "anthropic":
-			return "Anthropic";
+			return ANTHROPIC_LOGO;
 		case "openai":
 			return OPENAI_LOGO;
 		case "openrouter":
@@ -174,12 +174,11 @@ function renderProxyUsageBadges(
 	const visible = options.compact ? valid.slice(0, 2) : valid;
 	const scopes = visible.map(({ entry, directActive }) => {
 		const proxyActive = options.activeProxy && !entry.account.disabled;
-		if (entry.linkedDirect) {
-			return `${renderPart(OPENAI_LOGO, directActive)} ${renderPart(CODEX_PROXY_LOGO, proxyActive)} ${renderPart(entry.account.summary, directActive || proxyActive)}`;
-		}
+		// Proxy accounts and their linked direct OpenAI route share one OpenAI icon;
+		// either route being selected accents the entry.
 		return renderPart(
-			`${CODEX_PROXY_LOGO} ${entry.account.summary}`,
-			proxyActive,
+			`${OPENAI_LOGO} ${entry.account.summary}`,
+			directActive || proxyActive,
 		);
 	});
 	if (scopes.length === 0) return [];

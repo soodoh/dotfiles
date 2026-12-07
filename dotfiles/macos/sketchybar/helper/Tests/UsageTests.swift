@@ -97,7 +97,7 @@ final class UsageTests {
       try requireEqual(
         order.filter { [anchor, first, second].contains($0) }, [anchor, first, second])
       try requireNotEqual(fake.items[first]?["label.color"], fake.items[second]?["label.color"])
-      try requireEqual(fake.items[second]?["label"], "  47% (2d ↻2)")
+      try requireEqual(fake.items[second]?["label"], "\u{EC81}  47% (2d ↻2)")
       try controller.popup(name: first, sender: "mouse.entered")
       try requireEqual(fake.items[first]?["popup.drawing"], "on")
       try requireEqual(fake.items[second]?["popup.drawing"], "off")

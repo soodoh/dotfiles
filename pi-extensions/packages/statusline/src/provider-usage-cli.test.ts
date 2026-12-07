@@ -163,8 +163,8 @@ test("exports safe account details separately from direct text while retaining c
 		expect(output.directText).toBe("LLMHub $12.34");
 		expect(output.text.split(" · ")).toEqual([
 			"LLMHub $12.34",
-			expect.stringMatching(/^\uF120 \d+%/),
-			expect.stringMatching(/^\uF120 \d+%/),
+			expect.stringMatching(/^\uEC81 \d+%/),
+			expect.stringMatching(/^\uEC81 \d+%/),
 			"+1",
 		]);
 		expect(output.proxyAccounts).toHaveLength(3);
@@ -500,7 +500,7 @@ test.each(["openai", "openai-codex"])(
 				expect(output.proxyAccounts[0].summary).toBe("37% (1d ↻2)");
 				expect(output.directText).toBe("LLMHub $12.34");
 				expect(output.text).toBe(
-					`LLMHub $12.34 · \u{F0004} \uF120 ${output.proxyAccounts[0].summary}`,
+					`LLMHub $12.34 · \uEC81 ${output.proxyAccounts[0].summary}`,
 				);
 				expect(output.proxyAccounts[0].disabled).toBe(true);
 				expect(output.proxyAccounts[0].scope.availableResets).toBe(2);
@@ -527,7 +527,7 @@ test.each(["openai", "openai-codex"])(
 			await writeFile(join(agentDir, "auth.json"), JSON.stringify(auth));
 			const changed = JSON.parse((await run()).stdout);
 			expect(changed.directText).toBe(
-				provider === "openai" ? "LLMHub $12.34 · \u{F0004} ?" : "LLMHub $12.34",
+				provider === "openai" ? "LLMHub $12.34 · \uEC81 ?" : "LLMHub $12.34",
 			);
 			expect(changed.proxyAccounts).toHaveLength(1);
 			expect(forwarded).toHaveLength(expectedCalls);

@@ -337,12 +337,12 @@ test("gives each proxy account an icon and provider separator without caching cr
 	const labels = proxyUsageBadges(true);
 	expect(labels).toEqual([
 		expect.stringMatching(
-			/^\uF120 S20% \(2h\)\/W\d+% \(2d\) · \uF120 S20% \(2h\)\/W\d+% \(2d\) · \+1$/,
+			/^\uEC81 S20% \(2h\)\/W\d+% \(2d\) · \uEC81 S20% \(2h\)\/W\d+% \(2d\) · \+1$/,
 		),
 	]);
 	expect(proxyUsageBadges()).toEqual([
 		expect.stringMatching(
-			/^\uF120 S20% \(2h\)\/W\d+% \(2d\) · \uF120 S20% \(2h\)\/W\d+% \(2d\) · \uF120 S20% \(2h\)\/W\d+% \(2d\)$/,
+			/^\uEC81 S20% \(2h\)\/W\d+% \(2d\) · \uEC81 S20% \(2h\)\/W\d+% \(2d\) · \uEC81 S20% \(2h\)\/W\d+% \(2d\)$/,
 		),
 	]);
 	expect(formatProviderUsage([], false, true)).toBe(labels[0]);
@@ -506,7 +506,7 @@ test.each([
 		proxyState.credentials = { files: [account("a", 47)] };
 		proxyState.resets = { a: response };
 		await refreshProxySnapshot(() => {});
-		expect(proxyUsageBadges()).toEqual(["\uF120 S20% (2h)/W47% (2d)"]);
+		expect(proxyUsageBadges()).toEqual(["\uEC81 S20% (2h)/W47% (2d)"]);
 	},
 );
 
@@ -567,9 +567,9 @@ test.each(["{", "null", '{"accounts":{}}'])(
 			a: { status_code: 200, body: '{"available_count":2}' },
 		};
 		await refreshProxySnapshot(() => {});
-		expect(proxyUsageBadges()).toEqual(["\uF120 S20% (2h)/W47% (2d ↻2)"]);
+		expect(proxyUsageBadges()).toEqual(["\uEC81 S20% (2h)/W47% (2d ↻2)"]);
 		resetStores();
-		expect(proxyUsageBadges()).toEqual(["\uF120 S20% (2h)/W47% (2d ↻2)"]);
+		expect(proxyUsageBadges()).toEqual(["\uEC81 S20% (2h)/W47% (2d ↻2)"]);
 	},
 );
 
@@ -587,7 +587,7 @@ test.each([404, 500])(
 		proxyState.credentialsStatus = status;
 		await refreshProxySnapshot(() => {});
 		expect(readFileSync(path, "utf8")).toBe(cachedText);
-		expect(proxyUsageBadges()).toEqual(["\uF120 S20% (2h)/W47% (2d) !"]);
+		expect(proxyUsageBadges()).toEqual(["\uEC81 S20% (2h)/W47% (2d) !"]);
 	},
 );
 
@@ -598,7 +598,7 @@ test("shows reset credits even without a current quota observation", async () =>
 		a: { status_code: 200, body: '{"available_count":2}' },
 	};
 	await refreshProxySnapshot(() => {});
-	expect(proxyUsageBadges()).toEqual(["\uF120 (↻2) !"]);
+	expect(proxyUsageBadges()).toEqual(["\uEC81 (↻2) !"]);
 	expect(proxyUsageAccounts()[0]).toMatchObject({
 		quotaLookupFailed: true,
 		stale: true,
@@ -686,8 +686,8 @@ test("retains bounded observations only after disabled account lookups fail, the
 		renderActive: (text) => `<active>${text}</active>`,
 		activeProxy: true,
 	});
-	expect(rendered).toContain("<dim>\uF120 S20% (2h)/W47% (2d ↻2)</dim>");
-	expect(rendered).toContain("<active>\uF120 S20% (2h)/W88% (2d ↻3)</active>");
+	expect(rendered).toContain("<dim>\uEC81 S20% (2h)/W47% (2d ↻2)</dim>");
+	expect(rendered).toContain("<active>\uEC81 S20% (2h)/W88% (2d ↻3)</active>");
 	makeDue(true);
 	setFiles(true, true);
 	await refreshProxySnapshot(() => {});
@@ -928,7 +928,7 @@ test("shows a disabled account with no quota or cached reset data as unknown", a
 		files: [{ provider: "codex", auth_index: "a", disabled: true }],
 	};
 	await refreshProxySnapshot(() => {});
-	expect(proxyUsageBadges()).toEqual(["\uF120 ? !"]);
+	expect(proxyUsageBadges()).toEqual(["\uEC81 ? !"]);
 	resetStores();
 	expect(proxyUsageAccounts()[0]).toMatchObject({
 		disabled: true,
@@ -964,7 +964,7 @@ test("retries an empty account snapshot after one minute instead of five", async
 	resetStores();
 	await refreshProxySnapshot(() => {});
 	expect(proxyUsageBadges()).toEqual([
-		expect.stringMatching(/^\uF120 S20% \(2h\)\/W47% \(2d\)$/),
+		expect.stringMatching(/^\uEC81 S20% \(2h\)\/W47% \(2d\)$/),
 	]);
 	expect(JSON.parse(readFileSync(path, "utf8")).accounts).toHaveLength(1);
 });
@@ -994,7 +994,7 @@ test("a fresh management snapshot does not mark an older, unexpired quota stale"
 		}),
 	);
 	expect(proxyUsageBadges()).toEqual([
-		expect.stringMatching(/^\uF120 100% \(12h\)$/),
+		expect.stringMatching(/^\uEC81 100% \(12h\)$/),
 	]);
 });
 
@@ -1116,9 +1116,7 @@ test("native OpenAI reuses matched proxy plan quota without sending native crede
 		({ key }) => key === createHash("sha256").update("a").digest("hex"),
 	);
 	expect(formatDirectProviderUsage(targets)).toBe("");
-	expect(formatProviderUsage(targets, true)).toBe(
-		`\u{F0004} \uF120 ${matched?.summary}`,
-	);
+	expect(formatProviderUsage(targets, true)).toBe(`\uEC81 ${matched?.summary}`);
 	expect(formatDirectProviderUsage(targets)).not.toContain("83%");
 	expect(proxyUsageAccounts()).toHaveLength(2);
 	expect(fetchSpy).not.toHaveBeenCalled();
@@ -1208,7 +1206,7 @@ test.each([
 		apps(a, b);
 		const targets = await discoverProviderUsageTargetsAsync(ctx);
 		await refreshProviderUsage(ctx, targets, () => {});
-		expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+		expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 		expect(proxyUsageAccounts()).toHaveLength(2);
 	},
 );
@@ -1231,7 +1229,7 @@ test("native auth changes cannot reuse another registration's quota or fall back
 		},
 	};
 	expect(await discoverProviderUsageTargetsAsync(loggedOutCtx)).toEqual([]);
-	expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+	expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 	await refreshProviderUsage(ctx, targets, () => {});
 	expect(formatProviderUsage(targets, true)).toContain("W47%");
 	// An older slow discovery settling out of order must not prune bindings established by a newer discovery.
@@ -1259,7 +1257,7 @@ test("native auth changes cannot reuse another registration's quota or fall back
 		scopes: ["chatgpt.tokens.use.direct"],
 	});
 	await refreshProviderUsage(ctx, targets, () => {});
-	expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+	expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 	setCredential({
 		type: "oauth",
 		access: "stored-access",
@@ -1271,7 +1269,7 @@ test("native auth changes cannot reuse another registration's quota or fall back
 			auth: { apiKey: "runtime-api-key" },
 		});
 	await refreshProviderUsage(ctx, targets, () => {});
-	expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+	expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 });
 
 test("native discovery upgrades a fresh proxy snapshot without registration data only once", async () => {
@@ -1719,27 +1717,23 @@ test("associations stay grouped across grace and stale windows until expiry or b
 	await refreshProviderUsage(ctx, targets, () => {});
 	expect(formatProviderUsage(targets, true)).toContain("W47%");
 	env.CLIPROXYAPI_BASE_URL = "https://proxy.example.test/another-installation";
-	expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+	expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 	env.CLIPROXYAPI_BASE_URL = "https://proxy.example.test/";
 
 	// Within grace window (6m): grouped and fresh.
 	clock = start + 6 * 60_000;
 	expect(formatDirectProviderUsage(targets)).toBe("");
-	expect(formatProviderUsage(targets, true)).toMatch(
-		/^\u{F0004} \uF120 .*W47%[^!]*$/u,
-	);
+	expect(formatProviderUsage(targets, true)).toMatch(/^\uEC81 .*W47%[^!]*$/u);
 
 	// Past grace window but before expiry (9m): still grouped, marked stale.
 	clock = start + 9 * 60_000;
 	expect(formatDirectProviderUsage(targets)).toBe("");
-	expect(formatProviderUsage(targets, true)).toMatch(
-		/^\u{F0004} \uF120 .*W47%.* !$/u,
-	);
+	expect(formatProviderUsage(targets, true)).toMatch(/^\uEC81 .*W47%.* !$/u);
 	expect(proxyUsageAccounts()).toHaveLength(2);
 
 	// Past expiry (16m): ungrouped and hidden.
 	clock = start + 16 * 60_000;
-	expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+	expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 	expect(proxyUsageAccounts()).toEqual([]);
 });
 
@@ -1754,7 +1748,7 @@ test("a failed registration refresh invalidates association without hiding exist
 	resetStores();
 	apps(undefined, { items: [] });
 	await refreshProviderUsage(ctx, targets, () => {});
-	expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} ?");
+	expect(formatDirectProviderUsage(targets)).toBe("\uEC81 ?");
 	expect(proxyUsageAccounts()).toHaveLength(2);
 });
 
@@ -1829,9 +1823,7 @@ test("legacy Codex prefers matching proxy quota from a cold cache and does not f
 	const matched = proxyUsageAccounts().find(
 		(a) => a.key === createHash("sha256").update("a").digest("hex"),
 	);
-	expect(formatProviderUsage(targets, true)).toBe(
-		`\u{F0004} \uF120 ${matched?.summary}`,
-	);
+	expect(formatProviderUsage(targets, true)).toBe(`\uEC81 ${matched?.summary}`);
 	expect(providerUsageProxyAccounts(targets)).toHaveLength(2);
 	expect(
 		requests().filter(
@@ -1871,7 +1863,7 @@ test.each(["missing", "ambiguous", "unconfigured", "expired"])(
 		}
 		await refreshProviderUsage(ctx, targets, () => {});
 		expect(direct).toHaveBeenCalledTimes(2);
-		expect(formatDirectProviderUsage(targets)).toBe("\u{F0004} 91% (1d ↻4)");
+		expect(formatDirectProviderUsage(targets)).toBe("\uEC81 91% (1d ↻4)");
 	},
 );
 
@@ -1893,9 +1885,7 @@ test("legacy Codex falls back to fresher direct quota in the same grouped entry 
 	await refreshProviderUsage(ctx, targets, () => {});
 	expect(direct).toHaveBeenCalledTimes(2);
 	expect(formatDirectProviderUsage(targets)).toBe("");
-	expect(formatProviderUsage(targets, true)).toBe(
-		"\u{F0004} \uF120 91% (1d ↻4)",
-	);
+	expect(formatProviderUsage(targets, true)).toBe("\uEC81 91% (1d ↻4)");
 	expect(providerUsageProxyAccounts(targets)).toHaveLength(2);
 });
 
@@ -1912,9 +1902,7 @@ test("a matched disabled account with missing proxy quota uses direct fallback i
 	expect(matched?.summary).toBe("91% (1d ↻4)");
 	expect(matched?.scope.availableResets).toBe(4);
 	expect(matched?.quotaLookupFailed).toBe(false);
-	expect(formatProviderUsage(targets, true)).toBe(
-		"\u{F0004} \uF120 91% (1d ↻4)",
-	);
+	expect(formatProviderUsage(targets, true)).toBe("\uEC81 91% (1d ↻4)");
 });
 
 test("legacy account switches cannot keep the previous proxy association", async () => {
@@ -1934,7 +1922,7 @@ test("legacy account switches cannot keep the previous proxy association", async
 });
 
 test.each(["native", "legacy"])(
-	"merged %s account styles each route icon independently and keeps active-only usage",
+	"merged %s account accents its shared icon for either route and keeps active-only usage",
 	async (provider) => {
 		const { ctx } =
 			provider === "native" ? nativeProxyFixture() : legacyProxyFixture();
@@ -1954,20 +1942,14 @@ test.each(["native", "legacy"])(
 				renderActive: active,
 				activeProxy: proxy,
 			});
-		expect(render(false)).toContain(
-			`<active>\u{F0004}</active> <dim>\uF120</dim> <active>${summary}</active>`,
-		);
+		expect(render(false)).toContain(`<active>\uEC81 ${summary}</active>`);
 		expect(render(false, true)).not.toContain("83%");
 		targets[0].active = false;
+		expect(render(true)).toContain(`<active>\uEC81 ${summary}</active>`);
 		expect(render(true)).toContain(
-			`<dim>\u{F0004}</dim> <active>\uF120</active> <active>${summary}</active>`,
+			"<active>\uEC81 S20% (2h)/W83% (2d)</active>",
 		);
-		expect(render(true)).toContain(
-			"<active>\uF120 S20% (2h)/W83% (2d)</active>",
-		);
-		expect(render(false)).toContain(
-			`<dim>\u{F0004}</dim> <dim>\uF120</dim> <dim>${summary}</dim>`,
-		);
+		expect(render(false)).toContain(`<dim>\uEC81 ${summary}</dim>`);
 		expect(render(false, true)).toBeUndefined();
 		expect(formatDirectProviderUsage(targets)).toBe("");
 	},
@@ -1985,13 +1967,9 @@ test("a disabled proxy route does not dim an active direct OpenAI route", async 
 			renderActive: (text) => `<active>${text}</active>`,
 			activeProxy: proxy,
 		});
-	expect(render(false)).toContain(
-		"<active>\u{F0004}</active> <dim>\uF120</dim> <active>S20%",
-	);
+	expect(render(false)).toContain("<active>\uEC81 S20% (2h)/W47%");
 	targets[0].active = false;
-	expect(render(true)).toContain(
-		"<dim>\u{F0004}</dim> <dim>\uF120</dim> <dim>S20%",
-	);
+	expect(render(true)).toContain("<dim>\uEC81 S20% (2h)/W47%");
 });
 
 test("legacy association upgrades an older fresh proxy cache before considering direct fallback", async () => {
