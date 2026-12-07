@@ -294,8 +294,28 @@ final class UsageTests {
     }
   }
 
+  func testLargeRenderStaysWithinProcessArgumentLimit() throws {
+    // Foundation aborts the helper when one launch exceeds 4096 arguments.
+    let rows: [[String: Any]] = (0..<40).map {
+      ["kind": "detail", "title": "Window \($0)", "value": "\($0)% used"]
+    }
+    let providers = ["copilot", "llm-hub", "openai", "anthropic"].map {
+      providerFixture($0, popup: rows)
+    }
+    let fake = FakeBar()
+    try fake.ready()
+    try fake.controller().render(snapshot(providers), now: testNow)
+    try requireGreater(fake.mutations.count, 1)
+    for batch in fake.mutations { try requireAtMost(batch.count, 4096) }
+    for prefix in ["", "notch."] {
+      try requireEqual(fake.items[prefix + "ai_usage.anthropic.detail.39"]?["icon"], "Window 39")
+    }
+    try requireEqual(fake.mutations.last?.suffix(2), ["--trigger", "notch_usage_change"])
+  }
+
   static var allTests = [
     ("snapshot validation", testSnapshotValidation),
+    ("large render within argument limit", testLargeRenderStaysWithinProcessArgumentLimit),
     ("render order, overlays, and removal", testRenderOrderOverlaysAndRemoval),
     ("empty reset suffix hidden", testEmptySuffixIsHidden),
     ("hover, pin, and pointer containment", testHoverPinAndPointerContainment),

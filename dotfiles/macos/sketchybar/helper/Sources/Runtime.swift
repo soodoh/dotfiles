@@ -119,7 +119,7 @@ struct BarClient {
     throw HelperError("Sketchybar query timed out")
   }
   func apply(_ commands: Commands) throws {
-    if !commands.args.isEmpty { _ = try request(commands.args) }
+    for batch in commands.batches() { _ = try request(batch) }
   }
   static func live(environment: [String: String]) throws -> BarClient {
     guard
@@ -141,6 +141,32 @@ struct Commands {
   mutating func add(_ arguments: [String]) { args += arguments }
   mutating func set(_ name: String, _ properties: [String]) {
     args += ["--set", name] + properties
+  }
+  /// Foundation refuses to launch a process with more than 4096 arguments,
+  /// and execve shares ARG_MAX with the environment. Split between commands
+  /// (arguments starting with `--`; names and `key=value` properties never
+  /// do); Sketchybar applies invocations in order, so the result is the same.
+  func batches(maxArguments: Int = 2000, maxBytes: Int = 256 * 1024) -> [[String]] {
+    var batches: [[String]] = []
+    var batch: [String] = []
+    var bytes = 0
+    var start = 0
+    while start < args.count {
+      var end = start + 1
+      while end < args.count && !args[end].hasPrefix("--") { end += 1 }
+      let command = args[start..<end]
+      let size = command.reduce(0) { $0 + $1.utf8.count + 1 }
+      if !batch.isEmpty && (batch.count + command.count > maxArguments || bytes + size > maxBytes) {
+        batches.append(batch)
+        batch = []
+        bytes = 0
+      }
+      batch += command
+      bytes += size
+      start = end
+    }
+    if !batch.isEmpty { batches.append(batch) }
+    return batches
   }
 }
 
