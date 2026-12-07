@@ -9,6 +9,7 @@
   "permissions": {
     "defaultMode": "bypassPermissions"
   },
+  "model": "copilot/claude-opus-5.5",
   "hooks": {
     "PreToolUse": [
       {
