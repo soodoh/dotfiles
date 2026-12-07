@@ -1,0 +1,5 @@
+{
+  "name": "model-router",
+  "version": "0.1.0",
+  "description": "Run a subagent on the exact model its prompt's leading 'Model: <id>' line names"
+}

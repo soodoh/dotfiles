@@ -85,7 +85,6 @@ chmod 600 ~/.config/mise/age.txt
 ```bash
 mise --env personal-macos dot apply --yes
 # Or on the work Mac: mise --env work-macos dot apply --yes
-cd ~
 mise bootstrap
 ```
 
@@ -93,18 +92,21 @@ Global `miserc.toml` now selects the profile for plain `mise bootstrap`; no Fish
 profile or `MISE_ENV` export is needed. `mise --env personal-macos bootstrap` (or
 `work-macos`) also works when you want to select the profile explicitly.
 
-Run bootstrap from outside this checkout (for example, `cd ~`) with mise
-2026.10.20. When the same configuration is discovered both locally and through
-its global folder link, mise can discard the local lockfile's download URLs and
-report `No lockfile URL found` even though the committed entry is complete.
-Global-only discovery avoids this upstream trust-resolution bug; keep locked mode
-on and do not regenerate the locks to work around it.
+Run `mise dot apply` and `mise bootstrap` (which applies dotfiles too) from this
+checkout, `~/Projects/dotfiles`, not from `~` or through `~/.local/share/dotfiles`.
+mise records each `symlink-each` source by the path it was reached through, and the
+same file is a different path through the global `conf.d/dotfiles` link
+([jdx/mise#16614](https://github.com/jdx/mise/issues/16614)). An apply from a
+different directory than the previous one deletes every `symlink-each` link (skill
+catalogs and Claude agents), and the next apply from that directory restores them.
+`mise run upgrade` already bootstraps from the checkout. The locked-install bug that
+once required bootstrapping from outside the checkout (`No lockfile URL found`) is
+fixed in mise 2026.10.23.
 
 On macOS, the pre-packages hook installs the pinned Ruby before inspecting
 third-party casks. Cask inspection needs Ruby >= 3, but the normal tools phase
 runs after packages; macOS's system Ruby is too old. For a read-only status/plan
-check before the first bootstrap, run `mise install ruby` from outside the
-checkout first.
+check before the first bootstrap, run `mise install ruby` from this checkout first.
 
 The shared bootstrap links `dotfiles/common/mise/config.toml` as mise's global
 config so bootstrap can use the existing host-specific `gh` login, including
@@ -171,12 +173,12 @@ Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
 ### Claude Code
 
 Both profiles install the same mise-pinned Claude Code. On an already configured
-Mac, run these from your home directory (use `work-macos` on the work Mac):
+Mac, run these from this checkout (use `work-macos` on the work Mac):
 
 ```bash
 mise --env personal-macos install aqua:anthropics/claude-code
 mise --env personal-macos dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
-  '~/.claude/settings.json' '~/.claude/skills' '~/.claude/rules/dotfiles-profile.md'
+  '~/.claude/settings.json' '~/.claude/skills' '~/.claude/agents' '~/.claude/rules/dotfiles-profile.md'
 mise --env personal-macos run configure:terminal-browser-skill
 ```
 
@@ -241,8 +243,23 @@ snapshot that SketchyBar keeps current; through CLIProxyAPI, the session's model
 id decides which upstream account's icon and usage appear.
 Update Claude through mise, not its self-updater.
 Each profile’s tracked skills are linked into `~/.claude/skills` (check `/skills`),
-with a profile-specific rule under `~/.claude/rules/`. Back up or move conflicting local
-skill files rather than applying with `--force`. Profile switches change the managed
+with a profile-specific rule under `~/.claude/rules/`. `dotfiles/{personal,work}/agents/skills`
+is the catalog both harnesses share (Pi reads it through `~/.agents`). A skill whose
+mechanics differ by harness keeps a Pi copy in `dotfiles/{personal,work}/pi/agent/skills`
+(linked into `~/.pi/agent/skills`) and a Claude Code copy in
+the profile's Claude Code plugin (`dotfiles/{personal,work}/claude/plugin/skills`,
+loaded from `~/.config/claude-code/profile/plugin` through `CLAUDE_CODE_PLUGIN_DIRS`,
+so a profile switch swaps it with the profile link). Its skills keep their bare names
+(`/review-and-fix`) unless another command takes one; `review-and-fix` and work's
+`heimdall-loop` are the current pairs. Claude's
+`review-and-fix` runs its subagents through the shared `review-reader` and
+`review-writer` agents in `dotfiles/common/claude/agents` (linked into `~/.claude/agents`)
+and picks their models with the `model-router` mod in `dotfiles/common/claude/mods`, which
+each profile loads through `CLAUDE_CODE_PLUGIN_DIRS`. The Agent tool accepts only model
+aliases, so the mod runs a subagent whose prompt starts with `Model: <id>` on that exact
+id; `pi-extensions/packages/statusline/src/claude-review-models.ts` lists the ids the
+session's picker offers, gated by ai-usage like Pi's `review_loop_models`.
+Back up or move conflicting local skill files rather than applying with `--force`. Profile switches change the managed
 skills and rule, not Claude’s sign-in, session history, or plugin state in the
 same macOS user account.
 

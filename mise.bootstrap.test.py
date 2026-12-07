@@ -754,8 +754,8 @@ class MiseConfigurationTests(unittest.TestCase):
                         for destination, source in (
                             self.base["dotfiles"] | profile_config["dotfiles"]
                         ).items():
-                            if destination.startswith("~/.claude/"):
-                                continue  # Tested separately against an existing Claude home.
+                            if destination.startswith("~/.claude/") or destination == "~/.pi/agent/skills":
+                                continue  # Skill catalogs are tested separately against an existing home.
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict):
                                 self.assertEqual(source["mode"], "template")
@@ -785,8 +785,9 @@ class MiseConfigurationTests(unittest.TestCase):
                 with self.subTest(profile=profile):
                     result = subprocess.run(
                         [mise, "--env", f"{profile}-macos", "dot", "apply", "--yes",
-                         "~/.claude/settings.json", "~/.claude/skills",
-                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents"],
+                         "~/.claude/settings.json", "~/.claude/skills", "~/.claude/agents",
+                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents",
+                         "~/.pi/agent/skills"],
                         cwd=home,
                         env=environment | {"MISE_AGE_STRICT": "false"},
                         capture_output=True, text=True, timeout=30, check=False,
@@ -796,11 +797,23 @@ class MiseConfigurationTests(unittest.TestCase):
                     catalog = ROOT / config["dotfiles"]["~/.agents"] / "skills"
                     expected = {path.parent.name: path.resolve() for path in catalog.glob("*/SKILL.md")}
                     self.assertTrue(expected)
+                    # The profile plugin's Claude-only skills are invoked by bare name,
+                    # which a shared skill of the same name would take over.
+                    plugin_skills = ROOT / config["dotfiles"]["~/.config/claude-code/profile"] / "plugin/skills"
+                    self.assertFalse({path.parent.name for path in plugin_skills.glob("*/SKILL.md")} & expected.keys())
                     actual = {
                         path.parent.name: path.resolve()
                         for path in skills.glob("*/SKILL.md") if path != local_skill
                     }
                     self.assertEqual(actual, expected)
+                    pi_only = ROOT / config["dotfiles"]["~/.pi/agent/skills"]["source"]
+                    self.assertEqual(
+                        {path.parent.name: path.resolve() for path in (home / ".pi/agent/skills").glob("*/SKILL.md")},
+                        {path.parent.name: path.resolve() for path in pi_only.glob("*/SKILL.md")},
+                    )
+                    agents = ROOT / self.base["dotfiles"]["~/.claude/agents"]["source"]
+                    for agent in agents.glob("*.md"):
+                        self.assertEqual((claude / "agents" / agent.name).resolve(), agent.resolve())
                     profile_dir = home / ".config/claude-code/profile"
                     self.assertEqual(profile_dir.resolve().relative_to(ROOT).parts[:2], ("dotfiles", profile))
                     rule = claude / "rules/dotfiles-profile.md"

@@ -110,6 +110,8 @@ bash "$repo/dotfiles/work/bootstrap-repositories.sh"
 "~/.config/claude-code/profile" = "dotfiles/work/claude"
 "~/.claude/settings.json" = "dotfiles/work/claude/settings.json"
 "~/.claude/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
+# Pi-only skills; Claude-only ones ship in the profile's Claude plugin.
+"~/.pi/agent/skills" = { source = "dotfiles/work/pi/agent/skills", mode = "symlink-each", manifest = "git" }
 "~/.claude/rules/dotfiles-profile.md" = "dotfiles/work/agents/work-services.md"
 
 [tasks."configure:claude-workspace"]

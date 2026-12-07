@@ -147,6 +147,27 @@ const MANAGED_SETTINGS =
 		? "/Library/Application Support/ClaudeCode/managed-settings.json"
 		: "/etc/claude-code/managed-settings.json";
 
+/**
+ * The session's settings files, highest precedence first (managed, the
+ * launcher's `--settings`, project local, project, user), each read lazily.
+ * `--settings` comes from the Claude process's command line, so each
+ * launcher's settings apply without extra wiring.
+ */
+export function claudeSettingsLayers(
+	projectDir: string,
+	env: NodeJS.ProcessEnv = process.env,
+	options = commandOptions(claudeCommandLine(env.CLAUDE_PID), ["settings"]),
+): (() => Settings | undefined)[] {
+	const userDir = env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+	return [
+		() => readSettings(MANAGED_SETTINGS),
+		() => flagSettings(options.settings, projectDir),
+		() => readSettings(join(projectDir, ".claude/settings.local.json")),
+		() => readSettings(join(projectDir, ".claude/settings.json")),
+		() => readSettings(join(userDir, "settings.json")),
+	];
+}
+
 /** The session's auto-compact window, if anything sets one. */
 export function claudeAutoCompactWindow(
 	model: string | undefined,
@@ -161,15 +182,7 @@ export function claudeAutoCompactWindow(
 	]);
 	const fromFlag = parseTokens(options.autocompact);
 	if (fromFlag) return fromFlag;
-	const userDir = env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
-	const layers = [
-		() => readSettings(MANAGED_SETTINGS),
-		() => flagSettings(options.settings, projectDir),
-		() => readSettings(join(projectDir, ".claude/settings.local.json")),
-		() => readSettings(join(projectDir, ".claude/settings.json")),
-		() => readSettings(join(userDir, "settings.json")),
-	];
-	for (const layer of layers) {
+	for (const layer of claudeSettingsLayers(projectDir, env, options)) {
 		const settings = layer();
 		const tokens = settings ? settingsWindow(settings, model) : undefined;
 		if (tokens) return tokens;

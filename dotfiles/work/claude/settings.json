@@ -1,7 +1,7 @@
 {
   "env": {
     "DISABLE_AUTOUPDATER": "1",
-    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/paul.diloreto/.claude/moshi-plugin"
+    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/paul.diloreto/.claude/moshi-plugin:~/.config/claude-code/common/mods/model-router:~/.config/claude-code/profile/plugin"
   },
   "attribution": {
     "commit": ""

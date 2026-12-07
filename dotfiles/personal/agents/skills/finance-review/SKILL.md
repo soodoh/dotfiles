@@ -22,7 +22,7 @@ Run a single adaptive personal finance review driven by today's date, live YNAB 
 
 Determine what actually needs attention today before loading detailed workflows or modifying anything:
 
-1. Check today's date (`date +%Y-%m-%d`), load YNAB tools (`tool_search` for `ynab` if deferred), verify `ynab_auth_status`, and read `~/Nextcloud/Documents/Shared/Finances/finance-review-profile.md` (if present) for archive root, household rules, non-YNAB folders, and goal exceptions.
+1. Check today's date (`date +%Y-%m-%d`), load YNAB tools (tool search for `ynab` if deferred: `tool_search` in Pi, `ToolSearch` in Claude Code), verify `ynab_auth_status`, and read `~/Nextcloud/Documents/Shared/Finances/finance-review-profile.md` (if present) for archive root, household rules, non-YNAB folders, and goal exceptions.
 2. Run read-only checks in parallel:
    - **Archive audit**: `python3 "<skill-dir>/scripts/check_archive.py" --root "<archive_root>"` (resolve `<skill-dir>` from this skill's directory; add `--taxes-root "<taxes_root>"` when a separate taxes root is configured and pass `--layout multi` or `--layout single` explicitly when specified in `finance-review-profile.md`—recommended for archives without legacy `_Index/` folders—or omit `--root` to default to `~/Nextcloud/Documents/Shared/Finances` when `finance-review-profile.md` is absent, or skip if that directory does not exist). Reports due statements/exports, closing-soon periods, irregular-cadence series, Jan–May missing prior-year tax docs, rollup freshness, and any unreadable-path warnings.
    - **YNAB state**:

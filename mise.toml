@@ -300,6 +300,7 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
 "~/.pi/agent/pi-extensions" = "pi-extensions"
 "~/.config/claude-code/common" = "dotfiles/common/claude"
+"~/.claude/agents" = { source = "dotfiles/common/claude/agents", mode = "symlink-each", manifest = "git" }
 
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"

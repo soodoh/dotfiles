@@ -144,6 +144,8 @@ When usage isn't available (a sign-in is needed, or the service has no data yet)
 
 The `review_loop_models` tool reads the same snapshot and gates each model by the account that bills it: when that provider's least-used account has a window at or above 95% used, the model is excluded and `blockedProviders` names the billing provider (for example `openai`). Missing values, unknown proxy models, and providers the snapshot does not track (such as Vertex) are never excluded.
 
+`src/claude-review-models.ts` is Claude Code's counterpart for its `review-and-fix` skill (`bun src/claude-review-models.ts` prints JSON). It lists the session's picker: the curated `modelPicker` from the highest settings file that has one (including the launcher's `--settings`, read through `CLAUDE_PID` as for the auto-compact window), else the gateway's `/v1/models` when gateway discovery is on, else the `fable`/`opus`/`sonnet`/`haiku` aliases. It tags each model's family and gates it by the account that bills it, using the same 95% cutoff.
+
 ## Notes
 
 - Rendering reads cached git state and the usage snapshot; it does not spawn git processes, discover providers, resolve credentials, or start network requests.
