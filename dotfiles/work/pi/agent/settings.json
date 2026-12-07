@@ -57,6 +57,7 @@
     "cliproxyapi/copilot/gemini-4-carbon",
     "cliproxyapi/copilot/gemini-4-hydrogen",
     "cliproxyapi/copilot/gemini-4-argon",
+    "cliproxyapi/copilot/gpt-6.2-astra",
     "cliproxyapi/copilot/gpt-6.2-sol",
     "cliproxyapi/copilot/gpt-6.1-terra",
     "cliproxyapi/copilot/gpt-6-luna",

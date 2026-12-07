@@ -160,9 +160,12 @@ session titles, and `review_loop_models`, and `subagents.modelScope`
 | personal | ChatGPT subscription via native OpenAI provider: `openai/gpt-*` (with `@nothumanwork/pi-fast`) |
 | work     | GitHub Copilot seat via CLIProxyAPI (`CLIPROXYAPI_BASE_URL` + `CLIPROXYAPI_API_KEY`): `cliproxyapi/copilot/*` |
 
-CLIProxyAPI's catalog overstates Copilot context windows, so work `models.json` caps
-each enabled Copilot model at Copilot's reported prompt limit. `/model` still lists
-every CLIProxyAPI model on work; only enabled ones are cycled or used by subagents.
+Work `models.json` caps Copilot models that bill input above a threshold at a higher
+rate (GPT-6.x above 272K, Haiku above 100K) at that threshold. It also lowers any
+other model whose CLIProxyAPI catalog window exceeds Copilot's reported prompt limit
+to that limit. Copilot reports current limits only to recent `X-GitHub-Api-Version`
+values; older versions return smaller, legacy limits. `/model` still lists every
+CLIProxyAPI model on work; only enabled ones are cycled or used by subagents.
 Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
 
 ### Claude Code

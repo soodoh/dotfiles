@@ -45,22 +45,6 @@ class PiModelSettingsTests(unittest.TestCase):
                 # Any other entry (a glob or `inherit`) could widen the scope.
                 self.assertEqual(set(scope.get("allow", [])), {"scoped"})
 
-    def test_enabled_copilot_models_are_capped_at_copilots_prompt_limit(self):
-        # CLIProxyAPI's catalog overstates Copilot context windows; an enabled
-        # model without a cap would compact too late and fail upstream.
-        settings = load("work", "settings.json")
-        overrides = (
-            load("work", "models.json")
-            .get("providers", {})
-            .get("cliproxyapi", {})
-            .get("modelOverrides", {})
-        )
-        for pattern in settings["enabledModels"]:
-            provider, _, model = pattern.partition("/")
-            if provider == "cliproxyapi" and model.startswith("copilot/"):
-                with self.subTest(model=model):
-                    self.assertIn("contextWindow", overrides.get(model, {}))
-
 
 if __name__ == "__main__":
     unittest.main()
