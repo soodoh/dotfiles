@@ -180,8 +180,8 @@ mise --env personal-macos run configure:terminal-browser-skill
 Open a fresh Fish shell and run `claude auth login` with the account approved
 for that Mac.
 Each profile defines its launchers in `dotfiles/{personal,work}/claude/launchers.fish`.
-They all start Claude with the installed profile’s connectors and skip routine tool
-approvals:
+They all start Claude with the installed profile’s connectors in auto mode, where a
+classifier reviews each action instead of prompting for routine approvals:
 
 | Profile  | Launcher | Endpoint and default model                                                                |
 | -------- | -------- | ----------------------------------------------------------------------------------------- |
@@ -207,11 +207,11 @@ follow the model and endpoint. Update the model ids in those files when provider
 ship newer models. Launchers replace any inherited `ANTHROPIC_*` endpoint, key, and
 model, so the statusline always matches the account that bills the session.
 
-Claude can run commands with your account’s access; use it only in
-trusted workspaces, ideally isolated. YNAB mutations still require explicit
-approval, and first-run, trust, and managed-policy prompts can still apply.
-Pass `--permission-mode default` to any launcher for the same connectors with
-routine approvals. In Fish, `command cc` still runs the C compiler.
+Auto mode blocks actions its classifier judges risky or out of scope, and falls
+back to prompting after repeated blocks; a model it doesn't support starts the
+session in Manual. YNAB mutations still require explicit approval, and first-run,
+trust, and managed-policy prompts can still apply. Pass `--permission-mode manual`
+to any launcher for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
 
 Mise merges the UI defaults and statusline into `~/.claude/settings.json`
 without replacing unrelated preferences, hooks, or plugins. The statusline
