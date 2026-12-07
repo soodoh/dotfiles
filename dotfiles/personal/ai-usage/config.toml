@@ -1,5 +1,5 @@
 # Providers shown by Sketchybar and agent statuslines, in display order.
-# Sign-ins: `ai-usage setup` or the Sketchybar popover. API keys: mise secrets.
+# Sign-ins: the Sketchybar popover. API keys: mise secrets.
 providers = ["openai", "anthropic", "openrouter"]
 
 [openrouter]

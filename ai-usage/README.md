@@ -13,7 +13,7 @@ only Sketchybar and desktop notifications are macOS-specific.
 
 | Provider     | Sign-in                                                    | Shows                                                                                                   | Resets         |
 | ------------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
-| `copilot`    | GitHub device code (`ai-usage login copilot`)              | Premium quota % used, days to monthly reset                                                             | —              |
+| `copilot`    | GitHub device code, shown in Sketchybar                    | Premium quota % used, days to monthly reset                                                             | —              |
 | `openai`     | ChatGPT browser sign-in (device code if port 1455 is busy) | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                | List and spend |
 | `anthropic`  | claude.ai browser sign-in (`user:profile user:inference`)  | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                 | List and spend |
 | `openrouter` | `OPENROUTER_API_KEY` from mise secrets                     | Credits left                                                                                            | —              |
@@ -51,8 +51,8 @@ key show as signed out, which is the remaining setup.
   item to pin its popover, then **Sign in…**. OpenAI and Claude open the
   browser. Copilot (and ChatGPT when port 1455 is busy) shows its device code in
   the bar and popover until sign-in completes, with **Copy code** and **Open
-  github.com** rows; the code is also copied and sent as a notification. API-key providers name the missing mise variable. Terminal equivalent:
-  `ai-usage setup`.
+  github.com** rows; the code is also copied and sent as a notification. API-key
+  providers name the missing mise variable instead; they need no sign-in.
 - **Normal use:** tokens renew silently during refreshes.
 - **Sign-in rejected** (renewal refused, key revoked): one notification, a lock
   in the bar, no number in statuslines (provider icon only), and a **Sign in
@@ -66,11 +66,18 @@ key show as signed out, which is the remaining setup.
 
 ## Commands
 
+Sketchybar runs the CLI through mise; it is not installed on `PATH`. Sign in
+from the Sketchybar popover. To inspect or debug, invoke it the same way:
+
+```sh
+mise -C ~/.local/share/dotfiles exec -- bun ~/.local/share/dotfiles/ai-usage/src/cli.ts status
+```
+
 ```text
-ai-usage refresh [--force] [--provider <id>] [--wait] [--quiet]
-ai-usage snapshot | status | line [--active <id>]
-ai-usage setup | login <id> | logout <id>
-ai-usage reset <id> <reset-id>
+refresh [--force] [--provider <id>] [--wait] [--quiet]
+snapshot | status | line [--active <id>]
+setup | login <id> | logout <id>
+reset <id> <reset-id>
 ```
 
 `refresh` without `--wait` returns current data immediately when another
@@ -80,7 +87,8 @@ refuses a later one, and Claude's claim rejects unknown or out-of-order grants
 itself, sparing the hourly grant read. It then drops the spent reset from stored
 data and refreshes that provider. `line` prints
 statusline text from the cached snapshot for harnesses without a richer
-adapter.
+adapter, and prints nothing once the snapshot is over an hour old (the usage
+service is not running), like the Pi and Claude Code statuslines.
 
 ## Files
 

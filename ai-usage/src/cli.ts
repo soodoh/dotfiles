@@ -49,9 +49,19 @@ function print(snapshot: Snapshot, quiet = false): void {
 	if (!quiet) process.stdout.write(`${JSON.stringify(snapshot)}\n`);
 }
 
-function line(snapshotPath: string, active?: string): string {
+/** Older snapshots mean the usage service is not running, as statusline adapters assume. */
+const LINE_MAX_AGE_MS = 60 * 60_000;
+
+function line(snapshotPath: string, active?: string, now = Date.now()): string {
 	const snapshot = readJson(snapshotPath);
-	if (!isRecord(snapshot) || !Array.isArray(snapshot.providers)) return "";
+	if (
+		!isRecord(snapshot) ||
+		!Array.isArray(snapshot.providers) ||
+		typeof snapshot.generatedAt !== "number" ||
+		now - snapshot.generatedAt > LINE_MAX_AGE_MS
+	) {
+		return "";
+	}
 	const views = snapshot.providers.filter(
 		(view): view is { id: string; icon: string; brief: string } =>
 			isRecord(view) &&
