@@ -1,2 +1,5 @@
 # Selected explicitly by this profile's bootstrap, before config discovery.
 env = ["personal-macos"]
+# Herdr plugin checkouts are upstream code built with the global toolchain; their
+# own mise.toml pins are not in these locks and must not be tracked or pruned against.
+ignored_config_paths = ["{{ xdg_config_home }}/herdr/plugins"]
