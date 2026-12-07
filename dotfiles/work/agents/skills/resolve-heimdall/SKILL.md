@@ -9,7 +9,7 @@ compatibility: Requires git and an authenticated GitHub CLI (`gh`); Azure DevOps
 
 Address one snapshot of current Heimdall comments on the active branch's existing GitHub PR. This is a mutating workflow: it may edit files, commit, push, post review replies, and resolve Heimdall threads. Inspect state before every mutation and stop rather than guessing when provider identity or PR ownership is ambiguous.
 
-Run Steps 1–5 once. Finish after verifying the snapshot's dispositions and eligible thread resolutions; do not wait for pipeline runs, repair remote pipeline failures, or repeat for newly arriving comments. Use [heimdall-loop](../heimdall-loop/SKILL.md) when the user requests pipeline monitoring and repeated review cycles.
+Run Steps 1–5 once. Finish after verifying the snapshot's dispositions and eligible thread resolutions; do not wait for pipeline runs, repair remote pipeline failures, or repeat for newly arriving comments. Use the `/heimdall-loop` skill when the user requests pipeline monitoring and repeated review cycles.
 
 ## Recovery and continuity
 
