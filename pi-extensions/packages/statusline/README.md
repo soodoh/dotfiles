@@ -7,7 +7,7 @@ This package was created to provide similar statusline-focused functionality to 
 ## Highlights
 
 - Replaces Pi's footer with a compact statusline below the editor, preserving status text published by other extensions.
-- Shows the active model name, shortened for Claude, with one bolt for CLIProxyAPI Fast or two adjacent bolts for Ultrafast.
+- Shows the active model name, shortened for Claude.
 - Shows the current thinking level as a separately configurable, level-colored section.
 - Shows the current git branch plus staged and unstaged change counts.
 - Shows the billing provider's icon and one usage number beside the model (for example ` Opus 5.5 (27%)`), read from the shared [`ai-usage`](../../../ai-usage/README.md) snapshot.
@@ -55,12 +55,12 @@ There are no slash commands. The statusline is intentionally always-on once the 
 
 The rendered line is width-aware: overflow wraps onto additional lines without truncating sections.
 
-| Segment  | Description                                                                                                                                                                                                                                         |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Model    | Billing provider icon, current Pi model name (shortened for Claude), and one usage number in parentheses; the chip icon and no number when no usage applies. One bolt for Fast or two for Ultrafast when CLIProxyAPI would request that speed tier. |
-| Thinking | Current Pi thinking level (`off` through `max`), using Pi's matching level color.                                                                                                                                                                   |
-| Git      | Branch name, staged `+n`, and unstaged `*n` markers. Untracked files still make the branch appear dirty.                                                                                                                                            |
-| Context  | Pi's current context percentage and effective context window, colored normally below 70%, warning above 70%, and error above 90%. Unknown usage (including immediately after compaction) renders as `?` until Pi reports a new estimate.            |
+| Segment  | Description                                                                                                                                                                                                                              |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Model    | Billing provider icon, current Pi model name (shortened for Claude), and one usage number in parentheses; the chip icon and no number when no usage applies.                                                                             |
+| Thinking | Current Pi thinking level (`off` through `max`), using Pi's matching level color.                                                                                                                                                        |
+| Git      | Branch name, staged `+n`, and unstaged `*n` markers. Untracked files still make the branch appear dirty.                                                                                                                                 |
+| Context  | Pi's current context percentage and effective context window, colored normally below 70%, warning above 70%, and error above 90%. Unknown usage (including immediately after compaction) renders as `?` until Pi reports a new estimate. |
 
 ## Configuration
 
@@ -127,18 +127,16 @@ The number belongs to whoever bills the request, not the model's maker:
 | `github-copilot`                                                                 | Copilot premium quota: % used, `(73%)`                                         |
 | `openrouter`                                                                     | Credits left                                                                   |
 | `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used, `(0%)`; `$X spent` without a budget                    |
-| Anthropic or OpenAI API key, CLIProxyAPI, Vertex, others                         | Nothing (chip icon)                                                            |
+| Anthropic or OpenAI API key, Vertex, others                                      | Nothing (chip icon)                                                            |
 
 The OpenAI number is the plan allowance for the account signed into SketchyBar's usage service, not a Pi-specific app limit. Use the same ChatGPT account and workspace in both.
 
 When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Times to reset, resets, and other detail stay in Sketchybar.
 
-The `review_loop_models` tool reads the same snapshot: a provider whose highest recorded window is at or above 95% used is excluded; missing values do not exclude a model. Providers the snapshot does not track, such as CLIProxyAPI or Vertex, are never excluded.
+The `review_loop_models` tool reads the same snapshot: a provider whose highest recorded window is at or above 95% used is excluded; missing values do not exclude a model. Providers the snapshot does not track are never excluded.
 
 ## Notes
 
-- CLIProxyAPI is loaded from the local `pi-extensions` package in both macOS profiles. Supply `CLIPROXYAPI_BASE_URL` in the environment before launching Pi; mise provides the encrypted `CLIPROXYAPI_API_KEY`. Existing default models remain unchanged. Use `/model` to select a CLIProxyAPI model and `/fast` or `/ultrafast` to choose a speed. Repeat the active command to return to Standard.
-- The local `packages/cliproxyapi/index.ts` adapter loads the installed provider unchanged and publishes a read-only speed reader over the shared `packages/shared/cliproxyapi-speed.ts` event seam. The bolts reflect the tier this Pi instance would request for the selected model, not upstream entitlement or the shared `cliproxyapi.json` preference. No bolts appear until the provider reports speed support for the model. Successful toggles save the last-used preference without changing requests or icons in other running instances. New instances use the saved preference unless `CLIPROXYAPI_FAST` overrides it at startup (`true` for Fast, `false` for Standard). Extension load order and reloads do not drop speed bolts because the adapter replays the live reader on request.
 - Rendering reads cached git state and the usage snapshot; it does not spawn git processes, discover providers, resolve credentials, or start network requests.
 - Git branch and change counts are normally read together, asynchronously, with a five-second cache and idle refresh. If the status scan fails, a lighter branch lookup still runs. Branch notifications and the `bash`, `write`, and `edit` tools invalidate git state immediately. Claude’s one-shot `src/claude-statusline.ts` command uses the same Git reader and context formatter with Claude’s stdin payload, and the same snapshot reader for usage. Claude Code bills one provider per process: no `ANTHROPIC_BASE_URL` means the Claude subscription, a base URL matching a snapshot provider (LLM Hub, OpenRouter) means that provider, and Bedrock/Vertex/Foundry or unknown gateways show no number.
 - The package intentionally does not persist presets or expose UI controls.

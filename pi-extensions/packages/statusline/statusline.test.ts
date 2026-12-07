@@ -9,13 +9,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import {
-	FAST_CHANGED_EVENT,
-	FAST_READER_EVENT,
-	publishSpeedReader,
-	type SpeedMode,
-	type SpeedReader,
-} from "../shared/cliproxyapi-speed";
 import statusline from "./index";
 import { createGitStatusStore, type GitStatusStore } from "./src/git-status";
 
@@ -67,18 +60,8 @@ function createPi(
 	effectiveSettings: Settings = {},
 ) {
 	const handlers = new Map<string, Handler>();
-	const listeners = new Map<string, (data: unknown) => void>();
 	return {
 		handlers,
-		events: {
-			on(name: string, handler: (data: unknown) => void) {
-				listeners.set(name, handler);
-				return () => listeners.delete(name);
-			},
-			emit(name: string, data: unknown) {
-				listeners.get(name)?.(data);
-			},
-		},
 		getSettings: vi.fn(() => effectiveSettings),
 		getThinkingLevel: vi.fn(() => thinkingLevel),
 		registerTool: vi.fn(),
@@ -108,7 +91,6 @@ function fakeGitStatusStore(
 function harness(
 	overrides: Partial<Context> & {
 		gitStatusStore?: GitStatusStore;
-		beforeRegister?: (pi: ReturnType<typeof createPi>) => void;
 	} = {},
 	thinking: "off" | "high" = "off",
 ) {
@@ -126,7 +108,6 @@ function harness(
 		},
 	);
 	const gitStatusStore = overrides.gitStatusStore ?? createGitStatusStore();
-	overrides.beforeRegister?.(pi);
 	statusline(pi as unknown as ExtensionAPI, {
 		gitStatusStore,
 		usageSnapshotPath: snapshotPath,
@@ -326,57 +307,6 @@ describe("statusline extension", () => {
 		h.emit("thinking_level_select", { level: "xhigh" });
 		expect(h.requestRender).toHaveBeenCalled();
 		expect(h.render()).toContain("<thinkingXhigh>\uF0EB xhigh</thinkingXhigh>");
-	});
-
-	test("shows one or two bolts for the selected model’s live speed, not the stored preference", async () => {
-		const agentDir = await tempDir("pi-statusline-cliproxy");
-		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
-		await writeFile(join(agentDir, "cliproxyapi.json"), '{"fast":false}');
-		const model = { name: "gpt-fast", id: "gpt-fast", provider: "cliproxyapi" };
-		const h = harness({ model });
-		const bolts = () => h.render().match(/\uF0E7+/g);
-		let speed: SpeedMode | undefined;
-		const readSpeed: SpeedReader = (provider, id) =>
-			provider === model.provider && id === model.id ? speed : undefined;
-		h.pi.events.emit(FAST_READER_EVENT, readSpeed);
-		expect(bolts()).toBeNull();
-
-		speed = "fast";
-		h.pi.events.emit(FAST_CHANGED_EVENT, undefined);
-		expect(bolts()).toEqual(["\uF0E7"]);
-		h.requestRender.mockClear();
-		speed = "ultrafast";
-		h.pi.events.emit(FAST_CHANGED_EVENT, undefined);
-		expect(h.requestRender).toHaveBeenCalledOnce();
-		expect(bolts()).toEqual(["\uF0E7\uF0E7"]);
-
-		h.ctx.model = { ...model, id: "gpt-standard" };
-		h.emit("model_select");
-		expect(bolts()).toBeNull();
-		h.ctx.model = model;
-		h.emit("model_select");
-		expect(bolts()).toEqual(["\uF0E7\uF0E7"]);
-
-		speed = undefined;
-		h.pi.events.emit(FAST_CHANGED_EVENT, undefined);
-		expect(bolts()).toBeNull();
-	});
-
-	test("receives the live speed reader even when cliproxyapi loads before statusline", () => {
-		const model = { name: "gpt-fast", id: "gpt-fast", provider: "cliproxyapi" };
-		let unsubscribe: (() => void) | undefined;
-		const h = harness({
-			model,
-			beforeRegister(pi) {
-				unsubscribe = publishSpeedReader(pi.events, (provider, id) =>
-					provider === model.provider && id === model.id
-						? "ultrafast"
-						: undefined,
-				);
-			},
-		});
-		expect(h.render().match(/\uF0E7+/g)).toEqual(["\uF0E7\uF0E7"]);
-		unsubscribe?.();
 	});
 
 	test("reads native effective compaction settings without a context settings manager", () => {

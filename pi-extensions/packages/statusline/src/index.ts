@@ -11,11 +11,6 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import {
-	requestSpeedReader,
-	type SpeedReader,
-	subscribeSpeedReader,
-} from "../../shared/cliproxyapi-speed";
 import { formatContextUsage } from "./format";
 import {
 	defaultGitStatusStore,
@@ -43,7 +38,6 @@ const ANSI_RESET = "\x1b[0m";
 const SEPARATOR_COLOR = "\x1b[38;5;244m";
 const POWERLINE_THIN_LEFT = "\uE0B1";
 const ICONS = {
-	bolt: "\uF0E7",
 	thinking: "\uF0EB",
 	branch: "\uF126",
 	context: "\uE70F",
@@ -184,21 +178,13 @@ function displayLength(text: string): number {
 function renderModel(
 	ctx: ExtensionContext,
 	theme: Theme,
-	speedReader: SpeedReader | undefined,
 	usage: UsageSnapshotView | undefined,
 ): string {
 	let modelName = ctx.model?.name || ctx.model?.id || "no-model";
 	if (modelName.startsWith("Claude ")) modelName = modelName.slice(7);
 
 	const view = usageForPiModel(usage, ctx.model, usingSubscription(ctx));
-	const model = color(theme, "model", formatModelUsage(modelName, view));
-	const speed =
-		ctx.model?.provider && ctx.model.id
-			? speedReader?.(ctx.model.provider, ctx.model.id)
-			: undefined;
-	if (!speed) return model;
-	const bolts = ICONS.bolt.repeat(speed === "ultrafast" ? 2 : 1);
-	return `${model} ${theme.fg("warning", bolts)}`;
+	return color(theme, "model", formatModelUsage(modelName, view));
 }
 
 function thinkingColor(level: ThinkingLevel): ThemeColor {
@@ -308,7 +294,6 @@ function buildStatusLines(
 	usage: UsageSnapshotView | undefined,
 	width: number,
 	thinkingLevel: ThinkingLevel,
-	speedReader: SpeedReader | undefined,
 	autoCompactEnabled: boolean,
 ): string[] {
 	// Width fallback may render sections twice; query Pi's context estimate once.
@@ -321,7 +306,7 @@ function buildStatusLines(
 		sections.map((section) => {
 			switch (section) {
 				case "model":
-					return renderModel(ctx, theme, speedReader, usage);
+					return renderModel(ctx, theme, usage);
 				case "thinking":
 					return renderThinking(thinkingLevel, theme);
 				case "git":
@@ -369,24 +354,15 @@ export default function statusline(
 	let currentCtx: ExtensionContext | null = null;
 	let tuiRef: TuiLike | null = null;
 	let thinkingLevel: ThinkingLevel = "off";
-	let speedReader: SpeedReader | undefined;
 	let disposeFooter: (() => void) | undefined;
 	let refreshGit: (() => void) | undefined;
 	const requestRender = () => tuiRef?.requestRender?.();
-	subscribeSpeedReader(pi.events, {
-		onReader(reader) {
-			speedReader = reader;
-			requestRender();
-		},
-		onChange: requestRender,
-	});
 
 	function install(ctx: ExtensionContext): void {
 		disposeFooter?.();
 		currentCtx = null;
 		if (!ctx.hasUI || (ctx.mode !== undefined && ctx.mode !== "tui")) return;
 		thinkingLevel = pi.getThinkingLevel?.() ?? thinkingLevel;
-		if (!speedReader) requestSpeedReader(pi.events);
 
 		ctx.ui.setFooter((tui, theme, data) => {
 			currentCtx = ctx;
@@ -458,7 +434,6 @@ export default function statusline(
 						layout.flat().includes("model") ? usageReader.get() : undefined,
 						width,
 						thinkingLevel,
-						speedReader,
 						pi.getSettings().compaction?.enabled ?? true,
 					);
 					const statuses = [...extensionStatuses.entries()]
@@ -480,7 +455,6 @@ export default function statusline(
 	pi.on("session_shutdown", () => {
 		disposeFooter?.();
 		currentCtx = null;
-		speedReader = undefined;
 	});
 	const updateContext = (_event: unknown, ctx: ExtensionContext) => {
 		if (!disposeFooter) return;

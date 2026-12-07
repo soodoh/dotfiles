@@ -236,17 +236,13 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertIsNotNone(proxy.port)
         bypasses = {item.strip() for item in environment["NO_PROXY"].split(",")}
         self.assertLessEqual({"localhost", "127.0.0.1", "::1"}, bypasses)
-        for host in (
-            "controlplane.tailscale.com",
-            urlsplit(self.base["env"]["CLIPROXYAPI_BASE_URL"]).hostname,
-        ):
-            self.assertIsNotNone(host)
-            for bypass in bypasses:
-                domain = bypass.lstrip(".")
-                self.assertFalse(
-                    bypass == "*" or host == domain or host.endswith("." + domain),
-                    f"{host} must use the local proxy, not NO_PROXY={bypass}",
-                )
+        host = "controlplane.tailscale.com"
+        for bypass in bypasses:
+            domain = bypass.lstrip(".")
+            self.assertFalse(
+                bypass == "*" or host == domain or host.endswith("." + domain),
+                f"{host} must use the local proxy, not NO_PROXY={bypass}",
+            )
         managed_file = self.work["bootstrap"]["files"][
             "/etc/tailscale/tailscaled-env.txt"
         ]

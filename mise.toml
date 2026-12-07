@@ -23,7 +23,6 @@ EDITOR = "nvim"
 VISUAL = "nvim"
 LG_CONFIG_FILE = "{{ env.HOME }}/.config/lazygit/config.yml"
 SSH_AUTH_SOCK = "{{ env.HOME }}/.bitwarden-ssh-agent.sock"
-CLIPROXYAPI_BASE_URL = "https://llm.ts.diloreto.com/"
 _.path = [
   "{{ env.HOME }}/.local/bin",
   "/opt/homebrew/bin",

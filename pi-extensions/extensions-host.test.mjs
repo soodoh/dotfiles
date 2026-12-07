@@ -541,59 +541,6 @@ await test("unexpected persistent startup work is terminated, not reported as a 
 	);
 });
 
-await test("actual host publishes a Fast reader from the provider adapter regardless of load order", () => {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-fast-host-")));
-	const earlyListener = join(root, "early-listener.mjs");
-	const lateListener = join(root, "late-listener.mjs");
-	const checker = join(root, "checker.mjs");
-	writeFileSync(
-		earlyListener,
-		`export default (pi) => {
-		pi.events.on("dotfiles:cliproxyapi-fast-reader", (value) => {
-			if (typeof value !== "function") throw new Error("No live Fast reader");
-			globalThis.__fastReaderCaptured = true;
-		});
-	};`,
-	);
-	writeFileSync(
-		lateListener,
-		`export default (pi) => {
-		pi.events.on("dotfiles:cliproxyapi-fast-reader", (value) => {
-			if (typeof value !== "function") throw new Error("No live Fast reader");
-			globalThis.__fastReaderCaptured = true;
-		});
-		pi.events.emit("dotfiles:cliproxyapi-fast-reader-request", undefined);
-	};`,
-	);
-	writeFileSync(
-		checker,
-		`export default () => {
-		if (!globalThis.__fastReaderCaptured) throw new Error("Provider did not publish its Fast reader");
-	};`,
-	);
-	try {
-		for (const extensions of [
-			[
-				earlyListener,
-				join(packageRoot, "packages/cliproxyapi/index.ts"),
-				checker,
-			],
-			[
-				join(packageRoot, "packages/cliproxyapi/index.ts"),
-				lateListener,
-				checker,
-			],
-		]) {
-			const report = runExtensionProbe(host, packageRoot, extensions, {
-				extraReadPaths: [root],
-			});
-			assert.deepEqual(report.errors, []);
-		}
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
 await test("local package declares host-provided dependencies as peers", () => {
 	const report = runExtensionProbe(host, packageRoot, [packageRoot], {
 		asPackage: true,
