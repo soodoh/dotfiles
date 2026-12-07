@@ -64,7 +64,7 @@ export type CopilotQuota = {
 	resetAt?: number;
 };
 
-/** Normalized, credential-free provider observation persisted between refreshes. */
+/** Normalized, credential-free usage of one account. */
 export type ProviderData = {
 	plan?: string;
 	account?: string;
@@ -80,16 +80,30 @@ export type ProviderData = {
 	copilot?: CopilotQuota;
 };
 
+/** One upstream account, e.g. a CLIProxyAPI credential or an API key. */
+export type AccountData = ProviderData & {
+	/** CLIProxyAPI auth index (stable, not a secret), or "key" for API keys. */
+	id: string;
+	/** When its numbers were observed; kept from earlier refreshes on failure. */
+	observedAt?: number;
+	/** CLIProxyAPI must sign this account in again; numbers are last observed. */
+	signIn?: boolean;
+	/** This account's lookup failed; numbers are last observed. */
+	problem?: string;
+};
+
+export type ProviderResult = { accounts: AccountData[] };
+
 export type AuthProblem = {
 	reason: string;
 	since: number;
-	/** API-key providers retry by themselves once the configured key changes. */
+	/** Key-based access retries by itself once the configured key changes. */
 	fingerprint?: string;
 	notified?: boolean;
 };
 
 export type ProviderState = {
-	data?: ProviderData;
+	data?: ProviderResult;
 	fetchedAt?: number;
 	lastAttemptAt?: number;
 	failures?: number;
@@ -98,28 +112,11 @@ export type ProviderState = {
 	auth?: AuthProblem;
 };
 
+/** CLIProxyAPI model ids → the provider whose account serves them. */
+export type Routes = { fetchedAt: number; models: Record<string, ProviderId> };
+
 export type UsageState = {
 	version: 1;
 	providers: Partial<Record<ProviderId, ProviderState>>;
+	routes?: Routes;
 };
-
-export type OAuthCredential = {
-	type: "oauth";
-	access: string;
-	refresh: string;
-	expires: number;
-	accountId?: string;
-	account?: string;
-	organizationId?: string;
-	plan?: string;
-	scopes?: string;
-};
-
-export type TokenCredential = {
-	type: "token";
-	token: string;
-	account?: string;
-};
-
-export type Credential = OAuthCredential | TokenCredential;
-export type Credentials = Partial<Record<ProviderId, Credential>>;

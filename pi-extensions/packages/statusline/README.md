@@ -126,25 +126,26 @@ The statusline never fetches usage, resolves credentials, or coordinates with ot
 
 The number belongs to whoever bills the request, not the model's maker:
 
-| Pi provider                                                                      | Usage shown                                                                    |
-| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `anthropic` (OAuth)                                                              | Claude subscription: 5-hour % used, then weekly % used faint, `(73% 26%)`      |
-| `openai` (Sign in with ChatGPT) or `openai-codex` (OAuth)                        | ChatGPT plan allowance: 5-hour then faint weekly, else the tightest window's % |
-| `github-copilot`                                                                 | Copilot premium quota: % used, `(73%)`                                         |
-| `openrouter`                                                                     | Credits left                                                                   |
-| `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used, `(0%)`; `$X spent` without a budget                    |
-| Anthropic or OpenAI API key, Vertex, others                                      | Nothing (chip icon)                                                            |
+| Pi provider                                                                      | Usage shown                                                                                 |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `cliproxyapi`, or any provider pointed at CLIProxyAPI                            | The upstream account serving the model id (ChatGPT for `gpt-*`, Copilot for `copilot/*`, …) |
+| `anthropic` (OAuth)                                                              | Claude subscription: 5-hour % used, then weekly % used faint, `(73% 26%)`                   |
+| `openai` (Sign in with ChatGPT) or `openai-codex` (OAuth)                        | ChatGPT plan allowance: 5-hour then faint weekly, else the tightest window's %              |
+| `github-copilot`                                                                 | Copilot premium quota: % used, `(73%)`                                                      |
+| `openrouter`                                                                     | Credits left                                                                                |
+| `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used, `(0%)`; `$X spent` without a budget                                 |
+| Anthropic or OpenAI API key, Vertex, unknown CLIProxyAPI models, others          | Nothing (chip icon)                                                                         |
 
-The OpenAI number is the plan allowance for the account signed into SketchyBar's usage service, not a Pi-specific app limit. Use the same ChatGPT account and workspace in both.
+The subscription rows read the accounts CLIProxyAPI holds. CLIProxyAPI chooses the upstream by model id, and the snapshot's `routes` map each catalog model id to its provider, so a proxied model shows that account's icon. For direct `openai` ChatGPT sign-in, use the same ChatGPT account and workspace that CLIProxyAPI holds. A plan without a 5-hour limit shows only its weekly %. Several accounts of one provider appear comma-separated, as `(45%, 100%)`.
 
-When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Times to reset, resets, and other detail stay in Sketchybar.
+When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Open CLIProxyAPI…** or **Retry** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Times to reset, resets, and other detail stay in Sketchybar.
 
-The `review_loop_models` tool reads the same snapshot: a provider whose highest recorded window is at or above 95% used is excluded; missing values do not exclude a model. Providers the snapshot does not track are never excluded.
+The `review_loop_models` tool reads the same snapshot and gates each model by the account that bills it: when that provider's least-used account has a window at or above 95% used, the model is excluded and `blockedProviders` names the billing provider (for example `openai`). Missing values, unknown proxy models, and providers the snapshot does not track (such as Vertex) are never excluded.
 
 ## Notes
 
 - Rendering reads cached git state and the usage snapshot; it does not spawn git processes, discover providers, resolve credentials, or start network requests.
-- Git branch and change counts are normally read together, asynchronously, with a five-second cache and idle refresh. If the status scan fails, a lighter branch lookup still runs. Branch notifications and the `bash`, `write`, and `edit` tools invalidate git state immediately. Claude’s one-shot `src/claude-statusline.ts` command uses the same Git reader and context formatter with Claude’s stdin payload, and the same snapshot reader for usage. Claude Code bills one provider per process: no `ANTHROPIC_BASE_URL` means the Claude subscription, a base URL matching a snapshot provider (LLM Hub, OpenRouter) means that provider, and Bedrock/Vertex/Foundry or unknown gateways show no number.
+- Git branch and change counts are normally read together, asynchronously, with a five-second cache and idle refresh. If the status scan fails, a lighter branch lookup still runs. Branch notifications and the `bash`, `write`, and `edit` tools invalidate git state immediately. Claude’s one-shot `src/claude-statusline.ts` command uses the same Git reader and context formatter with Claude’s stdin payload, and the same snapshot reader for usage. Claude Code bills one provider per process: no `ANTHROPIC_BASE_URL` means the Claude subscription; CLIProxyAPI's base URL means the upstream serving the session's `model.id` (including CLIProxyAPI's disguised `claude-…` ids for other providers; a `[1m]` suffix is ignored); a base URL matching a snapshot provider (LLM Hub, OpenRouter) means that provider; and Bedrock/Vertex/Foundry or unknown gateways show no number.
 - The package intentionally does not persist presets or expose UI controls.
 
 ## Development

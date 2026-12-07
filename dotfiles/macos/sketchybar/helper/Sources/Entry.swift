@@ -25,13 +25,6 @@ struct Entry {
       )
       controller.stateDirectory = URL(fileURLWithPath: cacheRoot).appendingPathComponent(
         "sketchybar")
-      controller.openURL = { url in
-        if let url = URL(string: url) { NSWorkspace.shared.open(url) }
-      }
-      controller.copyText = { text in
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-      }
       controller.launch = { arguments in
         try spawnDetached(
           binary, arguments, environment: environment, log: cli.diagnosticsPath)

@@ -1,8 +1,9 @@
 import type { UsageConfig } from "./config";
 import { Formatter, type Level, levelForUsed, money, quantity } from "./format";
 import { PROVIDERS } from "./providers";
-import type { Availability, PendingSignIn } from "./providers/types";
+import type { Availability } from "./providers/types";
 import type {
+	AccountData,
 	ProviderData,
 	ProviderId,
 	ProviderState,
@@ -26,11 +27,9 @@ export type Compact =
 	  };
 
 export type RowAction =
-	| { type: "reset"; provider: ProviderId; id: string }
+	| { type: "reset"; provider: ProviderId; id: string; account?: string }
 	| { type: "login"; provider: ProviderId }
-	| { type: "retry"; provider: ProviderId }
-	| { type: "open"; provider: ProviderId; url: string }
-	| { type: "copy"; provider: ProviderId; text: string };
+	| { type: "retry"; provider: ProviderId };
 
 export type Row = {
 	kind:
@@ -68,10 +67,17 @@ export type ProviderView = {
 	popup: Row[];
 };
 
+/** Where a harness pointed at CLIProxyAPI is billed, by requested model id. */
+export type SnapshotRoutes = {
+	baseUrls: string[];
+	models: Record<string, ProviderId>;
+};
+
 export type Snapshot = {
 	schema: typeof SNAPSHOT_SCHEMA;
 	generatedAt: number;
 	providers: ProviderView[];
+	routes?: SnapshotRoutes;
 };
 
 /** Rounded % used; a passed reset means the window rolled over since this observation. */
@@ -438,12 +444,12 @@ function dataRows(id: ProviderId, data: ProviderData, f: Formatter): Row[] {
 
 function resetRows(
 	id: ProviderId,
-	data: ProviderData,
-	auth: AuthStatus,
+	account: AccountData,
+	spendable: boolean,
 	f: Formatter,
 ): Row[] {
-	if (!data.resets) return [];
-	const items = availableResets(data, f.now);
+	if (!account.resets) return [];
+	const items = availableResets(account, f.now);
 	const count = resetCount(items);
 	const rows: Row[] = [
 		{ kind: "spacer" },
@@ -451,7 +457,7 @@ function resetRows(
 			kind: "detail",
 			title: "Limit resets",
 			value: `${count > 0 ? `${count} available` : "None available"}${
-				data.resets.lookupFailed ? " · last observed" : ""
+				account.resets.lookupFailed ? " · last observed" : ""
 			}`,
 		},
 	];
@@ -463,12 +469,17 @@ function resetRows(
 				: "no expiry";
 		const multiple = item.count > 1 ? ` ×${item.count}` : "";
 		// Only the soonest-expiring reset is spendable; later ones would waste it.
-		if (index === 0 && item.usable && auth === "ok") {
+		if (index === 0 && item.usable && spendable) {
 			rows.push({
 				kind: "action",
 				title: "Use reset",
 				value: `${label}${multiple} · ${expires}`,
-				action: { type: "reset", provider: id, id: item.id },
+				action: {
+					type: "reset",
+					provider: id,
+					id: item.id,
+					account: account.id,
+				},
 			});
 		} else {
 			rows.push({
@@ -478,14 +489,203 @@ function resetRows(
 			});
 		}
 	}
-	if (data.resets.observedAt < f.now - 2 * 60_000) {
+	if (account.resets.observedAt < f.now - 2 * 60_000) {
 		rows.push({
 			kind: "note",
-			value: `Resets checked at ${f.clock(data.resets.observedAt)} (${f.ago(data.resets.observedAt)})`,
+			value: `Resets checked at ${f.clock(account.resets.observedAt)} (${f.ago(account.resets.observedAt)})`,
 		});
 	}
 	return rows;
 }
+
+const LOCK = "\u{F033E}";
+const LEVELS: Level[] = ["ok", "warn", "error"];
+
+/** Requests rotate across accounts, so the one with the most headroom sets the color. */
+function bestLevel(levels: Level[]): Level {
+	const live = levels.filter((level) => level !== "dim");
+	if (live.length === 0) return "dim";
+	return (
+		LEVELS[Math.min(...live.map((level) => LEVELS.indexOf(level)))] ?? "ok"
+	);
+}
+
+/** Who can be billed: accounts CLIProxyAPI has not signed out. */
+function liveAccounts(data: ProviderState["data"]): AccountData[] {
+	return (data?.accounts ?? []).filter((account) => !account.signIn);
+}
+
+export function providerAuth(
+	availability: Availability,
+	state: ProviderState | undefined,
+): AuthStatus {
+	if (!availability.ready) return "signed_out";
+	if (state?.auth) return "reauth_required";
+	const accounts = state?.data?.accounts;
+	if (accounts && accounts.length === 0) return "signed_out";
+	if (accounts && liveAccounts(state.data).length === 0)
+		return "reauth_required";
+	return "ok";
+}
+
+/** One account as before; several side by side, separated by commas. */
+export function providerCompact(
+	accounts: AccountData[] | undefined,
+	auth: AuthStatus,
+	stale: boolean,
+	f: Formatter,
+): Compact {
+	if (auth !== "ok" || !accounts || accounts.length <= 1)
+		return compactFor(accounts?.[0], auth, stale, f);
+	const parts = accounts.map(
+		(account): Compact =>
+			account.signIn
+				? { kind: "text", text: LOCK, level: "dim" }
+				: compactFor(account, "ok", false, f),
+	);
+	const resets = accounts.reduce(
+		(sum, account) =>
+			account.signIn ? sum : sum + resetCount(availableResets(account, f.now)),
+		0,
+	);
+	const fractions = parts.filter(
+		(part): part is Extract<Compact, { kind: "fraction" }> =>
+			part.kind === "fraction",
+	);
+	if (fractions.length === parts.length) {
+		return {
+			kind: "fraction",
+			top: fractions.map((part) => part.top).join(", "),
+			topLevel: bestLevel(fractions.map((part) => part.topLevel)),
+			bottom: fractions.map((part) => part.bottom).join(", "),
+			bottomLevel: bestLevel(fractions.map((part) => part.bottomLevel)),
+			suffix: [resets > 0 ? `↻${resets}` : "", stale ? "!" : ""]
+				.filter(Boolean)
+				.join(" "),
+		};
+	}
+	return {
+		kind: "text",
+		text: `${parts
+			.map((part) =>
+				part.kind === "text" ? part.text : `${part.top} · ${part.bottom}`,
+			)
+			.join(", ")}${stale ? " !" : ""}`,
+		level: bestLevel(
+			parts.map((part) =>
+				part.kind === "text"
+					? part.level
+					: bestLevel([part.topLevel, part.bottomLevel]),
+			),
+		),
+	};
+}
+
+/** Statusline parts per account, comma-separated; `!` for an account to sign in. */
+export function providerBriefParts(
+	accounts: AccountData[] | undefined,
+	auth: AuthStatus,
+	f: Formatter,
+	stale = false,
+): BriefPart[] {
+	if (auth !== "ok" || !accounts || accounts.length <= 1)
+		return briefPartsFor(accounts?.[0], auth, f, stale);
+	const groups = accounts.map((account) =>
+		account.signIn ? [{ text: "!" }] : briefPartsFor(account, "ok", f),
+	);
+	const parts = groups.flatMap((group, index) =>
+		index < groups.length - 1
+			? group.map((part, i) =>
+					i === group.length - 1 ? { ...part, text: `${part.text},` } : part,
+				)
+			: group,
+	);
+	return stale ? [...parts, { text: "!" }] : parts;
+}
+
+/** The most headroom any billable account has; quota gates block only when all are spent. */
+export function providerUsedPercent(
+	accounts: AccountData[] | undefined,
+	now: number,
+): number | undefined {
+	const used = (accounts ?? []).flatMap((account) => {
+		if (account.signIn) return [];
+		// Unrounded, so quota gates never round 94.99% up to 95%.
+		const windows = primaryWindows(account).map((window) =>
+			window.resetAt !== undefined && window.resetAt <= now
+				? 0
+				: window.usedPercent,
+		);
+		return windows.length ? [Math.max(...windows)] : [];
+	});
+	return used.length ? Math.min(...used) : undefined;
+}
+
+function accountRows(
+	id: ProviderId,
+	account: AccountData,
+	several: boolean,
+	auth: AuthStatus,
+	f: Formatter,
+): Row[] {
+	const rows: Row[] = [];
+	const label = account.account ?? "Unnamed account";
+	if (several || account.account) {
+		rows.push({
+			kind: "detail",
+			title: "Account",
+			value: several && account.plan ? `${label} · ${account.plan}` : label,
+		});
+	}
+	const last =
+		account.observedAt !== undefined
+			? ` · last observed ${f.clock(account.observedAt)} (${f.ago(account.observedAt)})`
+			: "";
+	if (account.signIn) {
+		rows.push({ kind: "note", value: `Sign in again in CLIProxyAPI${last}` });
+	} else if (account.problem) {
+		rows.push({
+			kind: "note",
+			value: `Lookup failed: ${account.problem}${last}`,
+		});
+	}
+	const empty =
+		account.windows.length === 0 &&
+		!account.balance &&
+		!account.copilot &&
+		account.credits === undefined;
+	if (account.signIn && empty) return rows;
+	return [
+		...rows,
+		...dataRows(id, account, f),
+		...resetRows(id, account, auth === "ok" && !account.signIn, f),
+	];
+}
+
+function statusFor(
+	availability: Availability,
+	state: ProviderState | undefined,
+	stale: boolean,
+	f: Formatter,
+): string {
+	if (!availability.ready) return availability.reason;
+	if (state?.auth)
+		return `${state.auth.reason} · since ${f.clock(state.auth.since)}`;
+	const accounts = state?.data?.accounts;
+	if (!accounts)
+		return state?.lastError ? "Lookup failed" : "Waiting for first update";
+	if (accounts.length === 0) return "No account in CLIProxyAPI";
+	if (liveAccounts(state.data).length === 0)
+		return "Sign-in needed in CLIProxyAPI";
+	if (accounts.some((account) => account.signIn || account.problem))
+		return "Some accounts need attention";
+	return stale ? "Stale data" : "Current";
+}
+
+const NO_ACCOUNT: Partial<Record<ProviderId, string>> = {
+	openrouter:
+		"Add an OpenRouter key to CLIProxyAPI's openai-compatibility keys",
+};
 
 export function popupFor(
 	id: ProviderId,
@@ -496,70 +696,88 @@ export function popupFor(
 	f: Formatter,
 ): Row[] {
 	const provider = PROVIDERS[id];
-	const data = state?.data;
+	const accounts = state?.data?.accounts;
+	const single = accounts?.length === 1 ? accounts[0] : undefined;
 	const rows: Row[] = [
 		{
 			kind: "header",
-			title: `${provider.name}${data?.plan ? ` · ${data.plan}` : ""}`,
+			title: `${provider.name}${single?.plan ? ` · ${single.plan}` : ""}`,
 			value:
 				state?.fetchedAt !== undefined
 					? `Updated at ${f.clock(state.fetchedAt)}`
 					: "Not yet updated",
 		},
+		{ kind: "status", title: statusFor(availability, state, stale, f) },
+		{ kind: "divider" },
 	];
-	let status: string;
-	if (!availability.ready) status = availability.reason;
-	else if (state?.auth)
-		status = `${state.auth.reason} · since ${f.clock(state.auth.since)}`;
-	else if (!data)
-		status = state?.lastError ? "Lookup failed" : "Waiting for first update";
-	else if (stale) status = "Stale data";
-	else status = "Current";
-	rows.push({ kind: "status", title: status }, { kind: "divider" });
-	if (data?.account)
-		rows.push({ kind: "detail", title: "Account", value: data.account });
-	if (auth !== "ok") {
-		const signIn = availability.ready
-			? provider.auth === "login"
-			: availability.signIn;
-		if (signIn) {
-			rows.push({
-				kind: "action",
-				title: availability.ready ? "Sign in again…" : "Sign in…",
-				value: "Opens your browser",
-				action: { type: "login", provider: id },
-			});
-		} else {
-			rows.push({
+	const retry: Row = {
+		kind: "action",
+		title: "Retry",
+		value: "Check again now",
+		action: { type: "retry", provider: id },
+	};
+	const openDashboard: Row = {
+		kind: "action",
+		title: "Open CLIProxyAPI…",
+		value: "Sign accounts in there",
+		action: { type: "login", provider: id },
+	};
+	if (!availability.ready) {
+		rows.push({ kind: "note", value: availability.fix }, retry);
+	} else if (state?.auth) {
+		rows.push(
+			{
 				kind: "note",
-				value: availability.ready
-					? `Update ${PROVIDERS[id].auth === "api-key" ? "the API key in mise secrets" : "credentials"}; it retries automatically.`
-					: availability.fix,
-			});
-			rows.push({
-				kind: "action",
-				title: "Retry",
-				value: "Check again now",
-				action: { type: "retry", provider: id },
-			});
-		}
+				value:
+					provider.source === "cliproxyapi"
+						? "Update CLIPROXYAPI_MANAGEMENT_KEY in mise secrets; it retries automatically."
+						: "Update the API key in mise secrets; it retries automatically.",
+			},
+			retry,
+		);
 	}
-	if (data) {
-		if (auth !== "ok" && state?.fetchedAt !== undefined) {
-			rows.push({ kind: "spacer" });
+	if (accounts) {
+		if (auth !== "ok" && state?.fetchedAt !== undefined && accounts.length) {
 			rows.push({
 				kind: "note",
 				value: `Last data from ${f.clock(state.fetchedAt)} (${f.ago(state.fetchedAt)})`,
 			});
 		}
-		rows.push(...dataRows(id, data, f), ...resetRows(id, data, auth, f));
+		if (accounts.length === 0 && availability.ready && !state?.auth) {
+			rows.push(
+				{
+					kind: "note",
+					value:
+						NO_ACCOUNT[id] ??
+						`Sign a ${provider.name} account in to CLIProxyAPI`,
+				},
+				openDashboard,
+				retry,
+			);
+		}
+		for (const [index, account] of accounts.entries()) {
+			if (index > 0) rows.push({ kind: "spacer" });
+			rows.push(...accountRows(id, account, accounts.length > 1, auth, f));
+		}
+		if (
+			provider.source === "cliproxyapi" &&
+			!state?.auth &&
+			accounts.some((account) => account.signIn)
+		) {
+			rows.push({ kind: "spacer" }, openDashboard);
+		}
 	}
 	if (state?.lastError && state.lastAttemptAt !== undefined && !state.auth) {
 		rows.push({
 			kind: "note",
 			value: `Last lookup failed at ${f.clock(state.lastAttemptAt)}: ${state.lastError}`,
 		});
-	} else if (data && stale && state?.fetchedAt !== undefined && auth === "ok") {
+	} else if (
+		accounts?.length &&
+		stale &&
+		state?.fetchedAt !== undefined &&
+		auth === "ok"
+	) {
 		rows.push({
 			kind: "note",
 			value: `Last observed at ${f.clock(state.fetchedAt)} (${f.ago(state.fetchedAt)})`,
@@ -568,65 +786,11 @@ export function popupFor(
 	return rows;
 }
 
-/** Device codes the bar may display, from the providers' own sign-in pages. */
-const DEVICE_CODE = /^[A-Z0-9-]{4,20}$/;
-const DEVICE_PAGES = [
-	"https://github.com/login/device",
-	"https://auth.openai.com/codex/device",
-];
-
-export function validPendingSignIn(
-	value: unknown,
-	now: number,
-): PendingSignIn | undefined {
-	if (typeof value !== "object" || value === null) return undefined;
-	const { code, url, expiresAt } = value as Record<string, unknown>;
-	return typeof code === "string" &&
-		DEVICE_CODE.test(code) &&
-		typeof url === "string" &&
-		DEVICE_PAGES.includes(url) &&
-		typeof expiresAt === "number" &&
-		expiresAt > now
-		? { code, url, expiresAt }
-		: undefined;
-}
-
-function pendingRows(
-	id: ProviderId,
-	pending: PendingSignIn,
-	f: Formatter,
-): Row[] {
-	const provider = PROVIDERS[id];
-	const site = new URL(pending.url).host;
-	return [
-		{
-			kind: "header",
-			title: provider.name,
-			value: `Code expires ${f.clock(pending.expiresAt)}`,
-		},
-		{ kind: "status", title: `Enter this code at ${site}` },
-		{ kind: "divider" },
-		{ kind: "detail", title: "Code", value: pending.code },
-		{
-			kind: "action",
-			title: "Copy code",
-			value: "Already copied once",
-			action: { type: "copy", provider: id, text: pending.code },
-		},
-		{
-			kind: "action",
-			title: `Open ${site}`,
-			value: "Paste the code there",
-			action: { type: "open", provider: id, url: pending.url },
-		},
-	];
-}
-
 export function buildSnapshot(options: {
 	config: UsageConfig;
 	state: UsageState;
 	availability: (id: ProviderId) => Availability;
-	pending?: (id: ProviderId) => PendingSignIn | undefined;
+	routes?: SnapshotRoutes;
 	now: number;
 	timeZone?: string;
 }): Snapshot {
@@ -642,23 +806,13 @@ export function buildSnapshot(options: {
 			const provider = PROVIDERS[id];
 			const state = options.state.providers[id];
 			const availability = options.availability(id);
-			const pending = validPendingSignIn(options.pending?.(id), options.now);
-			const auth: AuthStatus = !availability.ready
-				? "signed_out"
-				: state?.auth
-					? "reauth_required"
-					: "ok";
-			const data = state?.data;
+			const auth = providerAuth(availability, state);
+			const accounts = state?.data?.accounts;
 			const stale =
-				data !== undefined &&
+				accounts !== undefined &&
 				state?.fetchedAt !== undefined &&
 				options.now - state.fetchedAt > staleAfter;
-			// Unrounded, so quota gates never round 94.99% up to 95%.
-			const used = primaryWindows(data).map((window) =>
-				window.resetAt !== undefined && window.resetAt <= options.now
-					? 0
-					: window.usedPercent,
-			);
+			const briefParts = providerBriefParts(accounts, auth, f, stale);
 			return {
 				id,
 				name: provider.name,
@@ -667,17 +821,13 @@ export function buildSnapshot(options: {
 				stale,
 				fetchedAt: state?.fetchedAt,
 				baseUrls: provider.baseUrls?.(options.config.settings[id] ?? {}) ?? [],
-				usedPercent: used.length ? Math.max(...used) : undefined,
-				brief: briefFor(data, auth, f, stale),
-				briefParts: briefPartsFor(data, auth, f, stale),
-				// While a device sign-in is pending, the bar shows its code.
-				compact: pending
-					? { kind: "text", text: pending.code, level: "warn" }
-					: compactFor(data, auth, stale, f),
-				popup: pending
-					? pendingRows(id, pending, f)
-					: popupFor(id, state, availability, auth, stale, f),
+				usedPercent: providerUsedPercent(accounts, options.now),
+				brief: briefParts.map((part) => part.text).join(" "),
+				briefParts,
+				compact: providerCompact(accounts, auth, stale, f),
+				popup: popupFor(id, state, availability, auth, stale, f),
 			};
 		}),
+		...(options.routes ? { routes: options.routes } : {}),
 	};
 }

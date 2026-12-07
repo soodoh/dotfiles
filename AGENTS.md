@@ -15,7 +15,7 @@ The common tool and dotfile layer must remain Linux-compatible. macOS packages, 
 - `dotfiles/macos/` — AeroSpace, SketchyBar, and Colima configuration
 - `dotfiles/personal/`, `dotfiles/work/` — profile identity, Pi settings, complete agent catalogs, and work-only apps
 - `pi-extensions/` — local Pi package and Bun lock
-- `ai-usage/` — single-owner subscription usage service (sign-ins, usage, resets) that Sketchybar drives and agent statuslines only read
+- `ai-usage/` — single-owner subscription usage service (usage and resets of CLIProxyAPI-held accounts, plus LLM Hub) that Sketchybar drives and agent statuslines only read
 - `docs/migration-parity.md` — parity ledger and accepted tradeoffs
 - `docs/cutover.md` — later manual workstation cutover
 

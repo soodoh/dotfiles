@@ -25,18 +25,24 @@ final class UsageTests {
           popup: [["kind": "action", "action": ["type": "login", "provider": "anthropic"]]])
       ],
       [providerFixture("openai", popup: [["kind": "action", "action": ["type": "exec", "provider": "openai"]]])],
-      // Pending sign-in actions only open known device pages and copy device codes.
+      // Resets name their account only by a CLIProxyAPI auth index.
+      [
+        providerFixture(
+          "openai",
+          popup: [
+            [
+              "kind": "action",
+              "action": ["type": "reset", "provider": "openai", "id": "x", "account": "a b"],
+            ]
+          ])
+      ],
+      // Actions outside the closed vocabulary (such as opening a URL) are rejected.
       [
         providerFixture(
           "copilot",
           popup: [
             ["kind": "action", "action": ["type": "open", "provider": "copilot", "url": "https://evil.example"]]
           ])
-      ],
-      [
-        providerFixture(
-          "copilot",
-          popup: [["kind": "action", "action": ["type": "copy", "provider": "copilot", "text": "a; rm -rf"]]])
       ],
     ] {
       try requireThrows(try snapshot(invalid))
@@ -166,23 +172,23 @@ final class UsageTests {
     try requireEqual(fake.launched.last, ["run-action", "login", "anthropic"])
     for invalid in [
       ["reset", "anthropic"], ["reset", "anthropic", "x y"], ["exec", "anthropic"], ["login", "Bad"],
-      ["copy", "copilot", "not a code"],
+      ["reset", "anthropic", "grant_1", "--force"], ["open", "copilot", "https://evil.example"],
     ] {
       try requireThrows(try controller.action(row: row, arguments: invalid, now: testNow))
     }
-    let device = "https://github.com/login/device"
-    try controller.action(row: row, arguments: ["open", "copilot", device], now: testNow)
-    try controller.action(row: row, arguments: ["copy", "copilot", "ABCD-1234"], now: testNow)
-    try requireEqual(fake.opened, [device])
-    try requireEqual(fake.copied, ["ABCD-1234"])
-    try requireThrows(
-      try controller.action(row: row, arguments: ["open", "copilot", "https://evil.example"], now: testNow))
-    try requireThrows(try usageActionCommand(["open", "copilot", device]))
     try requireEqual(
       try usageActionCommand(["retry", "llm-hub"]),
       ["refresh", "--force", "--wait", "--provider", "llm-hub"])
     try requireEqual(try usageActionCommand(reset), ["reset", "anthropic", "grant_1"])
-    try requireThrows(try usageActionCommand(["reset", "anthropic", "--force"]))
+    try requireEqual(
+      try usageActionCommand(reset + ["e04a902accc31292"]),
+      ["reset", "anthropic", "grant_1", "--account", "e04a902accc31292"])
+    for invalid in [
+      ["reset", "anthropic", "--force"], ["reset", "anthropic", "grant_1", "--wait"],
+      ["login", "copilot", "https://github.com/login/device"],
+    ] {
+      try requireThrows(try usageActionCommand(invalid))
+    }
   }
 
   func testNotchStacksWhenRoomAndFallsBackToOneLine() throws {
@@ -218,38 +224,36 @@ final class UsageTests {
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     try withTemporaryDirectory { root in
-      let now = testNow.timeIntervalSince1970 * 1000
-      let hour = 3_600_000.0
       try Data(
         "providers = [\"copilot\", \"anthropic\", \"llm-hub\"]\n[llm-hub]\nbase_url = \"https://hub.example\"\n"
           .utf8
       ).write(to: root.appendingPathComponent("config.toml"))
-      try jsonData([
-        "anthropic": ["type": "oauth", "access": "a", "refresh": "r", "expires": now + 10 * hour]
-      ]).write(to: root.appendingPathComponent("credentials.json"))
       try jsonData([
         "version": 1,
         "providers": [
           "anthropic": [
             "fetchedAt": Date().timeIntervalSince1970 * 1000,
             "data": [
-              "windows": [
-                ["id": "five_hour", "label": "5-hour", "kind": "session", "usedPercent": 73],
-                ["id": "seven_day", "label": "Weekly", "kind": "weekly", "usedPercent": 26],
-              ],
-              "resets": [
-                "observedAt": Date().timeIntervalSince1970 * 1000,
-                "items": [["id": "grant_1", "count": 1, "kind": "session", "usable": true]],
-              ],
+              "accounts": [
+                [
+                  "id": "e04a902accc31292",
+                  "account": "me@example.com",
+                  "windows": [
+                    ["id": "five_hour", "label": "5-hour", "kind": "session", "usedPercent": 73],
+                    ["id": "seven_day", "label": "Weekly", "kind": "weekly", "usedPercent": 26],
+                  ],
+                  "resets": [
+                    "observedAt": Date().timeIntervalSince1970 * 1000,
+                    "items": [["id": "grant_1", "count": 1, "kind": "session", "usable": true]],
+                  ],
+                ]
+              ]
             ],
-          ]
+          ],
+          // CLIProxyAPI holds no Copilot account.
+          "copilot": ["fetchedAt": Date().timeIntervalSince1970 * 1000, "data": ["accounts": []]],
         ],
       ]).write(to: root.appendingPathComponent("state.json"))
-      // A pending device sign-in, as written by `ai-usage login copilot`.
-      try jsonData([
-        "code": "ABCD-1234", "url": "https://github.com/login/device",
-        "expiresAt": Date().timeIntervalSince1970 * 1000 + 600_000,
-      ]).write(to: root.appendingPathComponent("pending-copilot.json"))
       var environment = ProcessInfo.processInfo.environment
       environment["AI_USAGE_CLI"] = repoRoot.appendingPathComponent("ai-usage/src/cli.ts").path
       environment["AI_USAGE_CONFIG"] = root.appendingPathComponent("config.toml").path
@@ -258,26 +262,26 @@ final class UsageTests {
       environment["AI_USAGE_LOG_PATH"] = root.appendingPathComponent("usage.log").path
       environment["XDG_CONFIG_HOME"] = root.path  // no miserc: run Bun directly
       environment["LLM_HUB_API_KEY"] = nil
+      // `snapshot` reads stored data only; these never reach the network.
+      environment["CLIPROXYAPI_BASE_URL"] = "https://cpa.invalid"
+      environment["CLIPROXYAPI_MANAGEMENT_KEY"] = "unused"
       let decoded = try UsageCLI(environment: environment).call(["snapshot"])
       try requireEqual(decoded.providers.map(\.id), ["copilot", "anthropic", "llm-hub"])
       try requireEqual(decoded.providers[0].auth, "signed_out")
-      // The bar shows the pending device code, and the popover can copy/open it.
-      try requireEqual(decoded.providers[0].compact, .text("ABCD-1234", .warn))
+      try requireEqual(decoded.providers[0].compact, .text("\u{F033E}", .dim))
+      // Accounts sign in at CLIProxyAPI's dashboard.
       try require(
         decoded.providers[0].popup.contains {
-          $0.action
-            == RowAction(type: "open", provider: "copilot", url: "https://github.com/login/device")
-        })
-      try require(
-        decoded.providers[0].popup.contains {
-          $0.action == RowAction(type: "copy", provider: "copilot", text: "ABCD-1234")
+          $0.action == RowAction(type: "login", provider: "copilot")
         })
       try requireEqual(
         decoded.providers[1].compact,
         .fraction(top: "73%", topLevel: .warn, bottom: "26%", bottomLevel: .ok, suffix: "↻1"))
       try require(
         decoded.providers[1].popup.contains {
-          $0.action == RowAction(type: "reset", provider: "anthropic", id: "grant_1")
+          $0.action
+            == RowAction(
+              type: "reset", provider: "anthropic", id: "grant_1", account: "e04a902accc31292")
         })
       try require(
         decoded.providers[2].popup.contains {

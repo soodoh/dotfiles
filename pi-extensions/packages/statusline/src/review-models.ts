@@ -50,30 +50,32 @@ export function registerReviewModels(
 					},
 				];
 			});
-			const providers = new Set(candidates.map(({ provider }) => provider));
-			const blockedProviders = new Map<string, number>();
-			// Recorded usage only: the usage service owns fetching.
+			// Recorded usage only: the usage service owns fetching. Each model is
+			// gated by the account that bills it, so one proxy provider can mix
+			// blocked and eligible models.
 			const snapshot = readUsageSnapshot(usageSnapshotPath);
-			for (const provider of providers) {
-				const model = available.find((model) => model.provider === provider);
-				if (!model) continue;
-				const used = usageForPiModel(
+			const blockedProviders = new Map<string, number>();
+			const eligible = candidates.filter(({ id }) => {
+				const model = available.find(
+					(item) => `${item.provider}/${item.id}` === id,
+				);
+				if (!model) return true;
+				const view = usageForPiModel(
 					snapshot,
 					model,
 					ctx.modelRegistry.isUsingOAuth(model),
-				)?.usedPercent;
-				if (used !== undefined && used >= USAGE_CUTOFF) {
-					blockedProviders.set(provider, used);
-				}
-			}
+				);
+				if (view?.usedPercent === undefined || view.usedPercent < USAGE_CUTOFF)
+					return true;
+				blockedProviders.set(view.id, view.usedPercent);
+				return false;
+			});
 			const result = {
 				currentModel: ctx.model
 					? `${ctx.model.provider}/${ctx.model.id}`
 					: undefined,
 				enabledModelsConfigured: patterns.length > 0,
-				eligible: candidates.filter(
-					({ provider }) => !blockedProviders.has(provider),
-				),
+				eligible,
 				blockedProviders: Object.fromEntries(blockedProviders),
 			};
 			return {

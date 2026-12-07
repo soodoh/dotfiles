@@ -17,7 +17,6 @@ export type UsageConfig = {
 
 const DEFAULT_REFRESH_MINUTES = 5;
 const DEFAULT_KEY_ENV: Partial<Record<ProviderId, string>> = {
-	openrouter: "OPENROUTER_API_KEY",
 	"llm-hub": "LLM_HUB_API_KEY",
 };
 

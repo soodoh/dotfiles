@@ -1,9 +1,7 @@
-/** Desktop side effects, replaceable in tests. Never receives secrets except a one-time device code. */
+/** Desktop side effects, replaceable in tests. Never receives secrets. */
 export type Effects = {
 	openUrl(url: string): void;
 	notify(title: string, message: string): void;
-	copy(text: string): void;
-	log(message: string): void;
 };
 
 function run(command: string[]): void {
@@ -39,16 +37,5 @@ export const desktopEffects: Effects = {
 		} else if (Bun.which("notify-send")) {
 			run(["notify-send", title, message]);
 		}
-	},
-	copy(text) {
-		if (process.platform !== "darwin") return;
-		try {
-			Bun.spawnSync(["/usr/bin/pbcopy"], { stdin: Buffer.from(text) });
-		} catch {
-			// Clipboard is a convenience only.
-		}
-	},
-	log(message) {
-		process.stderr.write(`${message}\n`);
 	},
 };

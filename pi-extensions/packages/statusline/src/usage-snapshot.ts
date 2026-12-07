@@ -17,9 +17,16 @@ export type UsageView = {
 	baseUrls: string[];
 };
 
+/** A proxy that serves several providers: who bills each requested model. */
+export type UsageRoutes = {
+	baseUrls: string[];
+	models: Record<string, string>;
+};
+
 export type UsageSnapshotView = {
 	generatedAt: number;
 	providers: UsageView[];
+	routes?: UsageRoutes;
 };
 
 /** Older snapshots mean the usage service is not running; show nothing. */
@@ -102,7 +109,23 @@ export function parseUsageSnapshot(
 			},
 		];
 	});
-	return { generatedAt, providers };
+	return { generatedAt, providers, routes: parseRoutes(value.routes) };
+}
+
+function parseRoutes(value: unknown): UsageRoutes | undefined {
+	if (!isRecord(value) || !Array.isArray(value.baseUrls)) return undefined;
+	const models: Record<string, string> = {};
+	if (isRecord(value.models)) {
+		for (const [model, provider] of Object.entries(value.models)) {
+			if (typeof provider === "string") models[model] = provider;
+		}
+	}
+	return {
+		baseUrls: value.baseUrls.filter(
+			(url): url is string => typeof url === "string",
+		),
+		models,
+	};
 }
 
 export function readUsageSnapshot(
@@ -157,6 +180,32 @@ function host(url: string | undefined): string | undefined {
 	}
 }
 
+/**
+ * A harness pointed at the proxy is billed by the upstream that serves its
+ * model id (e.g. `copilot/claude-opus-5.5` → Copilot, `claude-opus-5-5` →
+ * the Claude subscription). Undefined when the endpoint is not the proxy;
+ * null when it is, but the model is unknown.
+ */
+function usageForRoute(
+	snapshot: UsageSnapshotView,
+	baseUrl: string | undefined,
+	modelId: string | undefined,
+): UsageView | null | undefined {
+	const routes = snapshot.routes;
+	const target = host(baseUrl);
+	if (
+		!routes ||
+		!target ||
+		!routes.baseUrls.some((url) => host(url) === target)
+	)
+		return undefined;
+	// Claude Code marks extended context as `model[1m]`.
+	const id = modelId?.trim().replace(/\[[^\]]*\]$/, "");
+	const provider = id ? routes.models[id] : undefined;
+	if (!provider) return null;
+	return snapshot.providers.find((view) => view.id === provider) ?? null;
+}
+
 /** Match a harness endpoint to the provider that bills it. */
 export function usageForBaseUrl(
 	snapshot: UsageSnapshotView | undefined,
@@ -171,10 +220,12 @@ export function usageForBaseUrl(
 
 export function usageForPiModel(
 	snapshot: UsageSnapshotView | undefined,
-	model: { provider?: string; baseUrl?: string } | undefined,
+	model: { provider?: string; id?: string; baseUrl?: string } | undefined,
 	usingSubscription = true,
 ): UsageView | undefined {
 	if (!snapshot || !model?.provider) return undefined;
+	const routed = usageForRoute(snapshot, model.baseUrl, model.id);
+	if (routed !== undefined) return routed ?? undefined;
 	const id = PI_PROVIDERS[model.provider];
 	if (id) {
 		// An Anthropic/OpenAI API key bills per token, not the subscription.
@@ -190,6 +241,7 @@ export function usageForPiModel(
 export function usageForClaudeCode(
 	snapshot: UsageSnapshotView | undefined,
 	env: Env,
+	modelId?: string,
 ): UsageView | undefined {
 	if (!snapshot) return undefined;
 	if (
@@ -200,7 +252,11 @@ export function usageForClaudeCode(
 		return undefined;
 	}
 	const baseUrl = env.ANTHROPIC_BASE_URL?.trim();
-	if (baseUrl) return usageForBaseUrl(snapshot, baseUrl);
+	if (baseUrl) {
+		const routed = usageForRoute(snapshot, baseUrl, modelId);
+		if (routed !== undefined) return routed ?? undefined;
+		return usageForBaseUrl(snapshot, baseUrl);
+	}
 	return snapshot.providers.find((view) => view.id === "anthropic");
 }
 

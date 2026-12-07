@@ -16,6 +16,6 @@
 
 **Usage snapshot**: The versioned, credential-free file written only by the `ai-usage` service and read by SketchyBar and every agent statusline. Readers never fetch, sign in, or coordinate with each other.
 
-**Billing provider**: The subscription or account that pays for a request, which decides whose usage a statusline shows. Claude through Copilot is Copilot usage; a harness pointed at a gateway's base URL bills that gateway.
+**Billing provider**: The subscription or account that pays for a request, which decides whose usage a statusline shows. Claude through Copilot is Copilot usage; a harness pointed at a gateway's base URL bills that gateway, and one pointed at CLIProxyAPI bills the upstream account that serves its requested model id.
 
 **Session title ownership**: The rule governing whether automatic naming may set or refine a Pi session’s title. Automatic naming keeps ownership across initial naming and one refinement until an explicit user rename or clear releases it permanently for that session.

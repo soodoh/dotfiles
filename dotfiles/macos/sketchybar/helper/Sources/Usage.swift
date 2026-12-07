@@ -66,12 +66,9 @@ enum UsageCompact: Decodable, Equatable {
   }
 }
 
-/// Pages a pending device sign-in may open; codes are short and uppercase.
-let deviceSignInPages: Set<String> = [
-  "https://github.com/login/device", "https://auth.openai.com/codex/device",
-]
-let deviceCodePattern = "^[A-Z0-9-]{4,20}$"
 let resetIdPattern = "^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$"
+/// CLIProxyAPI auth indexes name which account a reset spends from.
+let accountIdPattern = "^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$"
 
 func matches(_ value: String?, _ pattern: String) -> Bool {
   value?.range(of: pattern, options: .regularExpression) != nil
@@ -81,27 +78,24 @@ struct RowAction: Decodable, Equatable {
   var type: String
   var provider: String
   var id: String?
-  var url: String?
-  var text: String?
-  init(type: String, provider: String, id: String? = nil, url: String? = nil, text: String? = nil) {
+  var account: String?
+  init(type: String, provider: String, id: String? = nil, account: String? = nil) {
     self.type = type
     self.provider = provider
     self.id = id
-    self.url = url
-    self.text = text
+    self.account = account
   }
   /// Only the fields each action needs, each from a closed vocabulary.
   var isValid: Bool {
     switch type {
-    case "reset": return matches(id, resetIdPattern) && url == nil && text == nil
-    case "login", "retry": return id == nil && url == nil && text == nil
-    case "open": return url.map(deviceSignInPages.contains) == true && id == nil && text == nil
-    case "copy": return matches(text, deviceCodePattern) && id == nil && url == nil
+    case "reset":
+      return matches(id, resetIdPattern) && (account == nil || matches(account, accountIdPattern))
+    case "login", "retry": return id == nil && account == nil
     default: return false
     }
   }
   /// argv tail for `sketchybar-helper action`; values are validated on decode.
-  var arguments: [String] { [type, provider] + [id, url, text].compactMap { $0 } }
+  var arguments: [String] { [type, provider] + [id, account].compactMap { $0 } }
 }
 
 struct UsageRow: Decodable {

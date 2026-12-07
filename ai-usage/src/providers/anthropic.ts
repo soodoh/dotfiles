@@ -1,41 +1,26 @@
-import {
-	AuthError,
-	expectJson,
-	HttpError,
-	RateLimitError,
-	send,
-} from "../http";
-import { browserAuthorize, pkce } from "../oauth";
+import type { CliproxyCredential } from "../cliproxy";
+import { expectJson, HttpError } from "../http";
 import { finite, isRecord, nonEmptyString, timestamp } from "../store";
-import type {
-	OAuthCredential,
-	ProviderData,
-	ResetItem,
-	UsageWindow,
-} from "../types";
+import type { ProviderData, ResetItem, UsageWindow } from "../types";
 import {
-	freshOAuth,
-	type LoginContext,
+	cliproxy,
+	cliproxyAvailability,
+	credentialsOf,
 	type Provider,
 	type ProviderContext,
-	signedIn,
+	readAccounts,
 } from "./types";
 
-// Claude Code's public client, as also used by Pi and OpenUsage (MIT).
-const CLIENT_ID = atob("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl");
-const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
-const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const API = "https://api.anthropic.com/api";
 const USAGE_URL = `${API}/oauth/usage`;
 const GRANTS_URL = `${USAGE_URL}?cedar_ember=1&skip_spend=1`;
 const PROFILE_URL = `${API}/oauth/profile`;
-// Reading usage needs user:profile; spending a reset also needs user:inference.
-const SCOPES = "user:profile user:inference";
-const PROFILE_ONLY_SCOPES = "user:profile";
-// Anthropic hard-limits the reset-grant read; ask at most hourly.
+// Anthropic hard-limits the reset-grant read; ask at most hourly per account.
 export const GRANTS_INTERVAL_MS = 60 * 60_000;
 // Grant eligibility is decided per client surface and version.
 const FALLBACK_CLAUDE_CODE_VERSION = "2.1.332";
+const ORGANIZATION =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let claudeVersion: string | undefined;
 function claudeCodeVersion(env: Record<string, string | undefined>): string {
@@ -59,9 +44,10 @@ function claudeCodeVersion(env: Record<string, string | undefined>): string {
 	return claudeVersion;
 }
 
-function headers(env: Record<string, string | undefined>, access: string) {
+/** CLIProxyAPI substitutes the account's token for `$TOKEN$`. */
+function headers(env: Record<string, string | undefined>) {
 	return {
-		Authorization: `Bearer ${access}`,
+		Authorization: "Bearer $TOKEN$",
 		Accept: "application/json",
 		"Content-Type": "application/json",
 		"anthropic-beta": "oauth-2025-04-20",
@@ -69,126 +55,30 @@ function headers(env: Record<string, string | undefined>, access: string) {
 	};
 }
 
-async function tokenRequest(
-	ctx: { fetch: ProviderContext["fetch"] },
-	body: Record<string, string>,
-	previous?: OAuthCredential,
-): Promise<OAuthCredential> {
-	const response = await send(
-		ctx.fetch,
-		TOKEN_URL,
-		{
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json",
-			},
-			body: JSON.stringify(body),
-		},
-		// Codes and rotating refresh tokens are single-use.
-		{ retry: false },
-	);
-	const json: unknown = await response.json().catch(() => undefined);
-	if (!response.ok) {
-		const error = isRecord(json) ? nonEmptyString(json.error) : undefined;
-		if (body.grant_type === "refresh_token") {
-			if (error === "invalid_scope") throw new ScopeError();
-			if (response.status === 401 || error === "invalid_grant") {
-				throw new AuthError("Sign-in expired");
-			}
-		}
-		throw new HttpError(
-			response.status,
-			`Token request failed (HTTP ${response.status})`,
-		);
-	}
-	if (!isRecord(json))
-		throw new HttpError(response.status, "Invalid token response");
-	const access = nonEmptyString(json.access_token);
-	const refresh = nonEmptyString(json.refresh_token) ?? previous?.refresh;
-	const expiresIn = finite(json.expires_in);
-	if (!access || !refresh || expiresIn === undefined) {
-		throw new HttpError(response.status, "Incomplete token response");
-	}
-	return {
-		...previous,
-		type: "oauth",
-		access,
-		refresh,
-		expires: Date.now() + expiresIn * 1000,
-		scopes: nonEmptyString(json.scope) ?? body.scope ?? previous?.scopes,
-	};
-}
-
-class ScopeError extends Error {}
-
-function renew(ctx: ProviderContext) {
-	return async (credential: OAuthCredential) => {
-		const request = (scope: string) =>
-			tokenRequest(
-				ctx,
-				{
-					grant_type: "refresh_token",
-					refresh_token: credential.refresh,
-					client_id: CLIENT_ID,
-					scope,
-				},
-				credential,
-			);
-		try {
-			return await request(SCOPES);
-		} catch (error) {
-			// Older sign-ins cannot widen their scopes on renewal.
-			if (error instanceof ScopeError) return request(PROFILE_ONLY_SCOPES);
-			throw error;
-		}
-	};
-}
-
-async function authorizedGet(
+async function get(
 	ctx: ProviderContext,
+	authIndex: string,
 	url: string,
 ): Promise<unknown> {
-	let credential = await freshOAuth(ctx, "anthropic", renew(ctx));
-	let response = await send(ctx.fetch, url, {
-		headers: headers(ctx.env, credential.access),
-	});
-	if (response.status === 401) {
-		await response.body?.cancel().catch(() => undefined);
-		credential = await freshOAuth(ctx, "anthropic", renew(ctx), true);
-		response = await send(ctx.fetch, url, {
-			headers: headers(ctx.env, credential.access),
-		});
-	}
-	return expectJson(response);
+	return expectJson(
+		await cliproxy(ctx).call(authIndex, {
+			method: "GET",
+			url,
+			header: headers(ctx.env),
+		}),
+	);
 }
 
-function planFromProfile(profile: Record<string, unknown>): string | undefined {
-	const organization = isRecord(profile.organization)
-		? profile.organization
-		: {};
-	const type = nonEmptyString(organization.organization_type)?.replace(
-		/^claude_/,
-		"",
-	);
+/** "claude_max" + "default_claude_max_20x" → "Max 20x". */
+export function claudePlan(
+	organizationType: string | undefined,
+	rateLimitTier: string | undefined,
+): string | undefined {
+	const type = organizationType?.replace(/^claude_/, "");
 	if (!type) return undefined;
 	const base = type.charAt(0).toUpperCase() + type.slice(1).toLowerCase();
-	const tier = nonEmptyString(organization.rate_limit_tier) ?? "";
-	const multiplier = tier.match(/\d+x/)?.[0];
+	const multiplier = rateLimitTier?.match(/\d+x/)?.[0];
 	return multiplier && base !== "Ultra" ? `${base} ${multiplier}` : base;
-}
-
-function profileFields(profile: unknown) {
-	if (!isRecord(profile)) return {};
-	const account = isRecord(profile.account) ? profile.account : {};
-	const organization = isRecord(profile.organization)
-		? profile.organization
-		: {};
-	return {
-		account: nonEmptyString(account.email) ?? nonEmptyString(profile.email),
-		organizationId: nonEmptyString(organization.uuid),
-		plan: planFromProfile(profile),
-	};
 }
 
 const WINDOW_LABELS: Record<string, [string, UsageWindow["kind"], boolean]> = {
@@ -198,10 +88,25 @@ const WINDOW_LABELS: Record<string, [string, UsageWindow["kind"], boolean]> = {
 	seven_day_opus: ["Weekly Opus", "weekly", true],
 };
 
+/**
+ * Plans without a 5-hour limit omit it; the newer `limits` list is the
+ * authority when present, even if the legacy `five_hour` block remains.
+ */
+function sessionApplies(body: Record<string, unknown>): boolean {
+	if (!Array.isArray(body.limits)) return true;
+	return body.limits.some(
+		(entry) =>
+			isRecord(entry) &&
+			(entry.kind === "session" || entry.group === "session"),
+	);
+}
+
 export function parseAnthropicUsage(body: unknown): UsageWindow[] {
 	if (!isRecord(body)) return [];
 	const windows: UsageWindow[] = [];
+	const session = sessionApplies(body);
 	for (const [id, [label, kind, scoped]] of Object.entries(WINDOW_LABELS)) {
+		if (kind === "session" && !session) continue;
 		const window = body[id];
 		if (!isRecord(window)) continue;
 		const used = finite(window.utilization);
@@ -280,26 +185,16 @@ export function parseAnthropicGrants(
 	);
 }
 
-async function readGrants(ctx: ProviderContext): Promise<ResetItem[]> {
+async function readGrants(
+	ctx: ProviderContext,
+	authIndex: string,
+): Promise<ResetItem[]> {
 	const items = parseAnthropicGrants(
-		await authorizedGet(ctx, GRANTS_URL),
+		await get(ctx, authIndex, GRANTS_URL),
 		ctx.now,
 	);
 	if (!items) throw new HttpError(200, "Unexpected reset-grant response");
 	return items;
-}
-
-async function ensureProfile(ctx: ProviderContext): Promise<OAuthCredential> {
-	const credential = await freshOAuth(ctx, "anthropic", renew(ctx));
-	if (credential.organizationId && credential.plan) return credential;
-	const fields = profileFields(await authorizedGet(ctx, PROFILE_URL));
-	const current = ctx.credentials.get("anthropic");
-	const updated = {
-		...(current?.type === "oauth" ? current : credential),
-		...Object.fromEntries(Object.entries(fields).filter(([, value]) => value)),
-	} as OAuthCredential;
-	ctx.credentials.set("anthropic", updated);
-	return updated;
 }
 
 const CLAIM_RESULTS: Record<string, [boolean, string]> = {
@@ -321,119 +216,98 @@ export const anthropic: Provider = {
 	id: "anthropic",
 	name: "Claude",
 	icon: "\uEC82",
-	auth: "login",
-	availability: (ctx) => signedIn(ctx, "anthropic"),
+	source: "cliproxyapi",
+	availability: cliproxyAvailability,
 	async fetch(ctx) {
-		let credential = await freshOAuth(ctx, "anthropic", renew(ctx));
-		if (!credential.plan || !credential.organizationId) {
-			credential = await ensureProfile(ctx).catch((error) => {
-				if (error instanceof AuthError || error instanceof RateLimitError)
-					throw error;
-				return credential;
-			});
-		}
-		const windows = parseAnthropicUsage(await authorizedGet(ctx, USAGE_URL));
-		const previous = ctx.previous?.data?.resets;
-		let resets: ProviderData["resets"] = previous;
-		const due =
-			ctx.force ||
-			!previous ||
-			ctx.now - (previous.attemptedAt ?? previous.observedAt) >=
-				GRANTS_INTERVAL_MS;
-		if (due) {
-			try {
-				resets = {
-					items: await readGrants(ctx),
-					observedAt: ctx.now,
-					attemptedAt: ctx.now,
-				};
-			} catch (error) {
-				if (error instanceof AuthError) throw error;
-				// A failed read waits a full interval too; the endpoint penalizes polling.
-				resets = previous
-					? { ...previous, lookupFailed: true, attemptedAt: ctx.now }
-					: undefined;
-			}
-		}
-		return {
-			plan: credential.plan,
-			account: credential.account,
-			windows,
-			resets: resets?.items
-				? {
-						...resets,
-						items: resets.items.filter(
-							(item) =>
-								item.expiresAt === undefined || item.expiresAt > ctx.now,
-						),
+		const credentials = await credentialsOf(ctx, ["claude"]);
+		return readAccounts(
+			ctx,
+			credentials.map((credential: CliproxyCredential) => ({
+				...credential,
+				id: credential.authIndex,
+			})),
+			async (credential, previous) => {
+				const windows = parseAnthropicUsage(
+					await get(ctx, credential.authIndex, USAGE_URL),
+				);
+				const last = previous?.resets;
+				let resets: ProviderData["resets"] = last;
+				const due =
+					ctx.force ||
+					!last ||
+					ctx.now - (last.attemptedAt ?? last.observedAt) >= GRANTS_INTERVAL_MS;
+				if (due) {
+					try {
+						resets = {
+							items: await readGrants(ctx, credential.authIndex),
+							observedAt: ctx.now,
+							attemptedAt: ctx.now,
+						};
+					} catch {
+						// A failed read waits a full interval too; the endpoint penalizes polling.
+						resets = last
+							? { ...last, lookupFailed: true, attemptedAt: ctx.now }
+							: undefined;
 					}
-				: resets,
-		};
+				}
+				return {
+					plan: claudePlan(
+						credential.organizationType,
+						credential.rateLimitTier,
+					),
+					windows,
+					resets: resets?.items
+						? {
+								...resets,
+								items: resets.items.filter(
+									(item) =>
+										item.expiresAt === undefined || item.expiresAt > ctx.now,
+								),
+							}
+						: resets,
+				};
+			},
+		);
 	},
-	async login(ctx: LoginContext) {
-		const { verifier, challenge } = pkce();
-		const { code, redirectUri } = await browserAuthorize(ctx.effects, {
-			provider: "Claude",
-			port: 53692,
-			fallbackPort: 0,
-			path: "/callback",
-			state: verifier,
-			authorizeUrl: (redirect) =>
-				`${AUTHORIZE_URL}?${new URLSearchParams({
-					code: "true",
-					client_id: CLIENT_ID,
-					response_type: "code",
-					redirect_uri: redirect,
-					scope: SCOPES,
-					code_challenge: challenge,
-					code_challenge_method: "S256",
-					state: verifier,
-				})}`,
-		});
-		const credential = await tokenRequest(ctx, {
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			state: verifier,
-			redirect_uri: redirectUri,
-			code_verifier: verifier,
-		});
-		try {
-			const response = await send(ctx.fetch, PROFILE_URL, {
-				headers: headers(ctx.env, credential.access),
-			});
-			return { ...credential, ...profileFields(await expectJson(response)) };
-		} catch {
-			return credential;
+	async reset(ctx, account, id) {
+		if (
+			!(await credentialsOf(ctx, ["claude"])).some(
+				(item) => item.authIndex === account,
+			)
+		) {
+			return { ok: false, message: "That account is no longer in CLIProxyAPI" };
 		}
-	},
-	async reset(ctx, id) {
 		// No grant re-read first: that endpoint is read at most hourly, and the
 		// claim itself rejects unknown or out-of-order grants.
-		const credential = await ensureProfile(ctx);
-		if (!credential.organizationId) {
+		const profile = await get(ctx, account, PROFILE_URL);
+		const organization =
+			isRecord(profile) && isRecord(profile.organization)
+				? nonEmptyString(profile.organization.uuid)
+				: undefined;
+		if (!organization || !ORGANIZATION.test(organization)) {
 			return { ok: false, message: "Claude did not report your organization" };
 		}
-		const response = await send(
-			ctx.fetch,
-			`${API}/organizations/${encodeURIComponent(credential.organizationId)}/reset_rate_limits`,
+		const response = await cliproxy(ctx).call(
+			account,
 			{
 				method: "POST",
-				headers: headers(ctx.env, credential.access),
-				body: JSON.stringify({
+				url: `${API}/organizations/${organization.toLowerCase()}/reset_rate_limits`,
+				header: headers(ctx.env),
+				data: JSON.stringify({
 					program: "cedar_ember",
 					grant_id: id,
 					request_id: crypto.randomUUID(),
 				}),
 			},
-			{ timeoutMs: 25_000 },
+			// Spending is not idempotent across a timed-out first attempt.
+			{ retry: false, timeoutMs: 30_000 },
 		);
 		if (response.status === 403) {
 			const text = await response.text().catch(() => "");
 			if (text.includes("scope requirement")) {
 				return {
 					ok: false,
-					message: "Sign in to Claude again to allow resets",
+					message: "CLIProxyAPI's Claude sign-in cannot spend resets",
 				};
 			}
 			throw new HttpError(403);
@@ -443,6 +317,12 @@ export const anthropic: Provider = {
 		const reason = isRecord(body) ? nonEmptyString(body.reason) : undefined;
 		const outcome =
 			CLAIM_RESULTS[result === "unavailable" ? (reason ?? "") : (result ?? "")];
+		if (outcome?.[0]) {
+			// CLIProxyAPI may still be cooling the account down after a 429.
+			await cliproxy(ctx)
+				.resetCooldown(account)
+				.catch(() => undefined);
+		}
 		return outcome
 			? { ok: outcome[0], message: outcome[1] }
 			: { ok: false, message: "Claude refused the reset" };

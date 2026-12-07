@@ -17,7 +17,16 @@ const codex = { provider: "openai-codex", id: "candidate", reasoning: true };
 const openai = { provider: "openai", id: "candidate", reasoning: true };
 const vertex = { provider: "google-vertex", id: "candidate", reasoning: true };
 const other = { provider: "google-vertex", id: "outside", reasoning: true };
-const modelId = (model: typeof copilot) => `${model.provider}/${model.id}`;
+const PROXY = "https://proxy.example";
+const proxied = {
+	provider: "cliproxyapi",
+	id: "gpt-sol",
+	reasoning: true,
+	baseUrl: `${PROXY}/backend-api/`,
+};
+const unknownProxied = { ...proxied, id: "not-in-catalog" };
+const modelId = (model: { provider: string; id: string }) =>
+	`${model.provider}/${model.id}`;
 
 const tempDirs: string[] = [];
 
@@ -43,6 +52,7 @@ function seedSnapshot(usage?: { copilot?: number; openai?: number }): string {
 				provider("copilot", usage?.copilot),
 				provider("openai", usage?.openai),
 			],
+			routes: { baseUrls: [PROXY], models: { "gpt-sol": "openai" } },
 		}),
 	);
 	return path;
@@ -57,7 +67,7 @@ afterEach(() => {
 async function listModels(
 	patterns: string[],
 	options: {
-		scoped?: (typeof copilot)[];
+		scoped?: { provider: string; id: string }[];
 		usage?: { copilot?: number; openai?: number };
 		usingOAuth?: boolean;
 	} = {},
@@ -76,7 +86,15 @@ async function listModels(
 		model: copilot,
 		scopedModels: (options.scoped ?? []).map((model) => ({ model })),
 		modelRegistry: {
-			getAvailable: () => [copilot, codex, openai, vertex, other],
+			getAvailable: () => [
+				copilot,
+				codex,
+				openai,
+				vertex,
+				other,
+				proxied,
+				unknownProxied,
+			],
 			isUsingOAuth: () => options.usingOAuth ?? true,
 		},
 	} as unknown as ExtensionToolContext);
@@ -90,7 +108,7 @@ test("excludes providers at or above the 95% cutoff while keeping unaffected pro
 		await listModels(enabled, { usage: { copilot: 95, openai: 98 } }),
 	).toMatchObject({
 		eligible: [expect.objectContaining({ id: modelId(vertex) })],
-		blockedProviders: { "github-copilot": 95, "openai-codex": 98 },
+		blockedProviders: { copilot: 95, openai: 98 },
 	});
 });
 
@@ -133,5 +151,23 @@ test("missing usage allows an enabled model without widening the configured or l
 	expect(await listModels([])).toMatchObject({
 		eligible: [],
 		enabledModelsConfigured: false,
+	});
+});
+
+test("proxy models are gated by the upstream that serves them", async () => {
+	const patterns = [
+		modelId(proxied),
+		modelId(unknownProxied),
+		modelId(copilot),
+	];
+	expect(
+		await listModels(patterns, { usage: { openai: 97, copilot: 10 } }),
+	).toMatchObject({
+		// An unknown proxy model has no recorded usage, so it is not gated.
+		eligible: [
+			expect.objectContaining({ id: modelId(copilot) }),
+			expect.objectContaining({ id: modelId(unknownProxied) }),
+		],
+		blockedProviders: { openai: 97 },
 	});
 });

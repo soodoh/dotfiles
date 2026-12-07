@@ -1,45 +1,25 @@
-import { AuthError, expectJson, HttpError, send } from "../http";
-import {
-	browserAuthorize,
-	decodeJwt,
-	pkce,
-	pollDeviceFlow,
-	randomState,
-} from "../oauth";
+import type { CliproxyCredential } from "../cliproxy";
+import { expectJson } from "../http";
 import { finite, isRecord, nonEmptyString, timestamp } from "../store";
 import type {
-	OAuthCredential,
 	ProviderData,
 	ResetItem,
 	UsageWindow,
 	WindowKind,
 } from "../types";
 import {
-	freshOAuth,
-	type LoginContext,
+	cliproxy,
+	cliproxyAvailability,
+	credentialsOf,
 	type Provider,
 	type ProviderContext,
-	presentDeviceCode,
-	signedIn,
+	readAccounts,
 } from "./types";
 
-// Same public client and endpoints as the Codex CLI and Pi's ChatGPT login.
-const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
-const AUTH_BASE = "https://auth.openai.com";
-const TOKEN_URL = `${AUTH_BASE}/oauth/token`;
-const SCOPE = "openid profile email offline_access";
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const RESET_CREDITS_URL =
 	"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CONSUME_URL = `${RESET_CREDITS_URL}/consume`;
-const AUTH_CLAIM = "https://api.openai.com/auth";
-const PROFILE_CLAIM = "https://api.openai.com/profile";
-const REAUTH_ERRORS = new Set([
-	"invalid_grant",
-	"refresh_token_reused",
-	"refresh_token_expired",
-	"refresh_token_invalidated",
-]);
 
 const PLANS: Record<string, string> = {
 	free: "Free",
@@ -58,114 +38,19 @@ function planName(value: unknown): string | undefined {
 	return raw ? (PLANS[raw] ?? raw) : undefined;
 }
 
-function claims(token: string) {
-	const payload = decodeJwt(token) ?? {};
-	const auth = isRecord(payload[AUTH_CLAIM]) ? payload[AUTH_CLAIM] : {};
-	const profile = isRecord(payload[PROFILE_CLAIM])
-		? payload[PROFILE_CLAIM]
-		: {};
-	return {
-		accountId: nonEmptyString(auth.chatgpt_account_id),
-		plan: planName(auth.chatgpt_plan_type),
-		email: nonEmptyString(profile.email) ?? nonEmptyString(payload.email),
-	};
-}
-
-async function tokenRequest(
-	ctx: { fetch: ProviderContext["fetch"] },
-	body: Record<string, string>,
-	previous?: OAuthCredential,
-): Promise<OAuthCredential> {
-	const response = await send(
-		ctx.fetch,
-		TOKEN_URL,
-		{
-			method: "POST",
-			headers: { "Content-Type": "application/x-www-form-urlencoded" },
-			body: new URLSearchParams(body),
-		},
-		// Codes and rotating refresh tokens are single-use.
-		{ retry: false },
-	);
-	const json: unknown = await response.json().catch(() => undefined);
-	if (!response.ok) {
-		const error = isRecord(json)
-			? (nonEmptyString(json.error) ??
-				(isRecord(json.error) ? nonEmptyString(json.error.code) : undefined))
-			: undefined;
-		if (
-			body.grant_type === "refresh_token" &&
-			(response.status === 401 || (error && REAUTH_ERRORS.has(error)))
-		) {
-			throw new AuthError("Sign-in expired");
-		}
-		throw new HttpError(
-			response.status,
-			`Token request failed (HTTP ${response.status})`,
-		);
-	}
-	if (!isRecord(json))
-		throw new HttpError(response.status, "Invalid token response");
-	const access = nonEmptyString(json.access_token);
-	const refresh = nonEmptyString(json.refresh_token) ?? previous?.refresh;
-	const expiresIn = finite(json.expires_in);
-	if (!access || !refresh || expiresIn === undefined) {
-		throw new HttpError(response.status, "Incomplete token response");
-	}
-	const accessClaims = claims(access);
-	const idClaims = claims(nonEmptyString(json.id_token) ?? "");
-	return {
-		type: "oauth",
-		access,
-		refresh,
-		expires: Date.now() + expiresIn * 1000,
-		accountId: accessClaims.accountId ?? previous?.accountId,
-		account: idClaims.email ?? accessClaims.email ?? previous?.account,
-		plan: accessClaims.plan ?? idClaims.plan ?? previous?.plan,
-	};
-}
-
-function renew(ctx: ProviderContext) {
-	return (credential: OAuthCredential) =>
-		tokenRequest(
-			ctx,
-			{
-				grant_type: "refresh_token",
-				refresh_token: credential.refresh,
-				client_id: CLIENT_ID,
-			},
-			credential,
-		);
-}
-
-function headers(credential: OAuthCredential, resetCredits = false) {
+/** CLIProxyAPI substitutes the account's token for `$TOKEN$`. */
+function headers(credential: CliproxyCredential): Record<string, string> {
 	const result: Record<string, string> = {
-		Authorization: `Bearer ${credential.access}`,
+		Authorization: "Bearer $TOKEN$",
 		Accept: "application/json",
-		"User-Agent": "ai-usage",
+		"Content-Type": "application/json",
+		// The usage and reset-credit endpoints expect the Codex desktop client.
+		"OpenAI-Beta": "codex-1",
+		originator: "Codex Desktop",
 	};
-	if (credential.accountId) result["ChatGPT-Account-Id"] = credential.accountId;
-	if (resetCredits) {
-		// The reset-credit endpoints expect the Codex desktop client's headers.
-		result["OpenAI-Beta"] = "codex-1";
-		result.originator = "Codex Desktop";
-	}
+	if (credential.chatgptAccountId)
+		result["ChatGPT-Account-Id"] = credential.chatgptAccountId;
 	return result;
-}
-
-/** Retry once with a renewed token when the access token was revoked early. */
-async function authorized(
-	ctx: ProviderContext,
-	request: (credential: OAuthCredential) => Promise<Response>,
-): Promise<{ response: Response; credential: OAuthCredential }> {
-	let credential = await freshOAuth(ctx, "openai", renew(ctx));
-	let response = await request(credential);
-	if (response.status === 401) {
-		await response.body?.cancel().catch(() => undefined);
-		credential = await freshOAuth(ctx, "openai", renew(ctx), true);
-		response = await request(credential);
-	}
-	return { response, credential };
 }
 
 function windowKind(
@@ -256,146 +141,83 @@ export function parseOpenAiResetCredits(
 		.sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
 }
 
-async function fetchResetCredits(ctx: ProviderContext): Promise<ResetItem[]> {
-	const { response } = await authorized(ctx, (credential) =>
-		send(ctx.fetch, RESET_CREDITS_URL, { headers: headers(credential, true) }),
+async function get(
+	ctx: ProviderContext,
+	credential: CliproxyCredential,
+	url: string,
+): Promise<unknown> {
+	return expectJson(
+		await cliproxy(ctx).call(credential.authIndex, {
+			method: "GET",
+			url,
+			header: headers(credential),
+		}),
 	);
-	return parseOpenAiResetCredits(await expectJson(response), ctx.now);
 }
 
-async function loginBrowser(ctx: LoginContext): Promise<OAuthCredential> {
-	const { verifier, challenge } = pkce();
-	const state = randomState();
-	const { code, redirectUri } = await browserAuthorize(ctx.effects, {
-		provider: "OpenAI",
-		port: 1455,
-		path: "/auth/callback",
-		state,
-		authorizeUrl: (redirect) => {
-			const url = new URL(`${AUTH_BASE}/oauth/authorize`);
-			url.search = new URLSearchParams({
-				response_type: "code",
-				client_id: CLIENT_ID,
-				redirect_uri: redirect,
-				scope: SCOPE,
-				code_challenge: challenge,
-				code_challenge_method: "S256",
-				state,
-				id_token_add_organizations: "true",
-				codex_cli_simplified_flow: "true",
-				originator: "codex_cli_rs",
-			}).toString();
-			return url.toString();
-		},
-	});
-	return tokenRequest(ctx, {
-		grant_type: "authorization_code",
-		client_id: CLIENT_ID,
-		code,
-		code_verifier: verifier,
-		redirect_uri: redirectUri,
-	});
+async function fetchResetCredits(
+	ctx: ProviderContext,
+	credential: CliproxyCredential,
+): Promise<ResetItem[]> {
+	return parseOpenAiResetCredits(
+		await get(ctx, credential, RESET_CREDITS_URL),
+		ctx.now,
+	);
 }
 
-/** Headless fallback when port 1455 is taken (for example by a Codex login). */
-async function loginDevice(ctx: LoginContext): Promise<OAuthCredential> {
-	const start = await send(
-		ctx.fetch,
-		`${AUTH_BASE}/api/accounts/deviceauth/usercode`,
-		{
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ client_id: CLIENT_ID }),
-		},
+async function codexCredential(
+	ctx: ProviderContext,
+	account: string,
+): Promise<CliproxyCredential | undefined> {
+	return (await credentialsOf(ctx, ["codex"])).find(
+		(item) => item.authIndex === account,
 	);
-	const device = await expectJson(start);
-	if (!isRecord(device)) throw new Error("Invalid device code response");
-	const deviceAuthId = nonEmptyString(device.device_auth_id);
-	const userCode = nonEmptyString(device.user_code);
-	if (!deviceAuthId || !userCode)
-		throw new Error("Invalid device code response");
-	const verification = `${AUTH_BASE}/codex/device`;
-	presentDeviceCode(ctx, "OpenAI", userCode, verification, 15 * 60);
-	const grant = await pollDeviceFlow<{ code: string; verifier: string }>({
-		intervalSeconds: finite(device.interval) ?? 5,
-		expiresInSeconds: 15 * 60,
-		poll: async () => {
-			const response = await send(
-				ctx.fetch,
-				`${AUTH_BASE}/api/accounts/deviceauth/token`,
-				{
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						device_auth_id: deviceAuthId,
-						user_code: userCode,
-					}),
-				},
-			);
-			if (response.status === 403 || response.status === 404) {
-				await response.body?.cancel();
-				return { status: "pending" };
-			}
-			const json: unknown = await response.json().catch(() => undefined);
-			if (response.ok && isRecord(json)) {
-				const code = nonEmptyString(json.authorization_code);
-				const verifier = nonEmptyString(json.code_verifier);
-				if (code && verifier) {
-					return { status: "complete", value: { code, verifier } };
-				}
-			}
-			return { status: "failed", message: "OpenAI device sign-in failed" };
-		},
-	});
-	return tokenRequest(ctx, {
-		grant_type: "authorization_code",
-		client_id: CLIENT_ID,
-		code: grant.code,
-		code_verifier: grant.verifier,
-		redirect_uri: `${AUTH_BASE}/deviceauth/callback`,
-	});
 }
 
 export const openai: Provider = {
 	id: "openai",
 	name: "ChatGPT",
 	icon: "\uEC81",
-	auth: "login",
-	availability: (ctx) => signedIn(ctx, "openai"),
+	source: "cliproxyapi",
+	availability: cliproxyAvailability,
 	async fetch(ctx) {
-		const { response, credential } = await authorized(ctx, (fresh) =>
-			send(ctx.fetch, USAGE_URL, { headers: headers(fresh) }),
+		const credentials = await credentialsOf(ctx, ["codex"]);
+		return readAccounts(
+			ctx,
+			credentials.map((credential) => ({
+				...credential,
+				id: credential.authIndex,
+			})),
+			async (credential, previous) => {
+				const usage = parseOpenAiUsage(await get(ctx, credential, USAGE_URL));
+				let resets: ProviderData["resets"];
+				try {
+					resets = {
+						items: await fetchResetCredits(ctx, credential),
+						observedAt: ctx.now,
+					};
+				} catch {
+					// Optional: keep usage and the last known credits.
+					resets = previous?.resets
+						? { ...previous.resets, lookupFailed: true }
+						: undefined;
+				}
+				return {
+					...usage,
+					plan: usage.plan ?? planName(credential.plan),
+					resets,
+				};
+			},
 		);
-		const usage = parseOpenAiUsage(
-			await expectJson(response, { authStatuses: [401, 403] }),
-		);
-		const previous = ctx.previous?.data?.resets;
-		let resets: ProviderData["resets"];
-		try {
-			resets = { items: await fetchResetCredits(ctx), observedAt: ctx.now };
-		} catch (error) {
-			if (error instanceof AuthError) throw error;
-			resets = previous ? { ...previous, lookupFailed: true } : undefined;
-		}
-		return {
-			...usage,
-			plan: usage.plan ?? credential.plan,
-			account: usage.account ?? credential.account,
-			resets,
-		};
 	},
-	login: async (ctx) => {
-		try {
-			return await loginBrowser(ctx);
-		} catch (error) {
-			if ((error as { code?: string }).code !== "EADDRINUSE") throw error;
-			return loginDevice(ctx);
+	async reset(ctx, account, id) {
+		const credential = await codexCredential(ctx, account);
+		if (!credential) {
+			return { ok: false, message: "That account is no longer in CLIProxyAPI" };
 		}
-	},
-	async reset(ctx, id) {
 		// Re-list first: never spend a credit the server no longer offers, nor one
 		// while another expires sooner.
-		const available = await fetchResetCredits(ctx);
+		const available = await fetchResetCredits(ctx, credential);
 		const credit = available.find((item) => item.id === id);
 		if (!credit) {
 			return { ok: false, message: "That reset is no longer available" };
@@ -404,24 +226,29 @@ export const openai: Provider = {
 		if (available.some((item) => expiry(item) < expiry(credit))) {
 			return { ok: false, message: "Use your earlier-expiring reset first" };
 		}
-		const { response } = await authorized(ctx, (credential) =>
-			send(ctx.fetch, CONSUME_URL, {
+		const response = await cliproxy(ctx).call(
+			credential.authIndex,
+			{
 				method: "POST",
-				headers: {
-					...headers(credential, true),
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify({
+				url: CONSUME_URL,
+				header: headers(credential),
+				data: JSON.stringify({
 					redeem_request_id: crypto.randomUUID(),
 					credit_id: id,
 				}),
-			}),
+			},
+			// Spending is not idempotent across a timed-out first attempt.
+			{ retry: false },
 		);
 		const body = await expectJson(response);
 		const code = isRecord(body) ? body.code : undefined;
 		switch (code) {
 			case "reset":
 			case "already_redeemed":
+				// CLIProxyAPI may still be cooling the account down after a 429.
+				await cliproxy(ctx)
+					.resetCooldown(credential.authIndex)
+					.catch(() => undefined);
 				return { ok: true, message: "ChatGPT limits reset" };
 			case "nothing_to_reset":
 				return {

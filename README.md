@@ -200,7 +200,8 @@ Mise merges the UI defaults and statusline into `~/.claude/settings.json`
 without replacing unrelated preferences, hooks, or plugins. The statusline
 shows the billing provider's icon and usage beside the model, then effort, Git
 status, and context. Usage comes from the shared [`ai-usage`](ai-usage/README.md)
-snapshot that SketchyBar keeps current.
+snapshot that SketchyBar keeps current; through CLIProxyAPI, the session's model
+id decides which upstream account's icon and usage appear.
 Update Claude through mise, not its self-updater.
 Each profile’s tracked skills are linked into `~/.claude/skills` (check `/skills`),
 with a profile-specific rule under `~/.claude/rules/`. Back up or move conflicting local

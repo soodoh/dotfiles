@@ -40,13 +40,18 @@ async function main(): Promise<void> {
 		]
 			.filter(Boolean)
 			.join(" ");
-	const displayName = nestedRecord(data, "model")?.display_name;
+	const modelInfo = nestedRecord(data, "model");
+	const displayName = modelInfo?.display_name;
 	const name =
 		typeof displayName === "string" && displayName ? displayName : "Claude";
 	const shortName = name.replace(/^Claude /, "");
 	const model = formatModelUsage(
 		data.fast_mode === true ? `${shortName} (fast)` : shortName,
-		usageForClaudeCode(readUsageSnapshot(), process.env),
+		usageForClaudeCode(
+			readUsageSnapshot(),
+			process.env,
+			typeof modelInfo?.id === "string" ? modelInfo.id : undefined,
+		),
 	);
 	const effort = nestedRecord(data, "effort")?.level;
 	const context = nestedRecord(data, "context_window");

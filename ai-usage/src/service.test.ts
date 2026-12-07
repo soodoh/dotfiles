@@ -1,44 +1,43 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tryLock } from "./lock";
-import { json, NOW, tempService } from "./test-support";
-import type { Credentials } from "./types";
+import {
+	CPA,
+	CPA_ENV,
+	cliproxyRoutes,
+	credential,
+	json,
+	NOW,
+	tempService,
+	type UpstreamCall,
+} from "./test-support";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
 	for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-function jwt(payload: Record<string, unknown>): string {
-	return `e30.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
-}
-
 const USAGE = "GET https://chatgpt.com/backend-api/wham/usage";
 const CREDITS =
 	"GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CONSUME =
 	"POST https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
-const TOKEN = "POST https://auth.openai.com/oauth/token";
+const COPILOT = "GET https://api.github.com/copilot_internal/user";
 
-const openaiCredentials = (expires: number): Credentials => ({
-	openai: {
-		type: "oauth",
-		access: jwt({
-			"https://api.openai.com/auth": { chatgpt_account_id: "acct" },
-		}),
-		refresh: "refresh-1",
-		expires,
-		accountId: "acct",
+const usage = (used: number) => ({
+	plan_type: "pro",
+	rate_limit: {
+		primary_window: {
+			used_percent: used,
+			limit_window_seconds: 604800,
+			reset_at: NOW / 1000 + 2 * 86400,
+		},
 	},
 });
-
-const usageBody = {
-	plan_type: "plus",
-	rate_limit: {
-		primary_window: { used_percent: 40, limit_window_seconds: 604800 },
-	},
-};
+const byAccount =
+	(values: Record<string, number>) =>
+	({ authIndex }: UpstreamCall) =>
+		json(usage(values[authIndex] ?? 0));
 
 function setup(options: Parameters<typeof tempService>[0]) {
 	const harness = tempService(options);
@@ -46,106 +45,312 @@ function setup(options: Parameters<typeof tempService>[0]) {
 	return harness;
 }
 
-describe("refresh", () => {
-	test("persists a rotated refresh token before using it, privately", async () => {
+describe("refresh through CLIProxyAPI", () => {
+	test("reads every account with its stored token server-side, never locally", async () => {
+		const calls: UpstreamCall[] = [];
 		const h = setup({
 			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 60_000),
-			routes: {
-				[TOKEN]: async (request) => {
-					const body = new URLSearchParams(await request.text());
-					expect(body.get("refresh_token")).toBe("refresh-1");
-					return json({
-						access_token: jwt({
-							"https://api.openai.com/auth": { chatgpt_account_id: "acct" },
-						}),
-						refresh_token: "refresh-2",
-						expires_in: 3600,
-					});
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("codex", "bbb", { email: "b@example.com" }),
+					credential("codex", "aaa", { email: "a@example.com" }),
+					credential("codex", "off", { disabled: true }),
+					credential("claude", "ccc"),
+				],
+				upstream: {
+					[USAGE]: (call) => {
+						calls.push(call);
+						return byAccount({ aaa: 45, bbb: 100 })(call);
+					},
+					[CREDITS]: () => json({ credits: [] }),
 				},
-				[USAGE]: () => json(usageBody),
-				[CREDITS]: () => json({ credits: [] }),
-			},
+				models: [
+					{ id: "gpt-6.2-sol", owned_by: "openai" },
+					{ id: "copilot/gpt-6.2-sol", owned_by: "copilot" },
+					{ id: "claude-opus-5-5", owned_by: "anthropic" },
+					{ id: "mystery", owned_by: "someone" },
+				],
+				// Claude Code reports the disguised id as its session model.
+				claudeModels: [
+					{ id: "claude-opus-5-5", owned_by: "anthropic" },
+					{ id: "claude-x-dd-5.5-supo-edualc/tolipoc", owned_by: "copilot" },
+				],
+			}),
 		});
 		const snapshot = await h.service.refresh();
-		expect(snapshot.providers[0]?.brief).toBe("40%");
-		const stored = JSON.parse(readFileSync(h.paths.credentials, "utf8"));
-		expect(stored.openai.refresh).toBe("refresh-2");
-		expect(h.mode(h.paths.credentials)).toBe(0o600);
-		expect(JSON.stringify(snapshot)).not.toContain("refresh-2");
-		// Not due again within the refresh interval.
-		const calls = h.calls.length;
-		await h.service.refresh();
-		expect(h.calls.length).toBe(calls);
+		const view = snapshot.providers[0];
+		// Disabled accounts are skipped; order is stable by account label.
+		expect(calls.map((call) => call.authIndex)).toEqual(["aaa", "bbb"]);
+		expect(calls[0]?.header.Authorization).toBe("Bearer $TOKEN$");
+		expect(view?.compact).toEqual({
+			kind: "text",
+			text: "45% (2d), 100% (2d)",
+			level: "ok",
+		});
+		expect(view?.brief).toBe("45%, 100%");
+		// Requests rotate to the account with headroom; gate on that one.
+		expect(view?.usedPercent).toBe(45);
+		expect(snapshot.routes).toEqual({
+			baseUrls: [CPA],
+			models: {
+				"gpt-6.2-sol": "openai",
+				"copilot/gpt-6.2-sol": "copilot",
+				"claude-opus-5-5": "anthropic",
+				"claude-x-dd-5.5-supo-edualc/tolipoc": "copilot",
+			},
+		});
+		expect(readFileSync(h.paths.snapshot, "utf8")).not.toContain(
+			CPA_ENV.CLIPROXYAPI_MANAGEMENT_KEY,
+		);
 	});
 
-	test("a rejected renewal requires sign-in once and stops further calls", async () => {
+	test("an account CLIProxyAPI signed out keeps its numbers and asks once", async () => {
+		let signedOut = false;
 		const h = setup({
 			providers: ["openai"],
-			credentials: openaiCredentials(NOW - 1),
-			routes: { [TOKEN]: () => json({ error: "refresh_token_reused" }, 400) },
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("codex", "aaa"),
+					credential("codex", "bbb", { requires_sign_in: signedOut }),
+				],
+				upstream: {
+					[USAGE]: byAccount({ aaa: 10, bbb: 20 }),
+					[CREDITS]: () => json({ credits: [] }),
+				},
+			}),
 		});
-		const first = await h.service.refresh();
-		expect(first.providers[0]?.auth).toBe("reauth_required");
-		expect(first.providers[0]?.brief).toBe("!");
-		expect(h.notifications).toEqual([
-			"ChatGPT needs attention: Sign-in expired. Click its bar item to sign in again.",
-		]);
-		h.advance(60 * 60_000);
-		const calls = h.calls.length;
 		await h.service.refresh();
-		expect(h.calls.length).toBe(calls);
+		signedOut = true;
+		h.advance(5 * 60_000);
+		const snapshot = await h.service.refresh();
+		const view = snapshot.providers[0];
+		expect(view?.auth).toBe("ok");
+		expect(view?.brief).toBe("10%, !");
+		expect(view?.popup).toContainEqual({
+			kind: "action",
+			title: "Open CLIProxyAPI…",
+			value: "Sign accounts in there",
+			action: { type: "login", provider: "openai" },
+		});
+		expect(h.notifications).toEqual([
+			"ChatGPT needs attention: Sign bbb@example.com in again in CLIProxyAPI.",
+		]);
+		h.advance(5 * 60_000);
+		await h.service.refresh();
 		expect(h.notifications).toHaveLength(1);
+	});
+
+	test("Copilot quota uses the credential's GitHub token only in memory", async () => {
+		const token = "ghu_0123456789abcdefghijklmnop";
+		const h = setup({
+			providers: ["copilot"],
+			routes: cliproxyRoutes({
+				credentials: () => [credential("copilot", "gh1")],
+				files: {
+					"copilot-gh1.json": {
+						type: "copilot",
+						access_token: "tid=short-lived",
+						refresh_token: token,
+					},
+				},
+				upstream: {
+					[COPILOT]: ({ header }) =>
+						header.Authorization === `Bearer ${token}`
+							? json({
+									login: "me",
+									quota_snapshots: {
+										premium_interactions: { percent_remaining: 75 },
+									},
+								})
+							: json({ message: "Bad credentials" }, 401),
+				},
+			}),
+		});
+		const snapshot = await h.service.refresh();
+		expect(snapshot.providers[0]?.brief).toBe("25%");
+		expect(readFileSync(h.paths.snapshot, "utf8")).not.toContain(token);
+		expect(readFileSync(h.paths.state, "utf8")).not.toContain(token);
+	});
+
+	test("OpenRouter reads keys CLIProxyAPI holds; none configured explains how", async () => {
+		let configured = false;
+		const h = setup({
+			providers: ["openrouter"],
+			routes: cliproxyRoutes({
+				get compatibility() {
+					return configured
+						? {
+								"openai-compatibility": [
+									{
+										name: "OpenRouter",
+										"base-url": "https://openrouter.ai/api/v1",
+										"api-key-entries": [
+											{ "api-key": "sk-or", "auth-index": "or1" },
+										],
+									},
+								],
+							}
+						: { "openai-compatibility": [] };
+				},
+				upstream: {
+					"GET https://openrouter.ai/api/v1/key": () =>
+						json({ data: { limit_remaining: 12.4, limit: 20 } }),
+				},
+			}),
+		});
+		const missing = (await h.service.refresh()).providers[0];
+		expect(missing?.auth).toBe("signed_out");
+		expect(missing?.popup).toContainEqual({
+			kind: "note",
+			value: "Add an OpenRouter key to CLIProxyAPI's openai-compatibility keys",
+		});
+		configured = true;
+		const snapshot = await h.service.refresh({ force: true });
+		expect(snapshot.providers[0]?.brief).toBe("$12.40");
+		expect(readFileSync(h.paths.snapshot, "utf8")).not.toContain("sk-or");
+	});
+
+	test("a rejected management key requires attention once and retries when it changes", async () => {
+		const env = { ...CPA_ENV, CLIPROXYAPI_MANAGEMENT_KEY: "stale" };
+		const h = setup({
+			providers: ["openai", "anthropic"],
+			env,
+			routes: cliproxyRoutes({
+				credentials: () => [credential("codex", "aaa")],
+				upstream: {
+					[USAGE]: byAccount({ aaa: 40 }),
+					[CREDITS]: () => json({ credits: [] }),
+				},
+			}),
+		});
+		const rejected = await h.service.refresh();
+		expect(rejected.providers.map((view) => [view.auth, view.brief])).toEqual([
+			["reauth_required", "!"],
+			["reauth_required", "!"],
+		]);
+		expect(h.notifications).toContain(
+			"ChatGPT needs attention: CLIProxyAPI rejected the management key. Update CLIPROXYAPI_MANAGEMENT_KEY in mise secrets.",
+		);
+		h.advance(10 * 60_000);
+		const calls = h.calls.length;
+		const notified = h.notifications.length;
+		await h.service.refresh();
+		// Only the model catalog (client key) is read; never the rejected key.
+		expect(
+			h.calls.slice(calls).filter((call) => call.url.includes("/management/")),
+		).toHaveLength(0);
+		expect(h.notifications).toHaveLength(notified);
+		env.CLIPROXYAPI_MANAGEMENT_KEY = CPA_ENV.CLIPROXYAPI_MANAGEMENT_KEY;
+		const recovered = await h.service.refresh();
+		expect(recovered.providers[0]?.brief).toBe("40%");
+		// No Claude account: signed out, with the way to add one.
+		expect(recovered.providers[1]?.auth).toBe("signed_out");
+	});
+
+	test("one failing account keeps its last numbers while others update", async () => {
+		let failing = false;
+		const h = setup({
+			providers: ["openai"],
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("codex", "aaa"),
+					credential("codex", "bbb"),
+				],
+				upstream: {
+					[USAGE]: (call) =>
+						failing && call.authIndex === "bbb"
+							? json({}, 503)
+							: byAccount(
+									failing ? { aaa: 60, bbb: 99 } : { aaa: 10, bbb: 20 },
+								)(call),
+					[CREDITS]: () => json({ credits: [] }),
+				},
+			}),
+		});
+		await h.service.refresh();
+		failing = true;
+		h.advance(5 * 60_000);
+		const view = (await h.service.refresh()).providers[0];
+		expect(view?.brief).toBe("60%, 20%");
+		expect(view?.popup).toContainEqual(
+			expect.objectContaining({
+				kind: "note",
+				value: expect.stringContaining("Lookup failed: HTTP 503"),
+			}),
+		);
 	});
 
 	test("transient failures keep last data and back off; rate limits survive force", async () => {
 		let status = 200;
 		const h = setup({
 			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 3_600_000),
-			routes: {
-				[USAGE]: () =>
-					status === 200
-						? json(usageBody)
-						: json({}, status, { "retry-after": "600" }),
-				[CREDITS]: () => json({ credits: [] }),
-			},
+			routes: cliproxyRoutes({
+				credentials: () => [credential("codex", "aaa")],
+				upstream: {
+					[USAGE]: () =>
+						status === 200
+							? json(usage(40))
+							: json({}, status, { "retry-after": "600" }),
+					[CREDITS]: () => json({ credits: [] }),
+				},
+			}),
 		});
 		await h.service.refresh();
 		status = 429;
 		h.advance(5 * 60_000);
 		const limited = await h.service.refresh();
 		expect(limited.providers[0]?.brief).toBe("40%");
-		const note = limited.providers[0]?.popup.find((row) =>
-			row.value?.includes("Rate limited"),
-		);
-		expect(note?.kind).toBe("note");
+		expect(
+			limited.providers[0]?.popup.find((row) =>
+				row.value?.includes("Rate limited"),
+			)?.kind,
+		).toBe("note");
 		const calls = h.calls.length;
 		h.advance(5 * 60_000);
-		await h.service.refresh({ force: true });
+		await h.service.refresh({ force: true, only: ["openai"] });
 		expect(h.calls.length).toBe(calls);
 	});
 
 	test("a busy lock returns current data without network work", async () => {
-		const h = setup({
-			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 3_600_000),
-			routes: {
-				[USAGE]: () => json(usageBody),
-				[CREDITS]: () => json({ credits: [] }),
-			},
-		});
+		const h = setup({ providers: ["openai"], routes: cliproxyRoutes({}) });
 		const held = tryLock(h.paths.lock);
 		try {
-			const snapshot = await h.service.refresh();
-			expect(snapshot.providers[0]?.auth).toBe("ok");
+			await h.service.refresh();
 			expect(h.calls).toHaveLength(0);
 		} finally {
 			held?.release();
 		}
 	});
 
-	test("an API key provider retries by itself once the key changes", async () => {
+	test("without CLIProxyAPI settings nothing is contacted", async () => {
+		const h = setup({ providers: ["openai"], env: {}, routes: {} });
+		const view = (await h.service.refresh()).providers[0];
+		expect(view?.auth).toBe("signed_out");
+		expect(view?.popup).toContainEqual({
+			kind: "note",
+			value: "Set CLIPROXYAPI_BASE_URL and CLIPROXYAPI_MANAGEMENT_KEY in mise",
+		});
+		expect(h.calls).toHaveLength(0);
+		expect(h.mode(h.paths.snapshot)).toBe(0o600);
+	});
+
+	test("old sign-in tokens are deleted", async () => {
+		const h = setup({ providers: [], routes: cliproxyRoutes({}) });
+		mkdirSync(h.paths.stateDir, { recursive: true });
+		writeFileSync(h.paths.legacyCredentials, '{"openai":{"refresh":"x"}}');
+		await h.service.refresh();
+		expect(existsSync(h.paths.legacyCredentials)).toBe(false);
+	});
+
+	test("sign-in opens CLIProxyAPI's dashboard", () => {
+		const h = setup({ providers: ["anthropic"], routes: {} });
+		h.service.signIn("anthropic");
+		expect(h.opened).toEqual([`${CPA}/management.html`]);
+	});
+});
+
+describe("API-key providers", () => {
+	test("LLM Hub retries by itself once the key changes", async () => {
 		const env: Record<string, string> = { LLM_HUB_API_KEY: "old" };
 		const h = setup({
 			providers: ["llm-hub"],
@@ -176,192 +381,104 @@ describe("refresh", () => {
 		expect(recovered.providers[0]?.auth).toBe("ok");
 		expect(recovered.providers[0]?.brief).toBe("$3.25 spent");
 	});
-
-	test("a missing key is signed-out without any request", async () => {
-		const h = setup({
-			providers: ["openrouter"],
-			settings: { openrouter: { apiKeyEnv: "OPENROUTER_API_KEY" } },
-			routes: {},
-		});
-		const snapshot = await h.service.refresh();
-		expect(snapshot.providers[0]?.auth).toBe("signed_out");
-		expect(h.calls).toHaveLength(0);
-		expect(h.mode(h.paths.snapshot)).toBe(0o600);
-	});
-	test("a failed token refresh is not retried with the same refresh token", async () => {
-		const h = setup({
-			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 60_000),
-			routes: {
-				// The server may have rotated the token before the response failed.
-				[TOKEN]: () => json({ error: "upstream" }, 502),
-			},
-		});
-		await h.service.refresh();
-		expect(
-			h.calls.filter((call) => `${call.method} ${call.url}` === TOKEN),
-		).toHaveLength(1);
-		const state = JSON.parse(readFileSync(h.paths.state, "utf8"));
-		expect(state.providers.openai.lastError).toBe(
-			"Token request failed (HTTP 502)",
-		);
-	});
-});
-
-describe("login", () => {
-	test("a device sign-in shows its code in the bar until it completes", async () => {
-		let during:
-			| { providers: { compact: unknown; popup: unknown[] }[] }
-			| undefined;
-		const h = setup({
-			providers: ["copilot"],
-			routes: {
-				"POST https://github.com/login/device/code": () =>
-					json({
-						device_code: "device",
-						user_code: "ABCD-1234",
-						verification_uri: "https://github.com/login/device",
-						interval: 1,
-						expires_in: 900,
-					}),
-				"POST https://github.com/login/oauth/access_token": () => {
-					during = JSON.parse(readFileSync(h.paths.snapshot, "utf8"));
-					return json({ access_token: "gho_token" });
-				},
-				"GET https://api.github.com/user": () => json({ login: "me" }),
-				"GET https://api.github.com/copilot_internal/user": () =>
-					json({
-						quota_snapshots: { premium_interactions: { percent_used: 25 } },
-					}),
-			},
-		});
-		const snapshot = await h.service.login("copilot");
-		expect(during?.providers[0]?.compact).toEqual({
-			kind: "text",
-			text: "ABCD-1234",
-			level: "warn",
-		});
-		expect(during?.providers[0]?.popup).toContainEqual(
-			expect.objectContaining({
-				action: {
-					type: "open",
-					provider: "copilot",
-					url: "https://github.com/login/device",
-				},
-			}),
-		);
-		expect(snapshot.providers[0]?.brief).toBe("25%");
-		expect(existsSync(join(h.paths.stateDir, "pending-copilot.json"))).toBe(
-			false,
-		);
-		expect(JSON.stringify(snapshot)).not.toContain("ABCD-1234");
-	});
 });
 
 describe("reset", () => {
-	test("spends only a credit the server still lists, then refreshes", async () => {
-		const consumed: unknown[] = [];
+	const credit = (id: string, days: number) => ({
+		id,
+		status: "available",
+		expires_at: NOW / 1000 + days * 86400,
+	});
+
+	function resetHarness(credits: () => unknown[]) {
+		const consumed: { authIndex: string; body: unknown }[] = [];
+		const cooldowns: string[] = [];
 		const h = setup({
 			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 3_600_000),
-			routes: {
-				[USAGE]: () => json(usageBody),
-				[CREDITS]: () =>
-					json({
-						credits: consumed.length
-							? []
-							: [
-									{
-										id: "credit_1",
-										status: "available",
-										expires_at: NOW / 1000 + 86400,
-									},
-								],
-					}),
-				[CONSUME]: async (request) => {
-					consumed.push(await request.json());
-					return json({ code: "reset" });
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("codex", "aaa"),
+					credential("codex", "bbb"),
+				],
+				upstream: {
+					[USAGE]: byAccount({ aaa: 100, bbb: 50 }),
+					[CREDITS]: ({ authIndex }) =>
+						json({ credits: authIndex === "aaa" ? credits() : [] }),
+					[CONSUME]: ({ authIndex, data }) => {
+						consumed.push({ authIndex, body: JSON.parse(data ?? "{}") });
+						return json({ code: "reset" });
+					},
 				},
-			},
+				cooldownResets: cooldowns,
+			}),
 		});
-		const missing = await h.service.reset("openai", "credit_9");
-		expect(missing.outcome).toEqual({
-			ok: false,
-			message: "That reset is no longer available",
-		});
-		expect(consumed).toHaveLength(0);
-		const spent = await h.service.reset("openai", "credit_1");
-		expect(spent.outcome.ok).toBe(true);
-		expect(consumed).toEqual([
-			{ credit_id: "credit_1", redeem_request_id: expect.any(String) },
+		return { h, consumed, cooldowns };
+	}
+
+	test("spends a listed credit on the named account, then resumes its routing", async () => {
+		const { h, consumed, cooldowns } = resetHarness(() => [
+			credit("credit_1", 1),
 		]);
-		expect(spent.snapshot.providers[0]?.popup).toContainEqual({
-			kind: "detail",
-			title: "Limit resets",
-			value: "None available",
+		await h.service.refresh();
+		const offered = (await h.service.snapshot()).providers[0]?.popup.find(
+			(row) => row.action?.type === "reset",
+		);
+		expect(offered?.action).toEqual({
+			type: "reset",
+			provider: "openai",
+			id: "credit_1",
+			account: "aaa",
 		});
+		await expect(h.service.reset("openai", "credit_1")).rejects.toThrow(
+			"Name the account with --account",
+		);
+		const missing = await h.service.reset("openai", "credit_9", "aaa");
+		expect(missing.outcome.message).toBe("That reset is no longer available");
+		const result = await h.service.reset("openai", "credit_1", "aaa");
+		expect(result.outcome.ok).toBe(true);
+		expect(consumed).toEqual([
+			{
+				authIndex: "aaa",
+				body: { credit_id: "credit_1", redeem_request_id: expect.any(String) },
+			},
+		]);
+		expect(cooldowns).toEqual(["aaa"]);
 		expect(h.notifications).toContain("ChatGPT: ChatGPT limits reset");
 	});
 
 	test("refuses a credit while another expires sooner", async () => {
-		const consumed: unknown[] = [];
-		const h = setup({
-			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 3_600_000),
-			routes: {
-				[USAGE]: () => json(usageBody),
-				[CREDITS]: () =>
-					json({
-						credits: [
-							{
-								id: "later",
-								status: "available",
-								expires_at: NOW / 1000 + 2 * 86400,
-							},
-							{
-								id: "sooner",
-								status: "available",
-								expires_at: NOW / 1000 + 86400,
-							},
-						],
-					}),
-				[CONSUME]: async (request) => {
-					consumed.push(await request.json());
-					return json({ code: "reset" });
-				},
-			},
-		});
-		const { outcome } = await h.service.reset("openai", "later");
-		expect(outcome).toEqual({
-			ok: false,
-			message: "Use your earlier-expiring reset first",
-		});
+		const { h, consumed } = resetHarness(() => [
+			credit("later", 2),
+			credit("sooner", 1),
+		]);
+		const { outcome } = await h.service.reset("openai", "later", "aaa");
+		expect(outcome.message).toBe("Use your earlier-expiring reset first");
 		expect(consumed).toHaveLength(0);
 	});
 
 	test("a spent reset is not offered again when the follow-up read fails", async () => {
 		let consumed = false;
-		const credit = (id: string) => ({
-			id,
-			status: "available",
-			expires_at: NOW / 1000 + 86400,
-		});
 		const h = setup({
 			providers: ["openai"],
-			credentials: openaiCredentials(NOW + 3_600_000),
-			routes: {
-				[USAGE]: () => json(usageBody),
-				[CREDITS]: () =>
-					consumed
-						? json({ error: "unavailable" }, 503)
-						: json({ credits: [credit("credit_1"), credit("credit_2")] }),
-				[CONSUME]: () => {
-					consumed = true;
-					return json({ code: "reset" });
+			routes: cliproxyRoutes({
+				credentials: () => [credential("codex", "aaa")],
+				upstream: {
+					[USAGE]: () => json(usage(100)),
+					[CREDITS]: () =>
+						consumed
+							? json({ error: "unavailable" }, 503)
+							: json({
+									credits: [credit("credit_1", 1), credit("credit_2", 2)],
+								}),
+					[CONSUME]: () => {
+						consumed = true;
+						return json({ code: "reset" });
+					},
 				},
-			},
+			}),
 		});
 		await h.service.refresh();
+		// One account: no need to name it.
 		const { outcome, snapshot } = await h.service.reset("openai", "credit_1");
 		expect(outcome.ok).toBe(true);
 		const popup = snapshot.providers[0]?.popup ?? [];

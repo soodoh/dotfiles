@@ -245,7 +245,7 @@ extension BarController {
   static let armWindow: TimeInterval = 8
 
   /// Click handler for action rows. Spending a reset takes two clicks; the
-  /// work itself runs detached because sign-ins can outlast script limits.
+  /// work itself runs detached because it can outlast script limits.
   func action(row: String, arguments: [String], now: Date = Date()) throws {
     guard accountOrRow(row), let type = arguments.first, arguments.count >= 2,
       arguments[1].range(of: "^\(providerIdPattern)$", options: .regularExpression) != nil
@@ -254,8 +254,9 @@ extension BarController {
     var c = Commands()
     switch type {
     case "reset":
-      guard arguments.count == 3,
-        matches(arguments[2], resetIdPattern)
+      guard arguments.count == 3 || arguments.count == 4,
+        matches(arguments[2], resetIdPattern),
+        arguments.count == 3 || matches(arguments[3], accountIdPattern)
       else { throw HelperError("Invalid reset action") }
       let armed = readFile(armedFile)?.split(separator: "\t").map(String.init)
       if let armed, armed.count == 2, armed[1] == key,
@@ -270,24 +271,12 @@ extension BarController {
         c.set(row, ["icon=Click again to spend it ›", "icon.color=\(palette.error)"])
         try bar.apply(c)
       }
-    case "open":
-      guard arguments.count == 3, deviceSignInPages.contains(arguments[2]) else {
-        throw HelperError("Invalid usage action")
-      }
-      openURL(arguments[2])
-    case "copy":
-      guard arguments.count == 3, matches(arguments[2], deviceCodePattern) else {
-        throw HelperError("Invalid usage action")
-      }
-      copyText(arguments[2])
-      c.set(row, ["label=Copied"])
-      try bar.apply(c)
     case "login", "retry":
       guard arguments.count == 2 else { throw HelperError("Invalid usage action") }
       c.set(
         row,
         [
-          "icon=\(type == "login" ? "Waiting for browser sign-in…" : "Checking…")", "label=",
+          "icon=\(type == "login" ? "Opening CLIProxyAPI…" : "Checking…")", "label=",
           "click_script=",
         ])
       try bar.apply(c)
@@ -304,9 +293,10 @@ func usageActionCommand(_ arguments: [String]) throws -> [String] {
     arguments[1].range(of: "^\(providerIdPattern)$", options: .regularExpression) != nil
   else { throw HelperError("Invalid usage action") }
   switch (arguments[0], arguments.count) {
-  case ("reset", 3)
-  where arguments[2].range(of: "^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$", options: .regularExpression) != nil:
+  case ("reset", 3) where matches(arguments[2], resetIdPattern):
     return ["reset", arguments[1], arguments[2]]
+  case ("reset", 4) where matches(arguments[2], resetIdPattern) && matches(arguments[3], accountIdPattern):
+    return ["reset", arguments[1], arguments[2], "--account", arguments[3]]
   case ("login", 2): return ["login", arguments[1]]
   case ("retry", 2): return ["refresh", "--force", "--wait", "--provider", arguments[1]]
   default: throw HelperError("Invalid usage action")

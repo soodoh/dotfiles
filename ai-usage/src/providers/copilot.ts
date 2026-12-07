@@ -1,12 +1,16 @@
-import { AuthError, expectJson, send } from "../http";
-import { pollDeviceFlow } from "../oauth";
+import type { CliproxyCredential } from "../cliproxy";
+import { AuthError, expectJson } from "../http";
 import { finite, isRecord, nonEmptyString } from "../store";
-import type { CopilotQuota, ProviderData, TokenCredential } from "../types";
-import type { LoginContext, Provider } from "./types";
-import { presentDeviceCode, signedIn } from "./types";
+import type { CopilotQuota, ProviderData } from "../types";
+import {
+	cliproxy,
+	cliproxyAvailability,
+	credentialsOf,
+	type Provider,
+	type ProviderContext,
+	readAccounts,
+} from "./types";
 
-// The VS Code Copilot client used by Pi; GitHub OAuth tokens do not rotate.
-const CLIENT_ID = atob("SXYxLmI1MDdhMDhjODdlY2ZlOTg=");
 const USER_AGENT = "GitHubCopilotChat/0.35.0";
 
 const PLANS: Record<string, string> = {
@@ -124,122 +128,55 @@ export function parseCopilotUsage(value: unknown): ProviderData {
 	return data;
 }
 
-function token(ctx: Parameters<Provider["fetch"]>[0]): string {
-	const credential = ctx.credentials.get("copilot");
-	if (credential?.type !== "token") throw new AuthError("Not signed in");
-	return credential.token;
+const GITHUB_TOKEN = /^[A-Za-z0-9._~-]{20,255}$/;
+
+/**
+ * CLIProxyAPI's `$TOKEN$` is the short-lived Copilot API token, which GitHub's
+ * quota endpoint rejects. Like CLIProxyAPI's own dashboard, read the GitHub
+ * token from the credential file and pass it explicitly; it stays in memory.
+ */
+async function githubToken(
+	ctx: ProviderContext,
+	credential: CliproxyCredential,
+): Promise<string> {
+	const file = await cliproxy(ctx).download(credential.name);
+	const token = isRecord(file) ? nonEmptyString(file.refresh_token) : undefined;
+	if (!token || !GITHUB_TOKEN.test(token))
+		throw new AuthError("No GitHub token in the CLIProxyAPI credential");
+	return token;
 }
 
 export const copilot: Provider = {
 	id: "copilot",
 	name: "Copilot",
 	icon: "\uF09B",
-	auth: "login",
-	availability: (ctx) => signedIn(ctx, "copilot"),
-	// Optional local gateway (copilot-api) that bills harness requests here.
-	baseUrls: (settings) => (settings.baseUrl ? [settings.baseUrl] : []),
+	source: "cliproxyapi",
+	availability: cliproxyAvailability,
 	async fetch(ctx) {
-		const response = await send(
-			ctx.fetch,
-			"https://api.github.com/copilot_internal/user",
-			{
-				headers: {
-					Authorization: `token ${token(ctx)}`,
-					Accept: "application/json",
-					"Editor-Version": "vscode/1.107.0",
-					"Editor-Plugin-Version": "copilot-chat/0.35.0",
-					"User-Agent": USER_AGENT,
-					"X-GitHub-Api-Version": "2025-04-01",
-				},
-			},
-		);
-		const data = parseCopilotUsage(await expectJson(response));
-		const credential = ctx.credentials.get("copilot");
-		return { ...data, account: data.account ?? credential?.account };
-	},
-	async login(ctx: LoginContext): Promise<TokenCredential> {
-		const form = (body: Record<string, string>) => ({
-			method: "POST",
-			headers: {
-				Accept: "application/json",
-				"Content-Type": "application/x-www-form-urlencoded",
-				"User-Agent": USER_AGENT,
-			},
-			body: new URLSearchParams(body),
-		});
-		const device = await expectJson(
-			await send(
-				ctx.fetch,
-				"https://github.com/login/device/code",
-				form({ client_id: CLIENT_ID, scope: "read:user" }),
-			),
-		);
-		if (!isRecord(device)) throw new Error("Invalid device code response");
-		const deviceCode = nonEmptyString(device.device_code);
-		const userCode = nonEmptyString(device.user_code);
-		const verification = nonEmptyString(device.verification_uri);
-		if (
-			!deviceCode ||
-			!userCode ||
-			!verification?.startsWith("https://github.com/")
-		) {
-			throw new Error("Invalid device code response");
-		}
-		presentDeviceCode(
+		const credentials = await credentialsOf(ctx, ["copilot", "github-copilot"]);
+		return readAccounts(
 			ctx,
-			"GitHub Copilot",
-			userCode,
-			verification,
-			finite(device.expires_in) ?? 900,
-		);
-		const access = await pollDeviceFlow<string>({
-			intervalSeconds: finite(device.interval),
-			expiresInSeconds: finite(device.expires_in) ?? 900,
-			poll: async () => {
-				const json = await expectJson(
-					await send(
-						ctx.fetch,
-						"https://github.com/login/oauth/access_token",
-						form({
-							client_id: CLIENT_ID,
-							device_code: deviceCode,
-							grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+			credentials.map((credential) => ({
+				...credential,
+				id: credential.authIndex,
+			})),
+			async (credential) =>
+				parseCopilotUsage(
+					await expectJson(
+						await cliproxy(ctx).call(credential.authIndex, {
+							method: "GET",
+							url: "https://api.github.com/copilot_internal/user",
+							header: {
+								Authorization: `Bearer ${await githubToken(ctx, credential)}`,
+								Accept: "application/json",
+								"Editor-Version": "vscode/1.107.0",
+								"Editor-Plugin-Version": "copilot-chat/0.35.0",
+								"User-Agent": USER_AGENT,
+								"X-GitHub-Api-Version": "2025-04-01",
+							},
 						}),
 					),
-				);
-				if (!isRecord(json))
-					return { status: "failed", message: "Invalid response" };
-				const accessToken = nonEmptyString(json.access_token);
-				if (accessToken) return { status: "complete", value: accessToken };
-				if (json.error === "authorization_pending")
-					return { status: "pending" };
-				if (json.error === "slow_down") {
-					return {
-						status: "slow_down",
-						intervalSeconds: finite(json.interval),
-					};
-				}
-				return {
-					status: "failed",
-					message: `GitHub sign-in failed: ${String(json.error)}`,
-				};
-			},
-		});
-		let account: string | undefined;
-		try {
-			const user = await expectJson(
-				await send(ctx.fetch, "https://api.github.com/user", {
-					headers: {
-						Authorization: `token ${access}`,
-						Accept: "application/json",
-						"User-Agent": USER_AGENT,
-					},
-				}),
-			);
-			account = isRecord(user) ? nonEmptyString(user.login) : undefined;
-		} catch {
-			// The login label is optional.
-		}
-		return { type: "token", token: access, account };
+				),
+		);
 	},
 };

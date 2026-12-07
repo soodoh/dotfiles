@@ -32,8 +32,9 @@ shell plugins.
   query item geometry); it never invokes mise/Bun or compiles anything.
   `action` handles popover rows; `run-action` is the detached worker.
 
-Sign-ins, fetching, caching, resets, and all usage text (compact values,
-statusline numbers, popover rows) belong to [`ai-usage`](../../../../ai-usage/README.md).
+Fetching, caching, resets, and all usage text (compact values, statusline
+numbers, popover rows) belong to [`ai-usage`](../../../../ai-usage/README.md);
+account sign-ins belong to CLIProxyAPI.
 The helper draws what the snapshot says:
 
 - **Compact items:** one item per provider, with its glyph and middot
@@ -42,7 +43,8 @@ The helper draws what the snapshot says:
   reset, as `73% (2h)` over `26% (3d)`, and colored by level, then `↻n` resets). Zero-width overlays draw the numbers: on the regular
   right side they anchor to the item's right edge, in the left-to-right notch
   area to its left edge; the item reserves label space for them. Others show
-  one line, such as `73% (20d)` or `$12.40`. A lock means a sign-in is needed.
+  one line, such as `73% (20d)` or `$12.40`. Several accounts of one provider
+  share its item, comma-separated. A lock means a sign-in or key is needed.
 - **Notch fit:** stacked numbers when everything fits at 12pt; otherwise those
   providers switch to `73% (2h)/26% (3d) ↻2` and the existing shrink/scroll applies.
   Refreshes keep the layout's choice.
@@ -50,13 +52,13 @@ The helper draws what the snapshot says:
   pointer is over the item, the popover, or the gap between (checked after a
   short settle), so action rows are reachable. Clicking the item pins it until
   clicked again. Rows come from the snapshot.
-- **Actions:** **Use reset** needs a second click within eight seconds.
-  **Sign in…** and **Retry** start immediately. All run `sketchybar-helper
-  run-action` in its own session (sign-ins can outlast Sketchybar's 60-second
-  script limit), which calls `ai-usage reset|login|refresh`, redraws whenever
-  the snapshot changes while it runs (so a pending device code appears in the
-  bar), and redraws again when done. **Copy code** and **Open …** rows act
-  immediately and accept only device codes and the providers' device pages.
+- **Actions:** **Use reset** needs a second click within eight seconds and
+  names the CLIProxyAPI account it spends from. **Open CLIProxyAPI…** and
+  **Retry** start immediately. All run `sketchybar-helper run-action` in its own
+  session (a reset can outlast Sketchybar's 60-second script limit), which calls
+  `ai-usage reset|login|refresh`, redraws whenever the snapshot changes while it
+  runs, and redraws again when done. Actions come from a closed vocabulary with
+  validated reset and account ids; no snapshot row can open a URL.
 - **Refresh:** `ai_usage.refresh` runs `ai-usage refresh` every minute and on
   wake. A concurrent refresh returns current data immediately. Failed CLI/JSON
   reads keep current items and log under `~/.cache/sketchybar/ai-usage.log`.

@@ -14,10 +14,9 @@ const USAGE = `Usage: ai-usage <command>
   snapshot                Print the snapshot from stored data (no network)
   status                  Human-readable summary
   line [--active <id>]    Statusline text from the cached snapshot
-  setup                   Sign in to every enabled provider that needs it
-  login <provider>        Sign in (browser or device code)
-  logout <provider>       Forget a provider's credentials and data
-  reset <provider> <id>   Spend one limit reset`;
+  login <provider>        Open CLIProxyAPI's dashboard, where accounts sign in
+  reset <provider> <id> [--account <auth-index>]
+                          Spend one limit reset of a CLIProxyAPI account`;
 
 function fail(message: string, code = 1): never {
 	process.stderr.write(`${message}\n`);
@@ -117,50 +116,20 @@ async function main(argv: string[]): Promise<void> {
 			return;
 		}
 		case "login": {
-			const id = providerArg(args[0], config.providers);
-			print(await service.login(id));
-			return;
-		}
-		case "logout": {
-			const id = providerArg(args[0], config.providers);
-			print(await service.logout(id));
+			service.signIn(providerArg(args[0], config.providers));
 			return;
 		}
 		case "reset": {
 			const id = providerArg(args[0], config.providers);
-			if (!args[1]) fail("Missing reset id", 2);
-			const { outcome, snapshot } = await service.reset(id, args[1]);
+			if (!args[1] || args[1].startsWith("--")) fail("Missing reset id", 2);
+			const { outcome, snapshot } = await service.reset(
+				id,
+				args[1],
+				option(args, "--account"),
+			);
 			process.stderr.write(`${outcome.message}\n`);
 			print(snapshot);
 			if (!outcome.ok) process.exitCode = 1;
-			return;
-		}
-		case "setup": {
-			const credentials = service.loadCredentials();
-			const state = service.loadState();
-			for (const id of config.providers) {
-				const provider = PROVIDERS[id];
-				const availability = service.availability(id, credentials);
-				const needsLogin = availability.ready
-					? Boolean(state.providers[id]?.auth) && provider.auth === "login"
-					: availability.signIn;
-				if (needsLogin) {
-					process.stderr.write(`\n${provider.name}: signing in…\n`);
-					try {
-						await service.login(id);
-						process.stderr.write(`${provider.name}: connected\n`);
-					} catch (error) {
-						process.stderr.write(
-							`${provider.name}: ${(error as Error).message}\n`,
-						);
-					}
-				} else if (!availability.ready) {
-					process.stderr.write(`${provider.name}: ${availability.fix}\n`);
-				} else {
-					process.stderr.write(`${provider.name}: ready\n`);
-				}
-			}
-			await service.refresh({ wait: true });
 			return;
 		}
 		case undefined:

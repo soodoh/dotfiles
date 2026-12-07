@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { Cliproxy } from "./cliproxy";
 import type { UsageConfig } from "./config";
 import { desktopEffects, type Effects } from "./effects";
 import {
@@ -13,17 +13,13 @@ import type { Paths } from "./paths";
 import { PROVIDERS } from "./providers";
 import type {
 	Availability,
-	CredentialStore,
 	Env,
-	PendingSignIn,
 	ProviderContext,
 	ResetOutcome,
 } from "./providers/types";
 import { buildSnapshot, type Snapshot } from "./snapshot";
 import { isRecord, readJson, writeJsonAtomic } from "./store";
 import {
-	type Credential,
-	type Credentials,
 	isProviderId,
 	type ProviderId,
 	type ProviderState,
@@ -33,6 +29,7 @@ import {
 const MAX_BACKOFF_MS = 30 * 60_000;
 const RATE_LIMIT_MAX_MS = 60 * 60_000;
 const LOCK_WAIT_MS = 120_000;
+const ACCOUNT_ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
 
 export type ServiceOptions = {
 	paths: Paths;
@@ -46,6 +43,15 @@ export type ServiceOptions = {
 
 function backoff(failures: number): number {
 	return Math.min(MAX_BACKOFF_MS, 60_000 * 2 ** Math.max(0, failures - 1));
+}
+
+/** Older states stored one account per provider; they are simply refetched. */
+function validState(value: unknown): ProviderState | undefined {
+	if (!isRecord(value)) return undefined;
+	const state = { ...value } as ProviderState;
+	if (!isRecord(state.data) || !Array.isArray(state.data.accounts))
+		delete state.data;
+	return state;
 }
 
 export class UsageService {
@@ -72,46 +78,29 @@ export class UsageService {
 		const providers: UsageState["providers"] = {};
 		if (isRecord(raw) && isRecord(raw.providers)) {
 			for (const [id, value] of Object.entries(raw.providers)) {
-				if (isProviderId(id) && isRecord(value)) {
-					providers[id] = value as ProviderState;
-				}
+				const state = validState(value);
+				if (isProviderId(id) && state) providers[id] = state;
 			}
 		}
-		return { version: 1, providers };
+		const routes =
+			isRecord(raw) &&
+			isRecord(raw.routes) &&
+			typeof raw.routes.fetchedAt === "number" &&
+			isRecord(raw.routes.models)
+				? (raw.routes as UsageState["routes"])
+				: undefined;
+		return { version: 1, providers, routes };
 	}
 
-	loadCredentials(): Credentials {
-		const raw = readJson(this.paths.credentials);
-		const credentials: Credentials = {};
-		if (!isRecord(raw)) return credentials;
-		for (const [id, value] of Object.entries(raw)) {
-			if (!isProviderId(id) || !isRecord(value)) continue;
-			if (
-				(value.type === "oauth" &&
-					typeof value.access === "string" &&
-					typeof value.refresh === "string") ||
-				(value.type === "token" && typeof value.token === "string")
-			) {
-				credentials[id] = value as Credential;
-			}
-		}
-		return credentials;
-	}
-
-	private store(credentials: Credentials): CredentialStore {
-		return {
-			get: (id) => credentials[id],
-			set: (id, credential) => {
-				credentials[id] = credential;
-				writeJsonAtomic(this.paths.credentials, credentials, 0o600);
-			},
-		};
+	/** One client per refresh, so providers share its credential list. */
+	cliproxy(): Cliproxy | undefined {
+		return Cliproxy.fromEnv(this.env, this.fetch);
 	}
 
 	context(
 		id: ProviderId,
-		credentials: Credentials,
 		state: UsageState,
+		cliproxy = this.cliproxy(),
 		force = false,
 	): ProviderContext {
 		return {
@@ -119,42 +108,44 @@ export class UsageService {
 			env: this.env,
 			settings: this.config.settings[id] ?? {},
 			fetch: this.fetch,
-			credentials: this.store(credentials),
+			cliproxy,
 			previous: state.providers[id],
 			force,
 		};
 	}
 
-	availability(id: ProviderId, credentials: Credentials): Availability {
+	availability(id: ProviderId, cliproxy = this.cliproxy()): Availability {
 		return PROVIDERS[id].availability(
-			this.context(id, credentials, { version: 1, providers: {} }),
+			this.context(id, { version: 1, providers: {} }, cliproxy),
 		);
 	}
 
-	private pendingPath(id: ProviderId): string {
-		return join(this.paths.stateDir, `pending-${id}.json`);
-	}
-
-	snapshot(
-		state = this.loadState(),
-		credentials = this.loadCredentials(),
-	): Snapshot {
+	snapshot(state = this.loadState()): Snapshot {
+		const cliproxy = this.cliproxy();
 		return buildSnapshot({
 			config: this.config,
 			state,
-			availability: (id) => this.availability(id, credentials),
-			pending: (id) =>
-				readJson(this.pendingPath(id)) as PendingSignIn | undefined,
+			availability: (id) => this.availability(id, cliproxy),
+			routes: cliproxy
+				? {
+						baseUrls: [cliproxy.root],
+						models: state.routes?.models ?? {},
+					}
+				: undefined,
 			now: this.now(),
 			timeZone: this.timeZone,
 		});
 	}
 
-	private persist(state: UsageState, credentials: Credentials): Snapshot {
+	private persist(state: UsageState): Snapshot {
 		writeJsonAtomic(this.paths.state, state, 0o600);
-		const snapshot = this.snapshot(state, credentials);
+		const snapshot = this.snapshot(state);
 		writeJsonAtomic(this.paths.snapshot, snapshot, 0o600);
 		return snapshot;
+	}
+
+	private notify(id: ProviderId, message: string): void {
+		this.effects.notify(`${PROVIDERS[id].name} needs attention`, message);
 	}
 
 	private reportAuthProblem(id: ProviderId, state: ProviderState): void {
@@ -162,24 +153,43 @@ export class UsageService {
 		state.auth.notified = true;
 		const provider = PROVIDERS[id];
 		const key = this.config.settings[id]?.apiKeyEnv;
-		this.effects.notify(
-			`${provider.name} needs attention`,
-			provider.auth === "api-key"
+		this.notify(
+			id,
+			provider.source === "api-key"
 				? `The API key was rejected. Update ${key ?? "it"} in mise secrets.`
-				: "Sign-in expired. Click its bar item to sign in again.",
+				: `${state.auth.reason}. Update CLIPROXYAPI_MANAGEMENT_KEY in mise secrets.`,
 		);
+	}
+
+	/** Once per account, when CLIProxyAPI first reports it signed out. */
+	private reportSignIns(
+		id: ProviderId,
+		before: ProviderState["data"],
+		after: ProviderState["data"],
+	): void {
+		const was = new Set(
+			(before?.accounts ?? []).filter((a) => a.signIn).map((a) => a.id),
+		);
+		for (const account of after?.accounts ?? []) {
+			if (account.signIn && !was.has(account.id)) {
+				this.notify(
+					id,
+					`Sign ${account.account ?? "an account"} in again in CLIProxyAPI.`,
+				);
+			}
+		}
 	}
 
 	private async refreshOne(
 		id: ProviderId,
 		state: UsageState,
-		credentials: Credentials,
+		cliproxy: Cliproxy | undefined,
 		force: boolean,
 	): Promise<void> {
 		const provider = PROVIDERS[id];
 		const current: ProviderState = state.providers[id] ?? {};
 		state.providers[id] = current;
-		const ctx = this.context(id, credentials, state, force);
+		const ctx = this.context(id, state, cliproxy, force);
 		const availability = provider.availability(ctx);
 		const now = ctx.now;
 		if (!availability.ready) {
@@ -207,7 +217,9 @@ export class UsageService {
 		if (!due || waiting) return;
 		current.lastAttemptAt = now;
 		try {
-			current.data = await provider.fetch(ctx);
+			const data = await provider.fetch(ctx);
+			this.reportSignIns(id, current.data, data);
+			current.data = data;
 			current.fetchedAt = now;
 			current.failures = 0;
 			delete current.retryAt;
@@ -242,21 +254,43 @@ export class UsageService {
 		}
 	}
 
+	/** The model catalog changes rarely; read it once per refresh interval. */
+	private async refreshRoutes(
+		state: UsageState,
+		cliproxy: Cliproxy | undefined,
+		force: boolean,
+	): Promise<void> {
+		if (!cliproxy) return;
+		const now = this.now();
+		const age = now - (state.routes?.fetchedAt ?? 0);
+		if (!force && age < this.config.refreshMinutes * 60_000) return;
+		try {
+			state.routes = { fetchedAt: now, models: await cliproxy.models() };
+		} catch {
+			// Keep the last catalog; attribution is best effort.
+		}
+	}
+
 	/** Caller must hold the refresh lock. */
 	async refreshLocked(
 		options: { force?: boolean; only?: ProviderId[] } = {},
 	): Promise<Snapshot> {
+		// Sign-ins now live in CLIProxyAPI; never keep the old tokens around.
+		rmSync(this.paths.legacyCredentials, { force: true });
 		const state = this.loadState();
-		const credentials = this.loadCredentials();
+		const cliproxy = this.cliproxy();
 		const ids = this.config.providers.filter(
 			(id) => !options.only || options.only.includes(id),
 		);
-		await Promise.all(
-			ids.map((id) =>
-				this.refreshOne(id, state, credentials, options.force ?? false),
+		await Promise.all([
+			...ids.map((id) =>
+				this.refreshOne(id, state, cliproxy, options.force ?? false),
 			),
-		);
-		return this.persist(state, credentials);
+			options.only
+				? Promise.resolve()
+				: this.refreshRoutes(state, cliproxy, options.force ?? false),
+		]);
+		return this.persist(state);
 	}
 
 	/**
@@ -277,75 +311,23 @@ export class UsageService {
 		}
 	}
 
-	async login(id: ProviderId): Promise<Snapshot> {
+	/** Accounts are signed in at CLIProxyAPI's dashboard, not here. */
+	signIn(id: ProviderId): void {
 		const provider = PROVIDERS[id];
-		if (!provider.login) {
+		if (provider.source !== "cliproxyapi") {
 			throw new Error(
 				`${provider.name} uses ${this.config.settings[id]?.apiKeyEnv ?? "an API key"} from mise secrets; no sign-in needed`,
 			);
 		}
-		// The browser step can take minutes; only the credential write is locked.
-		// A pending device code lives in its own file so writing it never races
-		// a refresh's state update; every snapshot build includes it.
-		const pending = this.pendingPath(id);
-		let credential: Credential;
-		try {
-			credential = await provider.login({
-				effects: this.effects,
-				fetch: this.fetch,
-				env: this.env,
-				showDeviceCode: (code) => {
-					writeJsonAtomic(pending, code, 0o600);
-					writeJsonAtomic(this.paths.snapshot, this.snapshot(), 0o600);
-				},
-			});
-		} catch (error) {
-			rmSync(pending, { force: true });
-			writeJsonAtomic(this.paths.snapshot, this.snapshot(), 0o600);
-			this.effects.notify(
-				`${provider.name} sign-in failed`,
-				describeError(error),
-			);
-			throw error;
-		}
-		rmSync(pending, { force: true });
-		const lock = await waitForLock(this.paths.lock, LOCK_WAIT_MS);
-		try {
-			const credentials = this.loadCredentials();
-			this.store(credentials).set(id, credential);
-			const state = this.loadState();
-			state.providers[id] = { ...state.providers[id], failures: 0 };
-			delete state.providers[id]?.auth;
-			delete state.providers[id]?.retryAt;
-			writeJsonAtomic(this.paths.state, state, 0o600);
-			const snapshot = await this.refreshLocked({ force: true, only: [id] });
-			this.effects.notify(
-				`${provider.name} connected`,
-				"Usage is now updating.",
-			);
-			return snapshot;
-		} finally {
-			lock.release();
-		}
-	}
-
-	async logout(id: ProviderId): Promise<Snapshot> {
-		const lock = await waitForLock(this.paths.lock, LOCK_WAIT_MS);
-		try {
-			const credentials = this.loadCredentials();
-			delete credentials[id];
-			writeJsonAtomic(this.paths.credentials, credentials, 0o600);
-			const state = this.loadState();
-			delete state.providers[id];
-			return this.persist(state, credentials);
-		} finally {
-			lock.release();
-		}
+		const cliproxy = this.cliproxy();
+		if (!cliproxy) throw new Error("CLIProxyAPI is not configured");
+		this.effects.openUrl(cliproxy.dashboardUrl);
 	}
 
 	async reset(
 		id: ProviderId,
 		resetId: string,
+		account?: string,
 	): Promise<{ outcome: ResetOutcome; snapshot: Snapshot }> {
 		const provider = PROVIDERS[id];
 		if (!provider.reset)
@@ -355,22 +337,27 @@ export class UsageService {
 		const lock = await waitForLock(this.paths.lock, LOCK_WAIT_MS);
 		try {
 			const state = this.loadState();
-			const credentials = this.loadCredentials();
-			const ctx = this.context(id, credentials, state, true);
+			const accounts = state.providers[id]?.data?.accounts ?? [];
+			// Without an explicit account, only an unambiguous one is spent from.
+			const target =
+				account ?? (accounts.length === 1 ? accounts[0]?.id : undefined);
+			if (!target || !ACCOUNT_ID.test(target))
+				throw new Error("Name the account with --account");
+			const ctx = this.context(id, state, this.cliproxy(), true);
 			let outcome: ResetOutcome;
 			try {
-				outcome = await provider.reset(ctx, resetId);
+				outcome = await provider.reset(ctx, target, resetId);
 			} catch (error) {
-				if (error instanceof AuthError) {
-					const current: ProviderState = state.providers[id] ?? {};
-					current.auth = { reason: error.reason, since: ctx.now };
-					state.providers[id] = current;
-					this.reportAuthProblem(id, current);
-				}
-				outcome = { ok: false, message: describeError(error) };
+				outcome = {
+					ok: false,
+					message:
+						error instanceof AuthError
+							? `${error.reason}; sign it in again in CLIProxyAPI`
+							: describeError(error),
+				};
 			}
 			// Drop the spent reset now, so a failed re-read never offers it again.
-			const resets = state.providers[id]?.data?.resets;
+			const resets = accounts.find((item) => item.id === target)?.resets;
 			if (outcome.ok && resets) {
 				resets.items = resets.items.flatMap((item) =>
 					item.id !== resetId

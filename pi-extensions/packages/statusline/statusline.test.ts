@@ -186,10 +186,11 @@ let snapshotPath = "";
 async function writeSnapshot(
 	providers: Record<string, unknown>[],
 	generatedAt = Date.now(),
+	routes?: Record<string, unknown>,
 ) {
 	await writeFile(
 		snapshotPath,
-		JSON.stringify({ schema: 1, generatedAt, providers }),
+		JSON.stringify({ schema: 1, generatedAt, providers, routes }),
 	);
 }
 
@@ -409,6 +410,38 @@ describe("statusline extension", () => {
 		expect(lines.join("\n")).toContain("paul/autobranding");
 		expect(lines.join("\n")).toContain("7.9%/272k");
 		expect(h.footer().render(0)).toEqual([]);
+	});
+
+	test("a proxy model shows the upstream account that serves it", async () => {
+		await writeSnapshot(
+			[
+				usageView("openai", "\uEC81", "12%"),
+				usageView("copilot", "\uF09B", "31%"),
+			],
+			Date.now(),
+			{
+				baseUrls: ["https://proxy.example"],
+				models: { "gpt-6.2-sol": "openai", "copilot/gpt-6.2-sol": "copilot" },
+			},
+		);
+		const h = harness({
+			settings: settings(["model"]),
+			model: {
+				name: "GPT-6.2 Sol",
+				id: "gpt-6.2-sol",
+				provider: "cliproxyapi",
+				baseUrl: "https://proxy.example/backend-api/",
+			},
+		});
+		expect(h.render()).toContain("\uEC81 GPT-6.2 Sol (12%)");
+		h.ctx.model = {
+			name: "GPT-6.2 Sol",
+			id: "copilot/gpt-6.2-sol",
+			provider: "proxy-anthropic",
+			baseUrl: "https://proxy.example",
+		};
+		h.emit("model_select");
+		expect(h.render()).toContain("\uF09B GPT-6.2 Sol (31%)");
 	});
 
 	test("model shows the billing provider's icon and one number from the snapshot", async () => {

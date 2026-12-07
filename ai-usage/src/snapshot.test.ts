@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { parseConfig } from "./config";
 import { Formatter } from "./format";
-import { briefFor, briefPartsFor, buildSnapshot, compactFor } from "./snapshot";
+import {
+	briefFor,
+	briefPartsFor,
+	buildSnapshot,
+	compactFor,
+	providerBriefParts,
+	providerCompact,
+	providerUsedPercent,
+} from "./snapshot";
 import { NOW } from "./test-support";
-import type { ProviderData } from "./types";
+import type { AccountData, ProviderData } from "./types";
 
 const f = new Formatter(NOW, "UTC");
 const hour = 3_600_000;
@@ -247,11 +254,17 @@ describe("snapshot", () => {
 			state: {
 				version: 1,
 				providers: {
-					anthropic: { data: anthropicData(73, 26), fetchedAt: NOW - 60_000 },
+					anthropic: {
+						data: { accounts: [{ ...anthropicData(73, 26), id: "acct" }] },
+						fetchedAt: NOW - 60_000,
+					},
 					openai: {
-						data: { windows: [] },
+						data: { accounts: [{ windows: [], id: "o" }] },
 						fetchedAt: NOW - hour,
-						auth: { reason: "Sign-in expired", since: NOW - 30 * 60_000 },
+						auth: {
+							reason: "CLIProxyAPI rejected the management key",
+							since: NOW - 30 * 60_000,
+						},
 					},
 				},
 			},
@@ -268,7 +281,12 @@ describe("snapshot", () => {
 				kind: "action",
 				title: "Use reset",
 				value: "Session reset ×2 · expires Dec 06, 13:00",
-				action: { type: "reset", provider: "anthropic", id: "a" },
+				action: {
+					type: "reset",
+					provider: "anthropic",
+					id: "a",
+					account: "acct",
+				},
 			},
 		]);
 		expect(anthropic?.popup).toContainEqual({
@@ -280,10 +298,10 @@ describe("snapshot", () => {
 		expect(openai?.stale).toBe(true);
 		expect(openai?.popup).toContainEqual({
 			kind: "status",
-			title: "Sign-in expired · since 11:30",
+			title: "CLIProxyAPI rejected the management key · since 11:30",
 		});
 		expect(openai?.popup.find((row) => row.kind === "action")?.action).toEqual({
-			type: "login",
+			type: "retry",
 			provider: "openai",
 		});
 	});
@@ -321,7 +339,12 @@ describe("snapshot", () => {
 			},
 			state: {
 				version: 1,
-				providers: { openai: { data, fetchedAt: NOW - 60_000 } },
+				providers: {
+					openai: {
+						data: { accounts: [{ ...data, id: "acct" }] },
+						fetchedAt: NOW - 60_000,
+					},
+				},
 			},
 			availability: () => ({ ready: true }),
 			now: NOW,
@@ -340,23 +363,6 @@ describe("snapshot", () => {
 		});
 	});
 
-	test("a configured local gateway attributes harness sessions to Copilot", () => {
-		const snapshot = buildSnapshot({
-			config: parseConfig(
-				'providers = ["copilot"]\n[copilot]\nbase_url = "http://127.0.0.1:4141/"\n',
-			),
-			state: { version: 1, providers: {} },
-			availability: () => ({
-				ready: false,
-				reason: "Not signed in",
-				fix: "Sign in",
-				signIn: true,
-			}),
-			now: NOW,
-		});
-		expect(snapshot.providers[0]?.baseUrls).toEqual(["http://127.0.0.1:4141"]);
-	});
-
 	test("missing API keys explain the fix instead of offering sign-in", () => {
 		const snapshot = buildSnapshot({
 			config: {
@@ -370,7 +376,6 @@ describe("snapshot", () => {
 				ready: false,
 				reason: "API key missing",
 				fix: "Add LLM_HUB_API_KEY to mise secrets",
-				signIn: false,
 			}),
 			now: NOW,
 		});
@@ -385,5 +390,49 @@ describe("snapshot", () => {
 			type: "retry",
 			provider: "llm-hub",
 		});
+	});
+});
+
+describe("several accounts of one provider", () => {
+	const claude = (
+		id: string,
+		session: number,
+		weekly: number,
+	): AccountData => ({
+		...anthropicData(session, weekly),
+		id,
+	});
+
+	test("stack 5-hour and weekly per account, colored by the one with headroom", () => {
+		const accounts = [claude("a", 100, 95), claude("b", 10, 20)];
+		expect(providerCompact(accounts, "ok", false, f)).toEqual({
+			kind: "fraction",
+			top: "100% (2h), 10% (2h)",
+			topLevel: "ok",
+			bottom: "95% (3d), 20% (3d)",
+			bottomLevel: "ok",
+			suffix: "↻4",
+		});
+		expect(
+			providerBriefParts(accounts, "ok", f).map((part) => part.text),
+		).toEqual(["100%", "95%,", "10%", "20%"]);
+		// Gating only blocks once every billable account is spent.
+		expect(providerUsedPercent(accounts, NOW)).toBe(20);
+	});
+
+	test("an account to sign in again is a lock, never counted as headroom", () => {
+		const accounts = [
+			{ ...claude("a", 5, 5), signIn: true },
+			claude("b", 80, 90),
+		];
+		expect(providerCompact(accounts, "ok", true, f)).toEqual({
+			kind: "text",
+			text: "\u{F033E}, 80% (2h) · 90% (3d) !",
+			level: "warn",
+		});
+		expect(
+			providerBriefParts(accounts, "ok", f).map((part) => part.text),
+		).toEqual(["!,", "80%", "90%"]);
+		expect(providerUsedPercent(accounts, NOW)).toBe(90);
 	});
 });

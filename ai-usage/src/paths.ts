@@ -4,7 +4,8 @@ import { join } from "node:path";
 export type Paths = {
 	config: string;
 	stateDir: string;
-	credentials: string;
+	/** Tokens from before CLIProxyAPI owned sign-ins; removed on refresh. */
+	legacyCredentials: string;
 	state: string;
 	lock: string;
 	snapshot: string;
@@ -37,7 +38,7 @@ export function resolvePaths(env: Env = process.env): Paths {
 				"config.toml",
 			),
 		stateDir,
-		credentials: join(stateDir, "credentials.json"),
+		legacyCredentials: join(stateDir, "credentials.json"),
 		state: join(stateDir, "state.json"),
 		lock: join(stateDir, "refresh.lock"),
 		snapshot: snapshotPath(env),

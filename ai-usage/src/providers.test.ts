@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+	claudePlan,
 	parseAnthropicGrants,
 	parseAnthropicUsage,
 } from "./providers/anthropic";
 import {
 	liteLlmDuration,
+	openRouterKeys,
 	parseLiteLlmBudgetExceeded,
 	parseLiteLlmUsage,
 	parseOpenRouterKey,
@@ -78,6 +80,12 @@ describe("OpenAI usage", () => {
 });
 
 describe("Anthropic usage", () => {
+	test("plan names come from CLIProxyAPI's organization fields", () => {
+		expect(claudePlan("claude_max", "default_claude_max_20x")).toBe("Max 20x");
+		expect(claudePlan("claude_pro", undefined)).toBe("Pro");
+		expect(claudePlan(undefined, "default_claude_max_5x")).toBeUndefined();
+	});
+
 	test("keeps model-scoped weekly limits out of the primary windows", () => {
 		const windows = parseAnthropicUsage({
 			five_hour: {
@@ -87,6 +95,7 @@ describe("Anthropic usage", () => {
 			seven_day: { utilization: 26 },
 			seven_day_sonnet: null,
 			limits: [
+				{ kind: "session", group: "session", percent: 73 },
 				{
 					kind: "weekly_scoped",
 					percent: 40,
@@ -99,6 +108,26 @@ describe("Anthropic usage", () => {
 			["Weekly", false],
 			["Weekly Fable", true],
 		]);
+	});
+
+	test("a 5-hour limit shows only while the plan reports one", () => {
+		const usage = (limits?: unknown[]) =>
+			parseAnthropicUsage({
+				five_hour: { utilization: 0, resets_at: null },
+				seven_day: { utilization: 26 },
+				limits,
+			}).map((window) => window.label);
+		// Older responses have no `limits` list: trust the legacy blocks.
+		expect(usage()).toEqual(["5-hour", "Weekly"]);
+		expect(
+			usage([
+				{ kind: "session", group: "session", percent: 0 },
+				{ kind: "weekly_all", group: "weekly", percent: 26 },
+			]),
+		).toEqual(["5-hour", "Weekly"]);
+		expect(
+			usage([{ kind: "weekly_all", group: "weekly", percent: 26 }]),
+		).toEqual(["Weekly"]);
 	});
 
 	test("reset grants: ineligible is empty, malformed is unknown", () => {
@@ -306,5 +335,45 @@ describe("API-key balances", () => {
 		expect(
 			parseOpenRouterKey({ data: { limit: null, usage: 3 } }),
 		).toBeUndefined();
+	});
+
+	test("OpenRouter keys are found in either CLIProxyAPI config layout", () => {
+		const group = (name: string, baseUrl: string, extra = {}) => ({
+			name,
+			"base-url": baseUrl,
+			...extra,
+		});
+		expect(
+			openRouterKeys({
+				"api-keys": {
+					"openai-compatibility": [
+						group("openrouter", "https://openrouter.ai/api/v1", {
+							keys: [
+								{ "api-key": "k1", "auth-index": "or1" },
+								{ "api-key": "k2", "auth-index": "or2" },
+								{ "api-key": "k3" },
+							],
+						}),
+						group("elsewhere", "https://example.com/v1", {
+							keys: [{ "auth-index": "x1" }],
+						}),
+						group("off", "https://openrouter.ai/api/v1", {
+							disabled: true,
+							keys: [{ "auth-index": "x2" }],
+						}),
+					],
+				},
+				"openai-compatibility": [
+					group("legacy", "https://openrouter.ai/api/v1", {
+						"api-key-entries": [{ "auth-index": "or3" }],
+					}),
+				],
+			}),
+		).toEqual([
+			{ id: "or1", label: "openrouter #1" },
+			{ id: "or2", label: "openrouter #2" },
+			{ id: "or3", label: "legacy" },
+		]);
+		expect(openRouterKeys(undefined)).toEqual([]);
 	});
 });

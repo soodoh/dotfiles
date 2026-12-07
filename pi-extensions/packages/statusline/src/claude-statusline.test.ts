@@ -108,7 +108,15 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 				provider("llm-hub", "\u{F01D7}", "$4.50 spent", [
 					"https://hub.example",
 				]),
+				provider("copilot", "\uF09B", "31%"),
 			],
+			routes: {
+				baseUrls: ["https://proxy.example"],
+				models: {
+					"claude-opus-5-5": "anthropic",
+					"copilot/claude-opus-5.5": "copilot",
+				},
+			},
 		}),
 	);
 	const input =
@@ -118,6 +126,21 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 	expect(run(input, { ANTHROPIC_BASE_URL: "https://hub.example/v1" })).toBe(
 		"\u{F01D7} Opus 5.5 ($4.50 spent) | ctx ?",
 	);
+	// Through the proxy, the requested model picks the upstream that bills it.
+	const proxy = { ANTHROPIC_BASE_URL: "https://proxy.example" };
+	const model = (id: string) =>
+		JSON.stringify({
+			model: { id, display_name: "Claude Opus 5.5" },
+			context_window: null,
+		});
+	expect(run(model("copilot/claude-opus-5.5"), proxy)).toBe(
+		"\uF09B Opus 5.5 (31%) | ctx ?",
+	);
+	expect(run(model("claude-opus-5-5[1m]"), proxy)).toBe(
+		"\uEC82 Opus 5.5 (27% \x1b[2m61%\x1b[22m) | ctx ?",
+	);
+	// A model the proxy catalog doesn't list is never guessed.
+	expect(run(model("unknown"), proxy)).toBe("\uEC19 Opus 5.5 | ctx ?");
 	// Gateways the snapshot doesn't know bill elsewhere: no subscription number.
 	const gateways: Record<string, string>[] = [
 		{ ANTHROPIC_BASE_URL: "https://other.example" },
