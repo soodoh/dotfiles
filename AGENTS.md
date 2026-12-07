@@ -56,4 +56,4 @@ Pi settings and profile-specific complete skill catalogs point directly into the
 
 ## Commit standards
 
-Commits use `type(scope): message` with scopes `root`, `mise`, `agents`, `nvim`, `mac`, `shell`, or `tmux`. Never add `Co-authored-by` trailers.
+Commits use `type(scope): message` with scopes `root`, `mise`, `agents`, `nvim`, `mac`, `shell`, or `tmux`.
