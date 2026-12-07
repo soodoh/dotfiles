@@ -37,7 +37,10 @@ type TuiLike = {
 const ANSI_RESET = "\x1b[0m";
 const SEPARATOR_COLOR = "\x1b[38;5;244m";
 const POWERLINE_THIN_LEFT = "\uE0B1";
+// Live status from @nothumanwork/pi-fast, not the saved preference.
+const OPENAI_SPEED_STATUS = "openai-service-tier";
 const ICONS = {
+	bolt: "\uF0E7",
 	thinking: "\uF0EB",
 	branch: "\uF126",
 	context: "\uE70F",
@@ -179,12 +182,16 @@ function renderModel(
 	ctx: ExtensionContext,
 	theme: Theme,
 	usage: UsageSnapshotView | undefined,
+	boltCount: number,
 ): string {
 	let modelName = ctx.model?.name || ctx.model?.id || "no-model";
 	if (modelName.startsWith("Claude ")) modelName = modelName.slice(7);
 
 	const view = usageForPiModel(usage, ctx.model, usingSubscription(ctx));
-	return color(theme, "model", formatModelUsage(modelName, view));
+	const model = color(theme, "model", formatModelUsage(modelName, view));
+	return boltCount > 0
+		? `${model} ${theme.fg("warning", ICONS.bolt.repeat(boltCount))}`
+		: model;
 }
 
 function thinkingColor(level: ThinkingLevel): ThemeColor {
@@ -295,6 +302,7 @@ function buildStatusLines(
 	width: number,
 	thinkingLevel: ThinkingLevel,
 	autoCompactEnabled: boolean,
+	boltCount: number,
 ): string[] {
 	// Width fallback may render sections twice; query Pi's context estimate once.
 	const context = layout.some((row) => row.includes("context"))
@@ -306,7 +314,7 @@ function buildStatusLines(
 		sections.map((section) => {
 			switch (section) {
 				case "model":
-					return renderModel(ctx, theme, usage);
+					return renderModel(ctx, theme, usage, boltCount);
 				case "thinking":
 					return renderThinking(thinkingLevel, theme);
 				case "git":
@@ -426,17 +434,25 @@ export default function statusline(
 				render(width: number): string[] {
 					if (disposed || !currentCtx || width <= 0) return [];
 					const extensionStatuses = data.getExtensionStatuses();
+					const showModel = sections.includes("model");
+					const speed = showModel
+						? extensionStatuses.get(OPENAI_SPEED_STATUS)
+						: undefined;
+					const boltCount =
+						speed === "ultrafast" ? 2 : speed === "fast" ? 1 : 0;
 					const lines = buildStatusLines(
 						currentCtx,
 						theme,
 						layout,
 						git,
-						layout.flat().includes("model") ? usageReader.get() : undefined,
+						showModel ? usageReader.get() : undefined,
 						width,
 						thinkingLevel,
 						pi.getSettings().compaction?.enabled ?? true,
+						boltCount,
 					);
 					const statuses = [...extensionStatuses.entries()]
+						.filter(([key]) => boltCount === 0 || key !== OPENAI_SPEED_STATUS)
 						.sort(([a], [b]) => a.localeCompare(b))
 						.map(([, text]) => sanitizeStatus(text))
 						.filter(Boolean);

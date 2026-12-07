@@ -33,12 +33,21 @@
         "packages/shared-prompt-history/index.ts",
         "packages/statusline/index.ts",
         "node_modules/pi-vim/index.ts",
+        "node_modules/@nothumanwork/pi-fast/index.ts",
         "node_modules/pi-web-access/index.ts",
         "node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
         "node_modules/pi-subagents/index.js"
       ]
     }
   ],
+  "fast": {
+    "ultrafastModels": [
+      "gpt-6-astra",
+      "gpt-6.1-sol",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol"
+    ]
+  },
   "steeringMode": "all",
   "autoSessionName": {
     "titleModel": [

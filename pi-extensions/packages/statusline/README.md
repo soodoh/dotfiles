@@ -7,7 +7,7 @@ This package was created to provide similar statusline-focused functionality to 
 ## Highlights
 
 - Replaces Pi's footer with a compact statusline below the editor, preserving status text published by other extensions.
-- Shows the active model name, shortened for Claude.
+- Shows the active model name, shortened for Claude, with one bolt for OpenAI Fast or two for Ultrafast.
 - Shows the current thinking level as a separately configurable, level-colored section.
 - Shows the current git branch plus staged and unstaged change counts.
 - Shows the billing provider's icon and one usage number beside the model (for example ` Opus 5.5 (27%)`), read from the shared [`ai-usage`](../../../ai-usage/README.md) snapshot.
@@ -47,9 +47,9 @@ Restart Pi or run `/reload` after installing.
 
 The extension activates automatically in terminal UI sessions, including regular and fullscreen modes. It renders directly through `ctx.ui.setFooter()` and keeps it refreshed as Pi emits session, agent, model, thinking-level, input, tool, and compaction events. RPC, JSON, and print modes do not install the footer or start git refreshes.
 
-The custom footer replaces Pi's default cwd, token/cost totals, and model-routing display. Status text published through `ctx.ui.setStatus()` is preserved on a separate, width-bounded row. Native Pi's MCP connection status is available through `/mcp`, not the footer.
+The custom footer replaces Pi's default cwd, token/cost totals, and model-routing display. Status text published through `ctx.ui.setStatus()` is preserved on a separate, width-bounded row, except when the active OpenAI speed is shown beside the model instead. Native Pi's MCP connection status is available through `/mcp`, not the footer.
 
-There are no slash commands. The statusline is intentionally always-on once the extension is loaded.
+The statusline itself has no slash commands and is always-on once loaded.
 
 ## Statusline segments
 
@@ -113,6 +113,12 @@ Or to put git on a separate line from the model:
 	}
 }
 ```
+
+## OpenAI speed
+
+Both profiles bundle [`@nothumanwork/pi-fast`](https://www.npmjs.com/package/@nothumanwork/pi-fast). On `openai` or `openai-codex`, run `/fast` or `/ultrafast`; repeat the active command to return to Standard. The package applies changes to the current Pi instance and saves the last selection for new launches in `$PI_CODING_AGENT_DIR/fast-state.json` (default agent directory: `~/.pi/agent`). Already-open instances keep their own selections until reloaded.
+
+The model row shows one bolt for Fast and two for Ultrafast, based on the package's live footer status. No bolts appear for Standard or an inactive tier. Both profiles configure the Ultrafast model list via `fast.ultrafastModels`. Fast has no model allowlist in this package; check [OpenAI's model and account rules](https://learn.chatgpt.com/docs/agent-configuration/speed) before enabling a paid tier. The bolts indicate the requested speed, not the tier OpenAI actually delivered or billed.
 
 ## Subscription usage
 

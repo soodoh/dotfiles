@@ -252,6 +252,45 @@ describe("statusline extension", () => {
 		expect(h.render()).not.toContain("first status");
 	});
 
+	test("moves active speed status into the model row as one or two bolts", () => {
+		const h = harness({
+			model: { name: "GPT Sol", id: "gpt-6.2-sol", provider: "openai" },
+		});
+		h.statuses.set("other", "unrelated status");
+		const speedStatus = "openai-service-tier";
+		const bolts = () =>
+			h
+				.render()
+				.split("\n", 1)[0]
+				?.match(/\uF0E7+/g);
+
+		expect(bolts()).toBeNull();
+		h.statuses.set(speedStatus, "fast");
+		expect(bolts()).toEqual(["\uF0E7"]);
+		expect(h.footer().render(120).at(-1)).toBe("unrelated status");
+
+		h.statuses.set(speedStatus, "ultrafast");
+		expect(bolts()).toEqual(["\uF0E7\uF0E7"]);
+		expect(h.footer().render(120).at(-1)).toBe("unrelated status");
+
+		h.statuses.set(speedStatus, "ultrafast (inactive)");
+		expect(bolts()).toBeNull();
+		expect(h.footer().render(120).at(-1)).toBe(
+			"ultrafast (inactive) unrelated status",
+		);
+
+		h.statuses.delete(speedStatus);
+		expect(bolts()).toBeNull();
+		expect(h.footer().render(120).at(-1)).toBe("unrelated status");
+	});
+
+	test("preserves speed status as text in layouts without the model row", () => {
+		const h = harness({ settings: settings(["context"]) });
+		h.statuses.set("openai-service-tier", "fast");
+		expect(h.footer().render(120).at(-1)).toBe("fast");
+		expect(h.render()).not.toContain("\uF0E7");
+	});
+
 	test("renders unknown context after compaction instead of old assistant usage", () => {
 		const getBranch = vi.fn(() => [
 			{

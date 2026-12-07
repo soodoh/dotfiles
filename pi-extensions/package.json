@@ -15,6 +15,7 @@
 			"./packages/statusline/index.ts",
 			"./packages/aidev-track/index.ts",
 			"node_modules/pi-vim/index.ts",
+			"node_modules/@nothumanwork/pi-fast/index.ts",
 			"node_modules/pi-web-access/index.ts",
 			"node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
 			"node_modules/pi-subagents/index.js"
@@ -40,6 +41,7 @@
 	},
 	"dependencies": {
 		"@juicesharp/rpiv-ask-user-question": "2.16.0",
+		"@nothumanwork/pi-fast": "0.1.1",
 		"pi-subagents": "0.90.0",
 		"pi-vim": "0.16.0",
 		"pi-web-access": "0.48.0",
@@ -66,6 +68,7 @@
 	},
 	"bundleDependencies": [
 		"pi-vim",
+		"@nothumanwork/pi-fast",
 		"pi-web-access",
 		"@juicesharp/rpiv-ask-user-question",
 		"pi-subagents"
