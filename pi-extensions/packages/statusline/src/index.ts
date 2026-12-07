@@ -11,13 +11,20 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { formatContextUsage } from "./format";
 import {
 	defaultGitStatusStore,
 	GIT_REFRESH_INTERVAL_MS,
 	type GitStatus,
 	type GitStatusStore,
 } from "./git-status";
+import {
+	formatLine,
+	renderContext as renderContextSection,
+	renderGit,
+	renderModel as renderModelSection,
+	renderThinking,
+	type Theme,
+} from "./render";
 import { registerReviewModels } from "./review-models";
 import {
 	createUsageSnapshotReader,
@@ -26,36 +33,12 @@ import {
 	usageForPiModel,
 } from "./usage-snapshot";
 
-type Theme = {
-	fg(color: string, text: string): string;
-};
-
 type TuiLike = {
 	requestRender?: () => void;
 };
 
-const ANSI_RESET = "\x1b[0m";
-const SEPARATOR_COLOR = "\x1b[38;5;244m";
-const POWERLINE_THIN_LEFT = "\uE0B1";
 // Live status from @nothumanwork/pi-fast, not the saved preference.
 const OPENAI_SPEED_STATUS = "openai-service-tier";
-const ICONS = {
-	bolt: "\uF0E7",
-	thinking: "\uF0EB",
-	branch: "\uF126",
-	context: "\uE70F",
-	auto: "\u{F0068}",
-};
-
-type ThemeColor = Parameters<Theme["fg"]>[0];
-type SemanticColor =
-	| "model"
-	| "gitDirty"
-	| "gitClean"
-	| "context"
-	| "contextWarn"
-	| "contextError";
-type ColorValue = ThemeColor | `#${string}`;
 
 type StatuslineSection = "model" | "thinking" | "git" | "context";
 type StatuslineLayout = StatuslineSection[][];
@@ -65,15 +48,6 @@ const DEFAULT_STATUSLINE_LAYOUT: StatuslineLayout = [
 ];
 /** How often an idle footer checks whether the usage snapshot changed. */
 const USAGE_SNAPSHOT_POLL_MS = 15_000;
-const COLORS: Record<SemanticColor, ColorValue> = {
-	model: "#d787af",
-	gitDirty: "warning",
-	gitClean: "success",
-	context: "dim",
-	contextWarn: "warning",
-	contextError: "error",
-};
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -147,33 +121,6 @@ function usingSubscription(ctx: ExtensionContext): boolean {
 		: true;
 }
 
-function withIcon(icon: string, text: string): string {
-	return `${icon} ${text}`;
-}
-
-function hexToAnsi(hex: string): string {
-	const h = hex.replace("#", "");
-	const r = Number.parseInt(h.slice(0, 2), 16);
-	const g = Number.parseInt(h.slice(2, 4), 16);
-	const b = Number.parseInt(h.slice(4, 6), 16);
-	return `\x1b[38;2;${r};${g};${b}m`;
-}
-
-function isHexColor(color: ColorValue): color is `#${string}` {
-	return /^#[0-9a-fA-F]{6}$/.test(color);
-}
-
-function applyColor(theme: Theme, color: ColorValue, text: string): string {
-	if (isHexColor(color)) {
-		return `${hexToAnsi(color)}${text}${ANSI_RESET}`;
-	}
-	return theme.fg(color, text);
-}
-
-function color(theme: Theme, semantic: SemanticColor, text: string): string {
-	return applyColor(theme, COLORS[semantic], text);
-}
-
 function displayLength(text: string): number {
 	return visibleWidth(text);
 }
@@ -191,41 +138,11 @@ function renderModel(
 	// CLIProxyAPI suffixes Copilot names; the Copilot icon already says so.
 	if (view?.id === "copilot")
 		modelName = modelName.replace(/ \(Copilot\)$/, "");
-	const model = color(theme, "model", formatModelUsage(modelName, view));
-	return boltCount > 0
-		? `${model} ${theme.fg("warning", ICONS.bolt.repeat(boltCount))}`
-		: model;
-}
-
-function thinkingColor(level: ThinkingLevel): ThemeColor {
-	return `thinking${level.charAt(0).toUpperCase()}${level.slice(1)}`;
-}
-
-function renderThinking(level: ThinkingLevel, theme: Theme): string {
-	return theme.fg(thinkingColor(level), withIcon(ICONS.thinking, level));
-}
-
-function renderGit(git: GitStatus, theme: Theme): string | undefined {
-	const { branch, staged, unstaged, untracked } = git;
-	const isDirty = staged > 0 || unstaged > 0 || untracked > 0;
-	if (!branch && !isDirty) return undefined;
-
-	let content = "";
-	if (branch) {
-		content = color(
-			theme,
-			isDirty ? "gitDirty" : "gitClean",
-			withIcon(ICONS.branch, branch),
-		);
-	}
-
-	const indicators: string[] = [];
-	if (unstaged > 0) indicators.push(theme.fg("warning", `*${unstaged}`));
-	if (staged > 0) indicators.push(theme.fg("success", `+${staged}`));
-	if (indicators.length > 0)
-		content += content ? ` ${indicators.join(" ")}` : indicators.join(" ");
-
-	return content || undefined;
+	return renderModelSection(
+		theme,
+		formatModelUsage(modelName, view),
+		boltCount,
+	);
 }
 
 function renderContext(
@@ -239,22 +156,12 @@ function renderContext(
 	if (!contextWindow) return undefined;
 
 	// null is intentional after compaction: pre-compaction usage is not valid.
-	const pct = contextUsage?.percent;
-	const autoIcon = autoCompactEnabled ? ` ${ICONS.auto}` : "";
-	const text = `${formatContextUsage(pct, contextWindow)}${autoIcon}`;
-	const semantic =
-		pct != null && pct > 90
-			? "contextError"
-			: pct != null && pct > 70
-				? "contextWarn"
-				: "context";
-	return withIcon(ICONS.context, color(theme, semantic, text));
-}
-
-function formatLine(parts: (string | undefined)[]): string {
-	const visibleParts = parts.filter((part): part is string => Boolean(part));
-	if (visibleParts.length === 0) return "";
-	return ` ${visibleParts.join(` ${SEPARATOR_COLOR}${POWERLINE_THIN_LEFT}${ANSI_RESET} `)}${ANSI_RESET} `;
+	return renderContextSection(
+		theme,
+		contextUsage?.percent,
+		contextWindow,
+		autoCompactEnabled,
+	);
 }
 
 function wrapLineParts(parts: (string | undefined)[], width: number): string[] {
@@ -319,9 +226,9 @@ function buildStatusLines(
 				case "model":
 					return renderModel(ctx, theme, usage, boltCount);
 				case "thinking":
-					return renderThinking(thinkingLevel, theme);
+					return renderThinking(theme, thinkingLevel);
 				case "git":
-					return git ? renderGit(git, theme) : undefined;
+					return git ? renderGit(theme, git) : undefined;
 				case "context":
 					return context;
 				default:

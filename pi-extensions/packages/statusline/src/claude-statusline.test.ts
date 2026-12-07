@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
 const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -30,6 +31,10 @@ beforeEach(async () => {
 afterEach(async () => {
 	await rm(home, { recursive: true, force: true });
 });
+
+// Pi's separator and section icons; colors are compared separately.
+const SEP = " \uE0B1 ";
+const CTX = "\uE70F";
 
 function run(input: string, extra: Record<string, string> = {}): string {
 	const env: Record<string, string | undefined> = {
@@ -65,7 +70,7 @@ test("the configured command renders Claude input and reads the current workspac
 	execFileSync("git", ["add", "both"], { cwd });
 	await writeFile(join(cwd, "both"), "unstaged edit\n");
 	await writeFile(join(cwd, "untracked"), "");
-	const lines = run(
+	const output = run(
 		JSON.stringify({
 			workspace: { current_dir: cwd },
 			model: { display_name: "Opus" },
@@ -73,11 +78,16 @@ test("the configured command renders Claude input and reads the current workspac
 			fast_mode: true,
 			context_window: { used_percentage: 72.4, context_window_size: 200000 },
 		}),
-	).split("\n");
+	);
 	// Without a usage snapshot the model keeps the generic chip and no number.
-	expect(lines).toEqual([
-		"\uEC19 Opus (fast) | high | fixture +1 *1 ?1 | ctx 72.4%/200k",
+	expect(stripVTControlCharacters(output).split("\n")).toEqual([
+		`\uEC19 Opus \uF0E7${SEP}\uF0EB high${SEP}\uF126 fixture *1 +1${SEP}${CTX} 72.4%/200k`,
 	]);
+	// Pi's colors: dirty branch and >70% context warn; effort uses its level color.
+	const warning = "\x1b[38;2;205;154;34m";
+	expect(output).toContain(`${warning}\uF126 fixture`);
+	expect(output).toContain(`${warning}72.4%/200k`);
+	expect(output).toContain("\x1b[38;2;151;118;229m\uF0EB high");
 });
 
 test("shows the billing provider's usage from the shared snapshot", async () => {
@@ -122,10 +132,12 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 	const input =
 		'{"model":{"display_name":"Claude Opus 5.5"},"context_window":null}';
 	// 5-hour, then the weekly % faint in the same color.
-	expect(run(input)).toBe("\uEC82 Opus 5.5 (27% \x1b[2m61%\x1b[22m) | ctx ?");
-	expect(run(input, { ANTHROPIC_BASE_URL: "https://hub.example/v1" })).toBe(
-		"\u{F01D7} Opus 5.5 ($4.50 spent) | ctx ?",
-	);
+	expect(run(input)).toContain("\uEC82 Opus 5.5 (27% \x1b[2m61%\x1b[22m)");
+	expect(
+		stripVTControlCharacters(
+			run(input, { ANTHROPIC_BASE_URL: "https://hub.example/v1" }),
+		),
+	).toBe(`\u{F01D7} Opus 5.5 ($4.50 spent)${SEP}${CTX} ?`);
 	// Through the proxy, the requested model picks the upstream that bills it.
 	const proxy = { ANTHROPIC_BASE_URL: "https://proxy.example" };
 	const model = (id: string) =>
@@ -133,25 +145,31 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 			model: { id, display_name: "Claude Opus 5.5" },
 			context_window: null,
 		});
-	expect(run(model("copilot/claude-opus-5.5"), proxy)).toBe(
-		"\uF09B Opus 5.5 (31%) | ctx ?",
-	);
-	expect(run(model("claude-opus-5-5[1m]"), proxy)).toBe(
-		"\uEC82 Opus 5.5 (27% \x1b[2m61%\x1b[22m) | ctx ?",
-	);
+	expect(
+		stripVTControlCharacters(run(model("copilot/claude-opus-5.5"), proxy)),
+	).toBe(`\uF09B Opus 5.5 (31%)${SEP}${CTX} ?`);
+	expect(
+		stripVTControlCharacters(run(model("claude-opus-5-5[1m]"), proxy)),
+	).toBe(`\uEC82 Opus 5.5 (27% 61%)${SEP}${CTX} ?`);
 	// A model the proxy catalog doesn't list is never guessed.
-	expect(run(model("unknown"), proxy)).toBe("\uEC19 Opus 5.5 | ctx ?");
+	expect(stripVTControlCharacters(run(model("unknown"), proxy))).toBe(
+		`\uEC19 Opus 5.5${SEP}${CTX} ?`,
+	);
 	// Gateways the snapshot doesn't know bill elsewhere: no subscription number.
 	const gateways: Record<string, string>[] = [
 		{ ANTHROPIC_BASE_URL: "https://other.example" },
 		{ CLAUDE_CODE_USE_BEDROCK: "1" },
 	];
 	for (const extra of gateways) {
-		expect(run(input, extra)).toBe("\uEC19 Opus 5.5 | ctx ?");
+		expect(stripVTControlCharacters(run(input, extra))).toBe(
+			`\uEC19 Opus 5.5${SEP}${CTX} ?`,
+		);
 	}
 });
 
 test("missing context is not treated as zero; invalid JSON is quiet", () => {
-	expect(run('{"context_window":null}')).toBe("\uEC19 Claude | ctx ?");
+	expect(stripVTControlCharacters(run('{"context_window":null}'))).toBe(
+		`\uEC19 Claude${SEP}${CTX} ?`,
+	);
 	expect(run("{")).toBe("");
 });

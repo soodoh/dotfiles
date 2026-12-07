@@ -1,11 +1,44 @@
 import { readFileSync } from "node:fs";
-import { formatContextUsage } from "./format";
 import { readGitStatus } from "./git-status";
+import {
+	formatLine,
+	hexToAnsi,
+	renderContext,
+	renderGit,
+	renderModel,
+	renderThinking,
+	type Theme,
+} from "./render";
 import {
 	formatModelUsage,
 	readUsageSnapshot,
 	usageForClaudeCode,
 } from "./usage-snapshot";
+
+/**
+ * Pi's built-in dark theme as Pi resolves it. Claude Code exposes no theme to
+ * statusline commands, so the tokens the shared renderers use are fixed here.
+ */
+const PI_DARK: Record<string, string> = {
+	success: "#68b78d",
+	warning: "#cd9a22",
+	error: "#ea7f81",
+	dim: "#7e888e",
+	thinkingOff: "#6c767b",
+	thinkingMinimal: "#68808d",
+	thinkingLow: "#5489a4",
+	thinkingMedium: "#6185cc",
+	thinkingHigh: "#9776e5",
+	thinkingXhigh: "#de54c1",
+	thinkingMax: "#fe5462",
+};
+
+const theme: Theme = {
+	fg(color, text) {
+		const hex = PI_DARK[color];
+		return hex ? `${hexToAnsi(hex)}${text}\x1b[39m` : text;
+	},
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -30,40 +63,41 @@ async function main(): Promise<void> {
 
 	const cwd = nestedRecord(data, "workspace")?.current_dir ?? data.cwd;
 	const git = typeof cwd === "string" && cwd ? await readGitStatus(cwd) : null;
-	const gitText =
-		git &&
-		[
-			git.branch,
-			git.staged && `+${git.staged}`,
-			git.unstaged && `*${git.unstaged}`,
-			git.untracked && `?${git.untracked}`,
-		]
-			.filter(Boolean)
-			.join(" ");
 	const modelInfo = nestedRecord(data, "model");
 	const displayName = modelInfo?.display_name;
 	const name =
 		typeof displayName === "string" && displayName ? displayName : "Claude";
-	const shortName = name.replace(/^Claude /, "");
-	const model = formatModelUsage(
-		data.fast_mode === true ? `${shortName} (fast)` : shortName,
-		usageForClaudeCode(
-			readUsageSnapshot(),
-			process.env,
-			typeof modelInfo?.id === "string" ? modelInfo.id : undefined,
+	const model = renderModel(
+		theme,
+		formatModelUsage(
+			name.replace(/^Claude /, ""),
+			usageForClaudeCode(
+				readUsageSnapshot(),
+				process.env,
+				typeof modelInfo?.id === "string" ? modelInfo.id : undefined,
+			),
 		),
+		data.fast_mode === true ? 1 : 0,
 	);
 	const effort = nestedRecord(data, "effort")?.level;
 	const context = nestedRecord(data, "context_window");
+	const percent = context?.used_percentage;
+	const window = context?.context_window_size;
 	console.log(
-		[
+		formatLine([
 			model,
-			typeof effort === "string" ? effort : undefined,
-			gitText,
-			`ctx ${formatContextUsage(context?.used_percentage, context?.context_window_size)}`,
-		]
-			.filter(Boolean)
-			.join(" | "),
+			typeof effort === "string" && effort
+				? renderThinking(theme, effort)
+				: undefined,
+			git ? renderGit(theme, git) : undefined,
+			// Claude Code does not report its auto-compact setting to statuslines.
+			renderContext(
+				theme,
+				typeof percent === "number" ? percent : undefined,
+				typeof window === "number" ? window : undefined,
+				false,
+			),
+		]).trim(),
 	);
 }
 
