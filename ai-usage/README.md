@@ -34,12 +34,12 @@ Each profile links its own `~/.config/ai-usage/config.toml` (see
 `dotfiles/{personal,work}/ai-usage/config.toml`):
 
 ```toml
-providers = ["copilot", "llm-hub", "anthropic"]   # display order
-refresh_minutes = 5                                # optional
+providers = ["copilot", "llm-hub", "openai", "anthropic"]   # display order
+refresh_minutes = 5                                          # optional
 
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
-api_key_env = "LLM_HUB_API_KEY"                    # default
+api_key_env = "LLM_HUB_API_KEY"                              # default
 ```
 
 Unlisted providers are never contacted. Listed providers without a sign-in or

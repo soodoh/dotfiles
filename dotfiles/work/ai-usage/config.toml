@@ -1,6 +1,6 @@
 # Providers shown by Sketchybar and agent statuslines, in display order.
 # Sign-ins: `ai-usage setup` or the Sketchybar popover. API keys: mise secrets.
-providers = ["copilot", "llm-hub", "anthropic"]
+providers = ["copilot", "llm-hub", "openai", "anthropic"]
 
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
