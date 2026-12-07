@@ -5,22 +5,7 @@
         "copilot/gpt-6.2-astra": {
           "contextWindow": 272000
         },
-        "copilot/gpt-6-astra": {
-          "contextWindow": 272000
-        },
         "copilot/gpt-6.2-sol": {
-          "contextWindow": 272000
-        },
-        "copilot/gpt-6.1-sol": {
-          "contextWindow": 272000
-        },
-        "copilot/gpt-6.1-terra": {
-          "contextWindow": 272000
-        },
-        "copilot/gpt-6-luna": {
-          "contextWindow": 272000
-        },
-        "copilot/gpt-6-sol": {
           "contextWindow": 272000
         },
         "copilot/claude-opus-5.5": {
