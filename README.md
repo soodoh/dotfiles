@@ -207,6 +207,13 @@ only the last `--settings`, and settings passed this way outrank a model saved b
   hundreds of models (every OpenRouter and ChatGPT model, image models) and `/model`
   has no search. Add rows by their plain CLIProxyAPI ids (`copilot/gpt-6.2-sol`)
   when providers ship newer models.
+  Its `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
+  as work Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
+  (GPT, Gemini), and those entries use the exact `copilot/…` id. Claude ids are
+  recognized, and Claude Code resolves them to one canonical entry
+  (`claude-haiku-5-5`) shared by the Copilot and subscription rows. So the Haiku
+  and Sonnet caps also apply to the subscription's Haiku and Sonnet. Check a
+  session's window with `/autocompact`.
 - **`ccl`** turns on gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`),
   so `/model` lists Claude Code's built-in rows followed by every model LLM Hub
   serves, named by their LLM Hub ids. The built-in Fable row is not served by LLM Hub.
