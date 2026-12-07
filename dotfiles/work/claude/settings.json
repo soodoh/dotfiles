@@ -173,7 +173,8 @@
   },
   "enabledPlugins": {
     "1ds@acm-global": true,
-    "one-ds-app@acm-global": true
+    "one-ds-app@acm-global": true,
+    "swift-lsp@claude-plugins-official": true
   },
   "extraKnownMarketplaces": {
     "acm-global": {
@@ -184,15 +185,9 @@
     }
   },
   "effortLevel": "high",
-  "modelSettings": {
-    "claude-opus-5-5": {
-      "effortLevel": "high"
-    }
-  },
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "disableAutoMode": "disable",
   "theme": "dark",
-  "editorMode": "vim",
-  "model": "copilot/claude-opus-5.5"
+  "editorMode": "vim"
 }
