@@ -59,8 +59,6 @@ struct Entry {
         let snapshot =
           try (try? cli.callWatching(command) { try? controller.render($0) }) ?? cli.read()
         try controller.render(snapshot)
-      case "popup":
-        try controller.popup(name: environment["NAME"] ?? "", sender: environment["SENDER"] ?? "")
       case "popup-watch": try controller.watchPopups()
       case "guard": try controller.guardClick(name: environment["NAME"] ?? "")
       case "front-app":
@@ -98,7 +96,7 @@ struct Entry {
         )
       default:
         throw HelperError(
-          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|popup-watch|action|run-action|guard|front-app|metric|workspaces-setup|workspaces-refresh"
+          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup-watch|action|run-action|guard|front-app|metric|workspaces-setup|workspaces-refresh"
         )
       }
     } catch {

@@ -171,7 +171,6 @@ struct BarController {
     c.set(
       "notch.layout", ["drawing=off", "updates=on", "update_freq=30", "script=\(script("layout"))"])
     c.command("--subscribe", "notch.layout", "display_change", "system_woke", "notch_usage_change")
-    if state.items.contains("notch.stats") { c.set("notch.stats", ["script=\(script("popup"))"]) }
     try bar.apply(c)
   }
   private func createGuardPadding() throws {
@@ -264,6 +263,7 @@ struct BarController {
       c.set("notch.stats", ["popup.drawing=off"])
     }
     try bar.apply(c)
+    try ensurePopupWatcher()
   }
   func guardClick(name: String) throws {
     guard name.range(of: "^bar[.]guard[.][0-9]+$", options: .regularExpression) != nil else {

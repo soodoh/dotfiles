@@ -21,8 +21,8 @@ shell plugins.
   reset confirmation, detached sign-in/reset actions, and the notch fit
   (stacked, then one line, then shrink/scroll).
 - `Popups.swift`: the one click-to-open popover implementation shared by the
-  notch statistics item and provider items, plus the detached outside-click
-  watcher.
+  notch statistics item and provider items, plus the always-running
+  `popup-watch` click router.
 - `Controller.swift`: bar appearance and `--default` styling, `front_app`
   registration, the single right-section declaration, and native item
   lifecycle. Updates existing objects without closing open popups; removes
@@ -31,9 +31,9 @@ shell plugins.
   fitting font, then proportionally bounded scrolling for combined usage.
 - `Runtime.swift`: typed Sketchybar queries, argv-based subprocesses, and bounded
   diagnostics. `BarClient` is the process seam used by both native and fake tests.
-- `Entry.swift`: event dispatch. `popup` toggles existing popovers; it never
-  invokes mise/Bun or compiles anything. `popup-watch` is the detached
-  outside-click watcher. `action` handles popover rows; `run-action` is the
+- `Entry.swift`: event dispatch. `popup-watch` is the detached click router
+  that toggles and dismisses popovers; it never invokes mise/Bun or compiles
+  anything. `action` handles popover rows; `run-action` is the
   detached usage worker.
 
 Fetching, caching, resets, and all usage text (compact values, statusline
@@ -54,13 +54,17 @@ The helper draws what the snapshot says:
   Refreshes keep the layout's choice.
 - **Popovers:** the notch statistics item and every provider item share one
   implementation. Clicking a host toggles its popover and closes any other;
-  hovering does nothing. Sketchybar only sees clicks on its own windows, so
-  opening a popover records it under `~/.cache/sketchybar/popup-open` and
-  starts `sketchybar-helper popup-watch`. That detached watcher uses a global
-  mouse monitor (no accessibility or input-monitoring grant) and closes the
-  popover on the first click outside its host, the popover, or the gap
-  between, anywhere on screen. It exits once nothing is open; a file lock
-  keeps one watcher at a time. Provider rows come from the snapshot.
+  hovering does nothing; a click anywhere outside the open popover, its host,
+  or the gap between closes it. Sketchybar's own click events cannot drive
+  this: they only see clicks on its windows, and on a notched display with an
+  auto-hidden menu bar, macOS reveals the menu bar over the bar and takes the
+  click. So hosts have no Sketchybar click handler; one always-running
+  `sketchybar-helper popup-watch` routes every click through a global mouse
+  monitor (no accessibility or input-monitoring grant). Only left clicks in a
+  display's top bar-height strip look up hosts. Layout starts the watcher when
+  none holds its file lock; it re-executes itself when the helper is rebuilt
+  and exits when Sketchybar is gone. The open host is recorded under
+  `~/.cache/sketchybar/popup-open`. Provider rows come from the snapshot.
 - **Actions:** **Use reset** needs a second click within eight seconds and
   names the CLIProxyAPI account it spends from. **Open CLIProxyAPI…** and
   **Retry** start immediately. All run `sketchybar-helper run-action` in its own

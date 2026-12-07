@@ -93,7 +93,7 @@ final class LayoutTests {
     let caps = names.map { fake.items[$0]?["label.max_chars"] }
     try require(caps.contains { $0 != "0" })
     let host = try unwrap(names.first(where: accountItem))
-    try controller.popup(name: host, sender: "mouse.clicked")
+    try controller.togglePopup(host)
     try controller.render(usage, now: testNow)
     try requireEqual(names.map { fake.items[$0]?["label.max_chars"] }, caps)
     try controller.layout()

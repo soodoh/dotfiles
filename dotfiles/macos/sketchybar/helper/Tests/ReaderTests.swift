@@ -92,7 +92,7 @@ final class ReaderTests {
     let result = try runProcess("/bin/sh", ["-c", "printf '%s' " + encoded], environment: [:])
     try requireEqual(String(decoding: result.output, as: UTF8.self), controller.binary)
     let count = fake.mutations.count
-    try controller.popup(name: "--remove", sender: "mouse.clicked")
+    try controller.togglePopup("--remove")
     try controller.guardClick(name: "--remove")
     try requireEqual(fake.mutations.count, count)
   }

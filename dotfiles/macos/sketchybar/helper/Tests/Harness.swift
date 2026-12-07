@@ -84,6 +84,7 @@ final class FakeBar {
     try controller.setup()
     mutations = []
     queries = []
+    launched = []
   }
   func queryObject(_ name: String) throws -> Any {
     queries.append(name)

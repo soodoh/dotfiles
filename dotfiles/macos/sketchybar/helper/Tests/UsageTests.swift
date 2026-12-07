@@ -139,7 +139,7 @@ final class UsageTests {
     }
   }
 
-  func testClickToOpenAndOutsideDismissal() throws {
+  func testClickRoutingOpensAndDismissesPopovers() throws {
     let fake = FakeBar()
     try fake.ready()
     let controller = fake.controller()
@@ -147,52 +147,63 @@ final class UsageTests {
     let claude = "ai_usage.anthropic"
     let stats = "notch.stats"
     func drawing(_ name: String) -> String { fake.items[name]?["popup.drawing"] ?? "off" }
-    // Statistics and provider popovers are wired to the same click handler.
+    func click(_ x: Double, _ y: Double, onBar: Bool = true) throws {
+      try controller.routeClick(at: CGPoint(x: x, y: y), onBar: onBar)
+    }
+    // Only the router toggles hosts; a Sketchybar click handler would toggle twice.
     for host in [claude, stats] {
-      try requireEqual(fake.subscriptions[host], ["mouse.clicked"])
-      try requireEqual(fake.items[host]?["script"], fake.items[stats]?["script"])
+      try requireEqual(fake.subscriptions[host] ?? [], [])
+      try requireEqual(fake.items[host]?["script"] ?? "", "")
     }
-    // Hover no longer opens anything (older subscriptions persist until reload).
-    let before = fake.mutations.count
-    for sender in ["mouse.entered", "mouse.exited", "routine"] {
-      try controller.popup(name: claude, sender: sender)
-    }
-    try requireEqual(drawing(claude), "off")
-    try requireEqual(fake.mutations.count, before)
-    // Clicking opens and starts the outside-click watcher; one popover at a time.
-    try controller.popup(name: claude, sender: "mouse.clicked")
-    try requireEqual(drawing(claude), "on")
-    try requireEqual(fake.launched, [["popup-watch"]])
-    try controller.popup(name: stats, sender: "mouse.clicked")
-    try requireEqual(drawing(claude), "off")
-    try requireEqual(drawing(stats), "on")
-    // Clicking the host again closes it.
-    try controller.popup(name: stats, sender: "mouse.clicked")
-    try requireEqual(drawing(stats), "off")
-    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 0, y: 0)))
-
     fake.rects[claude] = [100, 0, 80, 32]
+    fake.rects[stats] = [200, 0, 30, 32]
     fake.rects[claude + ".detail.0"] = [50, 40, 380, 26]
     fake.rects[claude + ".detail.4"] = [50, 144, 380, 26]
-    try controller.popup(name: claude, sender: "mouse.clicked")
-    // Clicks on the host, the popover, or the gap above it leave it open.
-    for point in [CGPoint(x: 120, y: 10), CGPoint(x: 300, y: 150), CGPoint(x: 60, y: 36)] {
-      try require(try controller.dismissPopup(at: point))
+    // Clicking a host opens it; one popover at a time; clicking again closes.
+    try click(120, 10)
+    try requireEqual(drawing(claude), "on")
+    try click(210, 10)
+    try requireEqual(drawing(claude), "off")
+    try requireEqual(drawing(stats), "on")
+    try click(210, 10)
+    try requireEqual(drawing(stats), "off")
+    // Host lookup only happens for clicks in the bar strip.
+    try click(120, 10, onBar: false)
+    try requireEqual(drawing(claude), "off")
+
+    try click(120, 10)
+    // Clicks on the popover or the gap above it leave it open.
+    for point in [(300.0, 150.0), (60.0, 36.0)] {
+      try click(point.0, point.1, onBar: false)
       try requireEqual(drawing(claude), "on")
     }
     // Any click elsewhere, including beside the host on the bar, closes it.
-    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 60, y: 10)))
+    try click(60, 10)
     try requireEqual(drawing(claude), "off")
-    // A popover closed some other way (layout, reload) ends the watcher untouched.
-    try controller.popup(name: claude, sender: "mouse.clicked")
+    // A popover closed some other way (layout, reload) is left untouched.
+    try click(120, 10)
     fake.items[claude]?["popup.drawing"] = "off"
     let count = fake.mutations.count
-    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 900, y: 900)))
+    try click(900, 900, onBar: false)
     try requireEqual(fake.mutations.count, count)
     // The record is never trusted as a command argument.
     try "--remove".write(to: controller.openPopupFile, atomically: true, encoding: .utf8)
-    try requireFalse(try controller.dismissPopup(at: CGPoint(x: 900, y: 900)))
+    try click(900, 900, onBar: false)
     try requireEqual(fake.mutations.count, count)
+  }
+
+  func testLayoutStartsOnePopupWatcher() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    let controller = fake.controller()
+    try controller.layout()
+    try requireEqual(fake.launched, [["popup-watch"]])
+    // A running watcher holds the lock; layout leaves it alone.
+    let lock = open(controller.popupWatchLock.path, O_RDWR)
+    defer { close(lock) }
+    try requireEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+    try controller.layout()
+    try requireEqual(fake.launched, [["popup-watch"]])
   }
 
   func testActionsArmResetsAndLaunchDetached() throws {
@@ -361,7 +372,8 @@ final class UsageTests {
     ("render order, overlays, and removal", testRenderOrderOverlaysAndRemoval),
     ("empty reset suffix hidden", testEmptySuffixIsHidden),
     ("stacked numbers share a left edge", testStackedNumbersShareLeftEdge),
-    ("click to open and outside dismissal", testClickToOpenAndOutsideDismissal),
+    ("click routing opens and dismisses popovers", testClickRoutingOpensAndDismissesPopovers),
+    ("layout starts one popup watcher", testLayoutStartsOnePopupWatcher),
     ("popover actions arm and launch", testActionsArmResetsAndLaunchDetached),
     ("notch stacking and one-line fallback", testNotchStacksWhenRoomAndFallsBackToOneLine),
     ("TS -> Swift snapshot contract", testCliSnapshotContract),

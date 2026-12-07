@@ -43,11 +43,10 @@ final class NativeTests {
     }
     Thread.sleep(forTimeInterval: 0.2)
   }
-  /// Click a host open and give its detached outside-click watcher time to start.
+  /// Click a host open through the running `popup-watch` router.
   func open(_ bar: BarClient, _ name: String, at point: CGPoint) throws {
     click(point)
     try waitPopup(bar, name, "on")
-    Thread.sleep(forTimeInterval: 0.5)
   }
   func center(_ rect: ItemState.Rect) -> CGPoint {
     CGPoint(x: rect.origin[0] + rect.size[0] / 2, y: rect.origin[1] + rect.size[1] / 2)
