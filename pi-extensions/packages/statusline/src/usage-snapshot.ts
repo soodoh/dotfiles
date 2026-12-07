@@ -28,6 +28,7 @@ export const MODEL_ICON = "\uEC19";
 
 /** Pi provider ids → ai-usage provider ids (who bills the request). */
 const PI_PROVIDERS: Record<string, string> = {
+	openai: "openai",
 	"openai-codex": "openai",
 	anthropic: "anthropic",
 	"github-copilot": "copilot",

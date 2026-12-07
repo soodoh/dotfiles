@@ -55,13 +55,13 @@ export function registerReviewModels(
 			// Recorded usage only: the usage service owns fetching.
 			const snapshot = readUsageSnapshot(usageSnapshotPath);
 			for (const provider of providers) {
-				const baseUrl = available.find(
-					(model) => model.provider === provider,
-				)?.baseUrl;
-				const used = usageForPiModel(snapshot, {
-					provider,
-					baseUrl,
-				})?.usedPercent;
+				const model = available.find((model) => model.provider === provider);
+				if (!model) continue;
+				const used = usageForPiModel(
+					snapshot,
+					model,
+					ctx.modelRegistry.isUsingOAuth(model),
+				)?.usedPercent;
 				if (used !== undefined && used >= USAGE_CUTOFF) {
 					blockedProviders.set(provider, used);
 				}

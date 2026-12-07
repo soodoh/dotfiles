@@ -14,6 +14,7 @@ const copilot = {
 	reasoning: true,
 };
 const codex = { provider: "openai-codex", id: "candidate", reasoning: true };
+const openai = { provider: "openai", id: "candidate", reasoning: true };
 const vertex = { provider: "google-vertex", id: "candidate", reasoning: true };
 const other = { provider: "google-vertex", id: "outside", reasoning: true };
 const modelId = (model: typeof copilot) => `${model.provider}/${model.id}`;
@@ -58,6 +59,7 @@ async function listModels(
 	options: {
 		scoped?: (typeof copilot)[];
 		usage?: { copilot?: number; openai?: number };
+		usingOAuth?: boolean;
 	} = {},
 ) {
 	const registerTool = vi.fn<ExtensionAPI["registerTool"]>();
@@ -73,7 +75,10 @@ async function listModels(
 	const result = await tool.execute("test", {}, undefined, undefined, {
 		model: copilot,
 		scopedModels: (options.scoped ?? []).map((model) => ({ model })),
-		modelRegistry: { getAvailable: () => [copilot, codex, vertex, other] },
+		modelRegistry: {
+			getAvailable: () => [copilot, codex, openai, vertex, other],
+			isUsingOAuth: () => options.usingOAuth ?? true,
+		},
 	} as unknown as ExtensionToolContext);
 	return result.details;
 }
@@ -86,6 +91,19 @@ test("excludes providers at or above the 95% cutoff while keeping unaffected pro
 	).toMatchObject({
 		eligible: [expect.objectContaining({ id: modelId(vertex) })],
 		blockedProviders: { "github-copilot": 95, "openai-codex": 98 },
+	});
+});
+
+test("OpenAI plan usage blocks a ChatGPT sign-in but not API-key billing", async () => {
+	const models = [modelId(openai)];
+	const usage = { openai: 98 };
+	expect(await listModels(models, { usage })).toMatchObject({
+		eligible: [],
+		blockedProviders: { openai: 98 },
+	});
+	expect(await listModels(models, { usage, usingOAuth: false })).toMatchObject({
+		eligible: [expect.objectContaining({ id: modelId(openai) })],
+		blockedProviders: {},
 	});
 });
 

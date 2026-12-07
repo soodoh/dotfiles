@@ -120,14 +120,16 @@ The statusline never fetches usage, resolves credentials, or coordinates with ot
 
 The number belongs to whoever bills the request, not the model's maker:
 
-| Pi provider                                                                      | Usage shown                                                                  |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `anthropic` (OAuth)                                                              | Claude subscription: 5-hour % used, then weekly % used faint, `(73% 26%)`    |
-| `openai-codex`                                                                   | ChatGPT subscription: 5-hour then faint weekly, else the tightest window's % |
-| `github-copilot`                                                                 | Copilot premium quota: % used, `(73%)`                                       |
-| `openrouter`                                                                     | Credits left                                                                 |
-| `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used, `(0%)`; `$X spent` without a budget                  |
-| Anthropic API key, CLIProxyAPI, Vertex, others                                   | Nothing (chip icon)                                                          |
+| Pi provider                                                                      | Usage shown                                                                    |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `anthropic` (OAuth)                                                              | Claude subscription: 5-hour % used, then weekly % used faint, `(73% 26%)`      |
+| `openai` (Sign in with ChatGPT) or `openai-codex` (OAuth)                        | ChatGPT plan allowance: 5-hour then faint weekly, else the tightest window's % |
+| `github-copilot`                                                                 | Copilot premium quota: % used, `(73%)`                                         |
+| `openrouter`                                                                     | Credits left                                                                   |
+| `llm-hub`, or any provider whose base URL matches a snapshot provider's endpoint | LLM Hub budget: % used, `(0%)`; `$X spent` without a budget                    |
+| Anthropic or OpenAI API key, CLIProxyAPI, Vertex, others                         | Nothing (chip icon)                                                            |
+
+The OpenAI number is the plan allowance for the account signed into SketchyBar's usage service, not a Pi-specific app limit. Use the same ChatGPT account and workspace in both.
 
 When usage isn't available (a sign-in is needed, or the service has no data yet), the model keeps the provider icon and omits the parentheses; Sketchybar's popover has the reason and the **Sign in…** action. A stale number (no successful refresh for three intervals, at least 15 minutes) keeps a trailing `!`, as in `(42% !)`. Times to reset, resets, and other detail stay in Sketchybar.
 

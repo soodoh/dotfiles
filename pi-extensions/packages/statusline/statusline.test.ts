@@ -487,6 +487,26 @@ describe("statusline extension", () => {
 		expect(h.render()).not.toContain("27%");
 	});
 
+	test("shows OpenAI plan usage for ChatGPT sign-in, not API-key billing", async () => {
+		await writeSnapshot([usageView("openai", "\uEC81", "83%")]);
+		const isUsingOAuth = vi.fn(() => true);
+		const h = harness({
+			settings: settings(["model"]),
+			model: {
+				name: "GPT-6.2 Sol",
+				provider: "openai",
+				baseUrl: "https://api.openai.com/v1",
+			},
+			modelRegistry: { getAvailable: () => [], isUsingOAuth },
+		});
+		expect(h.render()).toContain("\uEC81 GPT-6.2 Sol (83%)");
+
+		isUsingOAuth.mockReturnValue(false);
+		h.emit("model_select");
+		expect(h.render()).toContain("\uEC19 GPT-6.2 Sol");
+		expect(h.render()).not.toContain("83%");
+	});
+
 	test("ignores missing, foreign, or abandoned snapshots", async () => {
 		const h = harness({
 			settings: settings(["model"]),
