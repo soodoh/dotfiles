@@ -1,21 +1,15 @@
 import { matchesGlob } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import {
-	type ExtensionAPI,
-	readStoredCredential,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	defaultProviderUsageStore,
-	type ProviderUsageStore,
-} from "./provider-usage";
+import { readUsageSnapshot, usageForPiModel } from "./usage-snapshot";
 
 const USAGE_CUTOFF = 95;
 const THINKING_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
 
 export function registerReviewModels(
 	pi: ExtensionAPI,
-	usageStore: ProviderUsageStore = defaultProviderUsageStore,
+	usageSnapshotPath?: string,
 ): void {
 	pi.registerTool({
 		name: "review_loop_models",
@@ -35,7 +29,8 @@ export function registerReviewModels(
 			const liveScope = new Set(
 				ctx.scopedModels.map(({ model }) => `${model.provider}/${model.id}`),
 			);
-			const candidates = ctx.modelRegistry.getAvailable().flatMap((model) => {
+			const available = ctx.modelRegistry.getAvailable();
+			const candidates = available.flatMap((model) => {
 				const id = `${model.provider}/${model.id}`;
 				if (liveScope.size && !liveScope.has(id)) return [];
 				const matched = patterns.find((pattern) => {
@@ -57,10 +52,16 @@ export function registerReviewModels(
 			});
 			const providers = new Set(candidates.map(({ provider }) => provider));
 			const blockedProviders = new Map<string, number>();
+			// Recorded usage only: the usage service owns fetching.
+			const snapshot = readUsageSnapshot(usageSnapshotPath);
 			for (const provider of providers) {
-				const used = usageStore.cachedPercentUsed(provider, {
-					readStoredCredential,
-				});
+				const baseUrl = available.find(
+					(model) => model.provider === provider,
+				)?.baseUrl;
+				const used = usageForPiModel(snapshot, {
+					provider,
+					baseUrl,
+				})?.usedPercent;
 				if (used !== undefined && used >= USAGE_CUTOFF) {
 					blockedProviders.set(provider, used);
 				}

@@ -1,0 +1,236 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { tryLock } from "./lock";
+import { json, NOW, tempService } from "./test-support";
+import type { Credentials } from "./types";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+function jwt(payload: Record<string, unknown>): string {
+	return `e30.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+}
+
+const USAGE = "GET https://chatgpt.com/backend-api/wham/usage";
+const CREDITS =
+	"GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const CONSUME =
+	"POST https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
+const TOKEN = "POST https://auth.openai.com/oauth/token";
+
+const openaiCredentials = (expires: number): Credentials => ({
+	openai: {
+		type: "oauth",
+		access: jwt({
+			"https://api.openai.com/auth": { chatgpt_account_id: "acct" },
+		}),
+		refresh: "refresh-1",
+		expires,
+		accountId: "acct",
+	},
+});
+
+const usageBody = {
+	plan_type: "plus",
+	rate_limit: {
+		primary_window: { used_percent: 40, limit_window_seconds: 604800 },
+	},
+};
+
+function setup(options: Parameters<typeof tempService>[0]) {
+	const harness = tempService(options);
+	cleanups.push(harness.cleanup);
+	return harness;
+}
+
+describe("refresh", () => {
+	test("persists a rotated refresh token before using it, privately", async () => {
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 60_000),
+			routes: {
+				[TOKEN]: async (request) => {
+					const body = new URLSearchParams(await request.text());
+					expect(body.get("refresh_token")).toBe("refresh-1");
+					return json({
+						access_token: jwt({
+							"https://api.openai.com/auth": { chatgpt_account_id: "acct" },
+						}),
+						refresh_token: "refresh-2",
+						expires_in: 3600,
+					});
+				},
+				[USAGE]: () => json(usageBody),
+				[CREDITS]: () => json({ credits: [] }),
+			},
+		});
+		const snapshot = await h.service.refresh();
+		expect(snapshot.providers[0]?.brief).toBe("40%");
+		const stored = JSON.parse(readFileSync(h.paths.credentials, "utf8"));
+		expect(stored.openai.refresh).toBe("refresh-2");
+		expect(h.mode(h.paths.credentials)).toBe(0o600);
+		expect(JSON.stringify(snapshot)).not.toContain("refresh-2");
+		// Not due again within the refresh interval.
+		const calls = h.calls.length;
+		await h.service.refresh();
+		expect(h.calls.length).toBe(calls);
+	});
+
+	test("a rejected renewal requires sign-in once and stops further calls", async () => {
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW - 1),
+			routes: { [TOKEN]: () => json({ error: "refresh_token_reused" }, 400) },
+		});
+		const first = await h.service.refresh();
+		expect(first.providers[0]?.auth).toBe("reauth_required");
+		expect(first.providers[0]?.brief).toBe("!");
+		expect(h.notifications).toEqual([
+			"ChatGPT needs attention: Sign-in expired. Click its bar item to sign in again.",
+		]);
+		h.advance(60 * 60_000);
+		const calls = h.calls.length;
+		await h.service.refresh();
+		expect(h.calls.length).toBe(calls);
+		expect(h.notifications).toHaveLength(1);
+	});
+
+	test("transient failures keep last data and back off; rate limits survive force", async () => {
+		let status = 200;
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 3_600_000),
+			routes: {
+				[USAGE]: () =>
+					status === 200
+						? json(usageBody)
+						: json({}, status, { "retry-after": "600" }),
+				[CREDITS]: () => json({ credits: [] }),
+			},
+		});
+		await h.service.refresh();
+		status = 429;
+		h.advance(5 * 60_000);
+		const limited = await h.service.refresh();
+		expect(limited.providers[0]?.brief).toBe("40%");
+		const note = limited.providers[0]?.popup.find((row) =>
+			row.value?.includes("Rate limited"),
+		);
+		expect(note?.kind).toBe("note");
+		const calls = h.calls.length;
+		h.advance(5 * 60_000);
+		await h.service.refresh({ force: true });
+		expect(h.calls.length).toBe(calls);
+	});
+
+	test("a busy lock returns current data without network work", async () => {
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 3_600_000),
+			routes: {
+				[USAGE]: () => json(usageBody),
+				[CREDITS]: () => json({ credits: [] }),
+			},
+		});
+		const held = tryLock(h.paths.lock);
+		try {
+			const snapshot = await h.service.refresh();
+			expect(snapshot.providers[0]?.auth).toBe("ok");
+			expect(h.calls).toHaveLength(0);
+		} finally {
+			held?.release();
+		}
+	});
+
+	test("an API key provider retries by itself once the key changes", async () => {
+		const env: Record<string, string> = { LLM_HUB_API_KEY: "old" };
+		const h = setup({
+			providers: ["llm-hub"],
+			env,
+			settings: {
+				"llm-hub": {
+					apiKeyEnv: "LLM_HUB_API_KEY",
+					baseUrl: "https://hub.example",
+				},
+			},
+			routes: {
+				"GET https://hub.example/key/info": (request) =>
+					request.headers.get("authorization") === "Bearer new"
+						? json({ info: { spend: 3.25, max_budget: null } })
+						: json({ error: { message: "invalid" } }, 401),
+			},
+		});
+		const rejected = await h.service.refresh();
+		expect(rejected.providers[0]?.auth).toBe("reauth_required");
+		expect(h.notifications[0]).toContain(
+			"Update LLM_HUB_API_KEY in mise secrets",
+		);
+		h.advance(10 * 60_000);
+		await h.service.refresh();
+		expect(h.calls).toHaveLength(1);
+		env.LLM_HUB_API_KEY = "new";
+		const recovered = await h.service.refresh();
+		expect(recovered.providers[0]?.auth).toBe("ok");
+		expect(recovered.providers[0]?.brief).toBe("$3.25 spent");
+	});
+
+	test("a missing key is signed-out without any request", async () => {
+		const h = setup({
+			providers: ["openrouter"],
+			settings: { openrouter: { apiKeyEnv: "OPENROUTER_API_KEY" } },
+			routes: {},
+		});
+		const snapshot = await h.service.refresh();
+		expect(snapshot.providers[0]?.auth).toBe("signed_out");
+		expect(h.calls).toHaveLength(0);
+		expect(h.mode(h.paths.snapshot)).toBe(0o600);
+	});
+});
+
+describe("reset", () => {
+	test("spends only a credit the server still lists, then refreshes", async () => {
+		const consumed: unknown[] = [];
+		const h = setup({
+			providers: ["openai"],
+			credentials: openaiCredentials(NOW + 3_600_000),
+			routes: {
+				[USAGE]: () => json(usageBody),
+				[CREDITS]: () =>
+					json({
+						credits: consumed.length
+							? []
+							: [
+									{
+										id: "credit_1",
+										status: "available",
+										expires_at: NOW / 1000 + 86400,
+									},
+								],
+					}),
+				[CONSUME]: async (request) => {
+					consumed.push(await request.json());
+					return json({ code: "reset" });
+				},
+			},
+		});
+		const missing = await h.service.reset("openai", "credit_9");
+		expect(missing.outcome).toEqual({
+			ok: false,
+			message: "That reset is no longer available",
+		});
+		expect(consumed).toHaveLength(0);
+		const spent = await h.service.reset("openai", "credit_1");
+		expect(spent.outcome.ok).toBe(true);
+		expect(consumed).toEqual([
+			{ credit_id: "credit_1", redeem_request_id: expect.any(String) },
+		]);
+		expect(spent.snapshot.providers[0]?.popup).toContainEqual({
+			kind: "detail",
+			title: "Limit resets",
+			value: "None available",
+		});
+		expect(h.notifications).toContain("ChatGPT: ChatGPT limits reset");
+	});
+});

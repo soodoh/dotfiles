@@ -5,7 +5,7 @@ struct Entry {
   static func main() {
     let environment = ProcessInfo.processInfo.environment
     let mode = CommandLine.arguments.dropFirst().first ?? ""
-    let reader = UsageReader(environment: environment)
+    let cli = UsageCLI(environment: environment)
     do {
       let configDirectory =
         environment["CONFIG_DIR"]
@@ -13,22 +13,28 @@ struct Entry {
       let binary = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
       let palette = Palette(environment: environment)
       let bar = try BarClient.live(environment: environment)
-      let controller = BarController(
+      let cacheRoot =
+        environment["XDG_CACHE_HOME"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? "\(environment["HOME"] ?? NSHomeDirectory())/.cache"
+      var controller = BarController(
         bar: bar,
         configDirectory: configDirectory,
         binary: binary,
         palette: palette
       )
+      controller.stateDirectory = URL(fileURLWithPath: cacheRoot).appendingPathComponent(
+        "sketchybar")
+      controller.launch = { arguments in
+        try spawnDetached(
+          binary, arguments, environment: environment, log: cli.diagnosticsPath)
+      }
       let aerospace = AeroSpaceClient.live(environment: environment)
       let metricsController = MetricsController(
         bar: bar,
         metrics: SystemMetrics.live(environment: environment, aerospace: aerospace)
       )
       func workspaceController() -> WorkspaceController {
-        let cacheRoot =
-          environment["XDG_CACHE_HOME"].flatMap { $0.isEmpty ? nil : $0 }
-          ?? "\(environment["HOME"] ?? NSHomeDirectory())/.cache"
-        return WorkspaceController(
+        WorkspaceController(
           bar: bar,
           aerospace: aerospace,
           configDirectory: configDirectory,
@@ -42,7 +48,15 @@ struct Entry {
       case "appearance": try controller.appearance()
       case "setup": try controller.setup()
       case "layout": try controller.layout()
-      case "refresh": try controller.render(reader.read())
+      case "refresh": try controller.render(cli.read())
+      case "action":
+        try controller.action(
+          row: environment["NAME"] ?? "", arguments: Array(CommandLine.arguments.dropFirst(2)))
+      case "run-action":
+        // Detached from Sketchybar: may wait minutes for a browser sign-in.
+        let command = try usageActionCommand(Array(CommandLine.arguments.dropFirst(2)))
+        let snapshot = try (try? cli.call(command)) ?? cli.read()
+        try controller.render(snapshot)
       case "popup":
         try controller.popup(name: environment["NAME"] ?? "", sender: environment["SENDER"] ?? "")
       case "guard": try controller.guardClick(name: environment["NAME"] ?? "")
@@ -81,7 +95,7 @@ struct Entry {
         )
       default:
         throw HelperError(
-          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|guard|front-app|metric|workspaces-setup|workspaces-refresh"
+          "Usage: sketchybar-helper appearance|setup|layout|refresh|popup|action|run-action|guard|front-app|metric|workspaces-setup|workspaces-refresh"
         )
       }
     } catch {
@@ -97,10 +111,10 @@ struct Entry {
       }
       let message =
         (error as? HelperError)?.description ?? "Sketchybar helper \(mode) failed: \(detail)"
-      if mode == "refresh" {
+      if ["refresh", "action", "run-action"].contains(mode) {
         appendDiagnostics(
           Data("\(ISO8601DateFormatter().string(from: Date())) \(message)\n".utf8),
-          path: reader.diagnosticsPath)
+          path: cli.diagnosticsPath)
       } else {
         FileHandle.standardError.write(Data((message + "\n").utf8))
         exit(1)

@@ -1,0 +1,23 @@
+{
+	"name": "ai-usage",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"packageManager": "bun@1.4.5",
+	"description": "Single-owner AI subscription usage service rendered by Sketchybar and read by agent statuslines.",
+	"bin": {
+		"ai-usage": "./src/cli.ts"
+	},
+	"scripts": {
+		"check": "biome check .",
+		"check:write": "biome check --write .",
+		"ci": "bun run check && bun run typecheck && bun run test",
+		"test": "bun test",
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.10",
+		"@types/bun": "^1.4.5",
+		"typescript": "^7.0.2"
+	}
+}

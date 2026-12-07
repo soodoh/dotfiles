@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct BarController {
@@ -7,6 +8,12 @@ struct BarController {
   var palette: Palette
   var sections = Section.defaults
   var notches: () throws -> [NotchedDisplay] = nativeNotches
+  /// Pin/arm state for usage popovers; never credentials.
+  var stateDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
+  var pointer: () -> CGPoint? = { CGEvent(source: nil)?.location }
+  var pause: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }
+  /// Starts `sketchybar-helper run-action …` outside Sketchybar's script limit.
+  var launch: ([String]) throws -> Void = { _ in }
 
   func script(_ arguments: String...) -> String {
     helperCommand(
@@ -243,10 +250,7 @@ struct BarController {
     let names = state.items.filter {
       $0 == "notch.ai_usage.providers" || ($0.hasPrefix("notch.") && accountItem($0))
     }
-    let parts = try names.map { UsagePart(item: try bar.query($0, as: ItemState.self)) }
-    let fit =
-      layout.available.map { fitUsage(parts, available: $0) }
-      ?? UsageFit(fontSize: 12, caps: parts.map { _ in 0 })
+    let groups = try names.map { try NotchUsageGroup(name: $0, state: state, bar: bar) }
     var c = guardCommands(displays: displays, state: state)
     c.command("--bar", "notch_width=\(layout.gap)")
     if state.topmost != "off" { c.args.append("topmost=off") }
@@ -258,7 +262,7 @@ struct BarController {
         }
       } else if accountOrRow(name) {
         c.set(name, ["display=\(layout.regular)"])
-        if layout.regular == "0" { c.set(name, ["popup.drawing=off"]) }
+        if layout.regular == "0", accountItem(name) { c.set(name, ["popup.drawing=off"]) }
       }
     }
     for section in sections where state.items.contains(section.name) {
@@ -267,25 +271,10 @@ struct BarController {
         c.set("notch." + section.name, ["position=right"])
       }
     }
-    for (index, name) in names.enumerated() {
-      let cap = fit.caps[index]
-      c.set(
-        name,
-        [
-          "position=e", "label.font.size=\(fit.fontSize)", "icon.font.size=\(fit.fontSize)",
-          "label.max_chars=\(cap)", "scroll_texts=\(cap > 0 ? "on" : "off")",
-        ])
-    }
+    fitNotchUsage(groups, available: layout.available, palette: palette, commands: &c)
     if layout.notch == "0", state.items.contains("notch.stats") {
       c.set("notch.stats", ["popup.drawing=off"])
     }
-    try bar.apply(c)
-  }
-  func popup(name: String, sender: String) throws {
-    guard name == "notch.stats" || accountItem(name) else { return }
-    guard sender == "mouse.entered" || sender == "mouse.exited" else { return }
-    var c = Commands()
-    c.set(name, ["popup.drawing=\(sender == "mouse.entered" ? "on" : "off")"])
     try bar.apply(c)
   }
   func guardClick(name: String) throws {
@@ -295,96 +284,6 @@ struct BarController {
     var c = Commands()
     c.command("--reorder", name)
     c.set(name, ["background.drawing=toggle"])
-    try bar.apply(c)
-  }
-  func render(_ usage: UsageSnapshot, now: Date = Date()) throws {
-    let state: BarState = try bar.query("bar")
-    var c = Commands()
-    var wanted: Set<String> = []
-    let formatter = PopupFormatter(now: now)
-    var accounts: [(name: String, label: String, disabled: Bool, rows: [PopupRow])] = []
-    if let copilot = usage.copilot {
-      accounts.append(
-        (
-          "ai_usage.copilot", " \(copilot.summary)\(copilot.stale ? " !" : "")", false,
-          formatter.rows(copilot)
-        ))
-    }
-    accounts += usage.proxyAccounts.map {
-      (
-        "ai_usage.proxy." + $0.key, "\u{EC81}  \($0.summary)\($0.stale == true ? " !" : "")",
-        $0.disabled == true, formatter.rows($0)
-      )
-    }
-    for prefix in ["", "notch."] {
-      let anchor = prefix + "ai_usage.providers"
-      guard state.items.contains(anchor) else { continue }
-      let notch = !prefix.isEmpty
-      c.set(
-        anchor,
-        [
-          "drawing=\(usage.directText.isEmpty ? "off" : "on")", "icon.drawing=off",
-          "label=\(usage.directText)", "label.color=\(palette.accent)",
-          "label.padding_right=\(accounts.isEmpty ? BarStyle.gutter : 0)",
-        ])
-      var previous = anchor
-      for (index, account) in accounts.enumerated() {
-        let name = prefix + account.name
-        wanted.insert(name)
-        if !state.items.contains(name) {
-          c.command("--clone", name, anchor)
-          c.set(
-            name,
-            [
-              "popup.drawing=off", "label.max_chars=0", "scroll_texts=off",
-              "icon.font.size=\(notch ? 12 : 14)",
-            ])
-        }
-        let color = account.disabled ? palette.dimmed : palette.accent
-        let separator = index > 0 || !usage.directText.isEmpty
-        // Leading spaces in a text box shift paint without extending
-        // glyph-path width. The dot uses its native icon slot instead.
-        // Its 2–3px bearing needs unequal box padding for equal visual gaps.
-        c.set(
-          name,
-          [
-            "position=\(notch ? "e" : "right")", "drawing=on", "width=dynamic", "padding_left=0",
-            "padding_right=0", "background.drawing=off",
-            "icon=·", "icon.drawing=\(separator ? "on" : "off")", "icon.width=dynamic",
-            "icon.color=\(color)", "icon.padding_left=10", "icon.padding_right=15",
-            "label=\(account.label)",
-            "label.color=\(color)", "label.width=dynamic",
-            "label.padding_left=\(separator ? 0 : BarStyle.gutter)",
-            "label.padding_right=\(index == accounts.count - 1 ? BarStyle.gutter : 0)",
-            "update_freq=0", "updates=on", "click_script=",
-          ] + popupProperties(height: 26))
-        if !notch { c.set(name, ["icon.font.size=14"]) }
-        if notch, usage.directText.isEmpty, index == 0 {
-          c.set(name, ["padding_left=\(BarStyle.notchInset)"])
-        }
-        c.command("--subscribe", name, "mouse.entered", "mouse.exited")
-        c.command("--move", name, notch ? "after" : "before", previous)
-        for (rowIndex, row) in account.rows.enumerated() {
-          let detail = name + ".detail.\(rowIndex)"
-          wanted.insert(detail)
-          if !state.items.contains(detail) { c.command("--add", "item", detail, "popup." + name) }
-          c.set(detail, row.properties(palette: palette))
-          if rowIndex > 0 { c.command("--move", detail, "after", name + ".detail.\(rowIndex - 1)") }
-        }
-        previous = name
-      }
-    }
-    // Remove children before parents regardless of native item reordering.
-    let obsolete = state.items.filter { accountOrRow($0) && !wanted.contains($0) }
-    for name in obsolete.filter({ $0.contains(".detail.") })
-      + obsolete.filter({ !$0.contains(".detail.") })
-    { c.command("--remove", name) }
-    if state.items.contains("right_separator.ai") {
-      c.set(
-        "right_separator.ai",
-        ["drawing=\(usage.directText.isEmpty && accounts.isEmpty ? "off" : "on")"])
-    }
-    c.command("--trigger", "notch_usage_change")
     try bar.apply(c)
   }
 }

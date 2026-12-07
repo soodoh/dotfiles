@@ -79,9 +79,12 @@ final class LayoutTests {
     var controller = fake.controller()
     fake.displays = [display(1, native: 73, width: 1280), display(2, native: 99, width: 2560)]
     controller.notches = { [NotchedDisplay(id: 73, notchWidth: 185)] }
-    var a = accountFixture()
-    a["summary"] = String(repeating: "S100%/W100% ", count: 8)
-    let usage = try snapshot([a, accountFixture("b")])
+    let long = providerFixture(
+      "openai",
+      compact: [
+        "kind": "text", "text": String(repeating: "S100%/W100% ", count: 8), "level": "ok",
+      ])
+    let usage = try snapshot([long, providerFixture()])
     try controller.render(usage, now: testNow)
     try controller.layout()
     let names = fake.order.filter {
@@ -98,14 +101,14 @@ final class LayoutTests {
     try requireEqual(fake.items["notch.volume"]?["position"], "right")
     try requireEqual(fake.items["notch.battery"]?["position"], "right")
     try requireEqual(fake.properties["topmost"], "off")
-    try controller.render(snapshot([], direct: "12%"), now: testNow)
+    try controller.render(snapshot([providerFixture()]), now: testNow)
     try controller.layout()
-    try requireEqual(fake.items["notch.ai_usage.providers"]?["label.max_chars"], "0")
-    try requireEqual(fake.items["notch.ai_usage.providers"]?["scroll_texts"], "off")
-    try requireEqual(fake.items["notch.ai_usage.providers"]?["label.font.size"], "12")
+    try requireEqual(fake.items["notch.ai_usage.copilot"]?["label.max_chars"], "0")
+    try requireEqual(fake.items["notch.ai_usage.copilot"]?["scroll_texts"], "off")
+    try requireEqual(fake.items["notch.ai_usage.copilot"]?["label.font.size"], "12")
     controller.notches = { [] }
     try controller.layout()
-    try requireEqual(fake.items["notch.ai_usage.providers"]?["display"], "0")
+    try requireEqual(fake.items["notch.ai_usage.copilot"]?["display"], "0")
   }
   func testSectionGeometryAndMembership() throws {
     let fake = FakeBar()

@@ -44,6 +44,8 @@ jobs:
         run: bun run --cwd pi-extensions typecheck
       - name: Test Pi extensions with coverage
         run: bun run --cwd pi-extensions test:coverage
+      - name: Check the ai-usage service
+        run: bun ci --cwd ai-usage && bun run --cwd ai-usage ci
 
   ubuntu:
     needs: agents-fast

@@ -122,11 +122,15 @@ final class NativeTests {
         try requireEqual(first.icon?.paddingLeft, first.label?.paddingRight)
         try controller.layout()
         try waitPopup(bar, name, "on")
-        let usage = try UsageReader(environment: environment).read()
+        let usage = try UsageCLI(environment: environment).read()
         try controller.render(usage)
         try controller.layout()
         try waitPopup(bar, name, "on")
+        // Moving into the popover keeps it open so its action rows are clickable.
         move(CGPoint(x: point.x, y: center(bounds).y))
+        Thread.sleep(forTimeInterval: 0.5)
+        try waitPopup(bar, name, "on")
+        move(CGPoint(x: point.x, y: point.y + 700))
         try waitPopup(bar, name, "off")
         checked += 1
       }

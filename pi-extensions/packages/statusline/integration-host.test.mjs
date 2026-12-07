@@ -81,7 +81,7 @@ if (process.argv[2] !== "worker") {
 		assert.equal(
 			providerReads,
 			0,
-			"Omitted provider_usage performed auth/discovery",
+			"The footer must not read provider auth or discovery",
 		);
 		askForModels = true;
 		await fixture.session.prompt("Check the review loop model candidates");
@@ -113,6 +113,6 @@ if (process.argv[2] !== "worker") {
 		fixture.session.dispose();
 	}
 	console.log(
-		"PASS statusline: native settings, omitted-provider isolation, and cache-only review model tool",
+		"PASS statusline: native settings, credential-free footer, and snapshot-only review model tool",
 	);
 }

@@ -172,7 +172,9 @@ or `command cc` for the C compiler in Fish.
 
 Mise merges the UI defaults and statusline into `~/.claude/settings.json`
 without replacing unrelated preferences, hooks, or plugins. The statusline
-shows model, effort, Git status, context, and quota when Claude provides it.
+shows the billing provider's icon and usage beside the model, then effort, Git
+status, and context. Usage comes from the shared [`ai-usage`](ai-usage/README.md)
+snapshot that SketchyBar keeps current.
 Update Claude through mise, not its self-updater.
 Each profile’s tracked skills are linked into `~/.claude/skills` (check `/skills`),
 with a profile-specific rule under `~/.claude/rules/`. Back up or move conflicting local

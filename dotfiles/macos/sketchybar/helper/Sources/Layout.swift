@@ -79,10 +79,13 @@ struct UsagePart {
   var text: String
   var icon: String = ""
   var iconPadding: Int = 0
-  init(text: String, icon: String = "", iconPadding: Int = 0) {
+  /// Fixed pixels that do not scale with font size (stacked-number reservation).
+  var extra: Int = 0
+  init(text: String, icon: String = "", iconPadding: Int = 0, extra: Int = 0) {
     self.text = text
     self.icon = icon
     self.iconPadding = iconPadding
+    self.extra = extra
   }
   init(item: ItemState) {
     text = item.geometry?.drawing == "on" ? item.label?.value ?? "" : ""
@@ -112,7 +115,7 @@ func groupWidth(_ parts: [UsagePart], size: Int, caps: [Int]? = nil) -> Int {
     let text =
       cap > 0 ? String(String.UnicodeScalarView(part.text.unicodeScalars.prefix(cap))) : part.text
     return sum + textWidth(text, size: size) + textWidth(part.icon, size: size)
-      + max(0, part.iconPadding)
+      + max(0, part.iconPadding) + max(0, part.extra)
   }
 }
 

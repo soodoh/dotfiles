@@ -31,10 +31,26 @@ afterEach(async () => {
 	await rm(home, { recursive: true, force: true });
 });
 
-function run(input: string): string {
+function run(input: string, extra: Record<string, string> = {}): string {
+	const env: Record<string, string | undefined> = {
+		...process.env,
+		HOME: home,
+		XDG_CACHE_HOME: join(home, ".cache"),
+		GIT_CONFIG_NOSYSTEM: "1",
+		...extra,
+	};
+	for (const key of [
+		"AI_USAGE_SNAPSHOT",
+		"CLAUDE_CODE_USE_BEDROCK",
+		"CLAUDE_CODE_USE_VERTEX",
+		"CLAUDE_CODE_USE_FOUNDRY",
+	]) {
+		if (!(key in extra)) delete env[key];
+	}
+	if (!("ANTHROPIC_BASE_URL" in extra)) delete env.ANTHROPIC_BASE_URL;
 	return execFileSync("sh", ["-c", command], {
 		cwd: home,
-		env: { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1" },
+		env,
 		encoding: "utf8",
 		input,
 		timeout: 5000,
@@ -56,22 +72,58 @@ test("the configured command renders Claude input and reads the current workspac
 			effort: { level: "high" },
 			fast_mode: true,
 			context_window: { used_percentage: 72.4, context_window_size: 200000 },
-			rate_limits: {
-				five_hour: { used_percentage: 0 },
-				seven_day: { used_percentage: 99, resets_at: 1 },
-				spend_limit: { used_percentage: 125 },
-			},
 		}),
 	).split("\n");
+	// Without a usage snapshot the model keeps the generic chip and no number.
 	expect(lines).toEqual([
-		"Opus (fast) | high | fixture +1 *1 ?1 | ctx 72.4%/200k",
-		"Claude usage: 5h 0% | spend 125%",
+		"\uEC19 Opus (fast) | high | fixture +1 *1 ?1 | ctx 72.4%/200k",
 	]);
 });
 
-test("missing context and quota are not treated as zero; invalid JSON is quiet", () => {
-	expect(run('{"context_window":null,"rate_limits":null}')).toBe(
-		"Claude | ctx ?",
+test("shows the billing provider's single number from the shared snapshot", async () => {
+	await mkdir(join(home, ".cache/ai-usage"), { recursive: true });
+	const provider = (
+		id: string,
+		icon: string,
+		brief: string,
+		baseUrls: string[] = [],
+	) => ({
+		id,
+		icon,
+		auth: "ok",
+		brief,
+		baseUrls,
+	});
+	await writeFile(
+		join(home, ".cache/ai-usage/snapshot.json"),
+		JSON.stringify({
+			schema: 1,
+			generatedAt: Date.now(),
+			providers: [
+				provider("anthropic", "\uEC82", "27%"),
+				provider("llm-hub", "\u{F01D7}", "$4.50 spent", [
+					"https://hub.example",
+				]),
+			],
+		}),
 	);
+	const input =
+		'{"model":{"display_name":"Claude Opus 5.5"},"context_window":null}';
+	expect(run(input)).toBe("\uEC82 Opus 5.5 (27%) | ctx ?");
+	expect(run(input, { ANTHROPIC_BASE_URL: "https://hub.example/v1" })).toBe(
+		"\u{F01D7} Opus 5.5 ($4.50 spent) | ctx ?",
+	);
+	// Gateways the snapshot doesn't know bill elsewhere: no subscription number.
+	const gateways: Record<string, string>[] = [
+		{ ANTHROPIC_BASE_URL: "https://other.example" },
+		{ CLAUDE_CODE_USE_BEDROCK: "1" },
+	];
+	for (const extra of gateways) {
+		expect(run(input, extra)).toBe("\uEC19 Opus 5.5 | ctx ?");
+	}
+});
+
+test("missing context is not treated as zero; invalid JSON is quiet", () => {
+	expect(run('{"context_window":null}')).toBe("\uEC19 Claude | ctx ?");
 	expect(run("{")).toBe("");
 });

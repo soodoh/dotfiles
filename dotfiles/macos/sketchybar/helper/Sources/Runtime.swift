@@ -42,6 +42,34 @@ func runProcess(_ executable: String, _ arguments: [String], environment: [Strin
     status: process.terminationStatus, output: data, diagnostics: try Data(contentsOf: temporary))
 }
 
+/// Start a process in its own session so it outlives Sketchybar's 60-second
+/// script limit (browser sign-ins can take minutes). Output goes to `log`.
+func spawnDetached(
+  _ executable: String, _ arguments: [String], environment: [String: String], log: String
+) throws {
+  var attributes: posix_spawnattr_t?
+  posix_spawnattr_init(&attributes)
+  defer { posix_spawnattr_destroy(&attributes) }
+  posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID))
+  var actions: posix_spawn_file_actions_t?
+  posix_spawn_file_actions_init(&actions)
+  defer { posix_spawn_file_actions_destroy(&actions) }
+  try? FileManager.default.createDirectory(
+    at: URL(fileURLWithPath: log).deletingLastPathComponent(), withIntermediateDirectories: true)
+  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+  posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+  posix_spawn_file_actions_addopen(&actions, 2, log, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+  let argv = ([executable] + arguments).map { strdup($0) } + [nil]
+  let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+  defer {
+    for pointer in argv { free(pointer) }
+    for pointer in envp { free(pointer) }
+  }
+  var pid: pid_t = 0
+  let status = posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
+  guard status == 0 else { throw HelperError("Cannot start background action") }
+}
+
 func executable(_ name: String, environment: [String: String]) -> String? {
   if name.contains("/") { return FileManager.default.isExecutableFile(atPath: name) ? name : nil }
   return (environment["PATH"] ?? "/opt/homebrew/bin:/usr/bin:/bin").split(separator: ":")
@@ -120,6 +148,7 @@ struct Display: Decodable {
 struct ItemState: Decodable {
   struct Text: Decodable {
     var value: String?
+    var color: String?
     var drawing: String?
     var font: String?
     var width: Int?
@@ -159,6 +188,8 @@ struct Palette {
   var border: String
   var active: String
   var itemBackground: String
+  var warning: String
+  var error: String
   init(environment: [String: String]) {
     accent = environment["ACCENT_COLOR"] ?? "0xffffffff"
     dimmed = environment["DIMMED_COLOR"] ?? "0x88ffffff"
@@ -166,6 +197,8 @@ struct Palette {
     border = environment["INACTIVE_BORDER_COLOR"] ?? "0x44ffffff"
     active = environment["ACTIVE_COLOR"] ?? "0x88FF00FF"
     itemBackground = environment["ITEM_BG_COLOR"] ?? "0xff353c3f"
+    warning = environment["WARNING_COLOR"] ?? "0xfff9e2af"
+    error = environment["ERROR_COLOR"] ?? "0xfff38ba8"
   }
   var environmentArguments: [String] {
     [
@@ -175,6 +208,8 @@ struct Palette {
       "INACTIVE_BORDER_COLOR=\(border)",
       "ACTIVE_COLOR=\(active)",
       "ITEM_BG_COLOR=\(itemBackground)",
+      "WARNING_COLOR=\(warning)",
+      "ERROR_COLOR=\(error)",
     ]
   }
 }

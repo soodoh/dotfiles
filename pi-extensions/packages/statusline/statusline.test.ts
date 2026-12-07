@@ -1,21 +1,13 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import {
-	type ExtensionAPI,
-	type ExtensionContext,
-	readStoredCredential,
+import type {
+	ExtensionAPI,
+	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-
-vi.mock("@earendil-works/pi-coding-agent", async (original) => ({
-	...(await original<typeof import("@earendil-works/pi-coding-agent")>()),
-	readStoredCredential: vi.fn(),
-}));
-
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
 	FAST_CHANGED_EVENT,
@@ -26,13 +18,19 @@ import {
 } from "../shared/cliproxyapi-speed";
 import statusline from "./index";
 import { createGitStatusStore, type GitStatusStore } from "./src/git-status";
-import {
-	createProviderUsageStore,
-	type ModelLike,
-	type ModelRegistryLike,
-	type ProviderUsageStore,
-	type ProviderUsageTarget,
-} from "./src/provider-usage";
+
+type ModelLike = {
+	name?: string;
+	id?: string;
+	provider?: string;
+	baseUrl?: string;
+	contextWindow?: number;
+};
+type ModelRegistryLike = {
+	getAvailable: () => unknown;
+	getApiKeyForProvider?: (provider: string) => Promise<string | undefined>;
+	isUsingOAuth?: (model: ModelLike) => boolean;
+};
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -50,7 +48,6 @@ type Context = {
 	modelRegistry?: ModelRegistryLike;
 	sessionManager?: { getBranch?(): unknown[]; getCwd?(): string };
 	getContextUsage?: ExtensionContext["getContextUsage"];
-	readStoredCredential?: typeof readStoredCredential;
 	settings?: Settings;
 };
 type FooterFactory = Exclude<
@@ -110,7 +107,6 @@ function fakeGitStatusStore(
 
 function harness(
 	overrides: Partial<Context> & {
-		usageStore?: ProviderUsageStore;
 		gitStatusStore?: GitStatusStore;
 		beforeRegister?: (pi: ReturnType<typeof createPi>) => void;
 	} = {},
@@ -129,13 +125,12 @@ function harness(
 			compaction: { enabled: true },
 		},
 	);
-	vi.mocked(readStoredCredential).mockImplementation(
-		overrides.readStoredCredential ?? (() => undefined),
-	);
-	const usageStore = overrides.usageStore ?? createProviderUsageStore();
 	const gitStatusStore = overrides.gitStatusStore ?? createGitStatusStore();
 	overrides.beforeRegister?.(pi);
-	statusline(pi as unknown as ExtensionAPI, { usageStore, gitStatusStore });
+	statusline(pi as unknown as ExtensionAPI, {
+		gitStatusStore,
+		usageSnapshotPath: snapshotPath,
+	});
 	const data = {
 		getGitBranch: () => "main",
 		getAvailableProviderCount: () => 0,
@@ -170,7 +165,6 @@ function harness(
 			getAvailable: () => [],
 			getApiKeyForProvider: async () => undefined,
 		},
-		readStoredCredential: () => undefined,
 		sessionManager: { getBranch: () => [] },
 		getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }),
 		...overrides,
@@ -185,7 +179,6 @@ function harness(
 	return {
 		pi,
 		ctx,
-		usageStore,
 		emit,
 		setFooter,
 		setWidget,
@@ -206,13 +199,30 @@ function settings(sections: unknown): Settings {
 	return { compaction: { enabled: true }, statusline: { sections } };
 }
 
-beforeEach(async () => {
-	vi.stubEnv("CLIPROXYAPI_MANAGEMENT_KEY", undefined);
-	const cacheDir = await tempDir("pi-statusline-provider-cache");
-	vi.stubEnv(
-		"PI_PROVIDER_USAGE_CACHE_PATH",
-		join(cacheDir, "provider-usage.json"),
+let snapshotPath = "";
+
+/** What the usage service writes; the statusline only reads it. */
+async function writeSnapshot(
+	providers: Record<string, unknown>[],
+	generatedAt = Date.now(),
+) {
+	await writeFile(
+		snapshotPath,
+		JSON.stringify({ schema: 1, generatedAt, providers }),
 	);
+}
+
+function usageView(
+	id: string,
+	icon: string,
+	brief: string,
+	extra: Record<string, unknown> = {},
+) {
+	return { id, icon, auth: "ok", brief, baseUrls: [], ...extra };
+}
+
+beforeEach(async () => {
+	snapshotPath = join(await tempDir("pi-statusline-usage"), "snapshot.json");
 });
 
 afterEach(async () => {
@@ -432,151 +442,116 @@ describe("statusline extension", () => {
 		expect(h.footer().render(0)).toEqual([]);
 	});
 
-	test("handles async model discovery and puts provider usage on the default second row", async () => {
-		const fetchMock = vi.fn(async () =>
-			Response.json({ five_hour: { used_percent: 10 } }),
-		);
-		vi.stubGlobal("fetch", fetchMock);
-		const h = harness({
-			gitStatusStore: fakeGitStatusStore(),
-			settings: { compaction: { enabled: true } },
-			model: {
-				name: "Claude Sonnet Test",
-				id: "sonnet-test",
-				provider: "anthropic",
-				contextWindow: 1000,
-			},
-			modelRegistry: {
-				getAvailable: async () => [{ provider: "anthropic" }],
-				getApiKeyForProvider: async () => "active-anthropic-token",
-				isUsingOAuth: () => true,
-			},
-			readStoredCredential: (provider) =>
-				provider === "anthropic"
-					? {
-							type: "oauth",
-							access: "active-anthropic-token",
-							refresh: "active-anthropic-refresh",
-							expires: Date.now() + 60_000,
-						}
-					: undefined,
-		});
-		await vi.waitFor(() => expect(h.render()).toContain("\uEC82 10%"));
-		const lines = h.footer().render(120);
-		expect(lines).toHaveLength(2);
-		expect(lines[0]).toContain("Sonnet Test");
-		expect(lines[1]).toContain("\u001b[38;2;215;135;175m\uEC82 10%\u001b[0m");
-		expect(fetchMock).toHaveBeenCalledOnce();
-	});
-
-	test("uses stored GitHub Copilot refresh credential for OAuth usage", async () => {
-		const fetchMock = vi.fn(async () =>
-			Response.json({
-				quotaSnapshots: { premiumInteractions: { percent_used: 42 } },
+	test("model shows the billing provider's icon and one number from the snapshot", async () => {
+		await writeSnapshot([
+			usageView("anthropic", "\uEC82", "27%"),
+			usageView("copilot", "\uF09B", "27% · 20d"),
+			usageView("openai", "\uEC81", "!", { auth: "reauth_required" }),
+			usageView("llm-hub", "\u{F01D7}", "$4.50 spent", {
+				baseUrls: ["https://hub.example"],
 			}),
-		);
-		vi.stubGlobal("fetch", fetchMock);
+		]);
+		const isUsingOAuth = vi.fn(() => true);
 		const h = harness({
-			settings: settings(["provider_usage"]),
-			model: { id: "copilot", provider: "github-copilot" },
-			modelRegistry: {
-				getAvailable: () => [],
-				getApiKeyForProvider: async () => "provider-token",
-				isUsingOAuth: () => true,
-			},
-			readStoredCredential: (provider) =>
-				provider === "github-copilot"
-					? {
-							type: "oauth",
-							access: "stored-access-token",
-							refresh: "stored-refresh-token",
-							expires: Date.now() + 60_000,
-						}
-					: undefined,
+			settings: settings(["model"]),
+			model: { name: "Claude Opus 5.5", id: "opus", provider: "anthropic" },
+			modelRegistry: { getAvailable: () => [], isUsingOAuth },
 		});
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
-		expect(fetchMock.mock.calls[0]).toBeDefined();
-		const init = (
-			fetchMock.mock.calls as unknown as [unknown, RequestInit][]
-		)[0][1];
-		expect(init.headers).toMatchObject({
-			Authorization: "token stored-refresh-token",
-		});
-		expect(h.render()).toBeDefined();
+		expect(h.render()).toContain("\uEC82 Opus 5.5 (27%)");
+		expect(h.render()).not.toContain("\uEC19");
+		for (const [model, expected] of [
+			[
+				{ name: "GPT-6.2", provider: "github-copilot" },
+				"\uF09B GPT-6.2 (27% · 20d)",
+			],
+			// A custom Pi provider pointed at a known gateway bills through it.
+			[
+				{ name: "Sonnet", provider: "work", baseUrl: "https://hub.example/v1" },
+				"\u{F01D7} Sonnet ($4.50 spent)",
+			],
+			[{ name: "Gemini", provider: "google-vertex" }, "\uEC19 Gemini"],
+		] as const) {
+			h.ctx.model = model;
+			h.emit("model_select");
+			expect(h.render()).toContain(expected);
+		}
+		// Unavailable usage keeps the provider icon and drops the parentheses.
+		h.ctx.model = { name: "GPT-6", provider: "openai-codex" };
+		h.emit("model_select");
+		expect(h.render()).toContain("\uEC81 GPT-6");
+		expect(h.render()).not.toContain("(");
+		// An Anthropic API key bills per token, not the subscription.
+		h.ctx.model = { name: "Claude Opus 5.5", provider: "anthropic" };
+		isUsingOAuth.mockReturnValue(false);
+		expect(h.render()).toContain("\uEC19 Opus 5.5");
+		expect(h.render()).not.toContain("27%");
 	});
 
-	test("render and invalidation perform no git, provider discovery, or auth work", async () => {
+	test("ignores missing, foreign, or abandoned snapshots", async () => {
+		const h = harness({
+			settings: settings(["model"]),
+			model: { name: "Opus", provider: "anthropic" },
+		});
+		expect(h.render()).toContain("\uEC19 Opus");
+		await writeSnapshot(
+			[usageView("anthropic", "\uEC82", "27%")],
+			Date.now() - 2 * 60 * 60_000,
+		);
+		expect(h.render()).not.toContain("27%");
+		await writeFile(snapshotPath, '{"schema":2,"providers":[]}');
+		expect(h.render()).toContain("\uEC19 Opus");
+	});
+
+	test("an idle footer re-renders only when the snapshot changes", async () => {
+		vi.useFakeTimers();
+		const h = harness({
+			settings: settings(["model"]),
+			model: { name: "Opus", provider: "anthropic" },
+		});
+		h.render();
+		h.requestRender.mockClear();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(h.requestRender).not.toHaveBeenCalled();
+		await writeSnapshot([usageView("anthropic", "\uEC82", "42%")]);
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(h.requestRender).toHaveBeenCalled();
+		expect(h.render()).toContain("(42%)");
+	});
+
+	test("render and invalidation perform no git, provider discovery, or auth work", () => {
 		const gitStatusStore = fakeGitStatusStore();
 		const getGitStatus = gitStatusStore.getStatus;
-		const usageStore = createProviderUsageStore();
-		const discovery = vi.spyOn(usageStore, "discoverTargetsAsync");
-		const refresh = vi.spyOn(usageStore, "refresh");
-		const getAvailable = vi.fn(async () => []);
+		const getAvailable = vi.fn(() => []);
 		const getApiKeyForProvider = vi.fn(async () => undefined);
 		const h = harness({
-			usageStore,
 			gitStatusStore,
-			settings: settings(["model", "git", "provider_usage"]),
+			settings: settings(["model", "git"]),
 			modelRegistry: { getAvailable, getApiKeyForProvider },
 		});
-		await vi.waitFor(() => expect(refresh).toHaveBeenCalled());
-		for (const spy of [
-			getGitStatus,
-			discovery,
-			refresh,
-			getAvailable,
-			getApiKeyForProvider,
-		])
-			spy.mockClear();
+		getGitStatus.mockClear();
 		h.requestRender.mockClear();
 		for (let i = 0; i < 30; i++) h.render(40 + i);
 		h.footer().invalidate?.();
-		for (const spy of [
-			getGitStatus,
-			discovery,
-			refresh,
-			getAvailable,
-			getApiKeyForProvider,
-			h.requestRender,
-		])
-			expect(spy).not.toHaveBeenCalled();
-	});
-
-	test("skips provider auth/network work when provider_usage is omitted", async () => {
-		const getAvailable = vi.fn(async () => []);
-		const getApiKeyForProvider = vi.fn(async () => undefined);
-		const fetchMock = vi.fn();
-		vi.stubGlobal("fetch", fetchMock);
-		const h = harness({
-			model: { id: "copilot", provider: "github-copilot" },
-			modelRegistry: { getAvailable, getApiKeyForProvider },
-		});
-		h.render();
 		h.emit("agent_end");
-		h.emit("after_provider_response");
-		await Promise.resolve();
-		for (const spy of [getAvailable, getApiKeyForProvider, fetchMock])
+		h.emit("model_select");
+		for (const spy of [getGitStatus, getAvailable, getApiKeyForProvider])
 			expect(spy).not.toHaveBeenCalled();
 	});
 
 	test("does not install UI or start refreshes outside TUI mode", () => {
-		const usageStore = createProviderUsageStore();
-		const discovery = vi.spyOn(usageStore, "discoverTargetsAsync");
 		const gitStatusStore = fakeGitStatusStore();
 		const git = gitStatusStore.getStatus;
 		for (const mode of ["rpc", "print", "json"]) {
 			const h = harness({
-				usageStore,
 				gitStatusStore,
 				mode,
 				hasUI: mode === "rpc",
-				settings: settings(["git", "provider_usage"]),
+				settings: settings(["git"]),
 			});
 			h.emit("agent_end");
 			h.emit("model_select");
 			expect(h.setFooter).not.toHaveBeenCalled();
 		}
-		expect(discovery).not.toHaveBeenCalled();
 		expect(git).not.toHaveBeenCalled();
 	});
 
@@ -584,18 +559,8 @@ describe("statusline extension", () => {
 		vi.useFakeTimers();
 		const gitStatusStore = fakeGitStatusStore();
 		const git = gitStatusStore.getStatus;
-		const usageStore = createProviderUsageStore();
-		const discovery = vi
-			.spyOn(usageStore, "discoverTargetsAsync")
-			.mockResolvedValue([]);
-		vi.spyOn(usageStore, "refresh").mockResolvedValue();
-		const h = harness({
-			usageStore,
-			gitStatusStore,
-			settings: settings(["git", "provider_usage"]),
-		});
+		const h = harness({ gitStatusStore, settings: settings(["git"]) });
 		await vi.advanceTimersByTimeAsync(60_000);
-		expect(discovery).toHaveBeenCalledTimes(2);
 		expect(git.mock.calls.length).toBeLessThanOrEqual(13);
 		for (const toolName of ["bash", "write", "edit"]) {
 			git.mockClear();
@@ -609,139 +574,13 @@ describe("statusline extension", () => {
 		h.footer().dispose?.();
 		expect(h.unsubscribe).toHaveBeenCalledOnce();
 		git.mockClear();
-		discovery.mockClear();
 		h.requestRender.mockClear();
 		await vi.advanceTimersByTimeAsync(120_000);
 		h.branchChange();
 		h.emit("agent_end");
 		expect(git).not.toHaveBeenCalled();
-		expect(discovery).not.toHaveBeenCalled();
 		expect(h.requestRender).not.toHaveBeenCalled();
 		expect(h.render()).toBe("");
-	});
-
-	test("discovers newly authenticated providers while idle without doing discovery in render", async () => {
-		vi.useFakeTimers();
-		let authenticated = false;
-		const fetchMock = vi.fn(async () =>
-			Response.json({ five_hour: { used_percent: 12 } }),
-		);
-		vi.stubGlobal("fetch", fetchMock);
-		const h = harness({
-			settings: settings(["provider_usage"]),
-			modelRegistry: {
-				getAvailable: async () =>
-					authenticated ? [{ provider: "anthropic" }] : [],
-				getApiKeyForProvider: async () =>
-					authenticated ? "new-token" : undefined,
-				isUsingOAuth: () => true,
-			},
-			readStoredCredential: (provider) =>
-				authenticated && provider === "anthropic"
-					? {
-							type: "oauth",
-							access: "new-token",
-							refresh: "refresh",
-							expires: Date.now() + 120_000,
-						}
-					: undefined,
-		});
-		await vi.advanceTimersByTimeAsync(0);
-		expect(fetchMock).not.toHaveBeenCalled();
-		authenticated = true;
-		h.render();
-		expect(fetchMock).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(60_000);
-		// Cache I/O uses real filesystem promises, not fake timers.
-		vi.useRealTimers();
-		await vi.waitFor(() => expect(h.render()).toContain("\uEC82 12%"));
-		expect(fetchMock).toHaveBeenCalledOnce();
-	});
-
-	test("preserves OpenAI proxy grouping across periodic rediscovery before refresh resolves", async () => {
-		const proxyDir = await tempDir("pi-statusline-proxy-cache");
-		const proxyCachePath = join(proxyDir, "cliproxy-usage.json");
-		const baseUrl = "https://proxy.example.test";
-		const managementKey = "test-management-key";
-		const source = createHash("sha256")
-			.update(`${baseUrl}\0${managementKey}`)
-			.digest("hex");
-		const identity = createHash("sha256").update("acct-a").digest("hex");
-		const registration = "oaiapp_periodic-rediscovery";
-		await writeFile(
-			proxyCachePath,
-			JSON.stringify({
-				source,
-				fetchedAt: Date.now(),
-				accounts: [
-					{
-						provider: "codex",
-						identity,
-						scope: { weeklyPercentUsed: 47 },
-						observedAt: Date.now(),
-					},
-				],
-				openaiRegistrations: {
-					[createHash("sha256").update(registration).digest("hex")]: identity,
-				},
-			}),
-		);
-		vi.stubEnv("CLIPROXYAPI_BASE_URL", baseUrl);
-		vi.stubEnv("CLIPROXYAPI_MANAGEMENT_KEY", managementKey);
-		vi.stubEnv("PI_CLIPROXY_USAGE_CACHE_PATH", proxyCachePath);
-		vi.useFakeTimers();
-
-		let authCalls = 0;
-		let resolveSecondAuth:
-			| ((value: { auth: { apiKey: string } }) => void)
-			| undefined;
-		const h = harness({
-			settings: settings(["provider_usage"]),
-			model: { provider: "openai" },
-			modelRegistry: {
-				getAvailable: async () => [{ provider: "openai" }],
-				getProviderAuthStatus: (provider) => ({
-					configured: provider === "openai",
-					source: "OAuth",
-				}),
-				getProviderAuth: () => {
-					authCalls++;
-					if (authCalls === 1) {
-						return Promise.resolve({ auth: { apiKey: "native-token" } });
-					}
-					return new Promise((resolve) => {
-						resolveSecondAuth = resolve;
-					});
-				},
-				isUsingOAuth: () => true,
-			},
-			readStoredCredential: (provider) =>
-				provider === "openai"
-					? {
-							type: "oauth",
-							access: "native-token",
-							refresh: "refresh-token",
-							expires: Date.now() + 120_000,
-							clientId: registration,
-							scopes: ["chatgpt.tokens.use.direct"],
-						}
-					: undefined,
-		});
-		const stripAnsi = (value: string) =>
-			value.replaceAll(
-				new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-				"",
-			);
-		await vi.advanceTimersByTimeAsync(0);
-		expect(stripAnsi(h.render())).toContain("\uEC81 47%");
-
-		await vi.advanceTimersByTimeAsync(60_000);
-		// Rediscovery must keep the grouped badge while the follow-up auth verification is still pending.
-		expect(authCalls).toBe(2);
-		expect(stripAnsi(h.render())).toContain("\uEC81 47%");
-		expect(stripAnsi(h.render())).not.toContain("?");
-		resolveSecondAuth?.({ auth: { apiKey: "native-token" } });
-		await vi.advanceTimersByTimeAsync(0);
 	});
 
 	test("ignores late git callbacks after footer disposal", () => {
@@ -758,30 +597,6 @@ describe("statusline extension", () => {
 		update?.();
 		expect(git).not.toHaveBeenCalled();
 		expect(h.requestRender).not.toHaveBeenCalled();
-	});
-
-	test("ignores obsolete async discovery after model selection and shutdown", async () => {
-		const usageStore = createProviderUsageStore();
-		const pending: ((targets: ProviderUsageTarget[]) => void)[] = [];
-		vi.spyOn(usageStore, "discoverTargetsAsync").mockImplementation(
-			() => new Promise((resolve) => pending.push(resolve)),
-		);
-		const refresh = vi.spyOn(usageStore, "refresh").mockResolvedValue();
-		const h = harness({
-			usageStore,
-			settings: settings(["provider_usage"]),
-		});
-		h.emit("model_select");
-		pending[0]([]);
-		await Promise.resolve();
-		expect(refresh).not.toHaveBeenCalled();
-		h.emit("session_shutdown", {}, { ...h.ctx });
-		h.requestRender.mockClear();
-		pending[1]([]);
-		await Promise.resolve();
-		expect(refresh).not.toHaveBeenCalled();
-		expect(h.requestRender).not.toHaveBeenCalled();
-		expect(h.unsubscribe).toHaveBeenCalledOnce();
 	});
 
 	test("scopes git status by session cwd and replaces the old footer on session start", async () => {

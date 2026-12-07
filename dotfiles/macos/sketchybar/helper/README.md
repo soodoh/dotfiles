@@ -13,9 +13,13 @@ shell plugins.
 - `Metrics.swift`: owns `front_app` updates and system-metric sampling and
   formatting (`clock`, `battery`, `volume`, `cpu`, `ram`) behind
   `SystemMetrics` and `BarClient`.
-- `Usage.swift`: decodes the shared TypeScript CLI's sanitized JSON, formats
-  popup rows, and invokes that CLI through the installed native mise profile.
-  It never parses credentials, contacts providers itself, or consumes credits.
+- `Usage.swift`: decodes and validates the `ai-usage` snapshot, styles popup
+  rows, computes stacked-number geometry, and invokes the CLI through the
+  installed native mise profile. It never parses credentials or contacts
+  providers itself.
+- `UsageBar.swift`: provider items, stacked 5-hour/weekly overlays, hover and
+  click-to-pin popovers, two-click reset confirmation, detached sign-in/reset
+  actions, and the notch fit (stacked, then one line, then shrink/scroll).
 - `Controller.swift`: bar appearance and `--default` styling, `front_app`
   registration, the single right-section declaration, and native item
   lifecycle. Updates existing objects without closing hovered popups; removes
@@ -24,17 +28,36 @@ shell plugins.
   fitting font, then proportionally bounded scrolling for combined usage.
 - `Runtime.swift`: typed Sketchybar queries, argv-based subprocesses, and bounded
   diagnostics. `BarClient` is the process seam used by both native and fake tests.
-- `Entry.swift`: event dispatch. `popup` only sets drawing on an existing item;
-  it never queries provider data, invokes mise/Bun, or compiles anything.
+- `Entry.swift`: event dispatch. `popup` toggles existing popovers (an exit may
+  query item geometry); it never invokes mise/Bun or compiles anything.
+  `action` handles popover rows; `run-action` is the detached worker.
 
-Provider discovery, fetching, caching, and compact usage semantics remain in
-`pi-extensions/packages/statusline`. Pi's renderer is not involved in this helper.
-The CLI's optional `copilot` object renders as its own hoverable item alongside
-proxy accounts; `directText` excludes that separately rendered badge. Copilot's
-popover labels credits versus legacy requests, shows reported quota/reset/overage
-details, and distinguishes account quotas from organization pools. Unknown,
-unlimited, stale, and expired data stay explicit. Hover only toggles cached rows,
-including when usage is unavailable; it never triggers another provider read.
+Sign-ins, fetching, caching, resets, and all usage text (compact values,
+statusline numbers, popover rows) belong to [`ai-usage`](../../../../ai-usage/README.md).
+The helper draws what the snapshot says:
+
+- **Compact items:** one item per provider, with its glyph and middot
+  separators. Providers reporting both a 5-hour and a weekly window show a
+  stacked fraction (5-hour % used over weekly % used, each colored by level,
+  then `↻n` resets). Zero-width overlays draw the numbers: on the regular
+  right side they anchor to the item's right edge, in the left-to-right notch
+  area to its left edge; the item reserves label space for them. Others show
+  one line, such as `73% (20d)` or `$12.40`. A lock means a sign-in is needed.
+- **Notch fit:** stacked numbers when everything fits at 12pt; otherwise those
+  providers switch to `73%/26% ↻2` and the existing shrink/scroll applies.
+  Refreshes keep the layout's choice.
+- **Popovers:** hover shows a provider's popover. It stays open while the
+  pointer is over the item, the popover, or the gap between (checked after a
+  short settle), so action rows are reachable. Clicking the item pins it until
+  clicked again. Rows come from the snapshot.
+- **Actions:** **Use reset** needs a second click within eight seconds.
+  **Sign in…** and **Retry** start immediately. All run `sketchybar-helper
+  run-action` in its own session (sign-ins can outlast Sketchybar's 60-second
+  script limit), which calls `ai-usage reset|login|refresh` and redraws.
+- **Refresh:** `ai_usage.refresh` runs `ai-usage refresh` every minute and on
+  wake. A concurrent refresh returns current data immediately. Failed CLI/JSON
+  reads keep current items and log under `~/.cache/sketchybar/ai-usage.log`.
+  Items from earlier helper versions are removed on render.
 
 ## Build and run
 
@@ -55,11 +78,12 @@ bash dotfiles/macos/sketchybar/helper/build.sh
 `sketchybarrc` builds once at startup/reload. Compilation uses a temporary file
 and atomic replacement, so a failed build leaves the previous binary intact.
 After source edits, rebuild and refresh (or reload Sketchybar). Scripts capture
-only the binary/config paths and theme colors, never credentials. The normal
-five-minute shared provider TTL still applies to explicit refreshes.
+only the binary/config paths, theme colors, and validated action ids, never
+credentials.
 
-`refresh` resolves Bun through its configured path or mise, then uses native
-`mise exec` profile discovery when `miserc.toml` exists. It does not infer a user
+`refresh` resolves Bun through its configured path or mise, then runs
+`~/.local/share/dotfiles/ai-usage/src/cli.ts` (override with `AI_USAGE_CLI`)
+with native `mise exec` profile discovery when `miserc.toml` exists. It does not infer a user
 or default profile, run Fish, or install tools. Only the child receives mise's
 secrets/proxy environment. Failed CLI/JSON reads preserve current items and
 record bounded diagnostics under `~/.cache/sketchybar/ai-usage.log`.
@@ -77,10 +101,11 @@ SKETCHYBAR_LIVE_TESTS=1 bash dotfiles/macos/sketchybar/helper/build.sh test
 Tests compile the production source with a small throwing-assertion runner;
 no separately installed test framework or XCTest/Xcode is required. Fixtures
 exercise meaningful behavior through the real renderer and process seam:
-formatting/freshness, Copilot billing units and quota expiry, unknown vs zero
-balances, item reuse/removal, independent
-hover targets, native width composition, scrolling/recovery, display reassociation,
-per-display guard extents, native mise invocation, failure preservation, and cleanup.
+snapshot validation, item order and overlay anchoring per layout direction,
+removal of obsolete and legacy items, hover containment and pinning, reset
+arming and detached launches, notch stacking with one-line fallback, native
+mise invocation, failure preservation, and a TypeScript → Swift contract that
+runs the real `ai-usage` CLI against a temporary state directory.
 
 Live checks use the same native APIs directly, with no embedded Swift/Python
 probes. They verify actual glyph containment, event delivery, popup geometry,

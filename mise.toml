@@ -392,6 +392,7 @@ depends = [
   "validate:locks",
   "validate:dotfiles:fast",
   "validate:agents:fast",
+  "validate:usage:fast",
   "validate:macos:fast",
   "validate:repository",
 ]
@@ -451,6 +452,10 @@ run = "bun ci --cwd pi-extensions"
 [tasks."validate:agents:fast"]
 depends = ["validate:agents:install"]
 run = "bun run --cwd pi-extensions ci:fast"
+
+[tasks."validate:usage:fast"]
+description = "Lint, typecheck, and test the dependency-free ai-usage service"
+run = ["bun ci --cwd ai-usage", "bun run --cwd ai-usage ci"]
 
 [tasks."validate:agents:integration"]
 depends = ["validate:agents:install"]

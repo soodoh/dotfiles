@@ -2,65 +2,64 @@ import Foundation
 
 final class ReaderTests {
   func testNativeMiseExecutionAndBunDiscovery() throws {
-    let fixture = try jsonData(["directText": "LLMHub $12.00", "proxyAccounts": []])
+    let fixture = try jsonData(["schema": 1, "generatedAt": 0, "providers": []])
     for configHome in ["/fixture/home/.config", "/fixture/work-config"] {
       var calls: [(String, [String], [String: String])] = []
       let env = [
         "HOME": "/fixture/home", "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": configHome,
-        "PI_EXTENSIONS_DIR": "/fixture/checkout/pi-extensions", "AI_USAGE_LOG_PATH": "/dev/null",
+        "AI_USAGE_CLI": "/fixture/checkout/ai-usage/src/cli.ts", "AI_USAGE_LOG_PATH": "/dev/null",
       ]
-      var reader = UsageReader(environment: env)
-      reader.isExecutable = { $0 == "/fixture/home/.local/bin/mise" || $0 == "/fixture/bun" }
-      reader.exists = {
-        $0.hasSuffix("provider-usage-cli.ts") || $0 == configHome + "/mise/miserc.toml"
-      }
-      reader.run = { exe, args, environment in
+      var cli = UsageCLI(environment: env)
+      cli.isExecutable = { $0 == "/fixture/home/.local/bin/mise" || $0 == "/fixture/bun" }
+      cli.exists = { $0.hasSuffix("cli.ts") || $0 == configHome + "/mise/miserc.toml" }
+      cli.run = { exe, args, environment in
         calls.append((exe, args, environment))
         if args.contains("which") {
           return ProcessResult(status: 0, output: Data("/fixture/bun\n".utf8))
         }
         return ProcessResult(status: 0, output: fixture)
       }
-      try requireEqual(try reader.read().directText, "LLMHub $12.00")
+      try requireEqual(try cli.read().providers.count, 0)
       try requireEqual(calls.count, 2)
       try requireEqual(calls[0].1, ["-C", "/fixture/checkout", "which", "bun"])
       try requireEqual(
         calls[1].1,
         [
           "-C", "/fixture/checkout", "exec", "--", "/fixture/bun",
-          "/fixture/checkout/pi-extensions/packages/statusline/src/provider-usage-cli.ts",
+          "/fixture/checkout/ai-usage/src/cli.ts", "refresh",
         ])
       try requireEqual(calls[1].2["MISE_EXEC_AUTO_INSTALL"], "false")
       try requireNil(calls[1].2["MISE_ENV"], "Native explicit profile selection belongs to mise")
-      try requireNil(
-        calls[1].2["CLIPROXYAPI_MANAGEMENT_KEY"], "Only mise's child resolves credentials")
     }
   }
   func testStandaloneAndFailureDoNotEraseBar() throws {
     let fake = FakeBar()
     try fake.ready()
     let controller = fake.controller()
-    var reader = UsageReader(environment: [
-      "HOME": "/fixture", "BUN_BIN": "/fixture/bun", "PROVIDER_USAGE_CLI": "/fixture/usage.ts",
+    var cli = UsageCLI(environment: [
+      "HOME": "/fixture", "BUN_BIN": "/fixture/bun", "AI_USAGE_CLI": "/fixture/usage.ts",
       "AI_USAGE_LOG_PATH": "/dev/null",
     ])
-    reader.exists = { $0 == "/fixture/usage.ts" }
-    reader.isExecutable = { $0 == "/fixture/bun" }
-    reader.run = { exe, args, _ in
+    cli.exists = { $0 == "/fixture/usage.ts" }
+    cli.isExecutable = { $0 == "/fixture/bun" }
+    cli.run = { exe, args, _ in
       try requireEqual(exe, "/fixture/bun")
-      try requireEqual(args, ["/fixture/usage.ts"])
+      try requireEqual(args, ["/fixture/usage.ts", "refresh"])
       return ProcessResult(
-        status: 0, output: try jsonData(["directText": "Standalone 42%", "proxyAccounts": []]))
+        status: 0,
+        output: try jsonData([
+          "schema": 1, "generatedAt": 0, "providers": [providerFixture()],
+        ]))
     }
-    try controller.render(reader.read())
-    try requireEqual(fake.items["ai_usage.providers"]?["label"], "Standalone 42%")
+    try controller.render(cli.read())
+    try requireEqual(fake.items["ai_usage.copilot"]?["label"], "\u{F09B} 73% (20d)")
     let count = fake.mutations.count
     for result in [
       ProcessResult(status: 1, output: Data()),
       ProcessResult(status: 0, output: Data("invalid".utf8)),
     ] {
-      reader.run = { _, _, _ in result }
-      try requireThrows(try controller.render(reader.read()))
+      cli.run = { _, _, _ in result }
+      try requireThrows(try controller.render(cli.read()))
       try requireEqual(fake.mutations.count, count)
     }
   }

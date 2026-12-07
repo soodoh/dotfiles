@@ -14,8 +14,8 @@
 
 **Workstation cleanup maintenance**: The macOS plan that stops user LaunchAgents, Herdr sessions, and blocking Fish shells holding pruned targets, verifies retained replacements, and refreshes stale ones afterward without mutating system daemons.
 
-**Shared usage cache**: A disposable, cross-process disk snapshot of provider or CLIProxyAPI quota shared by Pi and SketchyBar, coordinated by a file lease and freshness policy so concurrent processes avoid duplicate lookups without storing credentials.
+**Usage snapshot**: The versioned, credential-free file written only by the `ai-usage` service and read by SketchyBar and every agent statusline. Readers never fetch, sign in, or coordinate with each other.
 
-**Proxy target link**: The association between a direct OpenAI or legacy Codex provider target and its matching CLIProxyAPI account, tracked by hashed identity so Pi and external renderers merge quota into one entry without exposing raw credentials.
+**Billing provider**: The subscription or account that pays for a request, which decides whose usage a statusline shows. Claude through Copilot is Copilot usage; a harness pointed at a gateway's base URL bills that gateway.
 
 **Session title ownership**: The rule governing whether automatic naming may set or refine a Pi session’s title. Automatic naming keeps ownership across initial naming and one refinement until an explicit user rename or clear releases it permanently for that session.

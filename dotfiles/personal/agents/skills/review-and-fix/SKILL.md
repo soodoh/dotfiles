@@ -27,7 +27,7 @@ Use one writer at a time. Never amend, push, modify PRs, merge, or rewrite histo
 
 ## Select and launch children
 
-- Call `review_loop_models` before each launch or parallel wave. It filters the live registry using Pi's effective `enabledModels` and session scope, reading recorded Copilot premium usage and the highest recorded relevant window among enabled CLIProxyAPI Codex accounts without refreshing the cache. Stale or expired values count; missing values do not block; recorded usage at or above 95% excludes that provider. This is a preflight, not a reservation. Use only returned eligible models that meet project/provider restrictions.
+- Call `review_loop_models` before each launch or parallel wave. It filters the live registry using Pi's effective `enabledModels` and session scope, reading each provider's highest recorded usage window from the shared ai-usage snapshot without refreshing it. Missing values do not block; recorded usage at or above 95% excludes that provider. This is a preflight, not a reservation. Use only returned eligible models that meet project/provider restrictions.
 - Select models dynamically by **role × complexity**, using family/tier policies rather than hardcoded IDs:
   - **True cross-family pairing:** Pair distinct model families (e.g., OpenAI + Claude, or Gemini when a family is quota-excluded), never two providers serving the same family. Make the Phase 2 delta verifier a different family from the Phase 2 writer.
   - **Phase 1 — Precision reviewer (OpenAI family):** Workhorse tier at `medium` for routine diffs; frontier or workhorse tier at `high` for complex or high-risk diffs.

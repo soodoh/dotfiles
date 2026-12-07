@@ -1,0 +1,207 @@
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+/**
+ * Read-only adapter for the ai-usage snapshot written by the single usage
+ * service (driven by Sketchybar). Harnesses never fetch, sign in, or lock.
+ */
+export type UsageView = {
+	id: string;
+	icon: string;
+	auth: string;
+	brief: string;
+	usedPercent?: number;
+	baseUrls: string[];
+};
+
+export type UsageSnapshotView = {
+	generatedAt: number;
+	providers: UsageView[];
+};
+
+/** Older snapshots mean the usage service is not running; show nothing. */
+export const USAGE_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
+export const MODEL_ICON = "\uEC19";
+
+/** Pi provider ids → ai-usage provider ids (who bills the request). */
+const PI_PROVIDERS: Record<string, string> = {
+	"openai-codex": "openai",
+	anthropic: "anthropic",
+	"github-copilot": "copilot",
+	openrouter: "openrouter",
+	"llm-hub": "llm-hub",
+};
+
+type Env = Record<string, string | undefined>;
+
+export function usageSnapshotPath(env: Env = process.env): string {
+	if (env.AI_USAGE_SNAPSHOT) return env.AI_USAGE_SNAPSHOT;
+	return join(
+		env.XDG_CACHE_HOME || join(env.HOME || homedir(), ".cache"),
+		"ai-usage",
+		"snapshot.json",
+	);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseUsageSnapshot(
+	value: unknown,
+	now = Date.now(),
+): UsageSnapshotView | undefined {
+	if (!isRecord(value) || value.schema !== 1) return undefined;
+	const generatedAt = value.generatedAt;
+	if (
+		typeof generatedAt !== "number" ||
+		now - generatedAt > USAGE_SNAPSHOT_MAX_AGE_MS
+	) {
+		return undefined;
+	}
+	const providers = (
+		Array.isArray(value.providers) ? value.providers : []
+	).flatMap((item): UsageView[] => {
+		if (
+			!isRecord(item) ||
+			typeof item.id !== "string" ||
+			typeof item.icon !== "string" ||
+			typeof item.auth !== "string" ||
+			typeof item.brief !== "string"
+		) {
+			return [];
+		}
+		return [
+			{
+				id: item.id,
+				icon: item.icon,
+				auth: item.auth,
+				brief: item.brief,
+				usedPercent:
+					typeof item.usedPercent === "number" ? item.usedPercent : undefined,
+				baseUrls: Array.isArray(item.baseUrls)
+					? item.baseUrls.filter(
+							(url): url is string => typeof url === "string",
+						)
+					: [],
+			},
+		];
+	});
+	return { generatedAt, providers };
+}
+
+export function readUsageSnapshot(
+	path = usageSnapshotPath(),
+	now = Date.now(),
+): UsageSnapshotView | undefined {
+	try {
+		return parseUsageSnapshot(JSON.parse(readFileSync(path, "utf8")), now);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Cheap repeated reads: re-parse only when the file changes, stat at most once a second. */
+export function createUsageSnapshotReader(path = usageSnapshotPath()) {
+	let checkedAt = 0;
+	let mtime = -1;
+	let raw: unknown;
+	return {
+		/** Returns true when the snapshot file changed since the last check. */
+		poll(now = Date.now()): boolean {
+			if (now - checkedAt < 1000) return false;
+			checkedAt = now;
+			let next = -1;
+			try {
+				next = statSync(path).mtimeMs;
+			} catch {
+				// Missing snapshot: the usage service has not run.
+			}
+			if (next === mtime) return false;
+			mtime = next;
+			try {
+				raw = next < 0 ? undefined : JSON.parse(readFileSync(path, "utf8"));
+			} catch {
+				raw = undefined;
+			}
+			return true;
+		},
+		get(now = Date.now()): UsageSnapshotView | undefined {
+			this.poll(now);
+			return parseUsageSnapshot(raw, now);
+		},
+	};
+}
+
+function host(url: string | undefined): string | undefined {
+	if (!url) return undefined;
+	try {
+		return new URL(url).host.toLowerCase();
+	} catch {
+		return undefined;
+	}
+}
+
+/** Match a harness endpoint to the provider that bills it. */
+export function usageForBaseUrl(
+	snapshot: UsageSnapshotView | undefined,
+	baseUrl: string | undefined,
+): UsageView | undefined {
+	const target = host(baseUrl);
+	if (!snapshot || !target) return undefined;
+	return snapshot.providers.find((view) =>
+		view.baseUrls.some((url) => host(url) === target),
+	);
+}
+
+export function usageForPiModel(
+	snapshot: UsageSnapshotView | undefined,
+	model: { provider?: string; baseUrl?: string } | undefined,
+	usingSubscription = true,
+): UsageView | undefined {
+	if (!snapshot || !model?.provider) return undefined;
+	const id = PI_PROVIDERS[model.provider];
+	if (id) {
+		// An Anthropic/OpenAI API key bills per token, not the subscription.
+		if ((id === "anthropic" || id === "openai") && !usingSubscription)
+			return undefined;
+		const view = snapshot.providers.find((item) => item.id === id);
+		if (view) return view;
+	}
+	return usageForBaseUrl(snapshot, model.baseUrl);
+}
+
+/** Claude Code bills one provider per process, chosen by its environment. */
+export function usageForClaudeCode(
+	snapshot: UsageSnapshotView | undefined,
+	env: Env,
+): UsageView | undefined {
+	if (!snapshot) return undefined;
+	if (
+		env.CLAUDE_CODE_USE_BEDROCK ||
+		env.CLAUDE_CODE_USE_VERTEX ||
+		env.CLAUDE_CODE_USE_FOUNDRY
+	) {
+		return undefined;
+	}
+	const baseUrl = env.ANTHROPIC_BASE_URL?.trim();
+	if (baseUrl) return usageForBaseUrl(snapshot, baseUrl);
+	return snapshot.providers.find((view) => view.id === "anthropic");
+}
+
+/**
+ * `<icon> <model> (<one number>)`. Without usable data (signed out, sign-in
+ * expired, or not yet fetched) only the provider icon and model remain;
+ * Sketchybar carries the reason.
+ */
+export function formatModelUsage(
+	model: string,
+	view: UsageView | undefined,
+): string {
+	if (!view) return `${MODEL_ICON} ${model}`;
+	const available = view.auth === "ok" && view.brief && view.brief !== "?";
+	return available
+		? `${view.icon} ${model} (${view.brief})`
+		: `${view.icon} ${model}`;
+}

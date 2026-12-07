@@ -1,0 +1,303 @@
+import { describe, expect, test } from "bun:test";
+import {
+	parseAnthropicGrants,
+	parseAnthropicUsage,
+} from "./providers/anthropic";
+import {
+	liteLlmDuration,
+	parseLiteLlmBudgetExceeded,
+	parseLiteLlmUsage,
+	parseOpenRouterKey,
+} from "./providers/api-key";
+import { parseCopilotUsage } from "./providers/copilot";
+import { parseOpenAiResetCredits, parseOpenAiUsage } from "./providers/openai";
+import { NOW } from "./test-support";
+
+const hour = 3_600_000;
+
+describe("OpenAI usage", () => {
+	test("classifies windows by reported duration, not position", () => {
+		const usage = parseOpenAiUsage({
+			plan_type: "plus",
+			rate_limit: {
+				primary_window: {
+					used_percent: 39,
+					limit_window_seconds: 7 * 86400,
+					reset_at: NOW / 1000 + 86400,
+				},
+				secondary_window: {
+					used_percent: 12,
+					limit_window_seconds: 14 * 86400,
+				},
+			},
+			credits: { has_credits: true, balance: "125.5" },
+		});
+		expect(usage.plan).toBe("Plus");
+		expect(usage.windows.map((window) => [window.kind, window.label])).toEqual([
+			["weekly", "Weekly"],
+			["other", "14d"],
+		]);
+		expect(usage.windows[0]?.resetAt).toBe(NOW + 86400_000);
+		expect(usage.credits).toBe(125.5);
+		expect(parseOpenAiUsage({ credits: { unlimited: true } }).credits).toBe(
+			"unlimited",
+		);
+		expect(
+			parseOpenAiUsage({ credits: { has_credits: false, balance: 0 } }).credits,
+		).toBeUndefined();
+	});
+
+	test("lists only spendable, unexpired credits with safe ids", () => {
+		const items = parseOpenAiResetCredits(
+			{
+				credits: [
+					{
+						id: "later",
+						status: "available",
+						expires_at: (NOW + 2 * hour) / 1000,
+					},
+					{
+						id: "sooner",
+						status: "available",
+						expires_at: (NOW + hour) / 1000,
+					},
+					{ id: "used", status: "redeemed" },
+					{ id: "expired", status: "available", expires_at: (NOW - 1) / 1000 },
+					{
+						id: "unsupported",
+						status: "available",
+						is_supported_by_plan: false,
+					},
+					{ id: "bad id; rm", status: "available" },
+				],
+			},
+			NOW,
+		);
+		expect(items.map((item) => item.id)).toEqual(["sooner", "later"]);
+	});
+});
+
+describe("Anthropic usage", () => {
+	test("keeps model-scoped weekly limits out of the primary windows", () => {
+		const windows = parseAnthropicUsage({
+			five_hour: {
+				utilization: 73,
+				resets_at: new Date(NOW + hour).toISOString(),
+			},
+			seven_day: { utilization: 26 },
+			seven_day_sonnet: null,
+			limits: [
+				{
+					kind: "weekly_scoped",
+					percent: 40,
+					scope: { model: { display_name: "Fable" } },
+				},
+			],
+		});
+		expect(windows.map((window) => [window.label, window.scoped])).toEqual([
+			["5-hour", false],
+			["Weekly", false],
+			["Weekly Fable", true],
+		]);
+	});
+
+	test("reset grants: ineligible is empty, malformed is unknown", () => {
+		const grants = {
+			cedar_ember: {
+				eligible: true,
+				grants: [
+					{
+						id: "g_1",
+						resets_left: 2,
+						ends_at: new Date(NOW + hour).toISOString(),
+						clears: ["five_hour"],
+						usable_now: true,
+					},
+					{ id: "g_2", resets_left: 0 },
+					{
+						id: "g_3",
+						resets_left: 1,
+						ends_at: new Date(NOW - 1).toISOString(),
+					},
+					{
+						id: "g_4",
+						resets_left: 1,
+						type: "weekly",
+						paused: true,
+						usable_now: true,
+					},
+				],
+			},
+		};
+		expect(parseAnthropicGrants(grants, NOW)).toEqual([
+			{
+				id: "g_1",
+				count: 2,
+				kind: "session",
+				expiresAt: NOW + hour,
+				usable: true,
+			},
+			{
+				id: "g_4",
+				count: 1,
+				kind: "weekly",
+				expiresAt: undefined,
+				usable: false,
+			},
+		]);
+		expect(
+			parseAnthropicGrants(
+				{ cedar_ember: { eligible: false, grants: [] } },
+				NOW,
+			),
+		).toEqual([]);
+		expect(parseAnthropicGrants({ cedar_ember: null }, NOW)).toEqual([]);
+		expect(
+			parseAnthropicGrants(
+				{ cedar_ember: { eligible: true, grants: [{}] } },
+				NOW,
+			),
+		).toBeUndefined();
+	});
+});
+
+describe("Copilot usage", () => {
+	test("derives counts from the entitlement and keeps unknowns unknown", () => {
+		const data = parseCopilotUsage({
+			copilot_plan: "business",
+			quota_reset_date_utc: "2027-01-01",
+			quota_snapshots: {
+				premium_interactions: {
+					entitlement: 300,
+					quota_remaining: 225.5,
+					percent_remaining: 75,
+					token_based_billing: false,
+					overage_permitted: false,
+				},
+			},
+		});
+		expect(data.plan).toBe("Business");
+		expect(data.copilot).toMatchObject({
+			unit: "requests",
+			allowance: 300,
+			remaining: 225.5,
+			used: 74.5,
+			percentUsed: 25,
+			resetAt: Date.UTC(2027, 0, 1),
+		});
+		expect(data.windows).toEqual([
+			{
+				id: "monthly",
+				label: "Monthly",
+				kind: "monthly",
+				usedPercent: 25,
+				resetAt: Date.UTC(2027, 0, 1),
+			},
+		]);
+		const unlimited = parseCopilotUsage({
+			quota_snapshots: {
+				premium_interactions: { entitlement: -1, credits_used: 12 },
+			},
+		});
+		expect(unlimited.copilot?.unlimited).toBe(true);
+		expect(unlimited.windows).toEqual([]);
+		// A zone-less timestamp is ambiguous and ignored rather than read as local time.
+		expect(
+			parseCopilotUsage({
+				quota_reset_date: "2027-01-01T00:00:00",
+				quota_snapshots: { premium_interactions: { percent_used: 1 } },
+			}).copilot?.resetAt,
+		).toBeUndefined();
+	});
+});
+
+describe("API-key balances", () => {
+	test("LiteLLM uses the key budget, else the team-member budget LiteLLM enforces", () => {
+		const reset = "2027-01-01T00:00:00Z";
+		const key = (max_budget: number | null) => ({
+			info: {
+				spend: 2,
+				max_budget,
+				user_id: "me",
+				team_id: "t",
+				budget_reset_at: reset,
+			},
+		});
+		const team = {
+			team_info: { spend: 15936.14, max_budget: 99000 },
+			team_memberships: [
+				{
+					user_id: "someone",
+					spend: 19,
+					litellm_budget_table: { max_budget: 20 },
+				},
+				{
+					user_id: "me",
+					spend: 5,
+					litellm_budget_table: {
+						max_budget: 20,
+						budget_duration: "30d",
+						budget_reset_at: reset,
+					},
+				},
+			],
+		};
+		const member = parseLiteLlmUsage(key(null), team);
+		expect(member.windows).toEqual([
+			{
+				id: "budget",
+				label: "Your budget",
+				kind: "other",
+				usedPercent: 25,
+				resetAt: Date.UTC(2027, 0, 1),
+				windowSeconds: 30 * 86400,
+				countdown: true,
+			},
+		]);
+		expect(member.balance).toMatchObject({
+			kind: "left",
+			usd: 15,
+			limitUsd: 20,
+			spentUsd: 5,
+			teamSpentUsd: 15936.14,
+			teamLimitUsd: 99000,
+		});
+		// A key's own budget wins over the membership.
+		expect(parseLiteLlmUsage(key(8), team).windows[0]).toMatchObject({
+			label: "Key budget",
+			usedPercent: 25,
+		});
+		// No budget anywhere: report spend only.
+		expect(parseLiteLlmUsage(key(null))).toEqual({
+			windows: [],
+			balance: { kind: "spent", usd: 2, resetAt: Date.UTC(2027, 0, 1) },
+		});
+		expect(
+			parseLiteLlmBudgetExceeded({
+				error: {
+					type: "budget_exceeded",
+					message:
+						"Budget has been exceeded! Current cost: 21.5, Max budget: 20.0",
+				},
+			})?.windows[0]?.usedPercent,
+		).toBe(100);
+		expect([
+			liteLlmDuration("1mo"),
+			liteLlmDuration("24h"),
+			liteLlmDuration("soon"),
+		]).toEqual([30 * 86400, 86400, undefined]);
+	});
+
+	test("OpenRouter key limits", () => {
+		expect(
+			parseOpenRouterKey({ data: { limit_remaining: 12.4, limit: 20 } }),
+		).toEqual({
+			kind: "left",
+			usd: 12.4,
+			limitUsd: 20,
+		});
+		expect(
+			parseOpenRouterKey({ data: { limit: null, usage: 3 } }),
+		).toBeUndefined();
+	});
+});

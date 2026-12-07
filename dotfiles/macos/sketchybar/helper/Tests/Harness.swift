@@ -1,48 +1,46 @@
+import CoreGraphics
 import Foundation
 
 func jsonData(_ value: Any) throws -> Data {
   try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
 }
 let testNow = Date(timeIntervalSince1970: 1_927_584_000)
-func accountFixture(_ key: String = "a", disabled: Bool = false) -> [String: Any] {
+func providerFixture(
+  _ id: String = "copilot", compact: [String: Any] = ["kind": "text", "text": "73% (20d)", "level": "warn"],
+  popup: [[String: Any]]? = nil
+) -> [String: Any] {
   [
-    "key": String(repeating: key, count: 64), "summary": "47% (2d ↻2)", "plan": "pro",
-    "health": "active",
-    "disabled": disabled, "stale": false, "fetchedAt": testNow.timeIntervalSince1970 * 1000,
-    "observedAt": testNow.timeIntervalSince1970 * 1000,
-    "resetCreditsObservedAt": testNow.timeIntervalSince1970 * 1000,
-    "scope": [
-      "weeklyPercentUsed": 47, "weeklyResetAt": (testNow.timeIntervalSince1970 + 2 * 86400) * 1000,
-      "availableResets": 2,
+    "id": id, "name": id.capitalized, "icon": id == "anthropic" ? "\u{EC82}" : "\u{F09B}",
+    "auth": "ok", "stale": false, "baseUrls": [], "brief": "73%", "compact": compact,
+    "popup": popup ?? [
+      ["kind": "header", "title": id.capitalized, "value": "Updated at 00:00"],
+      ["kind": "status", "title": "Current"], ["kind": "divider"],
+      ["kind": "detail", "title": "Monthly", "value": "73% used"],
     ],
-    "resetCredits": [["expiresAt": (testNow.timeIntervalSince1970 + 86400) * 1000]],
-    "creditBalance": 125.5,
   ]
 }
-func copilotFixture() -> [String: Any] {
-  [
-    "summary": "25%", "state": "ready", "stale": false,
-    "fetchedAt": testNow.timeIntervalSince1970 * 1000,
-    "lastAttemptAt": testNow.timeIntervalSince1970 * 1000,
-    "details": [
-      "plan": "Business",
-      "premium": [
-        "unit": "credits", "percentUsed": 25, "allowance": 1000, "used": 250.75,
-        "remaining": 749.25, "overagePermitted": true, "overageUsed": 0,
-        "resetAt": (testNow.timeIntervalSince1970 + 3600) * 1000,
+func fractionFixture(suffix: String = "↻2") -> [String: Any] {
+  providerFixture(
+    "anthropic",
+    compact: [
+      "kind": "fraction", "top": "73%", "topLevel": "warn", "bottom": "26%",
+      "bottomLevel": "ok", "suffix": suffix,
+    ],
+    popup: [
+      ["kind": "header", "title": "Claude", "value": "Updated at 00:00"],
+      ["kind": "status", "title": "Current"], ["kind": "divider"],
+      ["kind": "detail", "title": "5-hour", "value": "73% used"],
+      [
+        "kind": "action", "title": "Use reset", "value": "Session reset",
+        "action": ["type": "reset", "provider": "anthropic", "id": "grant_1"],
       ],
-    ],
-  ]
+    ])
 }
-func snapshot(
-  _ accounts: [[String: Any]] = [accountFixture()], direct: String = "LLMHub $12.00",
-  copilot: [String: Any]? = nil
-)
-  throws -> UsageSnapshot
+func snapshot(_ providers: [[String: Any]] = [providerFixture(), fractionFixture()]) throws
+  -> UsageSnapshot
 {
-  var value: [String: Any] = ["directText": direct, "proxyAccounts": accounts]
-  value["copilot"] = copilot
-  return try UsageSnapshot.decode(jsonData(value))
+  try UsageSnapshot.decode(
+    jsonData(["schema": 1, "generatedAt": testNow.timeIntervalSince1970 * 1000, "providers": providers]))
 }
 func display(_ id: Int, native: UInt32, width: Double, x: Double = 0, y: Double = 0) -> Display {
   Display(
@@ -62,11 +60,22 @@ final class FakeBar {
   var mutations: [[String]] = []
   var queries: [String] = []
   var failQuery: String?
+  var rects: [String: [Double]] = [:]
+  var pointer: CGPoint?
+  var launched: [[String]] = []
+  let stateDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "bar-state-\(UUID().uuidString)")
   lazy var client = BarClient { [unowned self] in try self.request($0) }
+  deinit { try? FileManager.default.removeItem(at: stateDirectory) }
   func controller() -> BarController {
-    BarController(
+    var controller = BarController(
       bar: client, configDirectory: "/fixture/bar", binary: "/fixture/helper",
       palette: Palette(environment: [:]), notches: { [] })
+    controller.stateDirectory = stateDirectory
+    controller.pointer = { [unowned self] in self.pointer }
+    controller.pause = { _ in }
+    controller.launch = { [unowned self] in self.launched.append($0) }
+    return controller
   }
   func add(_ name: String, _ props: [String: String] = [:]) {
     items[name] = props
@@ -101,6 +110,7 @@ final class FakeBar {
     func text(_ kind: String) -> [String: Any] {
       [
         "value": p[kind] ?? "", "drawing": p[kind + ".drawing"] ?? "on",
+        "color": p[kind + ".color"] ?? "0xffffffff",
         "font": p[kind + ".font"] ?? "FiraCode Nerd Font:Bold:14.0",
         "width": Int(p[kind + ".width"] ?? "") ?? 0,
         "padding_left": Int(p[kind + ".padding_left"] ?? "0") ?? 0,
@@ -121,7 +131,10 @@ final class FakeBar {
         "drawing": p["popup.drawing"] ?? "off",
         "items": order.filter { items[$0]?["position"] == "popup." + name },
       ],
-      "scripting": ["updates": p["updates"] ?? "on"], "bounding_rects": [:],
+      "scripting": ["updates": p["updates"] ?? "on"],
+      "bounding_rects": rects[name].map {
+        ["display-1": ["origin": [$0[0], $0[1]], "size": [$0[2], $0[3]]]]
+      } ?? [:],
     ] as [String: Any]
   }
   func request(_ args: [String]) throws -> Data {

@@ -1,8 +1,7 @@
 import { resolve } from "node:path";
-import {
-	type ExtensionAPI,
-	type ExtensionContext,
-	readStoredCredential,
+import type {
+	ExtensionAPI,
+	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
@@ -24,14 +23,13 @@ import {
 	type GitStatus,
 	type GitStatusStore,
 } from "./git-status";
-import {
-	defaultProviderUsageStore,
-	mappedProviderUsageFamily,
-	type ProviderUsageContext,
-	type ProviderUsageStore,
-	type ProviderUsageTarget,
-} from "./provider-usage";
 import { registerReviewModels } from "./review-models";
+import {
+	createUsageSnapshotReader,
+	formatModelUsage,
+	type UsageSnapshotView,
+	usageForPiModel,
+} from "./usage-snapshot";
 
 type Theme = {
 	fg(color: string, text: string): string;
@@ -45,7 +43,6 @@ const ANSI_RESET = "\x1b[0m";
 const SEPARATOR_COLOR = "\x1b[38;5;244m";
 const POWERLINE_THIN_LEFT = "\uE0B1";
 const ICONS = {
-	model: "\uEC19",
 	bolt: "\uF0E7",
 	thinking: "\uF0EB",
 	branch: "\uF126",
@@ -58,30 +55,23 @@ type SemanticColor =
 	| "model"
 	| "gitDirty"
 	| "gitClean"
-	| "providerUsage"
 	| "context"
 	| "contextWarn"
 	| "contextError";
 type ColorValue = ThemeColor | `#${string}`;
 
-type StatuslineSection =
-	| "model"
-	| "thinking"
-	| "git"
-	| "provider_usage"
-	| "context";
+type StatuslineSection = "model" | "thinking" | "git" | "context";
 type StatuslineLayout = StatuslineSection[][];
-type ProviderUsageRenderMode = "full" | "active";
 
 const DEFAULT_STATUSLINE_LAYOUT: StatuslineLayout = [
 	["model", "thinking", "git", "context"],
-	["provider_usage"],
 ];
+/** How often an idle footer checks whether the usage snapshot changed. */
+const USAGE_SNAPSHOT_POLL_MS = 15_000;
 const COLORS: Record<SemanticColor, ColorValue> = {
 	model: "#d787af",
 	gitDirty: "warning",
 	gitClean: "success",
-	providerUsage: "dim",
 	context: "dim",
 	contextWarn: "warning",
 	contextError: "error",
@@ -101,7 +91,6 @@ function isStatuslineSection(value: string): value is StatuslineSection {
 		value === "model" ||
 		value === "thinking" ||
 		value === "git" ||
-		value === "provider_usage" ||
 		value === "context"
 	);
 }
@@ -125,7 +114,7 @@ function parseStatuslineLayout(value: unknown): StatuslineLayout | undefined {
 
 	const seen = new Set<StatuslineSection>();
 
-	// Detect nested array format: [["model", "git"], ["provider_usage"]]
+	// Detect nested array format: [["model", "git"], ["context"]]
 	const isNested =
 		value.length > 0 && value.every((item) => Array.isArray(item));
 	if (isNested) {
@@ -147,12 +136,18 @@ function getStatuslineLayout(pi: ExtensionAPI): StatuslineLayout {
 	return parseStatuslineLayout(setting) ?? DEFAULT_STATUSLINE_LAYOUT;
 }
 
-function toProviderUsageContext(ctx: ExtensionContext): ProviderUsageContext {
-	return {
-		model: ctx.model,
-		modelRegistry: ctx.modelRegistry,
-		readStoredCredential,
-	};
+/** Subscription quota applies only when Pi uses the provider's OAuth sign-in. */
+function usingSubscription(ctx: ExtensionContext): boolean {
+	const registry = ctx.modelRegistry as
+		| {
+				isUsingOAuth?: (
+					model: NonNullable<ExtensionContext["model"]>,
+				) => boolean;
+		  }
+		| undefined;
+	return ctx.model && registry?.isUsingOAuth
+		? registry.isUsingOAuth(ctx.model)
+		: true;
 }
 
 function withIcon(icon: string, text: string): string {
@@ -190,11 +185,13 @@ function renderModel(
 	ctx: ExtensionContext,
 	theme: Theme,
 	speedReader: SpeedReader | undefined,
+	usage: UsageSnapshotView | undefined,
 ): string {
 	let modelName = ctx.model?.name || ctx.model?.id || "no-model";
 	if (modelName.startsWith("Claude ")) modelName = modelName.slice(7);
 
-	const model = color(theme, "model", withIcon(ICONS.model, modelName));
+	const view = usageForPiModel(usage, ctx.model, usingSubscription(ctx));
+	const model = color(theme, "model", formatModelUsage(modelName, view));
 	const speed =
 		ctx.model?.provider && ctx.model.id
 			? speedReader?.(ctx.model.provider, ctx.model.id)
@@ -308,8 +305,7 @@ function buildStatusLines(
 	theme: Theme,
 	layout: StatuslineLayout,
 	git: GitStatus | undefined,
-	providerUsageTargets: ProviderUsageTarget[],
-	usageStore: ProviderUsageStore,
+	usage: UsageSnapshotView | undefined,
 	width: number,
 	thinkingLevel: ThinkingLevel,
 	speedReader: SpeedReader | undefined,
@@ -321,24 +317,15 @@ function buildStatusLines(
 		: undefined;
 	const renderSectionParts = (
 		sections: StatuslineSection[],
-		providerMode: ProviderUsageRenderMode,
 	): (string | undefined)[] =>
 		sections.map((section) => {
 			switch (section) {
 				case "model":
-					return renderModel(ctx, theme, speedReader);
+					return renderModel(ctx, theme, speedReader, usage);
 				case "thinking":
 					return renderThinking(thinkingLevel, theme);
 				case "git":
 					return git ? renderGit(git, theme) : undefined;
-				case "provider_usage":
-					return usageStore.render(providerUsageTargets, {
-						theme,
-						activeOnly: providerMode === "active",
-						renderActive: (text) => color(theme, "model", text),
-						activeFamilyOverride: mappedProviderUsageFamily(ctx.model),
-						activeProxy: ctx.model?.provider === "cliproxyapi",
-					});
 				case "context":
 					return context;
 				default:
@@ -348,14 +335,14 @@ function buildStatusLines(
 
 	const lines: string[] = [];
 	for (const lineSections of layout) {
-		const fullParts = renderSectionParts(lineSections, "full");
-		const fullLine = formatLine(fullParts);
+		const parts = renderSectionParts(lineSections);
+		const fullLine = formatLine(parts);
 		const rowLines =
 			displayLength(fullLine) <= width
 				? fullLine
 					? [fullLine]
 					: []
-				: wrapLineParts(renderSectionParts(lineSections, "active"), width);
+				: wrapLineParts(parts, width);
 		lines.push(...rowLines);
 	}
 
@@ -369,25 +356,22 @@ function sanitizeStatus(text: string): string {
 		.trim();
 }
 
-const PROVIDER_DISCOVERY_INTERVAL_MS = 60_000;
-
 export default function statusline(
 	pi: ExtensionAPI,
 	options?: {
-		usageStore?: ProviderUsageStore;
 		gitStatusStore?: GitStatusStore;
+		usageSnapshotPath?: string;
 	},
 ): void {
-	const usageStore = options?.usageStore ?? defaultProviderUsageStore;
 	const gitStatusStore = options?.gitStatusStore ?? defaultGitStatusStore;
-	registerReviewModels(pi, usageStore);
+	const usageReader = createUsageSnapshotReader(options?.usageSnapshotPath);
+	registerReviewModels(pi, options?.usageSnapshotPath);
 	let currentCtx: ExtensionContext | null = null;
 	let tuiRef: TuiLike | null = null;
 	let thinkingLevel: ThinkingLevel = "off";
 	let speedReader: SpeedReader | undefined;
 	let disposeFooter: (() => void) | undefined;
 	let refreshGit: (() => void) | undefined;
-	let refreshProviders: ((rediscover?: boolean) => void) | undefined;
 	const requestRender = () => tuiRef?.requestRender?.();
 	subscribeSpeedReader(pi.events, {
 		onReader(reader) {
@@ -410,9 +394,7 @@ export default function statusline(
 			const layout = getStatuslineLayout(pi);
 			const sections = layout.flat();
 			let git: GitStatus | undefined;
-			let targets: ProviderUsageTarget[] = [];
 			let disposed = false;
-			let discoveryId = 0;
 			const onUpdate = () => {
 				if (!disposed) requestRender();
 			};
@@ -428,28 +410,7 @@ export default function statusline(
 					},
 				);
 			};
-			const updateProviders = (rediscover = false) => {
-				if (disposed || !currentCtx || !sections.includes("provider_usage"))
-					return;
-				const usageCtx = toProviderUsageContext(currentCtx);
-				if (rediscover) {
-					const id = ++discoveryId;
-					usageStore.invalidateDiscovery();
-					void usageStore
-						.discoverTargetsAsync(usageCtx)
-						.then((discovered) => {
-							if (disposed || id !== discoveryId) return;
-							targets = discovered;
-							onUpdate();
-							return usageStore.refresh(usageCtx, targets, onUpdate);
-						})
-						.catch(() => {});
-				} else {
-					void usageStore.refresh(usageCtx, targets, onUpdate).catch(() => {});
-				}
-			};
 			refreshGit = updateGit;
-			refreshProviders = updateProviders;
 			const unsubscribe = data.onBranchChange(() => {
 				if (disposed) return;
 				gitStatusStore.invalidate();
@@ -457,30 +418,26 @@ export default function statusline(
 				onUpdate();
 			});
 			updateGit();
-			updateProviders(true);
 			const gitTimer = sections.includes("git")
 				? setInterval(updateGit, GIT_REFRESH_INTERVAL_MS)
 				: undefined;
-			// Recheck model/auth discovery even while idle. Usage fetches retain their
-			// existing successful/failed-refresh TTLs and cross-process leases.
-			const providerTimer = sections.includes("provider_usage")
+			// The usage service rewrites its snapshot; only re-render when it changed.
+			const usageTimer = sections.includes("model")
 				? setInterval(() => {
-						updateProviders(true);
-						onUpdate();
-					}, PROVIDER_DISCOVERY_INTERVAL_MS)
+						if (usageReader.poll()) onUpdate();
+					}, USAGE_SNAPSHOT_POLL_MS)
 				: undefined;
 			gitTimer?.unref();
-			providerTimer?.unref();
+			usageTimer?.unref();
 			const dispose = () => {
 				if (disposed) return;
 				disposed = true;
 				if (gitTimer) clearInterval(gitTimer);
-				if (providerTimer) clearInterval(providerTimer);
+				if (usageTimer) clearInterval(usageTimer);
 				unsubscribe();
 				if (disposeFooter === dispose) {
 					disposeFooter = undefined;
 					refreshGit = undefined;
-					refreshProviders = undefined;
 					tuiRef = null;
 					currentCtx = null;
 				}
@@ -498,8 +455,7 @@ export default function statusline(
 						theme,
 						layout,
 						git,
-						targets,
-						usageStore,
+						layout.flat().includes("model") ? usageReader.get() : undefined,
 						width,
 						thinkingLevel,
 						speedReader,
@@ -536,16 +492,8 @@ export default function statusline(
 	pi.on("session_compact", updateContext);
 	pi.on("session_tree", updateContext);
 	pi.on("message_end", updateContext);
-	const updateUsage = (event: unknown, ctx: ExtensionContext) => {
-		updateContext(event, ctx);
-		refreshProviders?.();
-	};
-	pi.on("agent_end", updateUsage);
-	pi.on("after_provider_response", updateUsage);
-	pi.on("model_select", (event, ctx) => {
-		updateContext(event, ctx);
-		refreshProviders?.(true);
-	});
+	pi.on("agent_end", updateContext);
+	pi.on("model_select", updateContext);
 	pi.on("thinking_level_select", (event, ctx) => {
 		thinkingLevel = event.level ?? pi.getThinkingLevel?.() ?? thinkingLevel;
 		updateContext(event, ctx);
