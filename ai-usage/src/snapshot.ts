@@ -1,7 +1,7 @@
 import type { UsageConfig } from "./config";
 import { Formatter, type Level, levelForUsed, money, quantity } from "./format";
 import { PROVIDERS } from "./providers";
-import type { Availability } from "./providers/types";
+import type { Availability, PendingSignIn } from "./providers/types";
 import type {
 	ProviderData,
 	ProviderId,
@@ -28,7 +28,9 @@ export type Compact =
 export type RowAction =
 	| { type: "reset"; provider: ProviderId; id: string }
 	| { type: "login"; provider: ProviderId }
-	| { type: "retry"; provider: ProviderId };
+	| { type: "retry"; provider: ProviderId }
+	| { type: "open"; provider: ProviderId; url: string }
+	| { type: "copy"; provider: ProviderId; text: string };
 
 export type Row = {
 	kind:
@@ -523,10 +525,65 @@ export function popupFor(
 	return rows;
 }
 
+/** Device codes the bar may display, from the providers' own sign-in pages. */
+const DEVICE_CODE = /^[A-Z0-9-]{4,20}$/;
+const DEVICE_PAGES = [
+	"https://github.com/login/device",
+	"https://auth.openai.com/codex/device",
+];
+
+export function validPendingSignIn(
+	value: unknown,
+	now: number,
+): PendingSignIn | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const { code, url, expiresAt } = value as Record<string, unknown>;
+	return typeof code === "string" &&
+		DEVICE_CODE.test(code) &&
+		typeof url === "string" &&
+		DEVICE_PAGES.includes(url) &&
+		typeof expiresAt === "number" &&
+		expiresAt > now
+		? { code, url, expiresAt }
+		: undefined;
+}
+
+function pendingRows(
+	id: ProviderId,
+	pending: PendingSignIn,
+	f: Formatter,
+): Row[] {
+	const provider = PROVIDERS[id];
+	const site = new URL(pending.url).host;
+	return [
+		{
+			kind: "header",
+			title: provider.name,
+			value: `Code expires ${f.clock(pending.expiresAt)}`,
+		},
+		{ kind: "status", title: `Enter this code at ${site}` },
+		{ kind: "divider" },
+		{ kind: "detail", title: "Code", value: pending.code },
+		{
+			kind: "action",
+			title: "Copy code",
+			value: "Already copied once",
+			action: { type: "copy", provider: id, text: pending.code },
+		},
+		{
+			kind: "action",
+			title: `Open ${site}`,
+			value: "Paste the code there",
+			action: { type: "open", provider: id, url: pending.url },
+		},
+	];
+}
+
 export function buildSnapshot(options: {
 	config: UsageConfig;
 	state: UsageState;
 	availability: (id: ProviderId) => Availability;
+	pending?: (id: ProviderId) => PendingSignIn | undefined;
 	now: number;
 	timeZone?: string;
 }): Snapshot {
@@ -542,6 +599,7 @@ export function buildSnapshot(options: {
 			const provider = PROVIDERS[id];
 			const state = options.state.providers[id];
 			const availability = options.availability(id);
+			const pending = validPendingSignIn(options.pending?.(id), options.now);
 			const auth: AuthStatus = !availability.ready
 				? "signed_out"
 				: state?.auth
@@ -568,8 +626,13 @@ export function buildSnapshot(options: {
 				baseUrls: provider.baseUrls?.(options.config.settings[id] ?? {}) ?? [],
 				usedPercent: used.length ? Math.max(...used) : undefined,
 				brief: briefFor(data, auth, f),
-				compact: compactFor(data, auth, stale, f),
-				popup: popupFor(id, state, availability, auth, stale, f),
+				// While a device sign-in is pending, the bar shows its code.
+				compact: pending
+					? { kind: "text", text: pending.code, level: "warn" }
+					: compactFor(data, auth, stale, f),
+				popup: pending
+					? pendingRows(id, pending, f)
+					: popupFor(id, state, availability, auth, stale, f),
 			};
 		}),
 	};

@@ -17,6 +17,15 @@ struct ProcessResult {
 func runProcess(_ executable: String, _ arguments: [String], environment: [String: String]) throws
   -> ProcessResult
 {
+  try runProcess(executable, arguments, environment: environment, every: nil, tick: {})
+}
+
+/// Like `runProcess`, calling `tick` periodically while the child runs (for
+/// redrawing progress such as a pending sign-in code).
+func runProcess(
+  _ executable: String, _ arguments: [String], environment: [String: String],
+  every interval: TimeInterval?, tick: () -> Void
+) throws -> ProcessResult {
   let process = Process()
   process.executableURL = URL(fileURLWithPath: executable)
   process.arguments = arguments
@@ -36,7 +45,20 @@ func runProcess(_ executable: String, _ arguments: [String], environment: [Strin
   process.standardOutput = output
   process.standardError = diagnostics
   try process.run()
-  let data = output.fileHandleForReading.readDataToEndOfFile()
+  var data = Data()
+  let reader = DispatchGroup()
+  reader.enter()
+  DispatchQueue.global().async {
+    data = output.fileHandleForReading.readDataToEndOfFile()
+    reader.leave()
+  }
+  if let interval {
+    while process.isRunning {
+      Thread.sleep(forTimeInterval: interval)
+      tick()
+    }
+  }
+  reader.wait()
   process.waitUntilExit()
   return ProcessResult(
     status: process.terminationStatus, output: data, diagnostics: try Data(contentsOf: temporary))

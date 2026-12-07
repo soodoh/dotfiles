@@ -3,7 +3,7 @@ import { pollDeviceFlow } from "../oauth";
 import { finite, isRecord, nonEmptyString } from "../store";
 import type { CopilotQuota, ProviderData, TokenCredential } from "../types";
 import type { LoginContext, Provider } from "./types";
-import { signedIn } from "./types";
+import { presentDeviceCode, signedIn } from "./types";
 
 // The VS Code Copilot client used by Pi; GitHub OAuth tokens do not rotate.
 const CLIENT_ID = atob("SXYxLmI1MDdhMDhjODdlY2ZlOTg=");
@@ -183,13 +183,13 @@ export const copilot: Provider = {
 		) {
 			throw new Error("Invalid device code response");
 		}
-		ctx.effects.copy(userCode);
-		ctx.effects.notify(
-			"GitHub Copilot sign-in",
-			`Code ${userCode} copied. Paste it in the browser.`,
+		presentDeviceCode(
+			ctx,
+			"GitHub Copilot",
+			userCode,
+			verification,
+			finite(device.expires_in) ?? 900,
 		);
-		ctx.effects.log(`Enter code ${userCode} at ${verification}`);
-		ctx.effects.openUrl(verification);
 		const access = await pollDeviceFlow<string>({
 			intervalSeconds: finite(device.interval),
 			expiresInSeconds: finite(device.expires_in) ?? 900,

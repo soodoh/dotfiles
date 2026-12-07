@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { tryLock } from "./lock";
 import { json, NOW, tempService } from "./test-support";
 import type { Credentials } from "./types";
@@ -186,6 +187,56 @@ describe("refresh", () => {
 		expect(snapshot.providers[0]?.auth).toBe("signed_out");
 		expect(h.calls).toHaveLength(0);
 		expect(h.mode(h.paths.snapshot)).toBe(0o600);
+	});
+});
+
+describe("login", () => {
+	test("a device sign-in shows its code in the bar until it completes", async () => {
+		let during:
+			| { providers: { compact: unknown; popup: unknown[] }[] }
+			| undefined;
+		const h = setup({
+			providers: ["copilot"],
+			routes: {
+				"POST https://github.com/login/device/code": () =>
+					json({
+						device_code: "device",
+						user_code: "ABCD-1234",
+						verification_uri: "https://github.com/login/device",
+						interval: 1,
+						expires_in: 900,
+					}),
+				"POST https://github.com/login/oauth/access_token": () => {
+					during = JSON.parse(readFileSync(h.paths.snapshot, "utf8"));
+					return json({ access_token: "gho_token" });
+				},
+				"GET https://api.github.com/user": () => json({ login: "me" }),
+				"GET https://api.github.com/copilot_internal/user": () =>
+					json({
+						quota_snapshots: { premium_interactions: { percent_used: 25 } },
+					}),
+			},
+		});
+		const snapshot = await h.service.login("copilot");
+		expect(during?.providers[0]?.compact).toEqual({
+			kind: "text",
+			text: "ABCD-1234",
+			level: "warn",
+		});
+		expect(during?.providers[0]?.popup).toContainEqual(
+			expect.objectContaining({
+				action: {
+					type: "open",
+					provider: "copilot",
+					url: "https://github.com/login/device",
+				},
+			}),
+		);
+		expect(snapshot.providers[0]?.brief).toBe("25%");
+		expect(existsSync(join(h.paths.stateDir, "pending-copilot.json"))).toBe(
+			false,
+		);
+		expect(JSON.stringify(snapshot)).not.toContain("ABCD-1234");
 	});
 });
 

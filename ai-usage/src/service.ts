@@ -1,3 +1,5 @@
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { UsageConfig } from "./config";
 import { desktopEffects, type Effects } from "./effects";
 import {
@@ -13,6 +15,7 @@ import type {
 	Availability,
 	CredentialStore,
 	Env,
+	PendingSignIn,
 	ProviderContext,
 	ResetOutcome,
 } from "./providers/types";
@@ -128,6 +131,10 @@ export class UsageService {
 		);
 	}
 
+	private pendingPath(id: ProviderId): string {
+		return join(this.paths.stateDir, `pending-${id}.json`);
+	}
+
 	snapshot(
 		state = this.loadState(),
 		credentials = this.loadCredentials(),
@@ -136,6 +143,8 @@ export class UsageService {
 			config: this.config,
 			state,
 			availability: (id) => this.availability(id, credentials),
+			pending: (id) =>
+				readJson(this.pendingPath(id)) as PendingSignIn | undefined,
 			now: this.now(),
 			timeZone: this.timeZone,
 		});
@@ -276,11 +285,30 @@ export class UsageService {
 			);
 		}
 		// The browser step can take minutes; only the credential write is locked.
-		const credential = await provider.login({
-			effects: this.effects,
-			fetch: this.fetch,
-			env: this.env,
-		});
+		// A pending device code lives in its own file so writing it never races
+		// a refresh's state update; every snapshot build includes it.
+		const pending = this.pendingPath(id);
+		let credential: Credential;
+		try {
+			credential = await provider.login({
+				effects: this.effects,
+				fetch: this.fetch,
+				env: this.env,
+				showDeviceCode: (code) => {
+					writeJsonAtomic(pending, code, 0o600);
+					writeJsonAtomic(this.paths.snapshot, this.snapshot(), 0o600);
+				},
+			});
+		} catch (error) {
+			rmSync(pending, { force: true });
+			writeJsonAtomic(this.paths.snapshot, this.snapshot(), 0o600);
+			this.effects.notify(
+				`${provider.name} sign-in failed`,
+				describeError(error),
+			);
+			throw error;
+		}
+		rmSync(pending, { force: true });
 		const lock = await waitForLock(this.paths.lock, LOCK_WAIT_MS);
 		try {
 			const credentials = this.loadCredentials();

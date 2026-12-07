@@ -48,8 +48,9 @@ key show as signed out, which is the remaining setup.
 
 - **First run:** each listed provider shows a lock in Sketchybar. Click the
   item to pin its popover, then **Sign in…**. OpenAI and Claude open the
-  browser; Copilot copies a device code, opens GitHub, and notifies you with the
-  code. API-key providers name the missing mise variable. Terminal equivalent:
+  browser. Copilot (and ChatGPT when port 1455 is busy) shows its device code in
+  the bar and popover until sign-in completes, with **Copy code** and **Open
+  github.com** rows; the code is also copied and sent as a notification. API-key providers name the missing mise variable. Terminal equivalent:
   `ai-usage setup`.
 - **Normal use:** tokens renew silently during refreshes.
 - **Sign-in rejected** (renewal refused, key revoked): one notification, a lock

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 @main
@@ -24,6 +25,13 @@ struct Entry {
       )
       controller.stateDirectory = URL(fileURLWithPath: cacheRoot).appendingPathComponent(
         "sketchybar")
+      controller.openURL = { url in
+        if let url = URL(string: url) { NSWorkspace.shared.open(url) }
+      }
+      controller.copyText = { text in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+      }
       controller.launch = { arguments in
         try spawnDetached(
           binary, arguments, environment: environment, log: cli.diagnosticsPath)
@@ -55,7 +63,8 @@ struct Entry {
       case "run-action":
         // Detached from Sketchybar: may wait minutes for a browser sign-in.
         let command = try usageActionCommand(Array(CommandLine.arguments.dropFirst(2)))
-        let snapshot = try (try? cli.call(command)) ?? cli.read()
+        let snapshot =
+          try (try? cli.callWatching(command) { try? controller.render($0) }) ?? cli.read()
         try controller.render(snapshot)
       case "popup":
         try controller.popup(name: environment["NAME"] ?? "", sender: environment["SENDER"] ?? "")

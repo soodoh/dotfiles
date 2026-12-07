@@ -53,7 +53,10 @@ The helper draws what the snapshot says:
 - **Actions:** **Use reset** needs a second click within eight seconds.
   **Sign in…** and **Retry** start immediately. All run `sketchybar-helper
   run-action` in its own session (sign-ins can outlast Sketchybar's 60-second
-  script limit), which calls `ai-usage reset|login|refresh` and redraws.
+  script limit), which calls `ai-usage reset|login|refresh`, redraws whenever
+  the snapshot changes while it runs (so a pending device code appears in the
+  bar), and redraws again when done. **Copy code** and **Open …** rows act
+  immediately and accept only device codes and the providers' device pages.
 - **Refresh:** `ai_usage.refresh` runs `ai-usage refresh` every minute and on
   wake. A concurrent refresh returns current data immediately. Failed CLI/JSON
   reads keep current items and log under `~/.cache/sketchybar/ai-usage.log`.

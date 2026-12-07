@@ -25,6 +25,19 @@ final class UsageTests {
           popup: [["kind": "action", "action": ["type": "login", "provider": "anthropic"]]])
       ],
       [providerFixture("openai", popup: [["kind": "action", "action": ["type": "exec", "provider": "openai"]]])],
+      // Pending sign-in actions only open known device pages and copy device codes.
+      [
+        providerFixture(
+          "copilot",
+          popup: [
+            ["kind": "action", "action": ["type": "open", "provider": "copilot", "url": "https://evil.example"]]
+          ])
+      ],
+      [
+        providerFixture(
+          "copilot",
+          popup: [["kind": "action", "action": ["type": "copy", "provider": "copilot", "text": "a; rm -rf"]]])
+      ],
     ] {
       try requireThrows(try snapshot(invalid))
     }
@@ -151,9 +164,20 @@ final class UsageTests {
     try requireEqual(fake.launched, [["run-action"] + reset])
     try controller.action(row: row, arguments: ["login", "anthropic"], now: testNow)
     try requireEqual(fake.launched.last, ["run-action", "login", "anthropic"])
-    for invalid in [["reset", "anthropic"], ["reset", "anthropic", "x y"], ["exec", "anthropic"], ["login", "Bad"]] {
+    for invalid in [
+      ["reset", "anthropic"], ["reset", "anthropic", "x y"], ["exec", "anthropic"], ["login", "Bad"],
+      ["copy", "copilot", "not a code"],
+    ] {
       try requireThrows(try controller.action(row: row, arguments: invalid, now: testNow))
     }
+    let device = "https://github.com/login/device"
+    try controller.action(row: row, arguments: ["open", "copilot", device], now: testNow)
+    try controller.action(row: row, arguments: ["copy", "copilot", "ABCD-1234"], now: testNow)
+    try requireEqual(fake.opened, [device])
+    try requireEqual(fake.copied, ["ABCD-1234"])
+    try requireThrows(
+      try controller.action(row: row, arguments: ["open", "copilot", "https://evil.example"], now: testNow))
+    try requireThrows(try usageActionCommand(["open", "copilot", device]))
     try requireEqual(
       try usageActionCommand(["retry", "llm-hub"]),
       ["refresh", "--force", "--wait", "--provider", "llm-hub"])
@@ -221,6 +245,11 @@ final class UsageTests {
           ]
         ],
       ]).write(to: root.appendingPathComponent("state.json"))
+      // A pending device sign-in, as written by `ai-usage login copilot`.
+      try jsonData([
+        "code": "ABCD-1234", "url": "https://github.com/login/device",
+        "expiresAt": Date().timeIntervalSince1970 * 1000 + 600_000,
+      ]).write(to: root.appendingPathComponent("pending-copilot.json"))
       var environment = ProcessInfo.processInfo.environment
       environment["AI_USAGE_CLI"] = repoRoot.appendingPathComponent("ai-usage/src/cli.ts").path
       environment["AI_USAGE_CONFIG"] = root.appendingPathComponent("config.toml").path
@@ -232,17 +261,23 @@ final class UsageTests {
       let decoded = try UsageCLI(environment: environment).call(["snapshot"])
       try requireEqual(decoded.providers.map(\.id), ["copilot", "anthropic", "llm-hub"])
       try requireEqual(decoded.providers[0].auth, "signed_out")
-      try requireEqual(decoded.providers[0].compact, .text("\u{F033E}", .dim))
+      // The bar shows the pending device code, and the popover can copy/open it.
+      try requireEqual(decoded.providers[0].compact, .text("ABCD-1234", .warn))
+      try require(
+        decoded.providers[0].popup.contains {
+          $0.action
+            == RowAction(type: "open", provider: "copilot", url: "https://github.com/login/device")
+        })
+      try require(
+        decoded.providers[0].popup.contains {
+          $0.action == RowAction(type: "copy", provider: "copilot", text: "ABCD-1234")
+        })
       try requireEqual(
         decoded.providers[1].compact,
         .fraction(top: "73%", topLevel: .warn, bottom: "26%", bottomLevel: .ok, suffix: "↻1"))
       try require(
         decoded.providers[1].popup.contains {
           $0.action == RowAction(type: "reset", provider: "anthropic", id: "grant_1")
-        })
-      try require(
-        decoded.providers[0].popup.contains {
-          $0.action == RowAction(type: "login", provider: "copilot")
         })
       try require(
         decoded.providers[2].popup.contains {

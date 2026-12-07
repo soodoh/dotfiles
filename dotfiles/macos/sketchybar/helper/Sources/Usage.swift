@@ -66,12 +66,42 @@ enum UsageCompact: Decodable, Equatable {
   }
 }
 
+/// Pages a pending device sign-in may open; codes are short and uppercase.
+let deviceSignInPages: Set<String> = [
+  "https://github.com/login/device", "https://auth.openai.com/codex/device",
+]
+let deviceCodePattern = "^[A-Z0-9-]{4,20}$"
+let resetIdPattern = "^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$"
+
+func matches(_ value: String?, _ pattern: String) -> Bool {
+  value?.range(of: pattern, options: .regularExpression) != nil
+}
+
 struct RowAction: Decodable, Equatable {
   var type: String
   var provider: String
   var id: String?
-  /// argv tail for `sketchybar-helper action`; ids are validated on decode.
-  var arguments: [String] { [type, provider] + (id.map { [$0] } ?? []) }
+  var url: String?
+  var text: String?
+  init(type: String, provider: String, id: String? = nil, url: String? = nil, text: String? = nil) {
+    self.type = type
+    self.provider = provider
+    self.id = id
+    self.url = url
+    self.text = text
+  }
+  /// Only the fields each action needs, each from a closed vocabulary.
+  var isValid: Bool {
+    switch type {
+    case "reset": return matches(id, resetIdPattern) && url == nil && text == nil
+    case "login", "retry": return id == nil && url == nil && text == nil
+    case "open": return url.map(deviceSignInPages.contains) == true && id == nil && text == nil
+    case "copy": return matches(text, deviceCodePattern) && id == nil && url == nil
+    default: return false
+    }
+  }
+  /// argv tail for `sketchybar-helper action`; values are validated on decode.
+  var arguments: [String] { [type, provider] + [id, url, text].compactMap { $0 } }
 }
 
 struct UsageRow: Decodable {
@@ -107,10 +137,9 @@ struct UsageSnapshot: Decodable {
     else { throw HelperError("Invalid provider ids") }
     for provider in snapshot.providers {
       for action in provider.popup.compactMap(\.action) {
-        guard ["reset", "login", "retry"].contains(action.type), action.provider == provider.id,
-          (action.type == "reset")
-            == (action.id?.range(of: "^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$", options: .regularExpression) != nil)
-        else { throw HelperError("Invalid popup action") }
+        guard action.isValid, action.provider == provider.id else {
+          throw HelperError("Invalid popup action")
+        }
       }
     }
     return snapshot
@@ -322,6 +351,36 @@ struct UsageCLI {
       return (misePath, ["-C", checkout, "exec", "--", bun, cliPath] + arguments, child)
     }
     return (bun, [cliPath] + arguments, child)
+  }
+
+  var snapshotPath: String {
+    environment["AI_USAGE_SNAPSHOT"]
+      ?? "\(environment["XDG_CACHE_HOME"] ?? home + "/.cache")/ai-usage/snapshot.json"
+  }
+
+  /// Run a long CLI action, redrawing whenever its snapshot file changes.
+  func callWatching(_ arguments: [String], render: (UsageSnapshot) -> Void) throws
+    -> UsageSnapshot
+  {
+    let (executable, argv, env) = try invocation(arguments)
+    var seen: Date?
+    let result = try runProcess(executable, argv, environment: env, every: 0.5) {
+      let modified =
+        (try? FileManager.default.attributesOfItem(atPath: snapshotPath))?[.modificationDate]
+        as? Date
+      guard let modified, modified != seen else { return }
+      seen = modified
+      if let data = FileManager.default.contents(atPath: snapshotPath),
+        let snapshot = try? UsageSnapshot.decode(data)
+      {
+        render(snapshot)
+      }
+    }
+    appendDiagnostics(result.diagnostics, path: diagnosticsPath)
+    guard !result.output.isEmpty else {
+      throw HelperError("ai-usage \(arguments.first ?? "") failed")
+    }
+    return try UsageSnapshot.decode(result.output)
   }
 
   func call(_ arguments: [String]) throws -> UsageSnapshot {

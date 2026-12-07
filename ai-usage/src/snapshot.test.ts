@@ -135,7 +135,10 @@ describe("compact display", () => {
 		expect(briefFor(budget, "ok", f)).toBe("0% · 26d");
 		// Windows without a countdown (e.g. ChatGPT weekly) show the number alone.
 		const weekly: ProviderData = {
-			windows: [{ ...budget.windows[0]!, countdown: undefined }],
+			windows: budget.windows.map((window) => ({
+				...window,
+				countdown: undefined,
+			})),
 		};
 		expect(briefFor(weekly, "ok", f)).toBe("0%");
 	});
@@ -164,7 +167,11 @@ describe("compact display", () => {
 		// Rounding to 100% is not the same as used up: no countdown yet.
 		const almost: ProviderData = {
 			windows: [
-				{ ...rolled.windows[0]!, usedPercent: 99.6, resetAt: NOW + hour },
+				...rolled.windows.map((window) => ({
+					...window,
+					usedPercent: 99.6,
+					resetAt: NOW + hour,
+				})),
 			],
 		};
 		expect(compactFor(almost, "ok", false, f)).toMatchObject({

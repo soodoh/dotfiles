@@ -255,7 +255,7 @@ extension BarController {
     switch type {
     case "reset":
       guard arguments.count == 3,
-        arguments[2].range(of: "^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$", options: .regularExpression) != nil
+        matches(arguments[2], resetIdPattern)
       else { throw HelperError("Invalid reset action") }
       let armed = readFile(armedFile)?.split(separator: "\t").map(String.init)
       if let armed, armed.count == 2, armed[1] == key,
@@ -270,6 +270,18 @@ extension BarController {
         c.set(row, ["icon=Click again to spend it ›", "icon.color=\(palette.error)"])
         try bar.apply(c)
       }
+    case "open":
+      guard arguments.count == 3, deviceSignInPages.contains(arguments[2]) else {
+        throw HelperError("Invalid usage action")
+      }
+      openURL(arguments[2])
+    case "copy":
+      guard arguments.count == 3, matches(arguments[2], deviceCodePattern) else {
+        throw HelperError("Invalid usage action")
+      }
+      copyText(arguments[2])
+      c.set(row, ["label=Copied"])
+      try bar.apply(c)
     case "login", "retry":
       guard arguments.count == 2 else { throw HelperError("Invalid usage action") }
       c.set(

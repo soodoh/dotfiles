@@ -19,6 +19,7 @@ import {
 	type LoginContext,
 	type Provider,
 	type ProviderContext,
+	presentDeviceCode,
 	signedIn,
 } from "./types";
 
@@ -308,13 +309,7 @@ async function loginDevice(ctx: LoginContext): Promise<OAuthCredential> {
 	if (!deviceAuthId || !userCode)
 		throw new Error("Invalid device code response");
 	const verification = `${AUTH_BASE}/codex/device`;
-	ctx.effects.copy(userCode);
-	ctx.effects.notify(
-		"OpenAI sign-in",
-		`Code ${userCode} copied. Paste it in the browser.`,
-	);
-	ctx.effects.log(`Enter code ${userCode} at ${verification}`);
-	ctx.effects.openUrl(verification);
+	presentDeviceCode(ctx, "OpenAI", userCode, verification, 15 * 60);
 	const grant = await pollDeviceFlow<{ code: string; verifier: string }>({
 		intervalSeconds: finite(device.interval) ?? 5,
 		expiresInSeconds: 15 * 60,

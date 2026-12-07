@@ -14,6 +14,8 @@ struct BarController {
   var pause: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }
   /// Starts `sketchybar-helper run-action …` outside Sketchybar's script limit.
   var launch: ([String]) throws -> Void = { _ in }
+  var openURL: (String) -> Void = { _ in }
+  var copyText: (String) -> Void = { _ in }
 
   func script(_ arguments: String...) -> String {
     helperCommand(

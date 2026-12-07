@@ -33,11 +33,37 @@ export type Availability =
 
 export type ResetOutcome = { ok: boolean; message: string };
 
+export type PendingSignIn = { code: string; url: string; expiresAt: number };
+
 export type LoginContext = {
 	effects: Effects;
 	fetch: FetchLike;
 	env: Env;
+	/** Publish a device code so the bar can display it while sign-in is pending. */
+	showDeviceCode?: (pending: PendingSignIn) => void;
 };
+
+/** Device codes are shown in the bar, copied, logged, and notified; then the page opens. */
+export function presentDeviceCode(
+	ctx: LoginContext,
+	provider: string,
+	code: string,
+	url: string,
+	expiresInSeconds: number,
+): void {
+	ctx.effects.copy(code);
+	ctx.effects.log(`Enter code ${code} at ${url}`);
+	ctx.showDeviceCode?.({
+		code,
+		url,
+		expiresAt: Date.now() + expiresInSeconds * 1000,
+	});
+	ctx.effects.notify(
+		`${provider} sign-in`,
+		`Enter ${code} in the browser (copied).`,
+	);
+	ctx.effects.openUrl(url);
+}
 
 export type Provider = {
 	id: ProviderId;

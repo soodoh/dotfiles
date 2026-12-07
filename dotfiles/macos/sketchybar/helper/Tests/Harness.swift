@@ -63,6 +63,8 @@ final class FakeBar {
   var rects: [String: [Double]] = [:]
   var pointer: CGPoint?
   var launched: [[String]] = []
+  var opened: [String] = []
+  var copied: [String] = []
   let stateDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
     "bar-state-\(UUID().uuidString)")
   lazy var client = BarClient { [unowned self] in try self.request($0) }
@@ -75,6 +77,8 @@ final class FakeBar {
     controller.pointer = { [unowned self] in self.pointer }
     controller.pause = { _ in }
     controller.launch = { [unowned self] in self.launched.append($0) }
+    controller.openURL = { [unowned self] in self.opened.append($0) }
+    controller.copyText = { [unowned self] in self.copied.append($0) }
     return controller
   }
   func add(_ name: String, _ props: [String: String] = [:]) {
