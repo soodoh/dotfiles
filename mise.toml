@@ -361,9 +361,10 @@ python3 dotfiles/common/herdr/agent-detection.py
 moshi-hook install --target claude
 settings="$HOME/.claude/settings.json"
 updated="$(jq --arg wrap '"$HOME/.config/claude-code/common/hooks/forward-when-settled" ' '
-  if .hooks.Stop then .hooks.Stop |= map(.hooks |= map(
-    if (.command | test("moshi-hook.* claude-hook$")) and (.command | startswith($wrap) | not)
-    then .command = $wrap + .command else . end))
+  if .hooks.Stop then .hooks.Stop |= map(if .hooks then .hooks |= map(
+    (.command? // "") as $command
+    | if ($command | test("moshi-hook.* claude-hook$")) and ($command | startswith($wrap) | not)
+    then .command = $wrap + $command else . end) else . end)
   else . end' "$settings")"
 # Redirect rather than replace: settings.json is a symlink into this checkout.
 printf '%s\n' "$updated" > "$settings"

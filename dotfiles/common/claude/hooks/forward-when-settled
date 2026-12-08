@@ -1,12 +1,18 @@
 #!/bin/sh
 # Claude Code Stop hook: pipe the event to the command in "$@" unless the turn ended
-# with background work in flight. That work wakes Claude for another turn, whose own
-# Stop is forwarded once nothing is pending, so consumers see one completion.
+# with background work that wakes Claude when it finishes: shells, subagents, monitors,
+# workflows and MCP tasks. That wake-up is another turn, whose own Stop is forwarded
+# once nothing such is pending, so consumers see one completion. Teammates, cloud
+# sessions and unrecognized types may never wake Claude, so they do not hold it back.
 # Malformed input or a missing jq forwards, keeping the consumer's default behavior.
 # configure:claude-hooks re-applies this wrapper after moshi-hook install resets it.
 set -u
+# Sessions launched outside a mise-activated shell lack mise's PATH; its shim still works.
+jq=$(command -v jq) || jq="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims/jq"
 input=$(cat)
-if printf '%s' "$input" | jq -e '(.background_tasks // []) | length > 0' >/dev/null 2>&1; then
+if printf '%s' "$input" | "$jq" -e '
+	any((.background_tasks // [])[]; .type | IN("shell", "subagent", "monitor", "workflow", "MCP task"))
+' >/dev/null 2>&1; then
 	exit 0
 fi
 printf '%s' "$input" | exec "$@"
