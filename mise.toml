@@ -98,7 +98,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:yaml-language-server" = "2.0.0"
 
 [tools."github:zenbu-labs/terminal-browser"]
-version = "0.16.7"
+version = "0.19.0"
 os = ["macos"]
 strip_components = 1
 bin_path = "bin"
