@@ -176,7 +176,8 @@
     "1ds@acm-global": true,
     "one-ds-app@acm-global": true,
     "swift-lsp@claude-plugins-official": true,
-    "pyright-lsp@claude-plugins-official": true
+    "pyright-lsp@claude-plugins-official": true,
+    "typescript-lsp@claude-plugins-official": true
   },
   "extraKnownMarketplaces": {
     "acm-global": {
