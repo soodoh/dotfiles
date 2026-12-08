@@ -1,0 +1,12 @@
+#!/bin/sh
+# Claude Code Stop hook: pipe the event to the command in "$@" unless the turn ended
+# with background work in flight. That work wakes Claude for another turn, whose own
+# Stop is forwarded once nothing is pending, so consumers see one completion.
+# Malformed input or a missing jq forwards, keeping the consumer's default behavior.
+# configure:claude-hooks re-applies this wrapper after moshi-hook install resets it.
+set -u
+input=$(cat)
+if printf '%s' "$input" | jq -e '(.background_tasks // []) | length > 0' >/dev/null 2>&1; then
+	exit 0
+fi
+printf '%s' "$input" | exec "$@"

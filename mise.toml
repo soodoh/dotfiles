@@ -348,12 +348,25 @@ run = "bun ci --cwd pi-extensions"
 
 # Pi reports Herdr and Moshi state through pi-extensions/packages/agent-state.
 # Claude uses the vendor hooks; both installers are idempotent and need no pairing.
+# A turn that ends with background work pending is not done: Herdr's detection gets a
+# background-shell rule, and Moshi's Stop hook is re-wrapped after its installer resets
+# it (moshi-hook rewrites any Stop command naming it, keeping the tracked file stable).
 [tasks."configure:claude-hooks"]
 description = "Install Herdr pane-state and (on macOS) Moshi hooks into Claude Code"
 run = '''
 set -e
 herdr integration install claude
-[ "$(uname -s)" != Darwin ] || moshi-hook install --target claude
+python3 dotfiles/common/herdr/agent-detection.py
+[ "$(uname -s)" = Darwin ] || exit 0
+moshi-hook install --target claude
+settings="$HOME/.claude/settings.json"
+updated="$(jq --arg wrap '"$HOME/.config/claude-code/common/hooks/forward-when-settled" ' '
+  if .hooks.Stop then .hooks.Stop |= map(.hooks |= map(
+    if (.command | test("moshi-hook.* claude-hook$")) and (.command | startswith($wrap) | not)
+    then .command = $wrap + .command else . end))
+  else . end' "$settings")"
+# Redirect rather than replace: settings.json is a symlink into this checkout.
+printf '%s\n' "$updated" > "$settings"
 '''
 
 [tasks."configure:terminal-browser-skill"]

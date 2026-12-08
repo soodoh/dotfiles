@@ -115,7 +115,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "'/opt/homebrew/bin/moshi-hook' claude-hook",
+            "command": "\"$HOME/.config/claude-code/common/hooks/forward-when-settled\" '/opt/homebrew/bin/moshi-hook' claude-hook",
             "async": true
           }
         ]

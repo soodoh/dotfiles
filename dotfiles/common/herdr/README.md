@@ -32,6 +32,14 @@ with `bun install --cwd pi-extensions --frozen-lockfile`, then `/reload`. Do not
 a workstation bootstrap or upstream integration installer for this change.
 `herdr integration status` checks the excluded standalone path, not our package.
 
+Claude Code state comes from Herdr's screen manifest; hook reports do not override it.
+Upstream reads "· N MCP tasks still running" as working but not "· N shells still
+running", so `configure:claude-hooks` (bootstrap and update) writes
+`~/.config/herdr/agent-detection/claude.toml`: the cached remote manifest plus one
+derived shell rule. A local override shadows later remote updates until the task runs
+again (`herdr server agent-manifests` shows both versions). The script removes its
+override once upstream matches shells or the source rule changes shape.
+
 ## Browser panes (macOS)
 
 Renovate updates the mise-pinned browser release and archive checksums.
