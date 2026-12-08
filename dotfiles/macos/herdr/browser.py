@@ -17,7 +17,7 @@ from typing import NoReturn, TextIO
 
 SCRIPT = Path(__file__).resolve()
 REPO = SCRIPT.parents[3]
-VALID_MODES = frozenset({"configure-skill", "tab", "split", "open", "link", "open-link"})
+VALID_MODES = frozenset({"configure-skill", "tab", "split", "open", "open-link"})
 
 
 class BrowserError(RuntimeError):
@@ -100,6 +100,23 @@ def _validate_web_url(url: str) -> str:
     ):
         return url
     raise BrowserError("Expected an HTTP(S) link.")
+
+
+def _clipboard_url(env: Mapping[str, str], host: Host) -> str | None:
+    """Return the clipboard contents when they are exactly one HTTP(S) URL."""
+    try:
+        result = host.run(
+            ["/usr/bin/pbpaste"], capture_output=True, text=True, check=False, env=env
+        )
+    except OSError:
+        return None
+    text = result.stdout.strip() if result.returncode == 0 else ""
+    if not text or any(char.isspace() for char in text):
+        return None
+    try:
+        return _validate_web_url(text)
+    except BrowserError:
+        return None
 
 
 def _require_env(env: Mapping[str, str], key: str, description: str) -> str:
@@ -224,7 +241,7 @@ def _extract_pane_id(raw_json: str, container_key: str, error_message: str) -> s
 def run_mode(mode: str, *, host: Host = DEFAULT_HOST) -> int:
     if mode not in VALID_MODES:
         raise BrowserError(
-            "Expected configure-skill, tab, split, open, link, or open-link."
+            "Expected configure-skill, tab, split, open, or open-link."
         )
     env = host.env()
     choice = _state_dir(env, host.home()) / "terminal-browser/skills-choice"
@@ -253,34 +270,32 @@ def run_mode(mode: str, *, host: Host = DEFAULT_HOST) -> int:
     herdr = _require_env(env, "HERDR_BIN_PATH", "Herdr binary")
     _require_env(env, "HERDR_SOCKET_PATH", "Herdr socket")
 
-    if mode == "link":
-        url = _validate_web_url(env.get("HERDR_PLUGIN_CLICKED_URL", ""))
-        workspace = _require_env(env, "HERDR_WORKSPACE_ID", "clicked workspace")
-        # A plugin pane runs argv directly in a fresh PTY; the URL is never shell input.
-        _run_herdr(
-            herdr,
-            [
-                "plugin",
-                "pane",
-                "open",
-                "--plugin",
-                "dotfiles.browser-links",
-                "--entrypoint",
-                "browser",
-                "--workspace",
-                workspace,
-                "--focus",
-                "--env",
-                f"DOTFILES_HERDR_BROWSER_URL={url}",
-            ],
-            env,
-            host,
-            "Could not open the link in a browser tab.",
-        )
-        return 0
-
     if mode == "tab":
         workspace = _require_env(env, "HERDR_ACTIVE_WORKSPACE_ID", "workspace")
+        url = _clipboard_url(env, host)
+        if url:
+            # A plugin pane runs argv directly in a fresh PTY; the URL is never shell input.
+            _run_herdr(
+                herdr,
+                [
+                    "plugin",
+                    "pane",
+                    "open",
+                    "--plugin",
+                    "dotfiles.browser-links",
+                    "--entrypoint",
+                    "browser",
+                    "--workspace",
+                    workspace,
+                    "--focus",
+                    "--env",
+                    f"DOTFILES_HERDR_BROWSER_URL={url}",
+                ],
+                env,
+                host,
+                "Could not open the link in a browser tab.",
+            )
+            return 0
         output = _run_herdr(
             herdr,
             [

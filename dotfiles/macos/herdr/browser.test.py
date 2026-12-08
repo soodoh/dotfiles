@@ -32,6 +32,7 @@ class FakeHost:
         browser_bin: Path | None = None,
         mise_ok: bool = True,
         herdr_outputs: dict[tuple[str, ...], str] | None = None,
+        clipboard: str = "",
     ):
         self.root = root
         self.repo = root / "relocated\\'s repo"
@@ -43,6 +44,7 @@ class FakeHost:
         self.browser_bin = browser_bin or (root / "install/bin/terminal-browser")
         self.mise_ok = mise_ok
         self.herdr_outputs = herdr_outputs or {}
+        self.clipboard = clipboard
         self.calls: list[list[str]] = []
         self.stdout = io.StringIO()
         self.stderr = io.StringIO()
@@ -77,6 +79,8 @@ class FakeHost:
             if self.mise_ok and args == expected:
                 return subprocess.CompletedProcess(args, 0, f"{self.browser_bin}\n", "")
             return subprocess.CompletedProcess(args, 1, "", "not found")
+        if args == ["/usr/bin/pbpaste"]:
+            return subprocess.CompletedProcess(args, 0, self.clipboard, "")
         if args[0] == "/fake/herdr":
             key = tuple(args[1:3])
             stdout = self.herdr_outputs.get(key, "")
@@ -160,16 +164,14 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(browser.main(["open-link"], host=bad.host()), 1)
         self.assertIn("Expected an HTTP(S) link.", bad.stderr.getvalue())
 
-    def test_link_opens_plugin_pane_with_env(self) -> None:
+    def test_tab_opens_single_clipboard_url_in_plugin_pane(self) -> None:
         fake = FakeHost(
             self.root,
-            env={
-                "HERDR_WORKSPACE_ID": "ws-9",
-                "HERDR_PLUGIN_CLICKED_URL": "http://localhost:3000",
-            },
+            env={"HERDR_ACTIVE_WORKSPACE_ID": "ws-9"},
+            clipboard="  https://example.com/a?b=1\n",
         )
         fake.decline_skills()
-        self.assertEqual(browser.main(["link"], host=fake.host()), 0)
+        self.assertEqual(browser.main(["tab"], host=fake.host()), 0)
         self.assertIn(
             [
                 "/fake/herdr",
@@ -184,10 +186,29 @@ class BrowserTests(unittest.TestCase):
                 "ws-9",
                 "--focus",
                 "--env",
-                "DOTFILES_HERDR_BROWSER_URL=http://localhost:3000",
+                "DOTFILES_HERDR_BROWSER_URL=https://example.com/a?b=1",
             ],
             fake.calls,
         )
+        self.assertFalse(any(c[1:3] == ["tab", "create"] for c in fake.calls))
+
+    def test_tab_ignores_clipboard_that_is_not_one_web_url(self) -> None:
+        for clipboard in ("javascript:alert(1)", "https://a.example https://b.example", "notes"):
+            with self.subTest(clipboard=clipboard):
+                fake = FakeHost(
+                    self.root,
+                    env={"HERDR_ACTIVE_WORKSPACE_ID": "ws-3"},
+                    clipboard=clipboard,
+                    herdr_outputs={
+                        ("tab", "create"): json.dumps(
+                            {"result": {"root_pane": {"pane_id": "pane-tab-1"}}}
+                        ),
+                    },
+                )
+                fake.decline_skills()
+                self.assertEqual(browser.main(["tab"], host=fake.host()), 0)
+                self.assertFalse(any(c[1:3] == ["plugin", "pane"] for c in fake.calls))
+                self.assertTrue(any(c[1:3] == ["tab", "create"] for c in fake.calls))
 
     def test_tab_and_split_parse_json_and_quote_relocated_path(self) -> None:
         fake = FakeHost(
@@ -412,7 +433,7 @@ class BrowserTests(unittest.TestCase):
             fake = FakeHost(self.root, env={"HERDR_BIN_PATH": ""})
             self.assertEqual(browser.main(argv, host=fake.host()), 1)
             self.assertIn(
-                "Expected configure-skill, tab, split, open, link, or open-link.",
+                "Expected configure-skill, tab, split, open, or open-link.",
                 fake.stderr.getvalue(),
             )
             self.assertEqual(fake.calls, [])

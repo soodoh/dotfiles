@@ -57,31 +57,25 @@ answer **n** to installing agent skills, then rerun the skill task. Use
 refuses to replace an existing real skill directory. No upstream Herdr plugin
 is needed.
 
-- **Ctrl+Space, then b** opens a new Herdr tab named **Browser**.
+- **Ctrl+Space, then b** opens a new Herdr tab named **Browser**. If the
+  clipboard holds exactly one HTTP(S) URL, the tab opens that URL.
 - **Ctrl+Space, then Shift+b** opens a new browser split on the right.
 
-Both shortcuts start at `about:blank`. Browser panes share site data on the Mac.
-The launcher opts out of browser telemetry. Open panes and site data remain on
-the Mac when you disconnect.
+Otherwise both shortcuts start at `about:blank`. Browser panes share site data
+on the Mac. The launcher opts out of browser telemetry. Open panes and site data
+remain on the Mac when you disconnect.
 
-### Open terminal links in Browser tabs
+### Links
 
-Each HTTP(S) link activated by Herdr opens terminal-browser in a fresh Herdr tab
-in the workspace you clicked in. No existing browser pane is reused. The plugin
-does not change the default macOS browser or intercept clicks handled by the outer
-terminal or a pane app. Herdr 0.9.5 routes Ctrl-click to link handlers while
-mouse capture is on (the default).
+Ctrl+click an HTTP(S) link in any pane to open it in the default macOS browser;
+this is Herdr's built-in behavior while mouse capture is on (the default). Herdr
+0.9.5 reports only Ctrl, so a plain click stays with the pane app and Cmd+click
+is unavailable. To open a link in terminal-browser instead, select it (Claude
+Code and Herdr copy selections) and press **Ctrl+Space, then b**.
 
-The macOS `bootstrap:herdr-plugins` and `update:herdr-plugins` tasks link the
-repository-owned handler. To enable just this handler in an existing session
-without reinstalling anything, run from the checkout:
-
-```sh
-herdr plugin link "$PWD/dotfiles/macos/herdr/browser-links"
-```
-
-Use `herdr plugin disable dotfiles.browser-links` to restore Herdr's default
-link handling.
+The `dotfiles.browser-links` plugin declares only the browser tab pane, so it
+adds no link handler. The macOS `bootstrap:herdr-plugins` and
+`update:herdr-plugins` tasks link it.
 
 ### Remote access over Tailscale SSH
 

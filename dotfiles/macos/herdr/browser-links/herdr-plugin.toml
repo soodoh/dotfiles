@@ -1,20 +1,11 @@
 id = "dotfiles.browser-links"
 name = "Browser links"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.5"
 platforms = ["macos"]
 
-[[link_handlers]]
-id = "web"
-title = "Open web link in a browser tab"
-pattern = '^https?://.+'
-action = "open"
-
-[[actions]]
-id = "open"
-title = "Open link in terminal-browser"
-command = ["python3", "../browser.py", "link"]
-
+# No [[link_handlers]]: Herdr's built-in Ctrl+click opens HTTP(S) links in the
+# default browser. browser.py opens clipboard links in terminal-browser tabs.
 [[panes]]
 id = "browser"
 title = "Browser"
