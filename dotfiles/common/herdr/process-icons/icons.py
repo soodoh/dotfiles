@@ -28,7 +28,7 @@ ICONS = {
     "monitor": "\U000f0a07",  # nf-md-monitor_dashboard
     "python": "\U000f0320",  # nf-md-language_python
     "bun": "\ue76f",  # nf-dev-bun
-    "node": "\ue719",  # nf-dev-nodejs
+    "node": "\U000f0399",  # nf-md-nodejs
     "shell": "\uea85",  # nf-cod-terminal
     "other": "\U000f070e",  # nf-md-run
 }
