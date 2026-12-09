@@ -18,7 +18,7 @@ MISE_BREW_CASK_OPT_APPDIR = "{{ env.HOME }}/Applications"
 "npm:@azure/mcp" = "3.0.3"
 "npm:@azure-devops/mcp" = { version = "2.11.1", allow_builds = ["keytar"] }
 "npm:figma-developer-mcp" = "0.13.2"
-"github:grafana/mcp-grafana" = "2.6.0"
+"github:grafana/mcp-grafana" = "2.7.0"
 
 # MSF GKE contexts use Google Cloud authentication. Pin official SDK archives
 # to avoid the bundled vfox plugin's Python helper issue.

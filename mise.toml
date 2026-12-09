@@ -39,7 +39,7 @@ herdr_focus_notify_ref = "94e8e1394e1bdbaa3dd55d4d83e0e3f98ecab743"
 herdr_sesh_ref = "1d1bcc518347b468e438b05ef806102c97414348"
 
 [tools]
-node = "26.14.0" # LTS; keep aligned with .nvmrc
+node = "26.15.0" # LTS; keep aligned with .nvmrc
 "aqua:Schniz/fnm" = "1.39.0"
 "aqua:yarnpkg/berry" = "4.18.0"
 python = "3.15.2"
@@ -62,7 +62,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:ajeetdsouza/zoxide" = "0.11.0"
 "aqua:herdrdev/herdr" = "0.9.5"
 "aqua:sxyazi/yazi" = "26.9.1"
-"aqua:neovim/neovim" = "0.12.7"
+"aqua:neovim/neovim" = "0.13.0"
 "aqua:opentofu/opentofu" = "1.13.11"
 "github:docker/docker-language-server" = "0.20.2"
 "aqua:LuaLS/lua-language-server" = "3.19.2"
@@ -81,7 +81,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "cargo:taplo-cli" = "0.10.0"
 "go:golang.org/x/tools/gopls" = "v0.24.0"
 "pipx:yamllint" = "1.38.0"
-"aqua:anthropics/claude-code" = "2.1.340"
+"aqua:anthropics/claude-code" = "2.1.341"
 "npm:@earendil-works/pi-coding-agent" = "1.8.0"
 "npm:awk-language-server" = "0.10.6"
 "npm:bash-language-server" = { version = "5.8.1", trust_policy_excludes = ["fastq@1.20.2"] }
