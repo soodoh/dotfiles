@@ -334,62 +334,62 @@ url = "https://github.com/ajeetdsouza/zoxide/releases/download/v0.11.0/zoxide-0.
 url_api = "https://api.github.com/repos/ajeetdsouza/zoxide/releases/assets/826643834"
 
 [[tools."aqua:anthropics/claude-code"]]
-version = "2.1.340"
+version = "2.1.341"
 backend = "aqua:anthropics/claude-code"
 
 [tools."aqua:anthropics/claude-code"."platforms.linux-arm64"]
-checksum = "sha256:87d2cbe7ece05e26f073f87d0cd3ff19457cc9b5b11ef244fb50933f57b46fce"
+checksum = "sha256:8fd849094d117f317b5ccff24bc397edce7dc82f3bfda440c2b33045d2e7193d"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097223"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634956"
 
 [tools."aqua:anthropics/claude-code"."platforms.linux-arm64-musl"]
-checksum = "sha256:a1944ba7b9ae772ff06d44c3c8bfc1b9f89da01f16de0e624d648d6b3a59b408"
+checksum = "sha256:8a80a5d7cdebba39ff5999dc269175bffcb835716801a687c92bffcff62aae88"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-linux-arm64-musl.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097225"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-linux-arm64-musl.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634955"
 
 [tools."aqua:anthropics/claude-code"."platforms.linux-x64"]
-checksum = "sha256:78d0fe2d0c5ce23278fff9b14e3cb1e907f3bbc4026d3538c41d6e12c099aecd"
+checksum = "sha256:524fc7cbeff59b7a862634f3aabe953f3597c8c381fab92e1ffaf06e149c483f"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-linux-x64.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097835"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856635621"
 
 [tools."aqua:anthropics/claude-code"."platforms.linux-x64-baseline"]
-checksum = "sha256:78d0fe2d0c5ce23278fff9b14e3cb1e907f3bbc4026d3538c41d6e12c099aecd"
+checksum = "sha256:524fc7cbeff59b7a862634f3aabe953f3597c8c381fab92e1ffaf06e149c483f"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-linux-x64.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097835"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856635621"
 
 [tools."aqua:anthropics/claude-code"."platforms.linux-x64-musl"]
-checksum = "sha256:55e899772d7ddc3f9d7267eaf4514dd1214e654813ed17bb36dcd42dff40860b"
+checksum = "sha256:ab84488dc4bda1f3775b74abc507f51dde8b6bfec70d286afe91a0a95a42f72b"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-linux-x64-musl.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097218"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-linux-x64-musl.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634950"
 
 [tools."aqua:anthropics/claude-code"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:55e899772d7ddc3f9d7267eaf4514dd1214e654813ed17bb36dcd42dff40860b"
+checksum = "sha256:ab84488dc4bda1f3775b74abc507f51dde8b6bfec70d286afe91a0a95a42f72b"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-linux-x64-musl.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097218"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-linux-x64-musl.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634950"
 
 [tools."aqua:anthropics/claude-code"."platforms.macos-arm64"]
-checksum = "sha256:96fda964ffca41146d3e370ea55be15e773c1f4654587abd6122a9bc686b6a22"
+checksum = "sha256:9a5058c7230d88e2fcfa19626412f52a3b678d59d8fbeff67a7b0984739544ee"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-darwin-arm64.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097227"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634957"
 
 [tools."aqua:anthropics/claude-code"."platforms.macos-x64"]
-checksum = "sha256:3b1f02f03eff678b5b7b03ffff5dda18cab9eba0dd75029395e6807dcc0922a5"
+checksum = "sha256:1765e36a90c770114ea359c1f1a3a90e6796ffe57e00b11653494c3e6393b8ac"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-darwin-x64.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097216"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-darwin-x64.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634961"
 
 [tools."aqua:anthropics/claude-code"."platforms.macos-x64-baseline"]
-checksum = "sha256:3b1f02f03eff678b5b7b03ffff5dda18cab9eba0dd75029395e6807dcc0922a5"
+checksum = "sha256:1765e36a90c770114ea359c1f1a3a90e6796ffe57e00b11653494c3e6393b8ac"
 checksum_source = "mise-versions"
-url = "https://github.com/anthropics/claude-code/releases/download/v2.1.340/claude-darwin-x64.tar.gz"
-url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/852097216"
+url = "https://github.com/anthropics/claude-code/releases/download/v2.1.341/claude-darwin-x64.tar.gz"
+url_api = "https://api.github.com/repos/anthropics/claude-code/releases/assets/856634961"
 
 [[tools."aqua:artempyanykh/marksman"]]
 version = "2026-02-08"
@@ -1221,62 +1221,62 @@ url = "https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_darwi
 url_api = "https://api.github.com/repos/mvdan/sh/releases/assets/817762089"
 
 [[tools."aqua:neovim/neovim"]]
-version = "0.12.7"
+version = "0.13.0"
 backend = "aqua:neovim/neovim"
 
 [tools."aqua:neovim/neovim"."platforms.linux-arm64"]
-checksum = "sha256:30a7b798b35426f6d3197c6b780f6f3860125c14f8cc12d10df1d43e60aee4eb"
+checksum = "sha256:2b7008f7f7dbf794b5d9e9a21422d629b4e46df98954b67eca1e0700c21f98b8"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551871"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500101"
 
 [tools."aqua:neovim/neovim"."platforms.linux-arm64-musl"]
-checksum = "sha256:30a7b798b35426f6d3197c6b780f6f3860125c14f8cc12d10df1d43e60aee4eb"
+checksum = "sha256:2b7008f7f7dbf794b5d9e9a21422d629b4e46df98954b67eca1e0700c21f98b8"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551871"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500101"
 
 [tools."aqua:neovim/neovim"."platforms.linux-x64"]
-checksum = "sha256:bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12"
+checksum = "sha256:c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551870"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500097"
 
 [tools."aqua:neovim/neovim"."platforms.linux-x64-baseline"]
-checksum = "sha256:bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12"
+checksum = "sha256:c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551870"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500097"
 
 [tools."aqua:neovim/neovim"."platforms.linux-x64-musl"]
-checksum = "sha256:bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12"
+checksum = "sha256:c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551870"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500097"
 
 [tools."aqua:neovim/neovim"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12"
+checksum = "sha256:c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551870"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500097"
 
 [tools."aqua:neovim/neovim"."platforms.macos-arm64"]
-checksum = "sha256:465d836c7a5bf950f026c4f2debc4764f5699a26e56f431da098bcbbfeab2c70"
+checksum = "sha256:e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-macos-arm64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551864"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500099"
 
 [tools."aqua:neovim/neovim"."platforms.macos-x64"]
-checksum = "sha256:1a50e1483158dd5a12e7ebdbdef194848950e25589e948ddfa00ec02fd49c7b5"
+checksum = "sha256:3762e9267659514fd361f3bed754be47ac28b416c4fa83098c88ff2a286eee79"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-macos-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551869"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-macos-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500094"
 
 [tools."aqua:neovim/neovim"."platforms.macos-x64-baseline"]
-checksum = "sha256:1a50e1483158dd5a12e7ebdbdef194848950e25589e948ddfa00ec02fd49c7b5"
+checksum = "sha256:3762e9267659514fd361f3bed754be47ac28b416c4fa83098c88ff2a286eee79"
 checksum_source = "mise-versions"
-url = "https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-macos-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/817551869"
+url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-macos-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/neovim/neovim/releases/assets/856500094"
 
 [[tools."aqua:opentofu/opentofu"]]
 version = "1.13.11"
@@ -1721,47 +1721,44 @@ version = "0.24.0"
 backend = "go:golang.org/x/tools/gopls"
 
 [[tools.node]]
-version = "26.14.0"
+version = "26.15.0"
 backend = "core:node"
 
 [tools.node."platforms.linux-arm64"]
-checksum = "sha256:206121672327663b8b41d73a3a72bd412f4e5d336aad55cbdb3abe4af06787c7"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-arm64.tar.gz"
+checksum = "sha256:7fee839b2ac4e5f1ed4cf56c2e484b317e9ca8e06b7829fa10ba465a98251e67"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-arm64.tar.gz"
 
 [tools.node."platforms.linux-arm64-musl"]
-checksum = "sha256:1e922b2dfe8f04a58e8af7c1f77caf0e346a5095a9f84a928c8a10cbfcb91c0e"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0.tar.gz"
-install = "source"
+checksum = "sha256:0627d69272f0f6a5e039ab6181886a58fb61c2a4f01f7988c04393551133008c"
+url = "https://unofficial-builds.nodejs.org/download/release/v26.15.0/node-v26.15.0-linux-arm64-musl.tar.gz"
 
 [tools.node."platforms.linux-x64"]
-checksum = "sha256:a7fa9204c3f21869de0e3e6658ad8fbd119ade99de373d5791c3b72a7f34341c"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.gz"
+checksum = "sha256:a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz"
 
 [tools.node."platforms.linux-x64-baseline"]
-checksum = "sha256:a7fa9204c3f21869de0e3e6658ad8fbd119ade99de373d5791c3b72a7f34341c"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.gz"
+checksum = "sha256:a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz"
 
 [tools.node."platforms.linux-x64-musl"]
-checksum = "sha256:1e922b2dfe8f04a58e8af7c1f77caf0e346a5095a9f84a928c8a10cbfcb91c0e"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0.tar.gz"
-install = "source"
+checksum = "sha256:533401eda25d4f517d668d1f93bc586eca1e120ca9d68f966518fd4268cfa352"
+url = "https://unofficial-builds.nodejs.org/download/release/v26.15.0/node-v26.15.0-linux-x64-musl.tar.gz"
 
 [tools.node."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:1e922b2dfe8f04a58e8af7c1f77caf0e346a5095a9f84a928c8a10cbfcb91c0e"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0.tar.gz"
-install = "source"
+checksum = "sha256:533401eda25d4f517d668d1f93bc586eca1e120ca9d68f966518fd4268cfa352"
+url = "https://unofficial-builds.nodejs.org/download/release/v26.15.0/node-v26.15.0-linux-x64-musl.tar.gz"
 
 [tools.node."platforms.macos-arm64"]
-checksum = "sha256:1c65aaa7d4f1a86e3448f09c536ea45f6e23e2ef472390eee080e9a8deb9a1fe"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-arm64.tar.gz"
+checksum = "sha256:6de622de10ad1bd66a25d6d5d9cef09aafc9b9985a79e83dfa0d52f0c93be406"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-darwin-arm64.tar.gz"
 
 [tools.node."platforms.macos-x64"]
-checksum = "sha256:beb83702da2b17cef03a9b714ece776ccdc4cc424c21d6403e4f5d12d9a74ce8"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-x64.tar.gz"
+checksum = "sha256:4cb7bb2d4757f21159359588d340a77df31c6055af4948e0891de910474f7f06"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-darwin-x64.tar.gz"
 
 [tools.node."platforms.macos-x64-baseline"]
-checksum = "sha256:beb83702da2b17cef03a9b714ece776ccdc4cc424c21d6403e4f5d12d9a74ce8"
-url = "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-x64.tar.gz"
+checksum = "sha256:4cb7bb2d4757f21159359588d340a77df31c6055af4948e0891de910474f7f06"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-darwin-x64.tar.gz"
 
 [[tools."npm:@biomejs/biome"]]
 version = "2.6.10"
