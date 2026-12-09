@@ -10,15 +10,15 @@ MISE_BREW_CASK_OPT_APPDIR = "{{ env.HOME }}/Applications"
 # MSF TrueDev tooling. Docker/Compose and jq come from the shared profile.
 "aqua:Azure/kubelogin" = "0.2.22"
 "aqua:GoogleContainerTools/skaffold" = "2.25.0"
-"aqua:PowerShell/PowerShell" = "7.7.0"
+"aqua:PowerShell/PowerShell" = "7.7.1"
 "aqua:ahmetb/kubectx" = "0.11.0"
 "aqua:derailed/k9s" = "0.60.0"
 "aqua:helm/helm" = "4.3.3"
-"aqua:kubernetes/kubernetes/kubectl" = "1.37.3"
-"npm:@azure/mcp" = "3.0.2"
+"aqua:kubernetes/kubernetes/kubectl" = "1.37.4"
+"npm:@azure/mcp" = "3.0.3"
 "npm:@azure-devops/mcp" = { version = "2.11.1", allow_builds = ["keytar"] }
 "npm:figma-developer-mcp" = "0.13.2"
-"github:grafana/mcp-grafana" = "2.5.0"
+"github:grafana/mcp-grafana" = "2.6.0"
 
 # MSF GKE contexts use Google Cloud authentication. Pin official SDK archives
 # to avoid the bundled vfox plugin's Python helper issue.
