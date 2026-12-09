@@ -1,0 +1,110 @@
+{
+  "providers": {
+    "cliproxyapi": {
+      "modelOverrides": {
+        "copilot/gpt-6.2-astra": {
+          "contextWindow": 272000
+        },
+        "copilot/gpt-6.2-sol": {
+          "contextWindow": 272000
+        },
+        "copilot/gpt-6.1-terra": {
+          "contextWindow": 272000
+        },
+        "copilot/gpt-6-luna": {
+          "contextWindow": 272000
+        },
+        "copilot/claude-sonnet-5.5": {
+          "contextWindow": 936000
+        },
+        "copilot/claude-haiku-5.5": {
+          "contextWindow": 100000
+        },
+        "copilot/gemini-4-neon": {
+          "contextWindow": 983040
+        },
+        "copilot/gemini-4-carbon": {
+          "contextWindow": 936000
+        },
+        "copilot/gemini-4-argon": {
+          "contextWindow": 983040
+        },
+        "copilot/gemini-4-hydrogen": {
+          "contextWindow": 983040
+        },
+        "gpt-6.2-astra": {
+          "name": "GPT-6.2 Astra (ChatGPT)"
+        },
+        "gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol (ChatGPT)"
+        },
+        "gpt-6-luna": {
+          "name": "GPT-6 Luna (ChatGPT)"
+        },
+        "openrouter/google/gemini-4-neon": {
+          "name": "Gemini 4 Neon (OpenRouter)",
+          "contextWindow": 1048576,
+          "maxTokens": 65536
+        },
+        "openrouter/google/gemini-4-carbon": {
+          "name": "Gemini 4 Carbon (OpenRouter)",
+          "contextWindow": 1048576,
+          "maxTokens": 65536
+        },
+        "openrouter/google/gemini-4-argon": {
+          "name": "Gemini 4 Argon (OpenRouter)",
+          "contextWindow": 1048576,
+          "maxTokens": 65536
+        },
+        "openrouter/google/gemini-4-hydrogen": {
+          "name": "Gemini 4 Hydrogen (OpenRouter)",
+          "contextWindow": 1048576,
+          "maxTokens": 65536
+        },
+        "openrouter/anthropic/claude-opus-5.5": {
+          "name": "Claude Opus 5.5 (OpenRouter)",
+          "contextWindow": 1000000,
+          "maxTokens": 128000
+        },
+        "openrouter/anthropic/claude-sonnet-5.5": {
+          "name": "Claude Sonnet 5.5 (OpenRouter)",
+          "contextWindow": 1000000,
+          "maxTokens": 128000
+        },
+        "openrouter/anthropic/claude-haiku-5.5": {
+          "name": "Claude Haiku 5.5 (OpenRouter)",
+          "contextWindow": 100000,
+          "maxTokens": 64000
+        },
+        "openrouter/openai/gpt-6.2-astra": {
+          "name": "GPT-6.2 Astra (OpenRouter)",
+          "contextWindow": 272000,
+          "maxTokens": 128000
+        },
+        "openrouter/openai/gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol (OpenRouter)",
+          "contextWindow": 272000,
+          "maxTokens": 128000
+        },
+        "openrouter/moonshotai/kimi-k3.1-pro": {
+          "name": "Kimi K3.1 Pro (OpenRouter)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        },
+        "openrouter/amazon/ergo-1.0": {
+          "name": "Ergo 1.0 (OpenRouter)",
+          "input": [
+            "text"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        },
+        "openrouter/deepseek/deepseek-v4.1-flash-1017": {
+          "name": "DeepSeek V4.1 Flash 1017 (OpenRouter)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        }
+      }
+    }
+  }
+}

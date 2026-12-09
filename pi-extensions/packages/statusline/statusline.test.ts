@@ -8,6 +8,8 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { FastModeController } from "@router-for-me/pi-cliproxyapi-provider/extensions/fast.ts";
+import { FastFooterController } from "@router-for-me/pi-cliproxyapi-provider/extensions/fast-footer.ts";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import statusline from "./index";
 import { createGitStatusStore, type GitStatusStore } from "./src/git-status";
@@ -254,12 +256,24 @@ describe("statusline extension", () => {
 		expect(h.render()).not.toContain("first status");
 	});
 
-	test("moves active speed status into the model row as one or two bolts", () => {
+	test("shows the CLIProxyAPI speed tier as one or two bolts", () => {
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+		const speed = new FastModeController(false);
+		speed.setSupportedModelIds(["gpt-6.2-sol"]);
+		new FastFooterController("cliproxyapi", speed).register({
+			on: (name: string, handler: (event: unknown, ctx: unknown) => void) =>
+				handlers.set(name, handler),
+		} as unknown as ExtensionAPI);
+		handlers.get("session_start")?.({}, { mode: "tui", ui: {} });
+		disposers.push(() => handlers.get("session_shutdown")?.({}, {}));
 		const h = harness({
-			model: { name: "GPT Sol", id: "gpt-6.2-sol", provider: "openai" },
+			model: {
+				name: "GPT-6.2 Sol",
+				id: "gpt-6.2-sol",
+				provider: "cliproxyapi",
+			},
 		});
 		h.statuses.set("other", "unrelated status");
-		const speedStatus = "openai-service-tier";
 		const bolts = () =>
 			h
 				.render()
@@ -267,30 +281,26 @@ describe("statusline extension", () => {
 				?.match(/\uF0E7+/g);
 
 		expect(bolts()).toBeNull();
-		h.statuses.set(speedStatus, "fast");
+		speed.setPreference(true);
 		expect(bolts()).toEqual(["\uF0E7"]);
 		expect(h.footer().render(120).at(-1)).toBe("unrelated status");
 
-		h.statuses.set(speedStatus, "ultrafast");
+		speed.setPreference("ultrafast");
 		expect(bolts()).toEqual(["\uF0E7\uF0E7"]);
-		expect(h.footer().render(120).at(-1)).toBe("unrelated status");
 
-		h.statuses.set(speedStatus, "ultrafast (inactive)");
+		// The selection is global, but only models with service tiers use it.
+		h.ctx.model = {
+			name: "GPT-6.2 Sol (Copilot)",
+			id: "copilot/gpt-6.2-sol",
+			provider: "cliproxyapi",
+		};
 		expect(bolts()).toBeNull();
-		expect(h.footer().render(120).at(-1)).toBe(
-			"ultrafast (inactive) unrelated status",
-		);
-
-		h.statuses.delete(speedStatus);
+		h.ctx.model = {
+			name: "GPT-6.2 Sol",
+			id: "gpt-6.2-sol",
+			provider: "openai",
+		};
 		expect(bolts()).toBeNull();
-		expect(h.footer().render(120).at(-1)).toBe("unrelated status");
-	});
-
-	test("preserves speed status as text in layouts without the model row", () => {
-		const h = harness({ settings: settings(["context"]) });
-		h.statuses.set("openai-service-tier", "fast");
-		expect(h.footer().render(120).at(-1)).toBe("fast");
-		expect(h.render()).not.toContain("\uF0E7");
 	});
 
 	test("renders unknown context after compaction instead of old assistant usage", () => {

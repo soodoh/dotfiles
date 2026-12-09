@@ -154,19 +154,31 @@ bootstrap can install it.
 
 Each profile's `enabledModels` decides what Pi offers for startup, model cycling,
 session titles, and `review_loop_models`, and `subagents.modelScope`
-(`allow: ["scoped"]`, strict) rejects any subagent model outside that set:
+(`allow: ["scoped"]`, strict) rejects any subagent model outside that set.
 
-| Profile  | Enabled models                                                                              |
-| -------- | ------------------------------------------------------------------------------------------- |
-| personal | ChatGPT subscription via native OpenAI provider: `openai/gpt-*` (with `@nothumanwork/pi-fast`) |
-| work     | GitHub Copilot seat via CLIProxyAPI (`CLIPROXYAPI_BASE_URL` + `CLIPROXYAPI_API_KEY`): `cliproxyapi/copilot/*` |
+Both profiles reach their models through CLIProxyAPI (`CLIPROXYAPI_BASE_URL` +
+`CLIPROXYAPI_API_KEY`), whose model id chooses the upstream account:
 
-Work `models.json` caps Copilot models that bill input above a threshold at a higher
+| Profile  | Enabled models |
+| -------- | -------------- |
+| personal | ChatGPT subscription (`cliproxyapi/gpt-*`), GitHub Copilot (`cliproxyapi/copilot/*`), and OpenRouter (`cliproxyapi/openrouter/*`), including three open-weight models |
+| work     | GitHub Copilot seat: `cliproxyapi/copilot/*` |
+
+Neither profile enables the Claude subscription (unprefixed `claude-*` ids), which
+stays with Claude Code. `/fast` and `/ultrafast` request faster service tiers on
+models whose catalog entry lists them (ChatGPT's `gpt-*`); the statusline shows one or
+two bolts while a tier applies to the current model.
+
+The shared `dotfiles/common/pi/agent/models.json` corrects CLIProxyAPI's catalog. It
+caps Copilot models that bill input above a threshold at a higher
 rate (GPT-6.x above 272K, Haiku above 100K) at that threshold. It also lowers any
 other model whose CLIProxyAPI catalog window exceeds Copilot's reported prompt limit
 to that limit. Copilot reports current limits only to recent `X-GitHub-Api-Version`
-values; older versions return smaller, legacy limits. `/model` still lists every
-CLIProxyAPI model on work; only enabled ones are cycled or used by subagents.
+values; older versions return smaller, legacy limits. OpenRouter entries arrive with
+their ids as names, a 272K window, and a 16K output cap; their overrides use the
+models' published names and limits, with the same price-tier caps. ChatGPT and
+OpenRouter names carry their provider suffix, as Copilot's do. `/model` still lists
+every CLIProxyAPI model; only enabled ones are cycled or used by subagents.
 Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
 
 ### Claude Code
@@ -209,7 +221,7 @@ only the last `--settings`, and settings passed this way outrank a model saved b
   has no search. Add rows by their plain CLIProxyAPI ids (`copilot/<model>`)
   when providers ship newer models.
   Its `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
-  as work Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
+  as Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
   (GPT, Gemini), and those entries use the exact `copilot/…` id. Claude ids are
   recognized, and Claude Code resolves them to one canonical entry
   (`claude-haiku-5-5`) shared by the Copilot and subscription rows. So the Haiku
@@ -334,9 +346,9 @@ for installation and usage.
     - What is your preferred protocol for Git operations on this host? `SSH`
     - Generate a new SSH key to add to your GitHub account? `No`
     - How would you like to authenticate GitHub CLI? `Login with a web browser`
-- Open `pi` for the first time:
-    - `/login openai-codex`
-    - `/login openrouter`
+- Open `pi` for the first time: no `/login` is needed. Pi reaches CLIProxyAPI through
+  the mise environment, and accounts are signed in at CLIProxyAPI's dashboard
+  (`<base>/management.html`).
 - Pair [Moshi hooks](https://getmoshi.app/docs/hooks) once per Mac:
     - mise installs the Homebrew formula; the shared `mise.toml` LaunchAgent runs it through `mise exec`, supplying mise's tool PATH without shell activation. Bootstrap registers and starts `dev.mise.moshi-hook`; do not also start the Homebrew service.
     - Copy the pairing token from **Settings > Hooks** in the Moshi app, then run the following locally (not over SSH):

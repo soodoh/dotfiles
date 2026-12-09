@@ -15,7 +15,6 @@
 			"./packages/statusline/index.ts",
 			"./packages/aidev-track/index.ts",
 			"node_modules/pi-vim/index.ts",
-			"node_modules/@nothumanwork/pi-fast/index.ts",
 			"node_modules/@router-for-me/pi-cliproxyapi-provider/extensions/index.ts",
 			"node_modules/pi-web-access/index.ts",
 			"node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
@@ -42,7 +41,6 @@
 	},
 	"dependencies": {
 		"@juicesharp/rpiv-ask-user-question": "2.16.0",
-		"@nothumanwork/pi-fast": "0.1.1",
 		"@router-for-me/pi-cliproxyapi-provider": "1.5.1",
 		"pi-subagents": "0.90.0",
 		"pi-vim": "0.16.0",
@@ -70,7 +68,6 @@
 	},
 	"bundleDependencies": [
 		"pi-vim",
-		"@nothumanwork/pi-fast",
 		"@router-for-me/pi-cliproxyapi-provider",
 		"pi-web-access",
 		"@juicesharp/rpiv-ask-user-question",

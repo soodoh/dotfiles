@@ -45,6 +45,15 @@ class PiModelSettingsTests(unittest.TestCase):
                 # Any other entry (a glob or `inherit`) could widen the scope.
                 self.assertEqual(set(scope.get("allow", [])), {"scoped"})
 
+    def test_pi_never_uses_the_claude_subscription(self):
+        # Through CLIProxyAPI, an unprefixed `claude-*` id bills the Claude
+        # subscription, which is reserved for Claude Code.
+        for profile in ("personal", "work"):
+            for pattern in load(profile, "settings.json").get("enabledModels", []):
+                with self.subTest(profile=profile, model=pattern):
+                    self.assertFalse(enabled({"enabledModels": [pattern]}, "cliproxyapi/claude-opus-5-5"))
+                    self.assertFalse(pattern.lower().startswith("cliproxyapi/claude"))
+
 
 if __name__ == "__main__":
     unittest.main()

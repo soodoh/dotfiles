@@ -296,6 +296,7 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.config/sketchybar" = "dotfiles/macos/sketchybar"
 "~/.colima/default/colima.yaml" = "dotfiles/macos/colima/colima.yaml"
 "~/.pi/agent/keybindings.json" = "dotfiles/common/pi/agent/keybindings.json"
+"~/.pi/agent/models.json" = "dotfiles/common/pi/agent/models.json"
 "~/.pi/agent/web-search.json" = "dotfiles/common/pi/agent/web-search.json"
 "~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
 "~/.pi/agent/pi-extensions" = "pi-extensions"

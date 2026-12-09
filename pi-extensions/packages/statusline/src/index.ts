@@ -22,6 +22,7 @@ import {
 	wrapLineParts,
 } from "./render";
 import { registerReviewModels } from "./review-models";
+import { speedBolts } from "./speed";
 import {
 	createUsageSnapshotReader,
 	formatModelUsage,
@@ -33,9 +34,6 @@ import {
 type TuiLike = {
 	requestRender?: () => void;
 };
-
-// Live status from @nothumanwork/pi-fast, not the saved preference.
-const OPENAI_SPEED_STATUS = "openai-service-tier";
 
 type StatuslineSection = "model" | "thinking" | "git" | "context";
 type StatuslineLayout = StatuslineSection[][];
@@ -294,11 +292,7 @@ export default function statusline(
 					if (disposed || !currentCtx || width <= 0) return [];
 					const extensionStatuses = data.getExtensionStatuses();
 					const showModel = sections.includes("model");
-					const speed = showModel
-						? extensionStatuses.get(OPENAI_SPEED_STATUS)
-						: undefined;
-					const boltCount =
-						speed === "ultrafast" ? 2 : speed === "fast" ? 1 : 0;
+					const boltCount = showModel ? speedBolts(currentCtx.model) : 0;
 					const lines = buildStatusLines(
 						currentCtx,
 						theme,
@@ -311,7 +305,6 @@ export default function statusline(
 						boltCount,
 					);
 					const statuses = [...extensionStatuses.entries()]
-						.filter(([key]) => boltCount === 0 || key !== OPENAI_SPEED_STATUS)
 						.sort(([a], [b]) => a.localeCompare(b))
 						.map(([, text]) => sanitizeStatus(text))
 						.filter(Boolean);

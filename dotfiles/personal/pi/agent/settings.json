@@ -33,7 +33,7 @@
         "packages/shared-prompt-history/index.ts",
         "packages/statusline/index.ts",
         "node_modules/pi-vim/index.ts",
-        "node_modules/@nothumanwork/pi-fast/index.ts",
+        "node_modules/@router-for-me/pi-cliproxyapi-provider/extensions/index.ts",
         "node_modules/pi-web-access/index.ts",
         "node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
         "node_modules/pi-subagents/index.js"
@@ -47,11 +47,30 @@
     ]
   },
   "enabledModels": [
+    "cliproxyapi/gpt-6.2-astra",
+    "cliproxyapi/gpt-6.2-sol",
+    "cliproxyapi/gpt-6-luna",
     "cliproxyapi/copilot/gemini-4-neon",
-    "cliproxyapi/copilot/gpt-6.2-sol",
+    "cliproxyapi/copilot/gemini-4-carbon",
+    "cliproxyapi/copilot/gemini-4-argon",
+    "cliproxyapi/copilot/gemini-4-hydrogen",
     "cliproxyapi/copilot/claude-opus-5.5",
     "cliproxyapi/copilot/claude-sonnet-5.5",
-    "cliproxyapi/copilot/claude-haiku-5.5"
+    "cliproxyapi/copilot/claude-haiku-5.5",
+    "cliproxyapi/copilot/gpt-6.2-astra",
+    "cliproxyapi/copilot/gpt-6.2-sol",
+    "cliproxyapi/openrouter/google/gemini-4-neon",
+    "cliproxyapi/openrouter/google/gemini-4-carbon",
+    "cliproxyapi/openrouter/google/gemini-4-argon",
+    "cliproxyapi/openrouter/google/gemini-4-hydrogen",
+    "cliproxyapi/openrouter/anthropic/claude-opus-5.5",
+    "cliproxyapi/openrouter/anthropic/claude-sonnet-5.5",
+    "cliproxyapi/openrouter/anthropic/claude-haiku-5.5",
+    "cliproxyapi/openrouter/openai/gpt-6.2-astra",
+    "cliproxyapi/openrouter/openai/gpt-6.2-sol",
+    "cliproxyapi/openrouter/moonshotai/kimi-k3.1-pro",
+    "cliproxyapi/openrouter/amazon/ergo-1.0",
+    "cliproxyapi/openrouter/deepseek/deepseek-v4.1-flash-1017"
   ],
   "subagents": {
     "modelScope": {

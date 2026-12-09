@@ -7,7 +7,7 @@ This package was created to provide similar statusline-focused functionality to 
 ## Highlights
 
 - Replaces Pi's footer with a compact statusline below the editor, preserving status text published by other extensions.
-- Shows the active model name, shortened for Claude, with one bolt for OpenAI Fast or two for Ultrafast.
+- Shows the active model name, shortened for Claude, with one bolt for Fast or two for Ultra Fast.
 - Shows the current thinking level as a separately configurable, level-colored section.
 - Shows the current git branch plus staged and unstaged change counts.
 - Shows the billing provider's icon and one usage number beside the model (for example ` Opus 5.5 (27%)`), read from the shared [`ai-usage`](../../../ai-usage/README.md) snapshot.
@@ -114,11 +114,11 @@ Or to put git on a separate line from the model:
 }
 ```
 
-## OpenAI speed
+## Speed tiers
 
-The personal profile enables [`@nothumanwork/pi-fast`](https://www.npmjs.com/package/@nothumanwork/pi-fast). On `openai` or `openai-codex`, run `/fast` or `/ultrafast`; repeat the active command to return to Standard. The package applies changes to the current Pi instance and saves the last selection for new launches in `$PI_CODING_AGENT_DIR/fast-state.json` (default agent directory: `~/.pi/agent`). Already-open instances keep their own selections until reloaded.
+Both profiles load [`@router-for-me/pi-cliproxyapi-provider`](https://github.com/router-for-me/pi-cliproxyapi-provider). Run `/fast` or `/ultrafast` to request a faster service tier, and repeat the active command to return to Standard. The selection is global and saved in `$PI_CODING_AGENT_DIR/cliproxyapi.json` (default agent directory: `~/.pi/agent`), but it applies only to models whose CLIProxyAPI catalog entry lists service tiers (ChatGPT's `gpt-*` models, not `copilot/*`).
 
-The model row shows one bolt for Fast and two for Ultrafast, based on the package's live footer status. No bolts appear for Standard or an inactive tier. Personal configures the Ultrafast model list via `fast.ultrafastModels`. Fast has no model allowlist in this package; check [OpenAI's model and account rules](https://learn.chatgpt.com/docs/agent-configuration/speed) before enabling a paid tier. The bolts indicate the requested speed, not the tier OpenAI actually delivered or billed.
+The model row shows one bolt for Fast and two for Ultra Fast while the selected tier applies to the current model, read live from the provider rather than the saved file. The provider publishes that state only through its patch to Pi's built-in footer, which this statusline replaces; a provider upgrade that changes the patch shows no bolts instead of breaking the footer. The bolts indicate the requested speed, not the tier the upstream delivered or billed.
 
 ## Subscription usage
 
