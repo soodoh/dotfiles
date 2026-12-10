@@ -249,7 +249,8 @@ profile's `dotfiles/{personal,work}/claude/settings.json` holds the keys mise
 enforces on every apply; `settings.defaults.json` seeds runtime preferences
 (model, effort, theme, editor mode) only where they are missing, so `/model` and
 `/config` choices persist. Hooks are left to their installers
-(`configure:claude-hooks`; on work, `aidev-track install-agent-hooks`). Copy a
+(`configure:claude-hooks`; on work, the final bootstrap hook re-registers the
+Jamf-managed aidev-track's hooks). Copy a
 runtime change into the tracked file to keep it. Model defaults and the `/model`
 picker belong in the launcher settings files, which outrank it. A machine whose
 `settings.json` still links into the checkout converts with
