@@ -337,7 +337,7 @@ The committed pi.nvim pin `aa80d385471226ebfefffc44248f3e5a4149c7e7` was indepen
 retrieved: it launches `pi --mode rpc --no-session` via `vim.system`, with no tmux
 dependency. This corrects the handoff's JSON description. The plugin, its mappings,
 and lazy lock remain unchanged. Auto-session-name, statusline, all independent
-packages, and work-only aidev-track remain.
+and all independent packages remain.
 
 ## Manual validation
 
