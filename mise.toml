@@ -367,7 +367,7 @@ updated="$(jq --arg wrap '"$HOME/.config/claude-code/common/hooks/forward-when-s
     | if ($command | test("moshi-hook.* claude-hook$")) and ($command | startswith($wrap) | not)
     then .command = $wrap + $command else . end) else . end)
   else . end' "$settings")"
-# Redirect rather than replace: settings.json is a symlink into this checkout.
+# Hooks are installer-owned: the profile's merged settings never declare them.
 printf '%s\n' "$updated" > "$settings"
 '''
 
