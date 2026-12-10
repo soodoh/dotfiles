@@ -803,6 +803,12 @@ class MiseConfigurationTests(unittest.TestCase):
                     self.assertFalse(settings.is_symlink())
                     self.assertEqual({key: applied[key] for key in runtime}, runtime)
                     self.assertTrue(applied["statusLine"]["command"])
+                    # The common layer (endpoint, key helper) and the profile's
+                    # keys merge into one file without dropping each other's.
+                    self.assertTrue(applied["apiKeyHelper"])
+                    self.assertTrue(applied["env"]["ANTHROPIC_BASE_URL"])
+                    self.assertTrue(applied["env"]["CLAUDE_CODE_PLUGIN_DIRS"])
+                    self.assertTrue(applied["modelPicker"]["options"])
                     catalog = ROOT / config["dotfiles"]["~/.agents"] / "skills"
                     expected = {path.parent.name: path.resolve() for path in catalog.glob("*/SKILL.md")}
                     self.assertTrue(expected)
@@ -832,8 +838,7 @@ class MiseConfigurationTests(unittest.TestCase):
                         self.assertTrue(rule.samefile(home / ".agents/work-services.md"))
                     else:
                         workspace = json.loads((ROOT / "dotfiles/work/claude/workspace-mcp.json").read_text())
-                        session = json.loads((profile_dir / "session-settings.json").read_text())
-                        denied = {entry["serverName"] for entry in session["deniedMcpServers"]}
+                        denied = {entry["serverName"] for entry in applied["deniedMcpServers"]}
                         self.assertTrue(workspace["mcpServers"].keys() <= denied)
 
     def test_workstation_profiles_require_age_keys(self) -> None:

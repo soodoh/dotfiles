@@ -195,64 +195,76 @@ mise --env personal-macos run configure:terminal-browser-skill
 
 Open a fresh Fish shell and run `claude auth login` with the account approved
 for that Mac.
-Each profile defines its launchers in `dotfiles/{personal,work}/claude/launchers.fish`.
-They all start Claude with the installed profile’s connectors in bypass-permissions
-mode, which each profile's `settings.json` sets as the default:
+Plain `claude` (abbreviated `cc` in Fish) reads everything from its merged settings:
+the endpoint and models, the profile's MCP servers (from plugins), and its
+permission rules, so IDE extensions, Herdr panes, and `claude -p` behave the same.
+Bypass-permissions mode is each profile's default.
 
-| Profile  | Launcher | Endpoint and default model                                                                |
-| -------- | -------- | ----------------------------------------------------------------------------------------- |
-| personal | `cc`     | Native Claude sign-in (never a gateway); the account's default model                      |
-| work     | `cc`     | CLIProxyAPI; Opus on the Copilot seat, with curated Copilot and Claude subscription models in `/model` |
+| Profile  | Command  | Endpoint and default model |
+| -------- | -------- | -------------------------- |
+| personal | `claude` | CLIProxyAPI; Opus on the Claude subscription, with curated subscription and Copilot models in `/model` |
+| work     | `claude` | CLIProxyAPI; Opus on the Copilot seat, with curated Copilot and Claude subscription models in `/model` |
 | work     | `ccl`    | LLM Hub (`LLM_HUB_BASE_URL`, `LLM_HUB_API_KEY`); Opus, with whatever LLM Hub serves in `/model` |
 
-Each work launcher merges its own settings file (`dotfiles/work/claude/cc.settings.json`
-or `ccl.settings.json`) into the profile's session settings. Claude Code honors
-only the last `--settings`, and settings passed this way outrank a model saved by
-`/model`, so every launch starts on its launcher's default:
-
-- **`cc`** points Claude at CLIProxyAPI (`CLIPROXYAPI_BASE_URL` with
-  `CLIPROXYAPI_API_KEY`), which chooses the upstream by model id. The default and
-  the Opus/Sonnet/Haiku aliases (used by subagents and background tasks) are
-  `copilot/…` ids. Its `/model` picker is a curated list that replaces the built-in
+- **CLIProxyAPI** chooses the upstream by model id. `dotfiles/common/claude/settings.json`
+  sets `ANTHROPIC_BASE_URL` (mise's `CLIPROXYAPI_BASE_URL`, which a test keeps in
+  step) and an `apiKeyHelper` that prints `CLIPROXYAPI_API_KEY`, from the
+  environment or, outside a mise shell, from `mise exec`. The helper outranks the
+  claude.ai sign-in for model requests. Each profile's `settings.json` sets the
+  Opus/Sonnet/Haiku aliases (used by subagents and background tasks): the
+  subscription's `claude-*` ids on personal, `copilot/…` ids on work. Its
+  `/model` picker is a curated list that replaces the built-in
   one: labels are plain model names (`Opus`, not a provider-qualified id) and each row's description names
   the upstream (`GitHub Copilot`, `Claude subscription`); Fable is subscription-only.
+  Personal lists the subscription's rows first.
   Gateway discovery stays off because CLIProxyAPI's Claude Code catalog lists
   hundreds of models (every OpenRouter and ChatGPT model, image models) and `/model`
   has no search. Add rows by their plain CLIProxyAPI ids (`copilot/<model>`)
   when providers ship newer models.
-  Its `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
+  The common `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
   as Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
   (GPT, Gemini), and those entries use the exact `copilot/…` id. Claude ids are
   recognized, and Claude Code resolves them to one canonical entry
   (`claude-haiku-5-5`) shared by the Copilot and subscription rows. So the Haiku
   and Sonnet caps also apply to the subscription's Haiku and Sonnet. Check a
   session's window with `/autocompact`.
-- **`ccl`** turns on gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`),
-  so `/model` lists Claude Code's built-in rows followed by every model LLM Hub
-  serves, named by their LLM Hub ids. The built-in Fable row is not served by LLM Hub.
+- **`ccl`** (`dotfiles/work/claude/launchers.fish`) passes `ccl.settings.json`
+  with `--settings`, which outranks the user file and a model saved by `/model`: it
+  replaces the endpoint, default model, and aliases with LLM Hub's, and its own
+  empty `modelPicker` (the highest file that sets one supplies the whole lineup)
+  restores the built-in rows. Gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`)
+  then lists every model LLM Hub serves after them, named by their LLM Hub ids.
+  The built-in Fable row is not served by LLM Hub. Its key travels in
+  `ANTHROPIC_AUTH_TOKEN`, which outranks the `apiKeyHelper`.
 
-Switching models in `/model` lasts for the session. Launchers replace any inherited
-`ANTHROPIC_*` endpoint, key, and model, so the statusline always matches the account
-that bills the session: it shows the same provider icon Sketchybar uses, from the
+A `/model` choice in a plain session persists; in `ccl` it lasts for the session.
+Settings `env` values overwrite shell exports, and `ccl` removes the model variables
+it doesn't set, so the statusline always matches the account that bills the session:
+it shows the same provider icon Sketchybar uses, from the
 usage snapshot, even for a provider (such as LLM Hub) the bar does not show, in which
 case there is no usage number.
 
 Bypass mode runs tools without routine approval prompts; auto mode is disabled.
 Deny and `ask` rules still apply, so Mixpanel mutations stay blocked on work and
 YNAB mutations still require explicit approval. Pass `--permission-mode default`
-to any launcher for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
+for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
 
 `~/.claude/settings.json` is a regular file that Claude Code, Herdr, Moshi, and
 aidev-track all rewrite, so mise merges keys into it rather than linking it (a link
 would be replaced by Claude's next save and then block `mise dot apply`). The
-profile's `dotfiles/{personal,work}/claude/settings.json` holds the keys mise
-enforces on every apply; `settings.defaults.json` seeds runtime preferences
+common `dotfiles/common/claude/settings.json` and the
+profile's `dotfiles/{personal,work}/claude/settings.json` hold the keys mise
+enforces on every apply (objects merge; lists such as permission rules are replaced); `settings.defaults.json` seeds runtime preferences
 (model, effort, theme, editor mode) only where they are missing, so `/model` and
 `/config` choices persist. Hooks are left to their installers
 (`configure:claude-hooks`; on work, the final bootstrap hook re-registers the
-Jamf-managed aidev-track's hooks). Copy a
-runtime change into the tracked file to keep it. Model defaults and the `/model`
-picker belong in the launcher settings files, which outrank it. A machine whose
+Jamf-managed aidev-track's hooks). The common file owns the plugins every profile
+loads: the marketplace LSP plugins in `enabledPlugins` and the local plugin
+directories in `CLAUDE_CODE_PLUGIN_DIRS` (Moshi's, which exists only on macOS and
+otherwise shows as not found in `/plugin`, the common MCP and `model-router`
+plugins, and the profile plugin). That variable is one string, so a profile adds
+plugins through `enabledPlugins` (work's ACM plugins) rather than redefining it. Copy a
+runtime change into the tracked file to keep it. A machine whose
 `settings.json` still links into the checkout converts with
 `mise dot apply '~/.claude/settings.json/shared'` before a full apply. The statusline
 shows the billing provider's icon and usage beside the model, then effort, Git
@@ -281,7 +293,9 @@ Back up or move conflicting local skill files rather than applying with `--force
 skills and rule, not Claude’s sign-in, session history, or plugin state in the
 same macOS user account.
 
-Use native Claude sign-in, web search, subagents, and session history. Bootstrap and
+Because the `apiKeyHelper` (or `ccl`'s token) outranks the claude.ai sign-in, Claude
+Code does not load claude.ai connectors or offer cloud sessions; MCP servers come
+from the profile plugins. Bootstrap and
 update install the native Herdr pane-state and Moshi notification hooks into
 `~/.claude`; Pi gets the same state from the local `agent-state` extension.
 
@@ -290,12 +304,17 @@ update install the native Herdr pane-state and Moshi notification hooks into
 - Both profiles reuse the Context7 key from mise. Personal also uses the pinned,
   write-enabled YNAB server. Preview the exact changes and approve the mutation
   prompt; reads and previews do not prompt. When updating YNAB, review its
-  mutation catalog against `dotfiles/personal/claude/session-settings.json`.
-- On work, authenticate Glean and Mixpanel from `/mcp` inside a work launcher. Azure and
+  mutation catalog against the `ask` rules in `dotfiles/personal/claude/settings.json`.
+- MCP servers ship in plugins loaded through `CLAUDE_CODE_PLUGIN_DIRS`: Context7 in
+  `dotfiles/common/claude/plugin/.mcp.json`, the rest in each profile plugin's
+  `.mcp.json`. Their tools are named `mcp__plugin_<plugin>_<server>__<tool>`
+  (`mcp__plugin_profile-skills_ynab__…`), which permission rules must use; a test
+  checks every rule names a server a loaded plugin defines.
+- On work, authenticate Glean and Mixpanel from `/mcp`. Azure and
   Azure Test retain separate logins and read-only mode; Grafana dev/prod retain
   their existing bridge and write access. Azure DevOps keeps the existing PAT
   and pipeline capabilities, and Figma uses the work API key.
-- Work launchers use native Claude deny rules for [documented Mixpanel mutations](https://docs.mixpanel.com/docs/mcp#available-tools),
+- Work settings use native Claude deny rules for [documented Mixpanel mutations](https://docs.mixpanel.com/docs/mcp#available-tools),
   not Pi's tool allowlists. New tools can be available unless a deny rule or the
   server's own access controls block them. These rules apply to the configured
   Mixpanel connector, not shell access. Both agents use the same work routing
@@ -316,12 +335,12 @@ for server in gws-calendar gws-gmail gws-docs gws-sheets gws-slides
 end
 ```
 
-In a work launcher, use `/mcp` to authorize each service separately. The OAuth app must
+In a work Claude session, use `/mcp` to authorize each service separately. The OAuth app must
 allow `http://localhost:8080/callback`; connect one service at a time so they don't
 compete for port 8080. Gmail requests only `gmail.readonly`. The other servers
 request event or document read/write scopes, plus calendar-list lookup for
 Calendar. Check the consent screen before granting scopes. Claude stores the
-registrations locally; the personal launcher excludes these five server names
+registrations locally; personal settings deny these five server names
 if you use both profiles on the same macOS account.
 
 ### Browser automation (terminal-browser)

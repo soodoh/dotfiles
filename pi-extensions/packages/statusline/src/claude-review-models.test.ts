@@ -77,6 +77,19 @@ test("the launcher's curated picker outranks gateway discovery", async () => {
 	expect(fake.requests).toEqual([]);
 });
 
+test("a launcher's empty lineup outranks the user's picker for gateway discovery", async () => {
+	const fake = sources({
+		settings: {
+			[LAUNCHER]: { modelPicker: { options: [] } },
+			user: picker,
+		},
+		pages: [{ data: [{ id: "claude-hub" }], has_more: false }],
+	});
+	const result = await listReviewModels(gatewayEnv, fake);
+	expect(result.source).toBe("gateway");
+	expect(result.eligible.map((model) => model.id)).toEqual(["claude-hub"]);
+});
+
 test("without a picker, lists every gateway page Claude Code would discover", async () => {
 	const fake = sources({
 		pages: [

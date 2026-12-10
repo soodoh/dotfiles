@@ -1,24 +1,108 @@
 {
   "env": {
     "DISABLE_AUTOUPDATER": "1",
-    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/pauldiloreto/.claude/moshi-plugin:~/.config/claude-code/common/mods/model-router:~/.config/claude-code/profile/plugin"
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"
   },
   "attribution": {
     "commit": ""
   },
   "permissions": {
-    "defaultMode": "bypassPermissions"
+    "defaultMode": "bypassPermissions",
+    "ask": [
+      "mcp__plugin_profile-skills_ynab__create_*",
+      "mcp__plugin_profile-skills_ynab__update_*",
+      "mcp__plugin_profile-skills_ynab__delete_*",
+      "mcp__plugin_profile-skills_ynab__approve_transactions",
+      "mcp__plugin_profile-skills_ynab__reassign_payee_transactions",
+      "mcp__plugin_profile-skills_ynab__ynab_write_tool_execute",
+      "mcp__plugin_profile-skills_ynab__import_transactions",
+      "mcp__plugin_profile-skills_ynab__move_category_budget",
+      "mcp__plugin_profile-skills_ynab__resume_operation",
+      "mcp__plugin_profile-skills_ynab__merge_category",
+      "mcp__plugin_profile-skills_ynab__retire_category",
+      "mcp__plugin_profile-skills_ynab__prepare_split_for_matching",
+      "mcp__plugin_profile-skills_ynab__undo_operation"
+    ]
   },
   "statusLine": {
     "type": "command",
     "command": "bun \"$HOME/.local/share/dotfiles/pi-extensions/packages/statusline/src/claude-statusline.ts\"",
     "hideVimModeIndicator": true
   },
-  "enabledPlugins": {
-    "swift-lsp@claude-plugins-official": true,
-    "pyright-lsp@claude-plugins-official": true,
-    "typescript-lsp@claude-plugins-official": true
-  },
   "skipDangerousModePermissionPrompt": true,
-  "disableAutoMode": "disable"
+  "disableAutoMode": "disable",
+  "deniedMcpServers": [
+    {
+      "serverName": "gws-calendar"
+    },
+    {
+      "serverName": "gws-gmail"
+    },
+    {
+      "serverName": "gws-docs"
+    },
+    {
+      "serverName": "gws-sheets"
+    },
+    {
+      "serverName": "gws-slides"
+    }
+  ],
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": [
+      {
+        "model": "claude-opus-5-5",
+        "label": "Opus 5.5",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "claude-sonnet-5-5",
+        "label": "Sonnet 5.5",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "claude-haiku-5-5",
+        "label": "Haiku 5.5",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "claude-fable-5-2",
+        "label": "Fable 5.2",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "copilot/claude-opus-5.5",
+        "label": "Opus 5.5",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/claude-sonnet-5.5",
+        "label": "Sonnet 5.5",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/claude-haiku-5.5",
+        "label": "Haiku 5.5",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gpt-6.2-astra",
+        "label": "GPT-6.2 Astra",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "description": "GitHub Copilot"
+      }
+    ]
+  }
 }

@@ -1,13 +1,26 @@
 {
   "env": {
     "DISABLE_AUTOUPDATER": "1",
-    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/paul.diloreto/.claude/moshi-plugin:~/.config/claude-code/common/mods/model-router:~/.config/claude-code/profile/plugin"
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "copilot/claude-opus-5.5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "copilot/claude-sonnet-5.5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "copilot/claude-haiku-5.5"
   },
   "attribution": {
     "commit": ""
   },
   "permissions": {
-    "defaultMode": "bypassPermissions"
+    "defaultMode": "bypassPermissions",
+    "deny": [
+      "mcp__plugin_profile-skills_mixpanel__Create-*",
+      "mcp__plugin_profile-skills_mixpanel__Update-*",
+      "mcp__plugin_profile-skills_mixpanel__Delete-*",
+      "mcp__plugin_profile-skills_mixpanel__Duplicate-*",
+      "mcp__plugin_profile-skills_mixpanel__Edit-*",
+      "mcp__plugin_profile-skills_mixpanel__Bulk-Edit-*",
+      "mcp__plugin_profile-skills_mixpanel__Rename-*",
+      "mcp__plugin_profile-skills_mixpanel__Dismiss-*",
+      "mcp__plugin_profile-skills_mixpanel__Merge-*"
+    ]
   },
   "statusLine": {
     "type": "command",
@@ -16,10 +29,7 @@
   },
   "enabledPlugins": {
     "1ds@acm-global": true,
-    "one-ds-app@acm-global": true,
-    "swift-lsp@claude-plugins-official": true,
-    "pyright-lsp@claude-plugins-official": true,
-    "typescript-lsp@claude-plugins-official": true
+    "one-ds-app@acm-global": true
   },
   "extraKnownMarketplaces": {
     "acm-global": {
@@ -30,5 +40,60 @@
     }
   },
   "skipDangerousModePermissionPrompt": true,
-  "disableAutoMode": "disable"
+  "disableAutoMode": "disable",
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": [
+      {
+        "model": "copilot/claude-opus-5.5",
+        "label": "Opus 5.5",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/claude-sonnet-5.5",
+        "label": "Sonnet 5.5",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/claude-haiku-5.5",
+        "label": "Haiku 5.5",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gpt-6.2-astra",
+        "label": "GPT-6.2 Astra",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "description": "GitHub Copilot"
+      },
+      {
+        "model": "claude-opus-5-5",
+        "label": "Opus 5.5",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "claude-sonnet-5-5",
+        "label": "Sonnet 5.5",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "claude-haiku-5-5",
+        "label": "Haiku 5.5",
+        "description": "Claude subscription"
+      },
+      {
+        "model": "claude-fable-5-2",
+        "label": "Fable 5.2",
+        "description": "Claude subscription"
+      }
+    ]
+  }
 }

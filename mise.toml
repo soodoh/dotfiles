@@ -301,6 +301,9 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
 "~/.pi/agent/pi-extensions" = "pi-extensions"
 "~/.config/claude-code/common" = "dotfiles/common/claude"
+# Every profile's Claude reaches models through CLIProxyAPI; profiles merge their
+# own keys into the same file (see their settings.json/shared entries).
+"~/.claude/settings.json/common" = { source = "dotfiles/common/claude/settings.json", merge = true }
 "~/.claude/agents" = { source = "dotfiles/common/claude/agents", mode = "symlink-each", manifest = "git" }
 
 [tasks.bootstrap]
@@ -462,6 +465,7 @@ find dotfiles -type f -name '*.fish' -exec fish --no-execute {} \;
 bash dotfiles/work/bootstrap-repositories.test.sh
 bash dotfiles/work/gost-tailscale-control.test.sh
 python3 dotfiles/common/fish/config.test.py
+python3 dotfiles/common/claude/settings.test.py
 python3 dotfiles/common/pi/settings.test.py
 HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
 '''

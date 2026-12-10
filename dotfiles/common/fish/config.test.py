@@ -140,15 +140,11 @@ class ClaudeLauncherTests(unittest.TestCase):
     )
     # A shell that previously targeted another provider must not leak into a launch.
     STALE = {
-        "ANTHROPIC_BASE_URL": "https://stale.example",
         "ANTHROPIC_AUTH_TOKEN": "stale-token",
         "ANTHROPIC_API_KEY": "stale-api-key",
-        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
         **{name: "copilot/stale-model" for name in MODEL_VARIABLES},
     }
     HUB = {"LLM_HUB_BASE_URL": "https://hub.example", "LLM_HUB_API_KEY": "hub-key"}
-    PROXY = {"CLIPROXYAPI_BASE_URL": "https://proxy.example/", "CLIPROXYAPI_API_KEY": "proxy-key"}
-    SESSION = {"permissions": {"deny": ["mcp__example__delete"]}}
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -165,20 +161,21 @@ class ClaudeLauncherTests(unittest.TestCase):
             "done\n"
         )
         claude.chmod(0o755)
+        jq = shutil.which("jq")
+        self.assertIsNotNone(jq)
+        (bin_dir / "jq").symlink_to(jq)
         self.path = f"{bin_dir}:/usr/bin:/bin"
         self.config = self.home / ".config/claude-code"
-        (self.config / "common").mkdir(parents=True)
-        (self.config / "common/mcp.json").touch()
+        self.config.mkdir(parents=True)
 
     def install_profile(self, name):
         # A path with spaces proves launcher arguments stay intact.
         profile = self.home / f"{name} checkout"
         profile.mkdir()
-        (profile / "mcp.json").touch()
-        (profile / "session-settings.json").write_text(json.dumps(self.SESSION))
         source = PROFILES / name / "claude"
         for file in [source / "launchers.fish", *source.glob("*.settings.json")]:
-            (profile / file.name).symlink_to(file)
+            if file.exists():
+                (profile / file.name).symlink_to(file)
         link = self.config / "profile"
         link.unlink(missing_ok=True)
         link.symlink_to(profile, target_is_directory=True)
@@ -199,88 +196,61 @@ class ClaudeLauncherTests(unittest.TestCase):
         environment = dict(line.split("=", 1) for line in output[split + 1:])
         return output[:split], {k: v for k, v in environment.items() if v != "<unset>"}
 
-    def defined(self):
+    def launchers(self):
         result = self.run_fish("for f in cc ccp ccl ccc; functions -q $f; and echo $f; end")
         return result.stdout.split()
 
-    def test_no_launchers_without_an_installed_profile(self):
-        self.assertEqual(self.defined(), [])  # Leave the C compiler alone.
+    def abbreviation(self, name):
+        result = self.run_fish(f"abbr --query {name}; and abbr --show | string match -r -- '-- {name} .*'")
+        return result.stdout.strip() or None
 
-    def settings(self, args):
-        """The --settings value: the profile's file, or launcher settings merged in."""
-        value = args[args.index("--settings") + 1]
-        if value.startswith("{"):
-            return json.loads(value)
-        self.assertTrue(Path(value).samefile(self.config / "profile/session-settings.json"))
-        return json.loads(Path(value).read_text())
+    def test_nothing_shadows_cc_without_an_installed_profile(self):
+        self.assertEqual(self.launchers(), [])  # Leave the C compiler alone.
+        self.assertIsNone(self.abbreviation("cc"))
 
-    def test_launchers_use_installed_profile_and_preserve_arguments(self):
-        link = self.config / "profile"
-        for profile, launchers in (("personal", ["cc"]), ("work", ["cc", "ccl"])):
+    def test_profiles_add_only_launchers_for_other_endpoints(self):
+        # Plain claude is each profile's default; cc stays a shorthand for it.
+        for profile, launchers in (("personal", []), ("work", ["ccl"])):
             self.install_profile(profile)
             with self.subTest(profile=profile):
-                self.assertEqual(self.defined(), launchers)
-            for launcher in launchers:
-                with self.subTest(profile=profile, launcher=launcher):
-                    args, _ = self.launch(launcher, {**self.HUB, **self.PROXY})
-                    self.assertTrue(Path(args[2]).samefile(link / "mcp.json"))
-                    settings_at = args.index("--settings") + 1
-                    self.assertEqual(args[:settings_at] + args[settings_at + 1:], [
-                        "--mcp-config", str(self.config / "common/mcp.json"), str(link / "mcp.json"),
-                        "--settings",
-                        "--resume", "a session",
-                    ])
-                    # Launcher settings never drop the profile's own (MCP permissions).
-                    self.assertEqual(self.settings(args)["permissions"], self.SESSION["permissions"])
+                self.assertEqual(self.launchers(), launchers)
+                self.assertEqual(self.abbreviation("cc"), "-- cc claude")
 
-    def test_personal_launcher_never_uses_a_gateway(self):
-        self.install_profile("personal")
-        _, environment = self.launch("cc", {**self.STALE, **self.PROXY})
-        self.assertEqual(environment, {})
-
-    def test_work_launchers_pin_their_endpoint_and_default_models(self):
+    def test_ccl_replaces_the_default_endpoint_models_and_picker(self):
         self.install_profile("work")
-        args, environment = self.launch("cc", {**self.STALE, **self.PROXY})
-        self.assertEqual(environment, {
-            "ANTHROPIC_BASE_URL": "https://proxy.example",
-            "ANTHROPIC_AUTH_TOKEN": "proxy-key",
-        })
-        # cc bills Copilot unless a picker row names a subscription model: the
-        # default and every alias Claude Code resolves (subagents, background
-        # tasks) are Copilot models.
-        settings = self.settings(args)
-        aliases = {k: v for k, v in settings.get("env", {}).items() if k in self.MODEL_VARIABLES}
-        self.assertEqual(
-            set(aliases),
-            {"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-             "ANTHROPIC_DEFAULT_HAIKU_MODEL"},
-        )
-        for model in [settings["model"], *aliases.values()]:
-            with self.subTest(model=model):
-                self.assertTrue(model.startswith("copilot/"), model)
-
         args, environment = self.launch("ccl", {**self.STALE, **self.HUB})
-        self.assertEqual(environment, {
-            "ANTHROPIC_BASE_URL": "https://hub.example",
-            "ANTHROPIC_AUTH_TOKEN": "hub-key",
-        })
-        # LLM Hub serves Anthropic ids only; a CLIProxyAPI id would fail there.
-        settings = self.settings(args)
-        self.assertFalse(settings["model"].startswith("copilot/"), settings["model"])
-        # ccl lists what LLM Hub serves through gateway discovery, which a
-        # picker that replaces the built-in rows would hide.
-        self.assertEqual(settings.get("env", {}).get(self.DISCOVERY), "1")
-        self.assertFalse(settings.get("modelPicker", {}).get("replaceBuiltInOptions"))
+        self.assertEqual(args[-2:], ["--resume", "a session"])
+        settings = json.loads(args[args.index("--settings") + 1])
+        # The key is exported, never an argument, and outranks the user apiKeyHelper.
+        self.assertNotIn("hub-key", args)
+        self.assertEqual(environment["ANTHROPIC_AUTH_TOKEN"], "hub-key")
+        # User settings env overwrites shell exports, so the endpoint must come
+        # from ccl's settings, which outrank them.
+        session_env = settings["env"]
+        self.assertEqual(session_env["ANTHROPIC_BASE_URL"], "https://hub.example")
+        # Every model variable the session sees is either removed or ccl's own:
+        # LLM Hub serves Anthropic ids only, so a CLIProxyAPI id would fail there.
+        for name in [*self.MODEL_VARIABLES, "ANTHROPIC_API_KEY"]:
+            with self.subTest(variable=name):
+                self.assertTrue(name in session_env or name not in environment, name)
+        for model in [settings["model"], *(session_env[name] for name in self.MODEL_VARIABLES if name in session_env)]:
+            with self.subTest(model=model):
+                self.assertFalse(model.startswith("copilot/"), model)
+        # ccl lists what LLM Hub serves through gateway discovery. It must define
+        # its own picker (the highest file that does supplies the whole lineup)
+        # so the user's curated, built-in-replacing picker does not hide it.
+        self.assertEqual(session_env[self.DISCOVERY], "1")
+        self.assertIn("modelPicker", settings)
+        self.assertFalse(settings["modelPicker"].get("replaceBuiltInOptions"))
 
-    def test_launchers_require_their_endpoint_and_key(self):
+    def test_ccl_requires_its_endpoint_and_key(self):
         self.install_profile("work")
-        for launcher, required in (("ccl", self.HUB), ("cc", self.PROXY)):
-            for missing in required:
-                with self.subTest(launcher=launcher, missing=missing):
-                    result = self.run_fish(launcher, {**self.STALE, **required, missing: ""})
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn("--env", result.stdout)  # Claude never started.
-                    self.assertIn(missing, result.stderr)
+        for missing in self.HUB:
+            with self.subTest(missing=missing):
+                result = self.run_fish("ccl", {**self.STALE, **self.HUB, missing: ""})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("--env", result.stdout)  # Claude never started.
+                self.assertIn(missing, result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

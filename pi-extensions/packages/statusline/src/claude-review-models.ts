@@ -61,15 +61,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * The curated picker from the highest-precedence settings file that has one
- * (a launcher's `--settings` included). Undefined when none curates one.
+ * The curated picker. Like Claude Code, the highest-precedence settings file
+ * that sets `modelPicker` (a launcher's `--settings` included) supplies the
+ * whole lineup. Undefined when none does, or when that lineup lists no rows
+ * and keeps the built-in ones (and gateway discovery).
  */
 function pickerModels(sources: Sources): Candidate[] | undefined {
 	for (const layer of sources.settingsLayers()) {
 		const settings = layer();
 		const picker = isRecord(settings) ? settings.modelPicker : undefined;
-		const options = isRecord(picker) ? picker.options : undefined;
-		if (!Array.isArray(options)) continue;
+		if (!isRecord(picker)) continue;
+		const options = Array.isArray(picker.options) ? picker.options : [];
 		const models = options.flatMap((option): Candidate[] =>
 			isRecord(option) && typeof option.model === "string"
 				? [
@@ -85,9 +87,8 @@ function pickerModels(sources: Sources): Candidate[] | undefined {
 					]
 				: [],
 		);
-		if (!models.length) continue;
-		const builtIns =
-			isRecord(picker) && picker.replaceBuiltInOptions === true ? [] : ALIASES;
+		const builtIns = picker.replaceBuiltInOptions === true ? [] : ALIASES;
+		if (!models.length && builtIns.length) return undefined;
 		return [
 			...models,
 			...builtIns

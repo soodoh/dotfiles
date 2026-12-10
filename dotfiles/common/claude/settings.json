@@ -1,0 +1,29 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://llm.ts.diloreto.com",
+    "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/moshi-plugin:~/.config/claude-code/common/plugin:~/.config/claude-code/common/mods/model-router:~/.config/claude-code/profile/plugin"
+  },
+  "apiKeyHelper": "printenv CLIPROXYAPI_API_KEY || \"$HOME/.local/bin/mise\" -C \"$HOME\" exec -- printenv CLIPROXYAPI_API_KEY",
+  "modelSettings": {
+    "claude-sonnet-5-5": {
+      "autoCompactWindow": 936000
+    },
+    "claude-haiku-5-5": {
+      "autoCompactWindow": 100000
+    },
+    "copilot/gpt-6.2-sol": {
+      "autoCompactWindow": 272000
+    },
+    "copilot/gpt-6.2-astra": {
+      "autoCompactWindow": 272000
+    },
+    "copilot/gemini-4-neon": {
+      "autoCompactWindow": 983040
+    }
+  },
+  "enabledPlugins": {
+    "swift-lsp@claude-plugins-official": true,
+    "pyright-lsp@claude-plugins-official": true,
+    "typescript-lsp@claude-plugins-official": true
+  }
+}
