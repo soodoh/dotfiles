@@ -242,12 +242,18 @@ Deny and `ask` rules still apply, so Mixpanel mutations stay blocked on work and
 YNAB mutations still require explicit approval. Pass `--permission-mode default`
 to any launcher for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
 
-`~/.claude/settings.json` links to the profile's tracked
-`dotfiles/{personal,work}/claude/settings.json`, so changes made inside Claude
-Code (effort, plugins, hooks) land in the checkout; review or revert them with Git
-as with Pi. Model defaults and the `/model` picker belong in the launcher settings
-files, which outrank it. When moving from an older checkout, move the previous
-regular file aside first; `mise dot apply` refuses to overwrite it. The statusline
+`~/.claude/settings.json` is a regular file that Claude Code, Herdr, Moshi, and
+aidev-track all rewrite, so mise merges keys into it rather than linking it (a link
+would be replaced by Claude's next save and then block `mise dot apply`). The
+profile's `dotfiles/{personal,work}/claude/settings.json` holds the keys mise
+enforces on every apply; `settings.defaults.json` seeds runtime preferences
+(model, effort, theme, editor mode) only where they are missing, so `/model` and
+`/config` choices persist. Hooks are left to their installers
+(`configure:claude-hooks`; on work, `aidev-track install-agent-hooks`). Copy a
+runtime change into the tracked file to keep it. Model defaults and the `/model`
+picker belong in the launcher settings files, which outrank it. A machine whose
+`settings.json` still links into the checkout converts with
+`mise dot apply '~/.claude/settings.json/shared'` before a full apply. The statusline
 shows the billing provider's icon and usage beside the model, then effort, Git
 status, and context. Usage comes from the shared [`ai-usage`](ai-usage/README.md)
 snapshot that SketchyBar keeps current; through CLIProxyAPI, the session's model

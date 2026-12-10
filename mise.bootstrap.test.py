@@ -781,6 +781,11 @@ class MiseConfigurationTests(unittest.TestCase):
             local_skill = skills / "local-only/SKILL.md"
             local_skill.parent.mkdir(parents=True)
             local_skill.write_text("local instructions\n")
+            # Claude Code and hook installers rewrite settings.json as a regular
+            # file; applying a profile must neither refuse it nor drop their keys.
+            settings = claude / "settings.json"
+            runtime = {"model": "runtime-choice", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "installer"}]}]}}
+            settings.write_text(json.dumps(runtime))
             for profile, config in (("work", self.work), ("personal", self.personal)):
                 with self.subTest(profile=profile):
                     result = subprocess.run(
@@ -794,6 +799,10 @@ class MiseConfigurationTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(local_skill.read_text(), "local instructions\n")
+                    applied = json.loads(settings.read_text())
+                    self.assertFalse(settings.is_symlink())
+                    self.assertEqual({key: applied[key] for key in runtime}, runtime)
+                    self.assertTrue(applied["statusLine"]["command"])
                     catalog = ROOT / config["dotfiles"]["~/.agents"] / "skills"
                     expected = {path.parent.name: path.resolve() for path in catalog.glob("*/SKILL.md")}
                     self.assertTrue(expected)

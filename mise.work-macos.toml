@@ -107,7 +107,10 @@ bash "$repo/dotfiles/work/bootstrap-repositories.sh"
 "~/.pi/agent/AGENTS.md" = "dotfiles/work/pi/agent/AGENTS.md"
 "~/.agents" = "dotfiles/work/agents"
 "~/.config/claude-code/profile" = "dotfiles/work/claude"
-"~/.claude/settings.json" = "dotfiles/work/claude/settings.json"
+# Claude Code rewrites settings.json (and replaces any link) at runtime, so mise
+# merges only the keys it owns; runtime preferences are seeded once.
+"~/.claude/settings.json/shared" = { source = "dotfiles/work/claude/settings.json", merge = true }
+"~/.claude/settings.json/defaults" = { source = "dotfiles/work/claude/settings.defaults.json", merge = "missing" }
 "~/.claude/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
 # Pi-only skills; Claude-only ones ship in the profile's Claude plugin.
 "~/.pi/agent/skills" = { source = "dotfiles/work/pi/agent/skills", mode = "symlink-each", manifest = "git" }
