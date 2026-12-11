@@ -565,7 +565,7 @@ describe("Antigravity", () => {
 		let view = (await h.service.refresh()).providers[0];
 		expect(view?.compact).toEqual({
 			kind: "text",
-			text: "113% (2d)",
+			text: "113% (1d20h)",
 			level: "error",
 		});
 		expect(view?.usedPercent).toBe(112.5);

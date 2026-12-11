@@ -197,7 +197,8 @@ as `73% (2h)` over `26% (3d)`, and a `↻n` suffix), and `popup` rows. Action ro
 carry `reset` (with the reset `id` and the CLIProxyAPI `account`), `login`, or
 `retry`, with validated ids. In one-line Sketchybar text, weekly and monthly
 limits and dollar budgets add time to reset, as `73% (3d)` (5-hour windows show
-the number alone). LLM Hub's budget is the key's own `max_budget`, else the
+the number alone). Times to reset round up; under a week they keep leftover
+hours, as `4d21h`, and from a week on they show days alone, as `21d`. LLM Hub's budget is the key's own `max_budget`, else the
 user's team-member budget from `/team/info` (what LiteLLM enforces on team keys
 by default); the team pool is popover context only. Percentages are % used
 (warning above 70%, error above 90%), and can pass 100% where use continues
