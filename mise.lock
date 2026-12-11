@@ -1717,7 +1717,7 @@ checksum = "sha256:830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee
 url = "https://dl.google.com/go/go1.27.5.darwin-amd64.tar.gz"
 
 [[tools."go:golang.org/x/tools/gopls"]]
-version = "0.24.0"
+version = "0.25.0"
 backend = "go:golang.org/x/tools/gopls"
 
 [[tools."http:agy"]]
@@ -1793,7 +1793,7 @@ version = "1.9.0"
 backend = "npm:@earendil-works/pi-coding-agent"
 
 [[tools."npm:@upstash/context7-mcp"]]
-version = "4.9.8"
+version = "4.9.9"
 backend = "npm:@upstash/context7-mcp"
 
 [[tools."npm:awk-language-server"]]
