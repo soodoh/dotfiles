@@ -1,56 +1,10 @@
 {
-  "lastChangelogVersion": "1.8.0",
-  "defaultProvider": "cliproxyapi",
   "defaultModel": "copilot/claude-opus-5.5",
-  "defaultThinkingLevel": "high",
-  "transport": "sse",
-  "theme": "dark",
-  "tuiMode": "fullscreen",
-  "defaultTools": [
-    "+codemode",
-    "+tool_search"
-  ],
-  "compaction": {
-    "enabled": true,
-    "reserveTokens": 16384,
-    "keepRecentTokens": 20000
-  },
-  "collapseChangelog": true,
-  "quietStartup": true,
-  "enableSkillCommands": true,
   "skills": [
     "~/.acm/plugins/1ds/skills/ds-ui/SKILL.md",
     "~/.acm/plugins/1ds/skills/ds-tokens/SKILL.md",
     "~/.acm/plugins/1ds/skills/1ds-heimdall-usage/SKILL.md"
   ],
-  "extensions": [
-    "extensions/*.ts",
-    "-extensions/herdr-agent-state.ts",
-    "-extensions/moshi-hooks.ts"
-  ],
-  "packages": [
-    {
-      "source": "./pi-extensions",
-      "prompts": [],
-      "extensions": [
-        "packages/auto-session-name/index.ts",
-        "packages/agent-state/index.ts",
-        "packages/shared-prompt-history/index.ts",
-        "packages/statusline/index.ts",
-        "node_modules/pi-vim/index.ts",
-        "node_modules/@router-for-me/pi-cliproxyapi-provider/extensions/index.ts",
-        "node_modules/pi-web-access/index.ts",
-        "node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
-        "node_modules/pi-subagents/index.js"
-      ]
-    }
-  ],
-  "steeringMode": "all",
-  "autoSessionName": {
-    "titleModel": [
-      "cliproxyapi/copilot/claude-haiku-5.5"
-    ]
-  },
   "enabledModels": [
     "cliproxyapi/copilot/gemini-4-neon",
     "cliproxyapi/copilot/gemini-4-carbon",
@@ -63,14 +17,5 @@
     "cliproxyapi/copilot/claude-opus-5.5",
     "cliproxyapi/copilot/claude-sonnet-5.5",
     "cliproxyapi/copilot/claude-haiku-5.5"
-  ],
-  "subagents": {
-    "modelScope": {
-      "enforce": true,
-      "strict": true,
-      "allow": [
-        "scoped"
-      ]
-    }
-  }
+  ]
 }

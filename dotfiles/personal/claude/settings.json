@@ -1,4 +1,5 @@
 {
+  "model": "opus",
   "env": {
     "DISABLE_AUTOUPDATER": "1",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",

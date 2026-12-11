@@ -156,6 +156,18 @@ Each profile's `enabledModels` decides what Pi offers for startup, model cycling
 session titles, and `review_loop_models`, and `subagents.modelScope`
 (`allow: ["scoped"]`, strict) rejects any subagent model outside that set.
 
+`~/.pi/agent/settings.json` is a regular file that Pi rewrites (its changelog marker,
+device id, and `/settings` choices), so mise merges keys into it rather than linking
+it. `dotfiles/common/pi/agent/settings.json` holds the provider, packages,
+extensions, compaction, and subagent scope; the profile's
+`dotfiles/{personal,work}/pi/agent/settings.json` adds its `defaultModel`,
+`enabledModels`, and skills. Both are enforced on every apply (objects merge; lists
+are replaced), so a `/model` choice lasts until the next apply, as in Claude Code and
+agy. `settings.defaults.json` seeds the thinking level, theme, and TUI preferences
+only where they are missing. Copy a runtime change into the tracked file to keep it.
+A machine whose `settings.json` still links into the checkout converts with
+`mise dot apply '~/.pi/agent/settings.json/shared'` before a full apply.
+
 Both profiles reach their models through CLIProxyAPI (`CLIPROXYAPI_BASE_URL` +
 `CLIPROXYAPI_API_KEY`), whose model id chooses the upstream account:
 
@@ -237,7 +249,8 @@ Bypass-permissions mode is each profile's default.
   The built-in Fable row is not served by LLM Hub. Its key travels in
   `ANTHROPIC_AUTH_TOKEN`, which outranks the `apiKeyHelper`.
 
-A `/model` choice in a plain session persists; in `ccl` it lasts for the session.
+A `/model` choice in a plain session lasts until the next apply resets the profile's
+default; in `ccl` it lasts for the session.
 Settings `env` values overwrite shell exports, and `ccl` removes the model variables
 it doesn't set, so the statusline always matches the account that bills the session:
 it shows the same provider icon Sketchybar uses, from the
@@ -254,9 +267,9 @@ aidev-track all rewrite, so mise merges keys into it rather than linking it (a l
 would be replaced by Claude's next save and then block `mise dot apply`). The
 common `dotfiles/common/claude/settings.json` and the
 profile's `dotfiles/{personal,work}/claude/settings.json` hold the keys mise
-enforces on every apply (objects merge; lists such as permission rules are replaced); `settings.defaults.json` seeds runtime preferences
-(model, effort, theme, editor mode) only where they are missing, so `/model` and
-`/config` choices persist. Hooks are left to their installers
+enforces on every apply, including the default `model` (objects merge; lists such as permission rules are replaced); `settings.defaults.json` seeds runtime preferences
+(effort, theme, editor mode) only where they are missing, so `/config` choices
+persist. Hooks are left to their installers
 (`configure:claude-hooks`; on work, the final bootstrap hook re-registers the
 Jamf-managed aidev-track's hooks). The common file owns the plugins every profile
 loads: the marketplace LSP plugins in `enabledPlugins` and the local plugin

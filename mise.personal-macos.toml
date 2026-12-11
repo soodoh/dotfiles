@@ -21,7 +21,8 @@ login_shell = "/opt/homebrew/bin/fish"
 "~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
 "~/.config/mise/miserc.toml" = "dotfiles/personal/miserc.toml"
 "~/.gitconfig" = "dotfiles/personal/gitconfig"
-"~/.pi/agent/settings.json" = "dotfiles/personal/pi/agent/settings.json"
+# Merged over the common layer: the profile's model and enabled models win on every apply.
+"~/.pi/agent/settings.json/shared" = { source = "dotfiles/personal/pi/agent/settings.json", merge = true }
 "~/.config/ai-usage/config.toml" = "dotfiles/personal/ai-usage/config.toml"
 "~/.pi/agent/mcp.json" = "dotfiles/personal/pi/agent/mcp.json"
 "~/.pi/agent/AGENTS.md" = "dotfiles/personal/pi/agent/AGENTS.md"

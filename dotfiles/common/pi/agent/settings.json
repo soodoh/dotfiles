@@ -1,0 +1,50 @@
+{
+  "defaultProvider": "cliproxyapi",
+  "transport": "sse",
+  "defaultTools": [
+    "+codemode",
+    "+tool_search"
+  ],
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  },
+  "enableSkillCommands": true,
+  "extensions": [
+    "extensions/*.ts",
+    "-extensions/herdr-agent-state.ts",
+    "-extensions/moshi-hooks.ts"
+  ],
+  "packages": [
+    {
+      "source": "./pi-extensions",
+      "prompts": [],
+      "extensions": [
+        "packages/auto-session-name/index.ts",
+        "packages/agent-state/index.ts",
+        "packages/shared-prompt-history/index.ts",
+        "packages/statusline/index.ts",
+        "node_modules/pi-vim/index.ts",
+        "node_modules/@router-for-me/pi-cliproxyapi-provider/extensions/index.ts",
+        "node_modules/pi-web-access/index.ts",
+        "node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
+        "node_modules/pi-subagents/index.js"
+      ]
+    }
+  ],
+  "autoSessionName": {
+    "titleModel": [
+      "cliproxyapi/copilot/claude-haiku-5.5"
+    ]
+  },
+  "subagents": {
+    "modelScope": {
+      "enforce": true,
+      "strict": true,
+      "allow": [
+        "scoped"
+      ]
+    }
+  }
+}

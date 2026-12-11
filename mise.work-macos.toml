@@ -108,7 +108,8 @@ fi
 "~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
 "~/.config/mise/miserc.toml" = "dotfiles/work/miserc.toml"
 "~/.gitconfig" = "dotfiles/work/gitconfig"
-"~/.pi/agent/settings.json" = "dotfiles/work/pi/agent/settings.json"
+# Merged over the common layer: the profile's model and enabled models win on every apply.
+"~/.pi/agent/settings.json/shared" = { source = "dotfiles/work/pi/agent/settings.json", merge = true }
 "~/.config/ai-usage/config.toml" = "dotfiles/work/ai-usage/config.toml"
 "~/.pi/agent/mcp.json" = "dotfiles/work/pi/agent/mcp.json"
 "~/.pi/agent/AGENTS.md" = "dotfiles/work/pi/agent/AGENTS.md"

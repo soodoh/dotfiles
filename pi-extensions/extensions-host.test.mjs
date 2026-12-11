@@ -29,6 +29,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	hideDeniedExistenceChecks,
+	profilePiSettings,
 	resolvePiHost,
 	runExtensionProbe,
 } from "./test-support/pi-host.mjs";
@@ -194,9 +195,7 @@ await test("actual host: profile catalogs load once and honor skill invocation m
 	);
 	for (const profile of ["personal", "work"]) {
 		const profileRoot = join(packageRoot, "..", "dotfiles", profile);
-		const settings = JSON.parse(
-			readFileSync(join(profileRoot, "pi/agent/settings.json"), "utf8"),
-		);
+		const settings = profilePiSettings(join(packageRoot, ".."), profile);
 		const declaredPaths = (settings.skills ?? []).filter((path) =>
 			path.startsWith("~/.agents/"),
 		);
@@ -307,9 +306,7 @@ await test("actual host: both macOS profiles discover the bundled browser skill"
 				},
 			);
 			process.env.HOME = home;
-			const settings = JSON.parse(
-				readFileSync(join(profileRoot, "pi/agent/settings.json"), "utf8"),
-			);
+			const settings = profilePiSettings(repo, profile);
 			const entry = settings.packages.find(
 				(pkg) => pkg.source === "./pi-extensions",
 			);
@@ -564,18 +561,7 @@ await test("local package declares host-provided dependencies as peers", () => {
 await test("actual host: profile filters load their declared extensions", async (t) => {
 	for (const profile of ["personal", "work"]) {
 		await t.test(profile, () => {
-			const settings = JSON.parse(
-				readFileSync(
-					join(
-						packageRoot,
-						"..",
-						"dotfiles",
-						profile,
-						"pi/agent/settings.json",
-					),
-					"utf8",
-				),
-			);
+			const settings = profilePiSettings(join(packageRoot, ".."), profile);
 			const entry = settings.packages.find(
 				(pkg) => pkg.source === "./pi-extensions",
 			);

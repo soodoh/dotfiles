@@ -52,7 +52,7 @@ Fish configuration and vendored plugins are symlinked from `dotfiles/common`. Ke
 
 ## Pi and agents
 
-Pi settings and profile-specific complete skill catalogs point directly into the checkout. Runtime Pi changes may dirty tracked files; review or revert them with Git. Preserve local Bun locks and explicit bundled resource paths.
+Profile-specific complete skill catalogs point directly into the checkout. Pi, Claude Code, and agy settings are merged, not linked: tracked `settings.json` layers hold enforced keys (including each harness's default model), `settings.defaults.json` seeds preferences only where missing, and runtime state such as Pi's `lastChangelogVersion` and `deviceId` stays untracked. Preserve local Bun locks and explicit bundled resource paths.
 
 ## Commit standards
 

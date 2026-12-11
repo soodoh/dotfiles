@@ -323,6 +323,10 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.pi/agent/web-search.json" = "dotfiles/common/pi/agent/web-search.json"
 "~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
 "~/.pi/agent/pi-extensions" = "pi-extensions"
+# Pi rewrites settings.json at runtime (changelog marker, device id, /settings), so
+# mise merges the keys it owns; profiles add their model and enabled models.
+"~/.pi/agent/settings.json/common" = { source = "dotfiles/common/pi/agent/settings.json", merge = true }
+"~/.pi/agent/settings.json/defaults" = { source = "dotfiles/common/pi/agent/settings.defaults.json", merge = "missing" }
 "~/.config/claude-code/common" = "dotfiles/common/claude"
 # Every profile's Claude reaches models through CLIProxyAPI; profiles merge their
 # own keys into the same file (see their settings.json/shared entries).

@@ -758,6 +758,8 @@ class MiseConfigurationTests(unittest.TestCase):
                                 continue  # Skill catalogs are tested separately against an existing home.
                             if destination.startswith("~/.gemini/") and isinstance(source, dict):
                                 continue  # agy's merged settings and skill links are not single links.
+                            if isinstance(source, dict) and source.get("merge"):
+                                continue  # Merged settings are tested against runtime files separately.
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict):
                                 self.assertEqual(source["mode"], "template")
@@ -783,18 +785,23 @@ class MiseConfigurationTests(unittest.TestCase):
             local_skill = skills / "local-only/SKILL.md"
             local_skill.parent.mkdir(parents=True)
             local_skill.write_text("local instructions\n")
-            # Claude Code and hook installers rewrite settings.json as a regular
-            # file; applying a profile must neither refuse it nor drop their keys.
+            # Claude Code, Pi, and hook installers rewrite settings.json as a regular
+            # file; applying a profile must neither refuse it nor drop their keys,
+            # but it resets the default model to the profile's.
             settings = claude / "settings.json"
-            runtime = {"model": "runtime-choice", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "installer"}]}]}}
-            settings.write_text(json.dumps(runtime))
+            runtime = {"effortLevel": "runtime-choice", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "installer"}]}]}}
+            settings.write_text(json.dumps(runtime | {"model": "runtime-choice"}))
+            pi_settings = home / ".pi/agent/settings.json"
+            pi_settings.parent.mkdir(parents=True, exist_ok=True)
+            pi_runtime = {"lastChangelogVersion": "0.0.1", "deviceId": "device", "defaultThinkingLevel": "runtime-choice"}
+            pi_settings.write_text(json.dumps(pi_runtime | {"defaultModel": "runtime-choice"}))
             for profile, config in (("work", self.work), ("personal", self.personal)):
                 with self.subTest(profile=profile):
                     result = subprocess.run(
                         [mise, "--env", f"{profile}-macos", "dot", "apply", "--yes",
                          "~/.claude/settings.json", "~/.claude/skills", "~/.claude/agents",
                          "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents",
-                         "~/.pi/agent/skills"],
+                         "~/.pi/agent/skills", "~/.pi/agent/settings.json"],
                         cwd=home,
                         env=environment | {"MISE_AGE_STRICT": "false"},
                         capture_output=True, text=True, timeout=30, check=False,
@@ -804,7 +811,16 @@ class MiseConfigurationTests(unittest.TestCase):
                     applied = json.loads(settings.read_text())
                     self.assertFalse(settings.is_symlink())
                     self.assertEqual({key: applied[key] for key in runtime}, runtime)
+                    profile_claude = json.loads((ROOT / config["dotfiles"]["~/.claude/settings.json/shared"]["source"]).read_text())
+                    self.assertEqual(applied["model"], profile_claude["model"])
                     self.assertTrue(applied["statusLine"]["command"])
+                    pi_applied = json.loads(pi_settings.read_text())
+                    self.assertEqual({key: pi_applied[key] for key in pi_runtime}, pi_runtime)
+                    profile_pi = json.loads((ROOT / config["dotfiles"]["~/.pi/agent/settings.json/shared"]["source"]).read_text())
+                    self.assertEqual(pi_applied["defaultModel"], profile_pi["defaultModel"])
+                    # Pi resolves the common layer's package paths from ~/.pi/agent.
+                    self.assertTrue(pi_applied["packages"])
+                    self.assertTrue(pi_applied["enabledModels"])
                     # The common layer (endpoint, key helper) and the profile's
                     # keys merge into one file without dropping each other's.
                     self.assertTrue(applied["apiKeyHelper"])

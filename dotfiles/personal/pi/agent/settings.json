@@ -1,51 +1,5 @@
 {
-  "lastChangelogVersion": "1.8.0",
-  "defaultProvider": "cliproxyapi",
   "defaultModel": "copilot/gemini-4-neon",
-  "defaultThinkingLevel": "high",
-  "transport": "sse",
-  "theme": "dark",
-  "tuiMode": "fullscreen",
-  "defaultTools": [
-    "+codemode",
-    "+tool_search"
-  ],
-  "compaction": {
-    "enabled": true,
-    "reserveTokens": 16384,
-    "keepRecentTokens": 20000
-  },
-  "collapseChangelog": true,
-  "quietStartup": true,
-  "enableSkillCommands": true,
-  "extensions": [
-    "extensions/*.ts",
-    "-extensions/herdr-agent-state.ts",
-    "-extensions/moshi-hooks.ts"
-  ],
-  "packages": [
-    {
-      "source": "./pi-extensions",
-      "prompts": [],
-      "extensions": [
-        "packages/auto-session-name/index.ts",
-        "packages/agent-state/index.ts",
-        "packages/shared-prompt-history/index.ts",
-        "packages/statusline/index.ts",
-        "node_modules/pi-vim/index.ts",
-        "node_modules/@router-for-me/pi-cliproxyapi-provider/extensions/index.ts",
-        "node_modules/pi-web-access/index.ts",
-        "node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
-        "node_modules/pi-subagents/index.js"
-      ]
-    }
-  ],
-  "steeringMode": "all",
-  "autoSessionName": {
-    "titleModel": [
-      "cliproxyapi/copilot/claude-haiku-5.5"
-    ]
-  },
   "enabledModels": [
     "cliproxyapi/gpt-6.2-astra",
     "cliproxyapi/gpt-6.2-sol",
@@ -71,15 +25,5 @@
     "cliproxyapi/openrouter/moonshotai/kimi-k3.1-pro",
     "cliproxyapi/openrouter/amazon/ergo-1.0",
     "cliproxyapi/openrouter/deepseek/deepseek-v4.1-flash-1017"
-  ],
-  "subagents": {
-    "modelScope": {
-      "enforce": true,
-      "strict": true,
-      "allow": [
-        "scoped"
-      ]
-    }
-  },
-  "deviceId": "0fa6f9d1-cc90-494b-ba38-317f2e095668"
+  ]
 }

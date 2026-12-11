@@ -1,0 +1,8 @@
+{
+  "defaultThinkingLevel": "high",
+  "theme": "dark",
+  "tuiMode": "fullscreen",
+  "steeringMode": "all",
+  "collapseChangelog": true,
+  "quietStartup": true
+}

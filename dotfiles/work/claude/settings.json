@@ -1,4 +1,5 @@
 {
+  "model": "copilot/claude-opus-5.5",
   "env": {
     "DISABLE_AUTOUPDATER": "1",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "copilot/claude-opus-5.5",

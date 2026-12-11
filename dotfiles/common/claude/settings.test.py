@@ -90,9 +90,13 @@ class ClaudeSettingsTests(unittest.TestCase):
         for profile in PROFILES:
             current = settings(profile)
             picker = [row["model"] for row in current["modelPicker"]["options"]]
-            for alias in ALIASES:
-                model = current["env"][alias]
-                with self.subTest(profile=profile, alias=alias):
+            # The enforced default is an id or an alias the env resolves.
+            default = f"ANTHROPIC_DEFAULT_{current['model'].upper()}_MODEL"
+            models = {alias: current["env"][alias] for alias in ALIASES}
+            if default not in ALIASES:
+                models["model"] = current["model"]
+            for name, model in models.items():
+                with self.subTest(profile=profile, setting=name):
                     self.assertRegex(model, rf"^{upstream[profile]}$")
                     self.assertIn(model, picker)
 

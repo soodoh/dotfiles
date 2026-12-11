@@ -29,6 +29,30 @@ export function hideDeniedExistenceChecks(existsSyncFn) {
 	};
 }
 
+// mise's `merge = true`: objects merge recursively, anything else replaces.
+function mergeSettings(base, overlay) {
+	const isObject = (value) =>
+		value !== null && typeof value === "object" && !Array.isArray(value);
+	if (!isObject(base) || !isObject(overlay)) return overlay;
+	const merged = { ...base };
+	for (const [key, value] of Object.entries(overlay)) {
+		merged[key] = mergeSettings(base[key], value);
+	}
+	return merged;
+}
+
+// A profile's ~/.pi/agent/settings.json as mise applies it over the common layer.
+export function profilePiSettings(repoRoot, profile) {
+	const layer = (name) =>
+		JSON.parse(
+			readFileSync(
+				join(repoRoot, "dotfiles", name, "pi/agent/settings.json"),
+				"utf8",
+			),
+		);
+	return mergeSettings(layer("common"), layer(profile));
+}
+
 export function resolvePiHost(launcher) {
 	assert.ok(launcher, 'Pass the actual launcher: "$(mise which pi)"');
 	let entry = realpathSync(launcher);

@@ -2,11 +2,12 @@
 // pi-subagents bridges + completion notifier; captured socket/CLI transports.
 // Core activity, run records and dialogs are fixtures, not actual model/child runs.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	createHostJiti,
+	profilePiSettings,
 	resolvePiHost,
 	startUnixJsonServer,
 } from "../../test-support/pi-host.mjs";
@@ -14,12 +15,7 @@ import {
 const [launcher, mode, profile] = process.argv.slice(2);
 assert.ok(["personal", "work"].includes(profile));
 const root = resolve(import.meta.dirname, "../../..");
-const settings = JSON.parse(
-	readFileSync(
-		join(root, `dotfiles/${profile}/pi/agent/settings.json`),
-		"utf8",
-	),
-);
+const settings = profilePiSettings(root, profile);
 const entry = "packages/agent-state/index.ts";
 const configuredPackage = settings.packages.find(
 	(p) => p.source === "./pi-extensions",
