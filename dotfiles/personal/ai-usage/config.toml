@@ -1,7 +1,8 @@
 # Providers Sketchybar shows, in display order. Statuslines show usage for any
 # configured provider, listed or not.
-# CLIProxyAPI holds every sign-in, including OpenRouter's key.
-providers = ["anthropic", "openrouter", "antigravity"]
+# CLIProxyAPI holds every sign-in, including OpenRouter's key; OpenRouter is
+# hidden from Sketchybar but still read for statuslines.
+providers = ["anthropic", "antigravity"]
 
 # agy uses the Docusign Antigravity account until a personal one joins
 # CLIProxyAPI, so the account's own cap applies here too: $100 a week, reset
