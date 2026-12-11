@@ -387,7 +387,7 @@ class _HomebrewInspector:
         steps, paths = self._brew_plan(show)
         all_targets = [*existing_targets, *paths]
         open_blockers = (
-            _open_file_blockers(all_targets, self.env.command(LSOF, "-nP", "-F0pcn"))
+            _open_file_blockers(all_targets, self.env.command(LSOF, "-w", "-nP", "-F0pcn"))
             if all_targets
             else []
         )
@@ -483,6 +483,7 @@ class _ServiceInspector:
             return []
         result = self.env.probe(
             LSOF,
+            "-w",
             "-nP",
             "-a",
             "-d",
@@ -556,6 +557,7 @@ class _HerdrInspector:
             return set()
         result = self.env.probe(
             LSOF,
+            "-w",
             "-nP",
             "-a",
             "-U",
@@ -650,7 +652,7 @@ class _ProcessInspector:
             if not (identity := self.fish_identity(pid)):
                 continue
             result = self.env.probe(
-                LSOF, "-nP", "-a", "-d", "txt", "-p", str(pid), "-F0pn"
+                LSOF, "-w", "-nP", "-a", "-d", "txt", "-p", str(pid), "-F0pn"
             )
             if any(
                 entry.name.endswith("/bin/fish")
@@ -709,7 +711,7 @@ class _ProcessInspector:
                             self.env.probe("/bin/ps", "-axo", "pid=,command=")
                         )
                     if open_files is None:
-                        lsof_result = self.env.probe(LSOF, "-nP", "-F0pcn")
+                        lsof_result = self.env.probe(LSOF, "-w", "-nP", "-F0pcn")
                         if lsof_result.returncode and lsof_result.stderr:
                             host.checked(lsof_result)
                         open_files = lsof_result.stdout

@@ -148,7 +148,7 @@ class FakeCleanupHost:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:5] == ("mise", "bootstrap", "packages", "prune", "--manager") and cmd[-1] == "--dry-run":
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{cmd[5]}: nothing to prune\n", stderr="")
-        if cmd == (macos.LSOF, "-nP", "-F0pcn"):
+        if cmd == (macos.LSOF, "-w", "-nP", "-F0pcn"):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ("/bin/ps", "-axo", "pid=,ppid=,comm="):
             lines = [
@@ -169,8 +169,8 @@ class FakeCleanupHost:
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps({"sessions": []}), stderr=""
             )
-        if cmd[:5] == (macos.LSOF, "-nP", "-a", "-d", "txt"):
-            pids = {int(part) for part in cmd[6].split(",")}
+        if cmd[:6] == (macos.LSOF, "-w", "-nP", "-a", "-d", "txt"):
+            pids = {int(part) for part in cmd[7].split(",")}
             entries = []
             for info in self.jobs_loaded.values():
                 if info["pid"] in pids and info["open_txt"]:
@@ -285,7 +285,7 @@ class CleanupTests(unittest.TestCase):
             (*packages, "brew-cask", "--yes"),
             (*packages, "brew", "--yes"),
         }
-        process_scan = (macos.LSOF, "-nP", "-F0pcn")
+        process_scan = (macos.LSOF, "-w", "-nP", "-F0pcn")
         for open_path in (
             bundle / "Contents/MacOS/Helper",
             formula / "bin/demo",
@@ -361,7 +361,7 @@ class CleanupTests(unittest.TestCase):
             confirm=False,
             commands={
                 ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:sketchybar@1.0",
-                (macos.LSOF, "-nP", "-F0pcn"): f"p42\0csketchybar\0\nftxt\0n{keg}/bin/sketchybar\0\n",
+                (macos.LSOF, "-w", "-nP", "-F0pcn"): f"p42\0csketchybar\0\nftxt\0n{keg}/bin/sketchybar\0\n",
             },
         )
         fake.add_loaded_job("sketchybar", pid=42, executable=keg / "bin/sketchybar")
@@ -395,7 +395,7 @@ class CleanupTests(unittest.TestCase):
                     self.root,
                     commands={
                         ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:borders@1.9.0",
-                        (macos.LSOF, "-nP", "-F0pcn"): f"p42\0cborders\0\nftxt\0n{keg}/bin/borders\0\n",
+                        (macos.LSOF, "-w", "-nP", "-F0pcn"): f"p42\0cborders\0\nftxt\0n{keg}/bin/borders\0\n",
                     },
                 )
                 fake.add_loaded_job("borders", pid=42, executable=binary)
@@ -444,7 +444,7 @@ class CleanupTests(unittest.TestCase):
                     confirm=True,
                     commands={
                         ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:sketchybar@1.0",
-                        (macos.LSOF, "-nP", "-F0pcn"): [
+                        (macos.LSOF, "-w", "-nP", "-F0pcn"): [
                             f"p42\0cAeroSpace\0\nftxt\0n{keg}/a\0\np43\0csketchybar\0\nftxt\0n{keg}/b\0\n",
                             f"p99\0cother\0\nftxt\0n{keg}/c\0\n"
                             if blocker_on_recheck
@@ -517,7 +517,7 @@ class CleanupTests(unittest.TestCase):
                     "brew: nothing to prune\n",
                 ],
                 ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--yes"): "",
-                (macos.LSOF, "-nP", "-F0pcn"): [
+                (macos.LSOF, "-w", "-nP", "-F0pcn"): [
                     f"p42\0csketchybar\0\nftxt\0n{old_sb}/bin/sketchybar\0\n",
                     "",
                 ],
@@ -648,9 +648,9 @@ class CleanupTests(unittest.TestCase):
                     self.root,
                     commands={
                         ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:sketchybar@1.0",
-                        (macos.LSOF, "-nP", "-F0pcn"): open_files,
+                        (macos.LSOF, "-w", "-nP", "-F0pcn"): open_files,
                         ("/bin/ps", "-axo", "pid=,ppid=,comm="): "42 1 sketchybar\n43 42 helper\n",
-                        (macos.LSOF, "-nP", "-a", "-d", "txt", "-p", "42,43", "-F0pfin"): running_txt,
+                        (macos.LSOF, "-w", "-nP", "-a", "-d", "txt", "-p", "42,43", "-F0pfin"): running_txt,
                     },
                 )
                 fake.add_loaded_job("sketchybar", pid=42, executable=installed)
@@ -690,7 +690,7 @@ class CleanupTests(unittest.TestCase):
                     "brew: nothing to prune\n",
                 ],
                 ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--yes"): "",
-                (macos.LSOF, "-nP", "-F0pcn"): [
+                (macos.LSOF, "-w", "-nP", "-F0pcn"): [
                     f"p42\0cAeroSpace\0\nftxt\0n{keg}/a\0\np43\0csketchybar\0\nftxt\0n{keg}/b\0\n",
                     "",
                 ],
@@ -743,11 +743,11 @@ class CleanupTests(unittest.TestCase):
                     "brew: nothing to prune\n",
                 ],
                 ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--yes"): "",
-                (macos.LSOF, "-nP", "-F0pcn"): [
+                (macos.LSOF, "-w", "-nP", "-F0pcn"): [
                     f"p42\0cfish\0\nftxt\0n{keg}/bin/fish\0\n",
                     "",
                 ],
-                (macos.LSOF, "-nP", "-a", "-d", "txt", "-p", "42", "-F0pn"): (
+                (macos.LSOF, "-w", "-nP", "-a", "-d", "txt", "-p", "42", "-F0pn"): (
                     f"p42\0\nftxt\0n{keg}/bin/fish\0"
                 ),
                 ("/bin/ps", "-p", "42", "-o", "uid=,tty=,lstart=,comm="): [
@@ -928,7 +928,7 @@ class CleanupTests(unittest.TestCase):
                             "brew: nothing to prune\n",
                         ],
                         ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--yes"): "",
-                        (macos.LSOF, "-nP", "-F0pcn"): [
+                        (macos.LSOF, "-w", "-nP", "-F0pcn"): [
                             f"p42\0cdemo\0\nftxt\0n{keg}/bin/demo\0\n",
                             "",
                         ],
@@ -967,7 +967,7 @@ class CleanupTests(unittest.TestCase):
                 "root-process",
                 {
                     ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:demo@1.0",
-                    (macos.LSOF, "-nP", "-F0pcn"): f"p42\0cdaemon\0\nftxt\0n{keg}/bin/daemon\0\n",
+                    (macos.LSOF, "-w", "-nP", "-F0pcn"): f"p42\0cdaemon\0\nftxt\0n{keg}/bin/daemon\0\n",
                     ("/bin/ps", "-axo", "pid=,ppid=,comm="): "42 1 daemon\n",
                     ("/bin/ps", "-p", "42", "-o", "uid=,lstart=,comm="): "0 Fri Nov 27 11:00:00 2026 daemon\n",
                 },
@@ -979,7 +979,7 @@ class CleanupTests(unittest.TestCase):
                 "ancestor-process",
                 {
                     ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:demo@1.0",
-                    (macos.LSOF, "-nP", "-F0pcn"): f"p300\0cGhostty\0\nftxt\0n{keg}/Ghostty\0\n",
+                    (macos.LSOF, "-w", "-nP", "-F0pcn"): f"p300\0cGhostty\0\nftxt\0n{keg}/Ghostty\0\n",
                     ("/bin/ps", "-axo", "pid=,ppid=,comm="): "300 1 Ghostty\n400 300 mise\n500 400 python3\n",
                     ("/bin/ps", "-p", "400", "-o", "ppid=,comm="): "300 mise\n",
                     ("/bin/ps", "-p", "300", "-o", "ppid=,comm="): "1 Ghostty\n",
@@ -1087,7 +1087,7 @@ class CleanupTests(unittest.TestCase):
             ("mise", "ls", "--json", "--", "npm:demo"): ls_tool,
             ("/bin/ps", "-axo", "pid=,ppid=,comm="): "101 1 node\n102 1 node\n103 1 node\n104 1 worker\n",
             ("/bin/ps", "-axo", "pid=,command="): "104 worker --custom-title\n",
-            (macos.LSOF, "-nP", "-F0pcn"): [
+            (macos.LSOF, "-w", "-nP", "-F0pcn"): [
                 f"p104\0cworker\0\nfcwd\0n{old_install}\0\n",
                 "",
             ],
@@ -1163,7 +1163,7 @@ class CleanupTests(unittest.TestCase):
             confirm=True,
             commands={
                 ("mise", "bootstrap", "packages", "prune", "--manager", "brew", "--dry-run"): "remove brew:colima@0.8.0",
-                (macos.LSOF, "-nP", "-F0pcn"): f"p200\0ccolima\0\nftxt\0n{keg}/bin/colima\0\n",
+                (macos.LSOF, "-w", "-nP", "-F0pcn"): f"p200\0ccolima\0\nftxt\0n{keg}/bin/colima\0\n",
                 lima_cmd: json.dumps({"name": "colima", "status": "Running"}) + "\n",
                 colima_stop: subprocess.TimeoutExpired(colima_stop, 180),
             },
