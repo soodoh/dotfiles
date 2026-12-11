@@ -44,6 +44,22 @@ export type CliproxyCredential = {
 	projectId?: string;
 };
 
+/** One credential's priced usage, from the cliproxy-costs plugin's ledger. */
+export type CredentialSpend = {
+	/** Undefined when nothing it served could be priced. */
+	usd?: number;
+	requests: number;
+	unpricedRequests: number;
+};
+
+/** The cost plugin is not installed or not enabled. */
+export class CostLedgerMissingError extends HttpError {
+	constructor() {
+		super(404, "Install CLIProxyAPI's cliproxy-costs plugin to track spend");
+		this.name = "CostLedgerMissingError";
+	}
+}
+
 export type ApiCall = {
 	method: "GET" | "POST";
 	url: string;
@@ -98,10 +114,35 @@ function parseCredential(value: unknown): CliproxyCredential | undefined {
 	};
 }
 
+function count(value: unknown): number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0
+		? value
+		: 0;
+}
+
+function parseSpend(body: unknown): Map<string, CredentialSpend> {
+	if (!isRecord(body) || !Array.isArray(body.groups))
+		throw new HttpError(200, "Invalid cliproxy-costs summary");
+	const spend = new Map<string, CredentialSpend>();
+	for (const group of body.groups) {
+		if (!isRecord(group)) continue;
+		const key = nonEmptyString(group.key);
+		if (!key) continue;
+		const usd = group.cost_usd;
+		spend.set(key, {
+			usd: typeof usd === "number" && Number.isFinite(usd) ? usd : undefined,
+			requests: count(group.requests),
+			unpricedRequests: count(group.unpriced_requests),
+		});
+	}
+	return spend;
+}
+
 export class Cliproxy {
 	readonly root: string;
 	private credentialList?: Promise<CliproxyCredential[]>;
 	private compatibility?: Promise<unknown>;
+	private spendSince = new Map<number, Promise<Map<string, CredentialSpend>>>();
 
 	constructor(
 		private readonly fetchImpl: FetchLike,
@@ -238,6 +279,33 @@ export class Cliproxy {
 			status,
 			headers,
 		});
+	}
+
+	/**
+	 * Spend per credential (auth index) since a time, from the cliproxy-costs
+	 * plugin's server-side ledger; read once per refresh and start time.
+	 */
+	spend(since: number): Promise<Map<string, CredentialSpend>> {
+		let read = this.spendSince.get(since);
+		if (!read) {
+			const query = new URLSearchParams({
+				group: "credential",
+				since: new Date(since).toISOString(),
+			});
+			read = this.management(
+				`/v0/management/cliproxy-costs/v1/summary?${query}`,
+			)
+				.then((response) => {
+					if (response.status === 404) {
+						void response.body?.cancel().catch(() => undefined);
+						throw new CostLedgerMissingError();
+					}
+					return expectJson(response);
+				})
+				.then(parseSpend);
+			this.spendSince.set(since, read);
+		}
+		return read;
 	}
 
 	/** Resume routing to an account whose limits were just reset. */

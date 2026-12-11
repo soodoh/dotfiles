@@ -4,7 +4,7 @@ import {
 	parseAnthropicGrants,
 	parseAnthropicUsage,
 } from "./providers/anthropic";
-import { parseAntigravityQuota } from "./providers/antigravity";
+import { budgetWeek, parseAntigravityQuota } from "./providers/antigravity";
 import {
 	liteLlmDuration,
 	openRouterKeys,
@@ -233,6 +233,25 @@ describe("Copilot usage", () => {
 		});
 		expect(unlimited.copilot?.unlimited).toBe(true);
 		expect(unlimited.windows).toEqual([]);
+		// Paid overage takes use past the allowance; the remaining count stops at zero.
+		const over = parseCopilotUsage({
+			quota_snapshots: {
+				premium_interactions: {
+					entitlement: 300,
+					quota_remaining: 0,
+					percent_remaining: 0,
+					overage_permitted: true,
+					overage_count: 45,
+				},
+			},
+		});
+		expect(over.copilot?.percentUsed).toBe(115);
+		expect(over.windows[0]?.usedPercent).toBe(115);
+		expect(
+			parseCopilotUsage({
+				quota_snapshots: { premium_interactions: { percent_used: 130 } },
+			}).copilot?.percentUsed,
+		).toBe(130);
 		// A zone-less timestamp is ambiguous and ignored rather than read as local time.
 		expect(
 			parseCopilotUsage({
@@ -417,5 +436,41 @@ describe("Antigravity quota", () => {
 			["week", "weekly", 100, 604800],
 			["day", "other", 50, 86400],
 		]);
+	});
+});
+
+describe("Antigravity budget week", () => {
+	const pacificTuesday = { weekStartsOn: 2, timeZone: "America/Los_Angeles" };
+	const at = (iso: string) => {
+		const week = budgetWeek(Date.parse(iso), pacificTuesday);
+		return [
+			new Date(week.start).toISOString(),
+			new Date(week.end).toISOString(),
+		];
+	};
+
+	test("starts at local midnight of its weekday, following daylight saving", () => {
+		// Winter: midnight Pacific is 08:00 UTC.
+		expect(at("2026-12-10T12:00:00Z")).toEqual([
+			"2026-12-08T08:00:00.000Z",
+			"2026-12-15T08:00:00.000Z",
+		]);
+		// Summer: 07:00 UTC.
+		expect(at("2026-07-09T12:00:00Z")).toEqual([
+			"2026-07-07T07:00:00.000Z",
+			"2026-07-14T07:00:00.000Z",
+		]);
+		// The week daylight saving ends in is an hour longer.
+		expect(at("2026-10-30T12:00:00Z")).toEqual([
+			"2026-10-27T07:00:00.000Z",
+			"2026-11-03T08:00:00.000Z",
+		]);
+	});
+
+	test("the reset instant belongs to the new week", () => {
+		expect(at("2026-12-08T08:00:00Z")[0]).toBe("2026-12-08T08:00:00.000Z");
+		expect(at("2026-12-08T07:59:59Z")[0]).toBe("2026-12-01T08:00:00.000Z");
+		// Monday evening Pacific is already Tuesday in UTC, but still the old week.
+		expect(at("2026-12-08T06:00:00Z")[0]).toBe("2026-12-01T08:00:00.000Z");
 	});
 });

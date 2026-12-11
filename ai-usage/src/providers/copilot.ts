@@ -77,7 +77,8 @@ export function parseCopilotUsage(value: unknown): ProviderData {
 		: nonNegative(
 				premium.quota_remaining ?? premium.quotaRemaining ?? premium.remaining,
 			);
-	const reportedUsed = percent(
+	// Paid overage can take use past the allowance, so % used is not capped.
+	const reportedUsed = nonNegative(
 		premium.percent_used ?? premium.used_percent ?? premium.usedPercentage,
 	);
 	const reportedRemaining = percent(
@@ -85,10 +86,18 @@ export function parseCopilotUsage(value: unknown): ProviderData {
 			premium.remaining_percent ??
 			premium.remainingPercentage,
 	);
+	const overageUsed = nonNegative(
+		premium.overage_count ?? premium.overageCount,
+	);
+	const reportedPercent =
+		reportedUsed ??
+		(reportedRemaining !== undefined ? 100 - reportedRemaining : undefined);
+	// The remaining count stops at zero; overage beyond it is counted separately.
 	const percentUsed = unlimited
 		? undefined
-		: (reportedUsed ??
-			(reportedRemaining !== undefined ? 100 - reportedRemaining : undefined));
+		: allowance && overageUsed
+			? Math.max(reportedPercent ?? 100, 100 + (overageUsed / allowance) * 100)
+			: reportedPercent;
 	const seconds = nonNegative(premium.quota_reset_at ?? premium.quotaResetAt);
 	const resetAt = seconds
 		? seconds * 1000
@@ -112,7 +121,7 @@ export function parseCopilotUsage(value: unknown): ProviderData {
 		overagePermitted: bool(
 			premium.overage_permitted ?? premium.overagePermitted,
 		),
-		overageUsed: nonNegative(premium.overage_count ?? premium.overageCount),
+		overageUsed,
 		resetAt,
 	};
 	data.copilot = quota;

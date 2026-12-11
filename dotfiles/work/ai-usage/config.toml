@@ -2,6 +2,14 @@
 # CLIProxyAPI holds the Copilot, Claude, and Antigravity sign-ins.
 providers = ["copilot", "anthropic", "antigravity"]
 
+# Docusign caps licensed Antigravity use per person: $100 a week, reset at
+# midnight Pacific between Monday and Tuesday. Spend comes from CLIProxyAPI's
+# cliproxy-costs plugin; personal Antigravity accounts keep Google's quota.
+[antigravity.weekly_budget]
+usd_per_week = 100
+week_starts = "tuesday"
+time_zone = "America/Los_Angeles"
+
 # Inactive while llm-hub is not listed above; kept for re-enabling.
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"

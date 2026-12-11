@@ -91,10 +91,14 @@ export type Snapshot = {
 	routes?: SnapshotRoutes;
 };
 
-/** Rounded % used; a passed reset means the window rolled over since this observation. */
+/**
+ * Rounded % used; a passed reset means the window rolled over since this
+ * observation. Not capped: a limit enforced after the fact (a spending cap)
+ * can be exceeded, and that should show.
+ */
 function usedPercent(window: UsageWindow, now: number): number {
 	if (window.resetAt !== undefined && window.resetAt <= now) return 0;
-	return Math.max(0, Math.min(100, Math.round(window.usedPercent)));
+	return Math.max(0, Math.round(window.usedPercent));
 }
 
 function primaryWindows(data: ProviderData | undefined): UsageWindow[] {
@@ -303,7 +307,7 @@ function copilotRows(data: ProviderData, f: Formatter): Row[] {
 				title: "Used",
 				value:
 					quota.percentUsed !== undefined
-						? `${Math.min(100, Math.round(quota.percentUsed))}%`
+						? `${Math.round(quota.percentUsed)}%`
 						: "Unavailable",
 			});
 			if (quota.used !== undefined && quota.allowance !== undefined) {
@@ -447,6 +451,9 @@ function dataRows(id: ProviderId, data: ProviderData, f: Formatter): Row[] {
 				value: `Team pool: ${money(balance.teamSpentUsd ?? 0)} of ${money(balance.teamLimitUsd)} used`,
 			});
 		}
+	}
+	for (const detail of data.details ?? []) {
+		rows.push({ kind: "detail", ...detail });
 	}
 	if (rows.length === 0)
 		rows.push({ kind: "detail", title: "Usage", value: "Not reported" });

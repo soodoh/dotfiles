@@ -352,22 +352,45 @@ describe("refresh through CLIProxyAPI", () => {
 describe("Antigravity", () => {
 	const LICENSES =
 		"GET https://businessaicode.googleapis.com/v1beta:fetchLicenses";
-	const REGIONAL_QUOTA =
-		"GET https://businessaicode.us.rep.googleapis.com/v1beta/projects/work-proj/locations/us:fetchQuotaStatus?entitlement.userTier=ge-tier";
 	const SUMMARY = (host: string) =>
 		`POST https://${host}/v1internal:retrieveUserQuotaSummary`;
 	const TIER =
 		"POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-	const reset = new Date(NOW + 3 * 86400_000).toISOString();
+	// NOW is Sunday, Dec 6: Docusign's week began Tuesday, Dec 1, at midnight Pacific.
+	const WEEK = "2026-12-01T08:00:00.000Z";
+	const budget = {
+		antigravity: {
+			weeklyBudget: {
+				usd: 100,
+				weekStartsOn: 2,
+				timeZone: "America/Los_Angeles",
+			},
+		},
+	};
+	const enterprise = credential("antigravity", "work", {
+		auth_mode: "business_licensed_enterprise",
+		project_id: "work-proj",
+	});
+	const licenses = () =>
+		json({
+			licenses: [
+				// Another project's license is listed first.
+				{ projectId: "other-proj", tierDisplayName: "Other" },
+				{
+					projectId: "work-proj",
+					tierDisplayName: "Gemini Enterprise Standard",
+				},
+			],
+		});
 	const weekly = (id: string, remaining: number) => ({
 		bucketId: id,
 		displayName: "Weekly",
 		window: "weekly",
-		resetTime: reset,
+		resetTime: new Date(NOW + 3 * 86400_000).toISOString(),
 		remainingFraction: remaining,
 	});
 
-	test("each account reads the quota its sign-in mode and own license define", async () => {
+	test("each account reads the usage its sign-in mode defines", async () => {
 		const calls: string[] = [];
 		const log =
 			(name: string, respond: (call: UpstreamCall) => Response) =>
@@ -377,42 +400,25 @@ describe("Antigravity", () => {
 			};
 		const h = setup({
 			providers: ["antigravity"],
+			settings: budget,
 			routes: cliproxyRoutes({
 				credentials: () => [
-					credential("antigravity", "work", {
-						auth_mode: "business_licensed_enterprise",
-						project_id: "work-proj",
-					}),
+					enterprise,
 					credential("antigravity", "home", {
 						auth_mode: "personal_consumer",
 						project_id: "home-proj",
 					}),
 					credential("antigravity", "odd", { auth_mode: "something_new" }),
 				],
+				// Spend since the week began, from CLIProxyAPI's ledger.
+				spend: {
+					[WEEK]: [
+						{ key: "work", cost_usd: 42.5, requests: 7 },
+						{ key: "home", cost_usd: 9 },
+					],
+				},
 				upstream: {
-					[LICENSES]: log("licenses", (call) =>
-						call.header["X-Goog-User-Project"] === "work-proj"
-							? json({
-									// Another project's license is listed first.
-									licenses: [
-										{
-											projectId: "other-proj",
-											location: "global",
-											userTier: "other-tier",
-										},
-										{
-											projectId: "work-proj",
-											location: "us",
-											userTier: "ge-tier",
-											tierDisplayName: "Gemini Enterprise Standard",
-										},
-									],
-								})
-							: json({}, 400),
-					),
-					[REGIONAL_QUOTA]: log("quota", () =>
-						json({ groups: [{ buckets: [weekly("ge-weekly", 0.75)] }] }),
-					),
+					[LICENSES]: log("licenses", licenses),
 					// One host returns part of the account's pools; together they are complete.
 					[SUMMARY("daily-cloudcode-pa.googleapis.com")]: log(
 						"summary",
@@ -455,11 +461,13 @@ describe("Antigravity", () => {
 				},
 			}),
 		});
-		const snapshot = await h.service.refresh();
-		const view = snapshot.providers[0];
+		const view = (await h.service.refresh()).providers[0];
 		// An unrecognized sign-in mode is never read as either kind.
 		expect(calls.filter((call) => call.startsWith("odd"))).toEqual([]);
-		expect(calls).toContain("work quota");
+		// Personal accounts keep Google's own quota, never a dollar budget.
+		expect(calls.filter((call) => call.startsWith("home"))).toContain(
+			"home summary",
+		);
 		expect(view?.popup).toContainEqual({
 			kind: "detail",
 			title: "Account",
@@ -480,62 +488,73 @@ describe("Antigravity", () => {
 		);
 		// Personal: the Gemini pool is nearest its limit, so it leads; the first
 		// host's Claude numbers win over a later host's; the unsupported account has
-		// none. Work: its one weekly pool.
-		expect(view?.brief).toBe("60% 20%, ?, 25%");
+		// none. Work: $42.50 of the $100 weekly budget.
+		expect(view?.brief).toBe("60% 20%, ?, 43%");
 	});
 
-	test("an organization's denial keeps the numbers and says why; an expired sign-in asks", async () => {
-		let status = 200;
+	test("licensed spend counts against the weekly budget and can pass it", async () => {
+		let licenseStatus = 200;
 		const h = setup({
 			providers: ["antigravity"],
+			settings: budget,
 			routes: cliproxyRoutes({
-				credentials: () => [
-					credential("antigravity", "work", {
-						auth_mode: "business_licensed_enterprise",
-						project_id: "work-proj",
-					}),
-				],
+				credentials: () => [enterprise],
+				spend: {
+					[WEEK]: [
+						{
+							key: "work",
+							cost_usd: 112.5,
+							requests: 1250,
+							unpriced_requests: 3,
+						},
+					],
+				},
 				upstream: {
 					[LICENSES]: () =>
-						status === 200
-							? json({
-									licenses: [
-										{
-											projectId: "work-proj",
-											location: "us",
-											userTier: "ge-tier",
-										},
-									],
-								})
+						licenseStatus === 200
+							? licenses()
 							: json(
 									{
 										error: {
-											code: status,
+											code: licenseStatus,
 											status: "PERMISSION_DENIED",
 											message:
 												"Permission 'businessaicode.locations.queryConfiguration' denied on resource '//businessaicode.googleapis.com/projects/work-proj' due to an IAM deny policy",
 										},
 									},
-									status,
+									licenseStatus,
 								),
-					[REGIONAL_QUOTA]: () =>
-						json({ groups: [{ buckets: [weekly("ge-weekly", 0.5)] }] }),
 				},
 			}),
 		});
-		await h.service.refresh();
-		status = 403;
-		h.advance(5 * 60_000);
-		let view = (await h.service.refresh({ force: true })).providers[0];
-		expect(view?.auth).toBe("ok");
-		expect(view?.brief).toBe("50%");
-		expect(view?.popup).toContainEqual({
-			kind: "note",
-			value:
-				"Last lookup failed at 12:05: Permission 'businessaicode.locations.queryConfiguration' denied on resource … due to an IAM deny policy",
+		let view = (await h.service.refresh()).providers[0];
+		expect(view?.compact).toEqual({
+			kind: "text",
+			text: "113% (2d)",
+			level: "error",
 		});
-		expect(h.notifications).toEqual([]);
-		status = 401;
+		expect(view?.usedPercent).toBe(112.5);
+		for (const row of [
+			{ kind: "detail", title: "Weekly budget", value: "113% used" },
+			{ kind: "detail", title: "Spent", value: "$112.50 of $100.00" },
+			{ kind: "detail", title: "Left", value: "$0.00" },
+			{ kind: "detail", title: "Requests", value: "1,250" },
+			{ kind: "detail", title: "Not priced", value: "3 requests" },
+		] as const) {
+			expect(view?.popup).toContainEqual(row);
+		}
+		// An organization's denial is shown beside the spend, not as a sign-in.
+		licenseStatus = 403;
+		h.advance(5 * 60_000);
+		view = (await h.service.refresh({ force: true })).providers[0];
+		expect(view?.brief).toBe("113%");
+		expect(view?.popup).toContainEqual({
+			kind: "detail",
+			title: "Google",
+			value:
+				"Permission 'businessaicode.locations.queryConfiguration' denied on resource … due to an IAM deny policy",
+		});
+		licenseStatus = 401;
 		h.advance(5 * 60_000);
 		view = (await h.service.refresh({ force: true })).providers[0];
 		expect(view?.popup).toContainEqual(
@@ -546,33 +565,46 @@ describe("Antigravity", () => {
 		);
 	});
 
-	test("a project with several licenses reads the one CLIProxyAPI bound at sign-in", async () => {
-		const h = setup({
+	test("licensed spend needs the cost ledger and a budget; neither is guessed", async () => {
+		const missingPlugin = setup({
+			providers: ["antigravity"],
+			settings: budget,
+			routes: {
+				...cliproxyRoutes({
+					credentials: () => [enterprise],
+					upstream: { [LICENSES]: licenses },
+				}),
+				// CLIProxyAPI answers a route no plugin registered with a bare 404.
+				[`GET ${CPA}/v0/management/cliproxy-costs/v1/summary?group=credential&since=${encodeURIComponent(WEEK)}`]:
+					() => new Response("", { status: 404 }),
+			},
+		});
+		expect(
+			(await missingPlugin.service.refresh()).providers[0]?.popup,
+		).toContainEqual(
+			expect.objectContaining({
+				kind: "note",
+				value: expect.stringContaining(
+					"Install CLIProxyAPI's cliproxy-costs plugin to track spend",
+				),
+			}),
+		);
+		const noBudget = setup({
 			providers: ["antigravity"],
 			routes: cliproxyRoutes({
-				credentials: () => [
-					credential("antigravity", "work", {
-						auth_mode: "business_licensed_enterprise",
-						project_id: "work-proj",
-					}),
-				],
-				files: {
-					"antigravity-work.json": { license_location: "us" },
-				},
-				upstream: {
-					[LICENSES]: () =>
-						json({
-							licenses: [
-								{ projectId: "work-proj", location: "global", userTier: "x" },
-								{ projectId: "work-proj", location: "us", userTier: "ge-tier" },
-							],
-						}),
-					[REGIONAL_QUOTA]: () =>
-						json({ groups: [{ buckets: [weekly("ge-weekly", 0.5)] }] }),
-				},
+				credentials: () => [enterprise],
+				spend: { [WEEK]: [] },
+				upstream: { [LICENSES]: licenses },
 			}),
 		});
-		expect((await h.service.refresh()).providers[0]?.brief).toBe("50%");
+		expect(
+			(await noBudget.service.refresh()).providers[0]?.popup,
+		).toContainEqual(
+			expect.objectContaining({
+				kind: "note",
+				value: expect.stringContaining("Set [antigravity.weekly_budget]"),
+			}),
+		);
 	});
 
 	test("Antigravity model ids are billed to the Antigravity provider", async () => {

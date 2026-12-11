@@ -1,5 +1,12 @@
 import type { CliproxyCredential } from "../cliproxy";
-import { AuthError, HttpError, RateLimitError, retryAfterMs } from "../http";
+import type { WeeklyBudget } from "../config";
+import {
+	AuthError,
+	describeError,
+	HttpError,
+	RateLimitError,
+	retryAfterMs,
+} from "../http";
 import { finite, isRecord, nonEmptyString, timestamp } from "../store";
 import type { ProviderData, UsageWindow, WindowKind } from "../types";
 import {
@@ -31,8 +38,6 @@ const CONSUMER_QUOTA_URLS = [
 const CONSUMER_TIER_URL =
 	"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 const USER_AGENT = "antigravity/hub/2.23.0 darwin/arm64";
-
-const PATH_SEGMENT = /^[a-z][a-z0-9-]{0,62}$/;
 
 function headers(project?: string): Record<string, string> {
 	return {
@@ -215,32 +220,158 @@ function mergeGroups(bodies: unknown[]): { groups: unknown[] } {
 	return { groups: [...groups.values()] };
 }
 
-type License = {
-	projectId: string;
-	location: string;
-	tier: string;
-	name?: string;
-};
-
-function parseLicenses(body: unknown): License[] {
-	const items =
+/** The display name of the license this account's own project holds. */
+async function licenseName(
+	ctx: ProviderContext,
+	credential: CliproxyCredential,
+	project: string,
+): Promise<string | undefined> {
+	const body = await googleJson(
+		await cliproxy(ctx).call(credential.authIndex, {
+			method: "GET",
+			url: `${BUSINESS}/v1beta:fetchLicenses`,
+			header: headers(project),
+		}),
+	);
+	const licenses =
 		isRecord(body) && Array.isArray(body.licenses) ? body.licenses : [];
-	return items.flatMap((item): License[] => {
-		if (!isRecord(item)) return [];
-		const projectId = nonEmptyString(item.projectId ?? item.project_id);
-		const location = nonEmptyString(item.location)?.toLowerCase();
-		const tier = nonEmptyString(item.userTier ?? item.user_tier);
-		if (!projectId || !location || !tier || !PATH_SEGMENT.test(location))
-			return [];
-		return [
+	for (const item of licenses) {
+		if (!isRecord(item)) continue;
+		if (nonEmptyString(item.projectId ?? item.project_id) !== project) continue;
+		const name = nonEmptyString(item.tierDisplayName ?? item.tier_display_name);
+		if (name) return name;
+	}
+	return undefined;
+}
+
+const DAY_MS = 86_400_000;
+
+function zonedParts(ms: number, timeZone: string) {
+	const parts = Object.fromEntries(
+		new Intl.DateTimeFormat("en-US", {
+			timeZone,
+			hourCycle: "h23",
+			weekday: "short",
+			year: "numeric",
+			month: "numeric",
+			day: "numeric",
+			hour: "numeric",
+			minute: "numeric",
+			second: "numeric",
+		})
+			.formatToParts(ms)
+			.map((part) => [part.type, part.value]),
+	);
+	return {
+		weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(
+			parts.weekday ?? "",
+		),
+		wall: Date.UTC(
+			Number(parts.year),
+			Number(parts.month) - 1,
+			Number(parts.day),
+			Number(parts.hour),
+			Number(parts.minute),
+			Number(parts.second),
+		),
+	};
+}
+
+/** The instant a zone's wall clock shows midnight of a calendar day. */
+function zonedMidnight(day: number, timeZone: string): number {
+	const offset = (ms: number) =>
+		zonedParts(ms, timeZone).wall - Math.floor(ms / 1000) * 1000;
+	const guess = day - offset(day);
+	return day - offset(guess);
+}
+
+/**
+ * The budget week containing `now`: from midnight of its first weekday in the
+ * configured zone (daylight saving included) to the next one.
+ */
+export function budgetWeek(
+	now: number,
+	budget: Pick<WeeklyBudget, "weekStartsOn" | "timeZone">,
+): { start: number; end: number } {
+	const local = zonedParts(now, budget.timeZone);
+	const today = Math.floor(local.wall / DAY_MS) * DAY_MS;
+	const first =
+		today - ((local.weekday - budget.weekStartsOn + 7) % 7) * DAY_MS;
+	return {
+		start: zonedMidnight(first, budget.timeZone),
+		end: zonedMidnight(first + 7 * DAY_MS, budget.timeZone),
+	};
+}
+
+/**
+ * A licensed enterprise account is capped by its organization in dollars per
+ * week, which Google does not report. Spend comes from CLIProxyAPI's
+ * server-side cost ledger, so every machine sees the same total; requests
+ * made outside CLIProxyAPI are not in it.
+ */
+async function readEnterprise(
+	ctx: ProviderContext,
+	credential: CliproxyCredential,
+): Promise<ProviderData> {
+	const budget = ctx.settings.weeklyBudget;
+	if (!budget)
+		throw new HttpError(
+			422,
+			"Set [antigravity.weekly_budget] to track licensed spend",
+		);
+	const project = credential.projectId;
+	const week = budgetWeek(ctx.now, budget);
+	const [spend, plan] = await Promise.all([
+		cliproxy(ctx).spend(week.start),
+		// The plan is a label, but Google's refusal (a deny policy) is worth showing.
+		project
+			? licenseName(ctx, credential, project).then(
+					(name) => ({ name }),
+					(error: unknown) => {
+						if (error instanceof AuthError) throw error;
+						return { error: describeError(error) };
+					},
+				)
+			: { name: undefined },
+	]);
+	const used = spend.get(credential.authIndex) ?? {
+		usd: 0,
+		requests: 0,
+		unpricedRequests: 0,
+	};
+	if (used.usd === undefined)
+		throw new HttpError(422, "None of this week's requests could be priced");
+	const details: ProviderData["details"] = [
+		{ title: "Requests", value: used.requests.toLocaleString("en-US") },
+	];
+	if (used.unpricedRequests > 0)
+		details.push({
+			title: "Not priced",
+			value: `${used.unpricedRequests.toLocaleString("en-US")} requests`,
+		});
+	if ("error" in plan) details.push({ title: "Google", value: plan.error });
+	return {
+		plan: "name" in plan ? plan.name : undefined,
+		windows: [
 			{
-				projectId,
-				location,
-				tier,
-				name: nonEmptyString(item.tierDisplayName ?? item.tier_display_name),
+				id: "weekly-budget",
+				label: "Weekly budget",
+				kind: "weekly",
+				// Spend can pass the cap before it is enforced; show it.
+				usedPercent: Math.max(0, (used.usd / budget.usd) * 100),
+				resetAt: week.end,
+				windowSeconds: Math.round((week.end - week.start) / 1000),
 			},
-		];
-	});
+		],
+		balance: {
+			kind: "left",
+			usd: Math.max(0, budget.usd - used.usd),
+			limitUsd: budget.usd,
+			spentUsd: used.usd,
+			resetAt: week.end,
+		},
+		details,
+	};
 }
 
 /** A field CLIProxyAPI keeps only in the credential file; read in memory. */
@@ -251,61 +382,6 @@ async function storedField(
 ): Promise<string | undefined> {
 	const file = await cliproxy(ctx).download(credential.name);
 	return isRecord(file) ? nonEmptyString(file[field]) : undefined;
-}
-
-/**
- * The license this account's project holds, as Google reports it now. When the
- * project holds several, the location CLIProxyAPI bound at sign-in decides.
- */
-async function license(
-	ctx: ProviderContext,
-	credential: CliproxyCredential,
-	project: string,
-): Promise<License> {
-	const response = await cliproxy(ctx).call(credential.authIndex, {
-		method: "GET",
-		url: `${BUSINESS}/v1beta:fetchLicenses`,
-		header: headers(project),
-	});
-	const licenses = parseLicenses(await googleJson(response)).filter(
-		(item) => item.projectId === project,
-	);
-	if (licenses.length > 1) {
-		const bound = (
-			await storedField(ctx, credential, "license_location")
-		)?.toLowerCase();
-		const match = licenses.find((item) => item.location === bound);
-		if (match) return match;
-		throw new HttpError(
-			409,
-			`Several Antigravity licenses for ${project}; sign in again to pick one`,
-		);
-	}
-	const only = licenses[0];
-	if (!only) throw new HttpError(404, `No Antigravity license for ${project}`);
-	return only;
-}
-
-async function readEnterprise(
-	ctx: ProviderContext,
-	credential: CliproxyCredential,
-): Promise<ProviderData> {
-	const project = credential.projectId;
-	if (!project) throw new HttpError(422, "CLIProxyAPI reports no project");
-	const held = await license(ctx, credential, project);
-	const host =
-		held.location === "global"
-			? BUSINESS
-			: `https://businessaicode.${held.location}.rep.googleapis.com`;
-	const response = await cliproxy(ctx).call(credential.authIndex, {
-		method: "GET",
-		url: `${host}/v1beta/projects/${encodeURIComponent(project)}/locations/${held.location}:fetchQuotaStatus?entitlement.userTier=${encodeURIComponent(held.tier)}`,
-		header: headers(project),
-	});
-	return {
-		plan: held.name,
-		windows: parseAntigravityQuota(await googleJson(response)),
-	};
 }
 
 async function consumerPlan(

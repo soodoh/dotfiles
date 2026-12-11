@@ -79,6 +79,8 @@ export type ProviderData = {
 		lookupFailed?: boolean;
 	};
 	copilot?: CopilotQuota;
+	/** Extra popover rows a provider reports beyond its windows and balance. */
+	details?: { title: string; value: string }[];
 };
 
 /** One upstream account, e.g. a CLIProxyAPI credential or an API key. */

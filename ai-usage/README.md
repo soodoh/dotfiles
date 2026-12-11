@@ -24,7 +24,7 @@ on this Mac. Every enabled CLIProxyAPI account of a provider appears.
 | `anthropic`   | CLIProxyAPI `claude` credentials                        | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                 | List and spend |
 | `openrouter`  | OpenRouter keys in CLIProxyAPI's `openai-compatibility` | Credits left                                                                                            | —              |
 | `llm-hub`     | `LLM_HUB_API_KEY` from mise secrets + `base_url`        | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies | —              |
-| `antigravity` | CLIProxyAPI `antigravity` credentials                   | Google's reported quota pools (5-hour, weekly…) % used, the pool nearest its limit first                | —              |
+| `antigravity` | CLIProxyAPI `antigravity` credentials                   | Licensed: % of a weekly dollar budget (from CLIProxyAPI's cost ledger); personal: Google's quota pools  | —              |
 
 Copilot is the exception to server-side substitution: CLIProxyAPI's `$TOKEN$`
 for Copilot is the short-lived Copilot API token, which GitHub's quota endpoint
@@ -38,19 +38,25 @@ Usage and reset endpoints for ChatGPT and Claude are unofficial (as used by the
 Codex desktop app and Claude Code).
 
 Antigravity accounts are read according to the `auth_mode` CLIProxyAPI recorded
-at sign-in, the same field it routes requests by. A licensed enterprise account
-(`business_licensed_enterprise`) reads Business AICode's `fetchQuotaStatus` for
-the license its own `project_id` holds, as `fetchLicenses` reports it now (the
-location and tier are never assumed; when a project holds several licenses, the
-location bound at sign-in decides). A personal account (`personal_consumer`)
-reads the Cloud Code quota summary, merging the hosts CLIProxyAPI's dashboard
-reads. A pay-as-you-go account has no quota to show, and any other mode is
-reported rather than guessed. Each quota group is a separate pool: the one
-nearest its limit is shown in the bar, the rest in the popover. An enterprise
-number is the license's quota as Google reports it (Docusign's is the project's
-shared weekly pool), not a cap an organization enforces separately; when such a
-cap denies access (403), the account keeps its last numbers and the popover
-shows Google's reason rather than asking to sign in again.
+at sign-in, the same field it routes requests by; any mode other than those
+below is reported rather than guessed.
+
+- **Licensed enterprise** (`business_licensed_enterprise`): the organization
+  caps each person in dollars per week, which Google does not report (its
+  quota is the project's shared pool). Spend comes from the
+  [cliproxy-costs](https://github.com/MelonSmasher/cliproxy-costs) plugin's
+  ledger on the CLIProxyAPI server, priced from its public rate feed, so every
+  machine sees the same total: `summary?group=credential&since=<week start>`.
+  `[antigravity.weekly_budget]` sets the cap and when the week starts; the bar
+  shows % of it, uncapped (spend can pass the limit before it is enforced),
+  and the popover adds spent, left, request count, and unpriced requests. The
+  plan comes from `fetchLicenses` for the account's own `project_id`; if Google
+  refuses that (an organization's deny policy), its reason is shown beside the
+  spend. Requests made outside CLIProxyAPI are not counted.
+- **Personal** (`personal_consumer`): the Cloud Code quota summary, merging the
+  hosts CLIProxyAPI's dashboard reads. Each quota group is a separate pool: the
+  one nearest its limit is shown in the bar, the rest in the popover.
+- **Pay-as-you-go**: no quota to show.
 
 ## Configuration
 
@@ -66,6 +72,11 @@ refresh_minutes = 5                                          # optional
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
 api_key_env = "LLM_HUB_API_KEY"                              # default
+
+[antigravity.weekly_budget]                                  # licensed accounts only
+usd_per_week = 100
+week_starts = "tuesday"                                      # at local midnight
+time_zone = "America/Los_Angeles"
 ```
 
 Unlisted providers are never contacted; their icons still reach statuslines
@@ -182,7 +193,8 @@ limits and dollar budgets add time to reset, as `73% (3d)` (5-hour windows show
 the number alone). LLM Hub's budget is the key's own `max_budget`, else the
 user's team-member budget from `/team/info` (what LiteLLM enforces on team keys
 by default); the team pool is popover context only. Percentages are % used
-(warning above 70%, error above 90%). A window whose reset time has passed counts
+(warning above 70%, error above 90%), and can pass 100% where use continues
+past a limit (Copilot's paid overage, a spending cap enforced after the fact). A window whose reset time has passed counts
 as unused; a used-up window always shows when it recovers, as `100% (2h)`.
 
 ## Development

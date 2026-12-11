@@ -75,6 +75,16 @@ export function cliproxyRoutes(options: {
 	/** The catalog CLIProxyAPI serves Claude Code, with disguised ids. */
 	claudeModels?: unknown[];
 	cooldownResets?: string[];
+	/** cliproxy-costs per-credential summaries, by `since` (ISO); none = not installed. */
+	spend?: Record<
+		string,
+		{
+			key: string;
+			cost_usd: number | null;
+			requests?: number;
+			unpriced_requests?: number;
+		}[]
+	>;
 }): Record<string, Route> {
 	const management =
 		(route: Route): Route =>
@@ -128,6 +138,11 @@ export function cliproxyRoutes(options: {
 					: (options.models ?? []),
 			}),
 	};
+	for (const [since, groups] of Object.entries(options.spend ?? {})) {
+		const query = new URLSearchParams({ group: "credential", since });
+		routes[`GET ${CPA}/v0/management/cliproxy-costs/v1/summary?${query}`] =
+			management(() => json({ schema: 1, group: "credential", groups }));
+	}
 	for (const [name, file] of Object.entries(options.files ?? {})) {
 		routes[
 			`GET ${CPA}/v8/management/credentials/download?name=${encodeURIComponent(name)}`
