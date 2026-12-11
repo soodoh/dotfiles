@@ -38,6 +38,13 @@ return {
       stop_after_first = true,
     }
     local doc_formatters = { "oxfmt", "prettier", stop_after_first = true }
+    -- Profiles install OpenTofu (personal) or Terraform (work), not both; register
+    -- only the one present so shared-toolset environments list no unrunnable formatter.
+    local hcl_formatters = (
+      vim.fn.executable("tofu") == 1 and { "tofu_fmt" }
+    )
+      or (vim.fn.executable("terraform") == 1 and { "terraform_fmt" })
+      or nil
 
     conform.setup({
       formatters = {
@@ -58,8 +65,8 @@ return {
         sh = { "shfmt", "shellcheck" },
         lua = { "stylua" },
         python = { "ruff_format" },
-        terraform = { "tofu_fmt" },
-        ["terraform-vars"] = { "tofu_fmt" },
+        terraform = hcl_formatters,
+        ["terraform-vars"] = hcl_formatters,
         -- rust = { "rstfmt" },
         kdl = { "kdlfmt" },
         javascript = web_formatters,

@@ -1,5 +1,6 @@
 [tools]
 "aqua:aws/aws-cli" = "2.43.7"
+"aqua:opentofu/opentofu" = "1.13.11"
 "npm:@oliverames/mcp-server-for-ynab" = "6.2.1"
 "pipx:ansible-core" = "2.22.1"
 "pipx:ansible-lint" = "26.11.1"
