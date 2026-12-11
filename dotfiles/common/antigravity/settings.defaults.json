@@ -1,6 +1,7 @@
 {
   "colorScheme": "dark",
   "editorMode": "vim",
+  "vimInsertFirst": true,
   "showTips": false,
   "showFeedbackSurvey": false
 }
