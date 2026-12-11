@@ -4,6 +4,7 @@ import {
 	parseAnthropicGrants,
 	parseAnthropicUsage,
 } from "./providers/anthropic";
+import { parseAntigravityQuota } from "./providers/antigravity";
 import {
 	liteLlmDuration,
 	openRouterKeys,
@@ -377,5 +378,44 @@ describe("API-key balances", () => {
 			{ id: "or3", label: "legacy" },
 		]);
 		expect(openRouterKeys(undefined)).toEqual([]);
+	});
+});
+
+describe("Antigravity quota", () => {
+	test("classifies buckets by their stated window and skips ones without a fraction", () => {
+		const windows = parseAntigravityQuota({
+			groups: [
+				{
+					buckets: [
+						{ bucketId: "day", window: "24h", remainingFraction: 0.5 },
+						{ bucketId: "count", window: "weekly", remainingAmount: "1250" },
+						{
+							bucketId: "off",
+							window: "1h",
+							remainingFraction: 0,
+							disabled: true,
+						},
+						{ bucketId: "week", window: "7d", remainingFraction: 0 },
+						{
+							bucketId: "five",
+							window: "five_hour",
+							remainingFraction: "0.25",
+						},
+					],
+				},
+			],
+		});
+		expect(
+			windows.map(({ id, kind, usedPercent, windowSeconds }) => [
+				id,
+				kind,
+				usedPercent,
+				windowSeconds,
+			]),
+		).toEqual([
+			["five", "session", 75, 18000],
+			["week", "weekly", 100, 604800],
+			["day", "other", 50, 86400],
+		]);
 	});
 });

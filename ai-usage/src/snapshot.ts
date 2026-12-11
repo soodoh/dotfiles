@@ -696,6 +696,7 @@ function statusFor(
 const NO_ACCOUNT: Partial<Record<ProviderId, string>> = {
 	openrouter:
 		"Add an OpenRouter key to CLIProxyAPI's openai-compatibility keys",
+	antigravity: "Sign an Antigravity account in to CLIProxyAPI",
 };
 
 export function popupFor(

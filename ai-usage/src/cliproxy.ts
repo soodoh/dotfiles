@@ -38,6 +38,10 @@ export type CliproxyCredential = {
 	organizationType?: string;
 	rateLimitTier?: string;
 	chatgptAccountId?: string;
+	/** How an Antigravity account was signed in (consumer, licensed enterprise, …). */
+	authMode?: string;
+	/** Google Cloud project an Antigravity account is bound to. */
+	projectId?: string;
 };
 
 export type ApiCall = {
@@ -56,6 +60,7 @@ const OWNERS: Record<string, ProviderId> = {
 	copilot: "copilot",
 	"github-copilot": "copilot",
 	openrouter: "openrouter",
+	antigravity: "antigravity",
 };
 
 const AUTH_INDEX = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
@@ -88,6 +93,8 @@ function parseCredential(value: unknown): CliproxyCredential | undefined {
 		organizationType: nonEmptyString(value.organization_type),
 		rateLimitTier: nonEmptyString(value.rate_limit_tier),
 		chatgptAccountId: nonEmptyString(idToken.chatgpt_account_id),
+		authMode: nonEmptyString(value.auth_mode)?.toLowerCase(),
+		projectId: nonEmptyString(value.project_id),
 	};
 }
 

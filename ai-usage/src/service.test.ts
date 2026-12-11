@@ -349,6 +349,246 @@ describe("refresh through CLIProxyAPI", () => {
 	});
 });
 
+describe("Antigravity", () => {
+	const LICENSES =
+		"GET https://businessaicode.googleapis.com/v1beta:fetchLicenses";
+	const REGIONAL_QUOTA =
+		"GET https://businessaicode.us.rep.googleapis.com/v1beta/projects/work-proj/locations/us:fetchQuotaStatus?entitlement.userTier=ge-tier";
+	const SUMMARY = (host: string) =>
+		`POST https://${host}/v1internal:retrieveUserQuotaSummary`;
+	const TIER =
+		"POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+	const reset = new Date(NOW + 3 * 86400_000).toISOString();
+	const weekly = (id: string, remaining: number) => ({
+		bucketId: id,
+		displayName: "Weekly",
+		window: "weekly",
+		resetTime: reset,
+		remainingFraction: remaining,
+	});
+
+	test("each account reads the quota its sign-in mode and own license define", async () => {
+		const calls: string[] = [];
+		const log =
+			(name: string, respond: (call: UpstreamCall) => Response) =>
+			(call: UpstreamCall) => {
+				calls.push(`${call.authIndex} ${name}`);
+				return respond(call);
+			};
+		const h = setup({
+			providers: ["antigravity"],
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("antigravity", "work", {
+						auth_mode: "business_licensed_enterprise",
+						project_id: "work-proj",
+					}),
+					credential("antigravity", "home", {
+						auth_mode: "personal_consumer",
+						project_id: "home-proj",
+					}),
+					credential("antigravity", "odd", { auth_mode: "something_new" }),
+				],
+				upstream: {
+					[LICENSES]: log("licenses", (call) =>
+						call.header["X-Goog-User-Project"] === "work-proj"
+							? json({
+									// Another project's license is listed first.
+									licenses: [
+										{
+											projectId: "other-proj",
+											location: "global",
+											userTier: "other-tier",
+										},
+										{
+											projectId: "work-proj",
+											location: "us",
+											userTier: "ge-tier",
+											tierDisplayName: "Gemini Enterprise Standard",
+										},
+									],
+								})
+							: json({}, 400),
+					),
+					[REGIONAL_QUOTA]: log("quota", () =>
+						json({ groups: [{ buckets: [weekly("ge-weekly", 0.75)] }] }),
+					),
+					// One host returns part of the account's pools; together they are complete.
+					[SUMMARY("daily-cloudcode-pa.googleapis.com")]: log(
+						"summary",
+						(call) =>
+							JSON.parse(call.data ?? "{}").project === "home-proj"
+								? json({
+										groups: [
+											{
+												displayName: "Claude",
+												buckets: [weekly("claude-weekly", 0.9)],
+											},
+										],
+									})
+								: json({}, 400),
+					),
+					[SUMMARY("daily-cloudcode-pa.sandbox.googleapis.com")]: () =>
+						json({ error: { message: "not here" } }, 404),
+					[SUMMARY("cloudcode-pa.googleapis.com")]: () =>
+						json({
+							groups: [
+								{
+									displayName: "Gemini",
+									buckets: [
+										{
+											bucketId: "gemini-5h",
+											displayName: "5-hour",
+											window: "5h",
+											remainingFraction: 0.4,
+										},
+										weekly("gemini-weekly", 0.8),
+									],
+								},
+								{
+									displayName: "Claude",
+									buckets: [weekly("claude-weekly", 0.1)],
+								},
+							],
+						}),
+					[TIER]: () => json({ paidTier: { name: "Google AI Pro" } }),
+				},
+			}),
+		});
+		const snapshot = await h.service.refresh();
+		const view = snapshot.providers[0];
+		// An unrecognized sign-in mode is never read as either kind.
+		expect(calls.filter((call) => call.startsWith("odd"))).toEqual([]);
+		expect(calls).toContain("work quota");
+		expect(view?.popup).toContainEqual({
+			kind: "detail",
+			title: "Account",
+			value: "work@example.com · Gemini Enterprise Standard",
+		});
+		expect(view?.popup).toContainEqual({
+			kind: "detail",
+			title: "Account",
+			value: "home@example.com · Google AI Pro",
+		});
+		expect(view?.popup).toContainEqual(
+			expect.objectContaining({
+				kind: "note",
+				value: expect.stringContaining(
+					"Lookup failed: Unsupported Antigravity sign-in: something_new",
+				),
+			}),
+		);
+		// Personal: the Gemini pool is nearest its limit, so it leads; the first
+		// host's Claude numbers win over a later host's; the unsupported account has
+		// none. Work: its one weekly pool.
+		expect(view?.brief).toBe("60% 20%, ?, 25%");
+	});
+
+	test("an organization's denial keeps the numbers and says why; an expired sign-in asks", async () => {
+		let status = 200;
+		const h = setup({
+			providers: ["antigravity"],
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("antigravity", "work", {
+						auth_mode: "business_licensed_enterprise",
+						project_id: "work-proj",
+					}),
+				],
+				upstream: {
+					[LICENSES]: () =>
+						status === 200
+							? json({
+									licenses: [
+										{
+											projectId: "work-proj",
+											location: "us",
+											userTier: "ge-tier",
+										},
+									],
+								})
+							: json(
+									{
+										error: {
+											code: status,
+											status: "PERMISSION_DENIED",
+											message:
+												"Permission 'businessaicode.locations.queryConfiguration' denied on resource '//businessaicode.googleapis.com/projects/work-proj' due to an IAM deny policy",
+										},
+									},
+									status,
+								),
+					[REGIONAL_QUOTA]: () =>
+						json({ groups: [{ buckets: [weekly("ge-weekly", 0.5)] }] }),
+				},
+			}),
+		});
+		await h.service.refresh();
+		status = 403;
+		h.advance(5 * 60_000);
+		let view = (await h.service.refresh({ force: true })).providers[0];
+		expect(view?.auth).toBe("ok");
+		expect(view?.brief).toBe("50%");
+		expect(view?.popup).toContainEqual({
+			kind: "note",
+			value:
+				"Last lookup failed at 12:05: Permission 'businessaicode.locations.queryConfiguration' denied on resource … due to an IAM deny policy",
+		});
+		expect(h.notifications).toEqual([]);
+		status = 401;
+		h.advance(5 * 60_000);
+		view = (await h.service.refresh({ force: true })).providers[0];
+		expect(view?.popup).toContainEqual(
+			expect.objectContaining({
+				kind: "note",
+				value: expect.stringContaining("Sign in again in CLIProxyAPI"),
+			}),
+		);
+	});
+
+	test("a project with several licenses reads the one CLIProxyAPI bound at sign-in", async () => {
+		const h = setup({
+			providers: ["antigravity"],
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("antigravity", "work", {
+						auth_mode: "business_licensed_enterprise",
+						project_id: "work-proj",
+					}),
+				],
+				files: {
+					"antigravity-work.json": { license_location: "us" },
+				},
+				upstream: {
+					[LICENSES]: () =>
+						json({
+							licenses: [
+								{ projectId: "work-proj", location: "global", userTier: "x" },
+								{ projectId: "work-proj", location: "us", userTier: "ge-tier" },
+							],
+						}),
+					[REGIONAL_QUOTA]: () =>
+						json({ groups: [{ buckets: [weekly("ge-weekly", 0.5)] }] }),
+				},
+			}),
+		});
+		expect((await h.service.refresh()).providers[0]?.brief).toBe("50%");
+	});
+
+	test("Antigravity model ids are billed to the Antigravity provider", async () => {
+		const h = setup({
+			providers: ["antigravity"],
+			routes: cliproxyRoutes({
+				models: [{ id: "docusign/gemini-4-neon", owned_by: "antigravity" }],
+			}),
+		});
+		const snapshot = await h.service.refresh();
+		expect(snapshot.routes?.models).toEqual({
+			"docusign/gemini-4-neon": "antigravity",
+		});
+	});
+});
+
 describe("API-key providers", () => {
 	test("LLM Hub retries by itself once the key changes", async () => {
 		const env: Record<string, string> = { LLM_HUB_API_KEY: "old" };

@@ -1,6 +1,6 @@
 # Providers shown by Sketchybar and agent statuslines, in display order.
-# CLIProxyAPI holds the Copilot and Claude sign-ins.
-providers = ["copilot", "anthropic"]
+# CLIProxyAPI holds the Copilot, Claude, and Antigravity sign-ins.
+providers = ["copilot", "anthropic", "antigravity"]
 
 # Inactive while llm-hub is not listed above; kept for re-enabling.
 [llm-hub]

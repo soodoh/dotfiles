@@ -1,5 +1,6 @@
 import type { ProviderId } from "../types";
 import { anthropic } from "./anthropic";
+import { antigravity } from "./antigravity";
 import { llmHub, openrouter } from "./api-key";
 import { copilot } from "./copilot";
 import { openai } from "./openai";
@@ -11,4 +12,5 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
 	anthropic,
 	openrouter,
 	"llm-hub": llmHub,
+	antigravity,
 };

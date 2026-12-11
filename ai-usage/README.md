@@ -17,13 +17,14 @@ management API: `requests/api-call` sends the provider request with the stored
 credential, substituting its token server-side, so no provider token is stored
 on this Mac. Every enabled CLIProxyAPI account of a provider appears.
 
-| Provider     | Accounts                                                | Shows                                                                                                   | Resets         |
-| ------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
-| `copilot`    | CLIProxyAPI `copilot` credentials                       | Premium quota % used, days to monthly reset                                                             | —              |
-| `openai`     | CLIProxyAPI `codex` credentials                         | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                | List and spend |
-| `anthropic`  | CLIProxyAPI `claude` credentials                        | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                 | List and spend |
-| `openrouter` | OpenRouter keys in CLIProxyAPI's `openai-compatibility` | Credits left                                                                                            | —              |
-| `llm-hub`    | `LLM_HUB_API_KEY` from mise secrets + `base_url`        | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies | —              |
+| Provider      | Accounts                                                | Shows                                                                                                   | Resets         |
+| ------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
+| `copilot`     | CLIProxyAPI `copilot` credentials                       | Premium quota % used, days to monthly reset                                                             | —              |
+| `openai`      | CLIProxyAPI `codex` credentials                         | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                | List and spend |
+| `anthropic`   | CLIProxyAPI `claude` credentials                        | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                 | List and spend |
+| `openrouter`  | OpenRouter keys in CLIProxyAPI's `openai-compatibility` | Credits left                                                                                            | —              |
+| `llm-hub`     | `LLM_HUB_API_KEY` from mise secrets + `base_url`        | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies | —              |
+| `antigravity` | CLIProxyAPI `antigravity` credentials                   | Google's reported quota pools (5-hour, weekly…) % used, the pool nearest its limit first                | —              |
 
 Copilot is the exception to server-side substitution: CLIProxyAPI's `$TOKEN$`
 for Copilot is the short-lived Copilot API token, which GitHub's quota endpoint
@@ -35,6 +36,21 @@ never stored.
 
 Usage and reset endpoints for ChatGPT and Claude are unofficial (as used by the
 Codex desktop app and Claude Code).
+
+Antigravity accounts are read according to the `auth_mode` CLIProxyAPI recorded
+at sign-in, the same field it routes requests by. A licensed enterprise account
+(`business_licensed_enterprise`) reads Business AICode's `fetchQuotaStatus` for
+the license its own `project_id` holds, as `fetchLicenses` reports it now (the
+location and tier are never assumed; when a project holds several licenses, the
+location bound at sign-in decides). A personal account (`personal_consumer`)
+reads the Cloud Code quota summary, merging the hosts CLIProxyAPI's dashboard
+reads. A pay-as-you-go account has no quota to show, and any other mode is
+reported rather than guessed. Each quota group is a separate pool: the one
+nearest its limit is shown in the bar, the rest in the popover. An enterprise
+number is the license's quota as Google reports it (Docusign's is the project's
+shared weekly pool), not a cap an organization enforces separately; when such a
+cap denies access (403), the account keeps its last numbers and the popover
+shows Google's reason rather than asking to sign in again.
 
 ## Configuration
 
