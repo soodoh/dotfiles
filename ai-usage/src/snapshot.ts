@@ -86,6 +86,11 @@ export type Snapshot = {
 	generatedAt: number;
 	/** Enabled providers, in display order, with their usage. */
 	providers: ProviderView[];
+	/**
+	 * Providers fetched but not shown, so a statusline still has usage for a
+	 * session they bill: only those with accounts or a key problem.
+	 */
+	hidden: ProviderView[];
 	/** Every known provider, shown or not. */
 	identities: ProviderIdentity[];
 	routes?: SnapshotRoutes;
@@ -824,31 +829,42 @@ export function buildSnapshot(options: {
 		STALE_MIN_MS,
 		3 * options.config.refreshMinutes * 60_000,
 	);
+	const view = (id: ProviderId): ProviderView => {
+		const state = options.state.providers[id];
+		const availability = options.availability(id);
+		const auth = providerAuth(availability, state);
+		const accounts = state?.data?.accounts;
+		const stale =
+			accounts !== undefined &&
+			state?.fetchedAt !== undefined &&
+			options.now - state.fetchedAt > staleAfter;
+		const briefParts = providerBriefParts(accounts, auth, f, stale);
+		return {
+			...identity(id),
+			auth,
+			stale,
+			fetchedAt: state?.fetchedAt,
+			usedPercent: providerUsedPercent(accounts, options.now),
+			brief: briefParts.map((part) => part.text).join(" "),
+			briefParts,
+			compact: providerCompact(accounts, auth, stale, f),
+			popup: popupFor(id, state, availability, auth, stale, f),
+		};
+	};
+	// A hidden provider without accounts bills no session; listing it would only add a lock.
+	const hidden = PROVIDER_IDS.filter((id) => {
+		if (options.config.providers.includes(id)) return false;
+		const state = options.state.providers[id];
+		return (
+			options.availability(id).ready &&
+			(state?.auth !== undefined || (state?.data?.accounts.length ?? 0) > 0)
+		);
+	});
 	return {
 		schema: SNAPSHOT_SCHEMA,
 		generatedAt: options.now,
-		providers: options.config.providers.map((id) => {
-			const state = options.state.providers[id];
-			const availability = options.availability(id);
-			const auth = providerAuth(availability, state);
-			const accounts = state?.data?.accounts;
-			const stale =
-				accounts !== undefined &&
-				state?.fetchedAt !== undefined &&
-				options.now - state.fetchedAt > staleAfter;
-			const briefParts = providerBriefParts(accounts, auth, f, stale);
-			return {
-				...identity(id),
-				auth,
-				stale,
-				fetchedAt: state?.fetchedAt,
-				usedPercent: providerUsedPercent(accounts, options.now),
-				brief: briefParts.map((part) => part.text).join(" "),
-				briefParts,
-				compact: providerCompact(accounts, auth, stale, f),
-				popup: popupFor(id, state, availability, auth, stale, f),
-			};
-		}),
+		providers: options.config.providers.map(view),
+		hidden: hidden.map(view),
 		identities: PROVIDER_IDS.map(identity),
 		...(options.routes ? { routes: options.routes } : {}),
 	};

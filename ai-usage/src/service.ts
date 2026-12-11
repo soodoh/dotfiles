@@ -21,6 +21,7 @@ import { buildSnapshot, type Snapshot } from "./snapshot";
 import { isRecord, readJson, writeJsonAtomic } from "./store";
 import {
 	isProviderId,
+	PROVIDER_IDS,
 	type ProviderId,
 	type ProviderState,
 	type UsageState,
@@ -148,8 +149,13 @@ export class UsageService {
 		this.effects.notify(`${PROVIDERS[id].name} needs attention`, message);
 	}
 
+	/** Sketchybar shows it; hidden providers only feed statuslines, silently. */
+	private shown(id: ProviderId): boolean {
+		return this.config.providers.includes(id);
+	}
+
 	private reportAuthProblem(id: ProviderId, state: ProviderState): void {
-		if (!state.auth || state.auth.notified) return;
+		if (!state.auth || state.auth.notified || !this.shown(id)) return;
 		state.auth.notified = true;
 		const provider = PROVIDERS[id];
 		const key = this.config.settings[id]?.apiKeyEnv;
@@ -167,6 +173,7 @@ export class UsageService {
 		before: ProviderState["data"],
 		after: ProviderState["data"],
 	): void {
+		if (!this.shown(id)) return;
 		const was = new Set(
 			(before?.accounts ?? []).filter((a) => a.signIn).map((a) => a.id),
 		);
@@ -279,9 +286,14 @@ export class UsageService {
 		rmSync(this.paths.legacyCredentials, { force: true });
 		const state = this.loadState();
 		const cliproxy = this.cliproxy();
-		const ids = this.config.providers.filter(
-			(id) => !options.only || options.only.includes(id),
-		);
+		// Hidden providers too, so a statusline has usage for whichever bills its
+		// session; one that is not configured here (no key) is never contacted.
+		const ids = [
+			...this.config.providers,
+			...PROVIDER_IDS.filter(
+				(id) => !this.shown(id) && this.availability(id, cliproxy).ready,
+			),
+		].filter((id) => !options.only || options.only.includes(id));
 		await Promise.all([
 			...ids.map((id) =>
 				this.refreshOne(id, state, cliproxy, options.force ?? false),

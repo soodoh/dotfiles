@@ -213,37 +213,54 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 	}
 });
 
-test("a gateway Sketchybar does not show still draws its provider's icon", async () => {
+test("a gateway Sketchybar does not show draws its usage when ai-usage tracks it, else its icon", async () => {
 	await mkdir(join(home, ".cache/ai-usage"), { recursive: true });
-	await writeFile(
-		join(home, ".cache/ai-usage/snapshot.json"),
-		JSON.stringify({
-			schema: 1,
-			generatedAt: Date.now(),
-			providers: [
-				{
-					id: "copilot",
-					icon: "\uF09B",
-					auth: "ok",
-					brief: "31%",
-					baseUrls: [],
-				},
-			],
-			identities: [
-				{ id: "copilot", icon: "\uF09B", baseUrls: [] },
-				{ id: "llm-hub", icon: "\u{F01D7}", baseUrls: ["https://hub.example"] },
-			],
-		}),
-	);
+	const writeSnapshot = (hidden: Record<string, unknown>[]) =>
+		writeFile(
+			join(home, ".cache/ai-usage/snapshot.json"),
+			JSON.stringify({
+				schema: 1,
+				generatedAt: Date.now(),
+				providers: [
+					{
+						id: "copilot",
+						icon: "\uF09B",
+						auth: "ok",
+						brief: "31%",
+						baseUrls: [],
+					},
+				],
+				hidden,
+				identities: [
+					{ id: "copilot", icon: "\uF09B", baseUrls: [] },
+					{
+						id: "llm-hub",
+						icon: "\u{F01D7}",
+						baseUrls: ["https://hub.example"],
+					},
+				],
+			}),
+		);
 	const input = JSON.stringify({
 		model: { id: "claude-opus-5-5", display_name: "Opus 5.5" },
 		context_window: null,
 	});
-	expect(
+	const render = () =>
 		stripVTControlCharacters(
 			run(input, { ANTHROPIC_BASE_URL: "https://hub.example" }),
-		),
-	).toBe(`\u{F01D7} Opus 5.5${SEP}${CTX} ?`);
+		);
+	await writeSnapshot([]);
+	expect(render()).toBe(`\u{F01D7} Opus 5.5${SEP}${CTX} ?`);
+	await writeSnapshot([
+		{
+			id: "llm-hub",
+			icon: "\u{F01D7}",
+			auth: "ok",
+			brief: "42%",
+			baseUrls: ["https://hub.example"],
+		},
+	]);
+	expect(render()).toBe(`\u{F01D7} Opus 5.5 (42%)${SEP}${CTX} ?`);
 });
 
 test("missing context is not treated as zero; invalid JSON is quiet", () => {

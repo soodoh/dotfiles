@@ -61,7 +61,14 @@ function line(snapshotPath: string, active?: string, now = Date.now()): string {
 	) {
 		return "";
 	}
-	const views = snapshot.providers.filter(
+	// The active provider may be one Sketchybar hides; without one, the shown ones.
+	const listed = active
+		? [
+				...snapshot.providers,
+				...(Array.isArray(snapshot.hidden) ? snapshot.hidden : []),
+			]
+		: snapshot.providers;
+	const views = listed.filter(
 		(view): view is { id: string; icon: string; brief: string } =>
 			isRecord(view) &&
 			typeof view.id === "string" &&
@@ -106,11 +113,12 @@ async function main(argv: string[]): Promise<void> {
 			if (snapshot.providers.length === 0) {
 				process.stdout.write(`No providers enabled (${paths.config})\n`);
 			}
-			for (const view of snapshot.providers) {
+			for (const view of [...snapshot.providers, ...snapshot.hidden]) {
 				const status =
 					view.popup.find((row) => row.kind === "status")?.title ?? "";
+				const hidden = snapshot.hidden.includes(view) ? " (hidden)" : "";
 				process.stdout.write(
-					`${view.icon} ${view.name.padEnd(10)} ${view.brief.padEnd(14)} ${status}\n`,
+					`${view.icon} ${view.name.padEnd(10)} ${view.brief.padEnd(14)} ${status}${hidden}\n`,
 				);
 			}
 			return;

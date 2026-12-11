@@ -1,4 +1,5 @@
-# Providers shown by Sketchybar and agent statuslines, in display order.
+# Providers Sketchybar shows, in display order. Statuslines show usage for any
+# configured provider, listed or not.
 # CLIProxyAPI holds every sign-in, including OpenRouter's key.
 providers = ["anthropic", "openrouter", "antigravity"]
 

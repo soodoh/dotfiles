@@ -79,8 +79,13 @@ week_starts = "tuesday"                                      # at local midnight
 time_zone = "America/Los_Angeles"
 ```
 
-Unlisted providers are never contacted; their icons still reach statuslines
-through the snapshot's `identities`.
+`providers` chooses what Sketchybar shows. Every other provider is read too
+when it is configured here (CLIProxyAPI for its accounts, an API key and
+`base_url` for LLM Hub), so a statusline still has usage for a session it
+bills; one that is not configured is never contacted. Hidden providers never
+notify: an unreachable one (LLM Hub off VPN) simply backs off, and a signed-out
+account shows only as `!` in a statusline. Every provider's icon reaches
+statuslines through the snapshot's `identities`.
 
 ## Which provider bills a harness
 
@@ -149,7 +154,8 @@ re-lists its credits first and refuses a later one, and Claude's claim rejects
 unknown or out-of-order grants itself, sparing the hourly grant read. It then
 asks CLIProxyAPI to end that account's cooldown, drops the spent reset from
 stored data, and refreshes that provider. `line` prints statusline text from the
-cached snapshot for harnesses without a richer adapter, and prints nothing once
+cached snapshot for harnesses without a richer adapter (the shown providers, or
+with `--active` that provider, shown or hidden), and prints nothing once
 the snapshot is over an hour old (the usage service is not running), like the Pi
 and Claude Code statuslines.
 
@@ -169,13 +175,14 @@ Overrides for tests and experiments: `AI_USAGE_CONFIG`, `AI_USAGE_STATE_DIR`,
 ## Snapshot contract
 
 Top level: `schema`, `generatedAt`, `providers` (the enabled ones, in display
-order), `identities`, and `routes` (`baseUrls` of CLIProxyAPI and `models`, model
+order), `hidden` (the same views for providers read but not shown, only those
+with accounts or a key problem), `identities`, and `routes` (`baseUrls` of CLIProxyAPI and `models`, model
 id → provider id) when CLIProxyAPI is configured.
 
 `identities` lists every known provider, enabled or not, as `id`, `name`, `icon`,
 and `baseUrls`, so a statusline draws the same icon as Sketchybar for whichever
 provider bills a session. A provider that is not enabled still gets the
-`base_url` of its config section (LLM Hub), but no usage.
+`base_url` of its config section (LLM Hub).
 
 Per provider: `id`, `name`, `icon`, `auth` (`ok`, `signed_out` for missing
 configuration or no account, `reauth_required` for a rejected key or when every

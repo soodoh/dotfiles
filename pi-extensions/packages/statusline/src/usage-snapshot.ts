@@ -10,7 +10,7 @@ export type UsageView = {
 	id: string;
 	name?: string;
 	icon: string;
-	/** ai-usage's auth status, or `untracked` for a provider it does not show. */
+	/** ai-usage's auth status, or `untracked` for a provider without usage. */
 	auth: string;
 	brief: string;
 	/** `brief` in parts; `dim` parts (weekly beside 5-hour) render faint. */
@@ -37,6 +37,8 @@ export type UsageSnapshotView = {
 	generatedAt: number;
 	/** Shown providers, with usage. */
 	providers: UsageView[];
+	/** Providers Sketchybar hides, with usage, for the sessions they bill. */
+	hidden: UsageView[];
 	/** Every provider a session may bill, shown or not. */
 	identities: ProviderIdentity[];
 	routes?: UsageRoutes;
@@ -81,21 +83,8 @@ function parseBriefParts(value: unknown): UsageView["briefParts"] {
 	return parts.length ? parts : undefined;
 }
 
-export function parseUsageSnapshot(
-	value: unknown,
-	now = Date.now(),
-): UsageSnapshotView | undefined {
-	if (!isRecord(value) || value.schema !== 1) return undefined;
-	const generatedAt = value.generatedAt;
-	if (
-		typeof generatedAt !== "number" ||
-		now - generatedAt > USAGE_SNAPSHOT_MAX_AGE_MS
-	) {
-		return undefined;
-	}
-	const providers = (
-		Array.isArray(value.providers) ? value.providers : []
-	).flatMap((item): UsageView[] => {
+function parseViews(value: unknown): UsageView[] {
+	return (Array.isArray(value) ? value : []).flatMap((item): UsageView[] => {
 		if (
 			!isRecord(item) ||
 			typeof item.id !== "string" ||
@@ -119,6 +108,22 @@ export function parseUsageSnapshot(
 			},
 		];
 	});
+}
+
+export function parseUsageSnapshot(
+	value: unknown,
+	now = Date.now(),
+): UsageSnapshotView | undefined {
+	if (!isRecord(value) || value.schema !== 1) return undefined;
+	const generatedAt = value.generatedAt;
+	if (
+		typeof generatedAt !== "number" ||
+		now - generatedAt > USAGE_SNAPSHOT_MAX_AGE_MS
+	) {
+		return undefined;
+	}
+	const providers = parseViews(value.providers);
+	const hidden = parseViews(value.hidden);
 	const identities = (
 		Array.isArray(value.identities) ? value.identities : []
 	).flatMap((item): ProviderIdentity[] =>
@@ -136,7 +141,7 @@ export function parseUsageSnapshot(
 			: [],
 	);
 	// Snapshots before `identities` only describe the shown providers.
-	for (const view of providers) {
+	for (const view of [...providers, ...hidden]) {
 		if (!identities.some((identity) => identity.id === view.id))
 			identities.push({
 				id: view.id,
@@ -148,6 +153,7 @@ export function parseUsageSnapshot(
 	return {
 		generatedAt,
 		providers,
+		hidden,
 		identities,
 		routes: parseRoutes(value.routes),
 	};
@@ -259,16 +265,18 @@ function endpointProvider(
 }
 
 /**
- * The billing provider's usage when Sketchybar shows it; otherwise its icon
- * alone, so every surface draws the same icon for the same provider.
+ * The billing provider's usage when ai-usage tracks it, shown in Sketchybar or
+ * not; otherwise its icon alone, so every surface draws the same icon.
  */
 function viewFor(
 	snapshot: UsageSnapshotView,
 	id: string | null | undefined,
 ): UsageView | undefined {
 	if (!id) return undefined;
-	const shown = snapshot.providers.find((view) => view.id === id);
-	if (shown) return shown;
+	const tracked = [...snapshot.providers, ...snapshot.hidden].find(
+		(view) => view.id === id,
+	);
+	if (tracked) return tracked;
 	const identity = snapshot.identities.find((item) => item.id === id);
 	return identity
 		? {

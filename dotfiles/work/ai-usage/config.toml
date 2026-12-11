@@ -1,4 +1,5 @@
-# Providers shown by Sketchybar and agent statuslines, in display order.
+# Providers Sketchybar shows, in display order. Statuslines show usage for any
+# configured provider, listed or not.
 # CLIProxyAPI holds the Copilot, Claude, and Antigravity sign-ins.
 providers = ["copilot", "anthropic", "antigravity"]
 
@@ -10,7 +11,8 @@ usd_per_week = 100
 week_starts = "tuesday"
 time_zone = "America/Los_Angeles"
 
-# Inactive while llm-hub is not listed above; kept for re-enabling.
+# Hidden from Sketchybar, but read for statuslines whenever it is reachable
+# (on VPN).
 [llm-hub]
 base_url = "https://llm-hub.docusignhq.com"
 api_key_env = "LLM_HUB_API_KEY"

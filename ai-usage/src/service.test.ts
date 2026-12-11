@@ -140,6 +140,41 @@ describe("refresh through CLIProxyAPI", () => {
 		expect(h.notifications).toHaveLength(1);
 	});
 
+	test("providers Sketchybar hides are still read for statuslines, silently", async () => {
+		const h = setup({
+			providers: ["anthropic"],
+			// LLM Hub is configured but unreachable (off VPN): no route answers it.
+			env: { ...CPA_ENV, LLM_HUB_API_KEY: "hub-key" },
+			settings: {
+				"llm-hub": {
+					apiKeyEnv: "LLM_HUB_API_KEY",
+					baseUrl: "https://hub.example",
+				},
+			},
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("codex", "aaa"),
+					credential("codex", "bbb", { requires_sign_in: true }),
+				],
+				upstream: {
+					[USAGE]: byAccount({ aaa: 10 }),
+					[CREDITS]: () => json({ credits: [] }),
+				},
+			}),
+		});
+		const snapshot = await h.service.refresh();
+		expect(snapshot.providers.map((view) => view.id)).toEqual(["anthropic"]);
+		// Providers without accounts, or never read, bill no session: not listed.
+		expect(snapshot.hidden.map((view) => [view.id, view.brief])).toEqual([
+			["openai", "10%, !"],
+		]);
+		expect(
+			h.calls.some((call) => call.url.startsWith("https://hub.example/")),
+		).toBe(true);
+		// Only Sketchybar's providers ask for attention.
+		expect(h.notifications).toEqual([]);
+	});
+
 	test("Copilot quota uses the credential's GitHub token only in memory", async () => {
 		const token = "ghu_0123456789abcdefghijklmnop";
 		const h = setup({
