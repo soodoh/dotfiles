@@ -1,6 +1,7 @@
 """Exercise Ctrl+Y in real Yazi PTYs without touching the user's clipboard/state."""
 
 import contextlib
+import faulthandler
 import fcntl
 import os
 import pty
@@ -84,8 +85,16 @@ class CopyRelativePathTests(unittest.TestCase):
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
             os.close(fd)
+            self.reap(pid)
+
+    def reap(self, pid):
+        # A blocking waitpid turns a child that ignores SIGKILL into a CI-long hang.
+        deadline = time.monotonic() + 10
+        while os.waitpid(pid, os.WNOHANG) == (0, 0):
+            if time.monotonic() > deadline:
+                self.fail(f"Yazi pid {pid} did not exit within 10s of SIGKILL")
+            time.sleep(0.05)
 
     def drain(self, duration):
         deadline = time.monotonic() + duration
@@ -200,4 +209,6 @@ class CopyRelativePathTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    # Normally ~10s. Fail with every thread's stack rather than idle until the CI job timeout.
+    faulthandler.dump_traceback_later(120, exit=True)
     unittest.main()
