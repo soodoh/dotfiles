@@ -68,15 +68,24 @@ final class UsageTests {
       let copilot = prefix + "ai_usage.copilot"
       let claude = prefix + "ai_usage.anthropic"
       let overlays = ["top", "bottom", "suffix"].map { "\(claude).\($0)" }
+      let reset = copilot + ".suffix"
       // Visual left-to-right order. Right-side items are stored right-to-left;
       // zero-width overlays sit on the side their text anchors to.
       let expected =
         prefix.isEmpty
-        ? [anchor, copilot, claude] + overlays : [anchor, copilot] + overlays + [claude]
+        ? [anchor, copilot, reset, claude] + overlays
+        : [anchor, reset, copilot] + overlays + [claude]
       let visual = prefix.isEmpty ? Array(fake.order.reversed()) : fake.order
       try requireEqual(visual.filter { expected.contains($0) }, expected)
-      try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73% (20d)")
+      // One-line reset times are drawn smaller by an overlay in reserved space.
+      try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73%")
       try requireEqual(fake.items[copilot]?["label.color"], Palette(environment: [:]).warning)
+      try requireEqual(fake.items[reset]?["label"], "(20d)")
+      try requireEqual(fake.items[reset]?["label.color"], Palette(environment: [:]).warning)
+      try requireEqual(fake.items[reset]?["width"], "0")
+      try requireGreater(
+        Int(fake.items[copilot]?["label.padding_right"] ?? "") ?? 0,
+        textWidth("(20d)", size: ResetGeometry.size))
       try requireEqual(fake.items[claude]?["label"], "\u{EC82}")
       try requireEqual(fake.items[claude]?["icon.drawing"], "on", "separator before the second item")
       try requireEqual(fake.items["\(claude).top"]?["label"], "73%")
@@ -95,15 +104,32 @@ final class UsageTests {
       try requireEqual(fake.items["\(claude).detail.3"]?["click_script"], "")
     }
     try requireEqual(fake.items["right_separator.ai"]?["drawing"], "on")
-    // A provider switching to one-line text drops its overlays.
+    // A provider switching to one-line text drops its stacked overlays.
     try controller.render(snapshot([providerFixture("anthropic")]), now: testNow)
     try requireFalse(fake.order.contains { $0.contains("ai_usage.copilot") })
     try requireFalse(
-      fake.order.contains { accountOrRow($0) && ($0.hasSuffix(".top") || $0.hasSuffix(".suffix")) })
+      fake.order.contains { accountOrRow($0) && ($0.hasSuffix(".top") || $0.hasSuffix(".bottom")) })
+    try requireEqual(fake.items["ai_usage.anthropic.suffix"]?["label"], "(20d)")
+    try requireEqual(fake.items["notch.ai_usage.anthropic.suffix"]?["drawing"], "on")
     try requireEqual(fake.items["ai_usage.anthropic"]?["icon.drawing"], "off")
     try controller.render(snapshot([]), now: testNow)
     try requireFalse(fake.order.contains(where: usageOwned))
     try requireEqual(fake.items["right_separator.ai"]?["drawing"], "off")
+  }
+
+  func testResetSplitsOnlyOneLineValues() throws {
+    try requireEqual(splitReset("95% (21d)")?.value, "95%")
+    try requireEqual(splitReset("95% (21d ↻2) !")?.reset, "(21d ↻2) !")
+    // Several accounts share one line; splitting off the last would misattribute it.
+    try requireNil(splitReset("95% (21d), 40% (3d)"))
+    try requireNil(splitReset("$12.40"))
+    let fake = FakeBar()
+    try fake.ready()
+    let accounts = providerFixture(
+      compact: ["kind": "text", "text": "95% (21d), 40% (3d)", "level": "ok"])
+    try fake.controller().render(snapshot([accounts]), now: testNow)
+    try requireEqual(fake.items["ai_usage.copilot"]?["label"], "\u{F09B} 95% (21d), 40% (3d)")
+    try requireNil(fake.items["ai_usage.copilot.suffix"])
   }
 
   func testEmptySuffixIsHidden() throws {
@@ -263,14 +289,21 @@ final class UsageTests {
     try requireEqual(fake.items[claude]?["label"], "\u{EC82}  73%/26% ↻2")
     try requireEqual(fake.items[claude + ".top"]?["drawing"], "off")
     try requireEqual(fake.items[claude]?["label.color"], Palette(environment: [:]).warning)
+    let copilot = "notch.ai_usage.copilot"
+    try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73% (20d)")
+    try requireEqual(fake.items[copilot + ".suffix"]?["drawing"], "off")
     // A refresh keeps the layout's one-line choice instead of flickering.
     try controller.render(usage, now: testNow)
     try requireEqual(fake.items[claude]?["label"], "\u{EC82}  73%/26% ↻2")
     try requireEqual(fake.items[claude + ".top"]?["drawing"], "off")
+    try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73% (20d)")
+    try requireEqual(fake.items[copilot + ".suffix"]?["drawing"], "off")
     fake.displays = [display(1, native: 73, width: 1512)]
     try controller.layout()
     try requireEqual(fake.items[claude]?["label"], "\u{EC82}")
     try requireEqual(fake.items[claude + ".suffix"]?["drawing"], "on")
+    try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73%")
+    try requireEqual(fake.items[copilot + ".suffix"]?["drawing"], "on")
   }
 
   func testCliSnapshotContract() throws {
@@ -371,6 +404,7 @@ final class UsageTests {
     ("snapshot validation", testSnapshotValidation),
     ("large render within argument limit", testLargeRenderStaysWithinProcessArgumentLimit),
     ("render order, overlays, and removal", testRenderOrderOverlaysAndRemoval),
+    ("reset splits only one-line values", testResetSplitsOnlyOneLineValues),
     ("empty reset suffix hidden", testEmptySuffixIsHidden),
     ("stacked numbers share a left edge", testStackedNumbersShareLeftEdge),
     ("click routing opens and dismisses popovers", testClickRoutingOpensAndDismissesPopovers),

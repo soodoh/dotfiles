@@ -15,6 +15,14 @@ struct NotchUsageGroup {
     }
   }
   var isFraction: Bool { overlays["top"] != nil && overlays["bottom"] != nil }
+  /// A one-line item whose reset time is drawn by its suffix overlay.
+  var hasReset: Bool { !isFraction && overlays["suffix"] != nil }
+  /// The item's text without its reset time, whichever mode last drew it.
+  var resetHost: String {
+    let label = item.label?.value ?? ""
+    let inline = " " + overlayText("suffix")
+    return label.hasSuffix(inline) ? String(label.dropLast(inline.count)) : label
+  }
   var separator: Bool { item.icon?.drawing == "on" }
   /// Glyphs never contain spaces; inline labels append text after one.
   var glyph: String { String((item.label?.value ?? "").prefix { $0 != " " }) }
@@ -105,6 +113,31 @@ extension BarController {
               "label.padding_right=\(geometry.reserved)",
             ]
           }
+        } else if case .text(let text, let level) = provider.compact,
+          let (value, reset) = splitReset(text)
+        {
+          let overlay = name + ".suffix"
+          wanted.insert(overlay)
+          // The notch layout may have switched to one line; keep its choice.
+          // A suffix left by a stacked fraction says nothing about that.
+          var inline = false
+          if notch, state.items.contains(overlay), !state.items.contains(name + ".top") {
+            inline = try bar.query(overlay, as: ItemState.self).geometry?.drawing == "off"
+          }
+          if !state.items.contains(overlay) { c.command("--clone", overlay, anchor) }
+          let label = "\(provider.icon)\(iconGap(provider.icon))\(value)"
+          let geometry = ResetGeometry(
+            label: label, reset: reset, size: size, separator: separator,
+            itemPaddingLeft: itemPaddingLeft, trailing: trailing, rtl: !notch)
+          var p = geometry.overlayProperties(text: reset, color: palette.color(level), rtl: !notch)
+          p.append("position=\(notch ? "e" : "right")")
+          if inline { p.append("drawing=off") }
+          c.set(overlay, p)
+          sequence = notch ? [overlay, name] : [name, overlay]
+          properties += [
+            "label=\(inline ? "\(label) \(reset)" : label)", "label.color=\(palette.color(level))",
+            "label.padding_right=\(inline ? trailing : geometry.reserved)",
+          ]
         } else if case .text(let text, let level) = provider.compact {
           properties += [
             "label=\(provider.icon)\(iconGap(provider.icon))\(text)",
@@ -229,12 +262,23 @@ func fitNotchUsage(
       itemPaddingLeft: group.item.geometry?.paddingLeft ?? 0, trailing: trailing(group),
       rtl: false)
   }
+  func resetGeometry(_ group: NotchUsageGroup) -> ResetGeometry {
+    ResetGeometry(
+      label: group.resetHost, reset: group.overlayText("suffix"), size: size,
+      separator: group.separator, itemPaddingLeft: group.item.geometry?.paddingLeft ?? 0,
+      trailing: trailing(group), rtl: false)
+  }
   func separatorPart(_ group: NotchUsageGroup) -> (String, Int) {
     group.separator ? ("·", Usage.separatorPadding.left + Usage.separatorPadding.right) : ("", 0)
   }
   let stacked = groups.map { group -> UsagePart in
-    guard group.isFraction else { return UsagePart(item: group.item) }
     let (icon, padding) = separatorPart(group)
+    if group.hasReset {
+      return UsagePart(
+        text: group.resetHost, icon: icon, iconPadding: padding,
+        extra: resetGeometry(group).reserved)
+    }
+    guard group.isFraction else { return UsagePart(item: group.item) }
     return UsagePart(text: group.glyph, icon: icon, iconPadding: padding, extra: geometry(group).reserved)
   }
   if groupWidth(stacked, size: size) <= available {
@@ -245,6 +289,16 @@ func fitNotchUsage(
           "position=e", "label.font.size=\(size)", "icon.font.size=\(size)", "label.max_chars=0",
           "scroll_texts=off",
         ])
+      if group.hasReset {
+        let geometry = resetGeometry(group)
+        c.set(
+          group.name, ["label=\(group.resetHost)", "label.padding_right=\(geometry.reserved)"])
+        let color = group.item.label?.color ?? palette.accent
+        c.set(
+          "\(group.name).suffix",
+          geometry.overlayProperties(text: group.overlayText("suffix"), color: color, rtl: false)
+            + ["position=e"])
+      }
       guard group.isFraction else { continue }
       let geometry = geometry(group)
       c.set(group.name, ["label=\(group.glyph)", "label.padding_right=\(geometry.reserved)"])
@@ -261,6 +315,14 @@ func fitNotchUsage(
   }
   var parts: [UsagePart] = []
   for group in groups {
+    if group.hasReset {
+      let text = "\(group.resetHost) \(group.overlayText("suffix"))"
+      c.set(group.name, ["label=\(text)", "label.padding_right=\(trailing(group))"])
+      c.set("\(group.name).suffix", ["drawing=off"])
+      let (icon, padding) = separatorPart(group)
+      parts.append(UsagePart(text: text, icon: icon, iconPadding: padding))
+      continue
+    }
     guard group.isFraction else {
       parts.append(UsagePart(item: group.item))
       continue

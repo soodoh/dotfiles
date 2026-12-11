@@ -52,7 +52,7 @@ final class ReaderTests {
         ]))
     }
     try controller.render(cli.read())
-    try requireEqual(fake.items["ai_usage.copilot"]?["label"], "\u{F09B} 73% (20d)")
+    try requireEqual(fake.items["ai_usage.copilot"]?["label"], "\u{F09B} 73%")
     let count = fake.mutations.count
     for result in [
       ProcessResult(status: 1, output: Data()),

@@ -50,10 +50,13 @@ The helper draws what the snapshot says:
   reset, as `73% (2h)` over `26% (3d)`, left-aligned and colored by level, then `↻n` resets). Zero-width overlays draw the numbers: on the regular
   right side they anchor to the item's right edge, in the left-to-right notch
   area to its left edge; the item reserves label space for them. Others show
-  one line, such as `73% (20d)` or `$12.40`. Several accounts of one provider
-  share its item, comma-separated. A lock means a sign-in or key is needed.
-- **Notch fit:** stacked numbers when everything fits at 12pt; otherwise those
-  providers switch to `73% (2h)/26% (3d) ↻2` and the existing shrink/scroll applies.
+  one line, such as `73% (20d)` or `$12.40`; a single trailing reset time is
+  drawn by the same suffix overlay at the stacked numbers' smaller size, close
+  to its value. Several accounts of one provider share its item,
+  comma-separated, as plain text. A lock means a sign-in or key is needed.
+- **Notch fit:** stacked numbers and small reset times when everything fits at
+  12pt; otherwise those providers switch to `73% (2h)/26% (3d) ↻2` and
+  `73% (20d)` and the existing shrink/scroll applies.
   Refreshes keep the layout's choice.
 - **Popovers:** every provider item shares one implementation. Clicking a host toggles its popover and closes any other;
   hovering does nothing; a click anywhere outside the open popover, its host,

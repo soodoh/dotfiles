@@ -226,6 +226,62 @@ func inlineText(_ provider: UsageProvider) -> (text: String, level: UsageLevel) 
   }
 }
 
+/// A one-line value and its trailing reset time, such as `95%` and `(21d)`.
+/// Text holding several parentheticals (several accounts) stays whole.
+func splitReset(_ text: String) -> (value: String, reset: String)? {
+  guard let range = text.range(of: " \\([^()]+\\)( !)?$", options: .regularExpression)
+  else { return nil }
+  let value = String(text[..<range.lowerBound])
+  guard !value.isEmpty, !value.contains(where: { $0 == "(" || $0 == ")" }) else { return nil }
+  return (value, String(text[range].dropFirst()))
+}
+
+/// Pixels before a provider item's text: its leading padding, then either the
+/// middot separator or the bar gutter.
+func usageLead(separator: Bool, itemPaddingLeft: Int, size: Int) -> Int {
+  itemPaddingLeft
+    + (separator
+      ? Usage.separatorPadding.left + textWidth("·", size: size) + Usage.separatorPadding.right
+      : BarStyle.gutter)
+}
+
+/// A one-line item's reset time, drawn smaller and closer to its value by the
+/// item's zero-width suffix overlay, anchored like the stacked suffix.
+struct ResetGeometry {
+  static let size = FractionGeometry.numberSize
+  static let gap = 2
+  /// Extra label padding on the item that reserves room for the overlay.
+  var reserved: Int
+  /// Distance from the anchored edge to the overlay's text.
+  var offset: Int
+  /// Lowers the smaller text so both sizes share a baseline.
+  var yOffset: Int
+
+  init(
+    label: String, reset: String, size: Int, separator: Bool, itemPaddingLeft: Int, trailing: Int,
+    rtl: Bool
+  ) {
+    reserved = Self.gap + textWidth(reset, size: Self.size) + trailing
+    offset =
+      rtl
+      ? trailing
+      : usageLead(separator: separator, itemPaddingLeft: itemPaddingLeft, size: size)
+        + textWidth(label, size: size) + Self.gap
+    yOffset = -Int((Double(size - Self.size) * 0.3).rounded())
+  }
+
+  func overlayProperties(text: String, color: String, rtl: Bool) -> [String] {
+    [
+      "drawing=on", "width=0", "padding_left=0", "padding_right=0", "icon.drawing=off",
+      "background.drawing=off", "label=\(text)", "label.color=\(color)", "label.drawing=on",
+      "label.font=FiraCode Nerd Font:Bold:\(Self.size).0", "label.max_chars=0",
+      "scroll_texts=off", "updates=off", "script=", "click_script=", "label.width=dynamic",
+      "label.y_offset=\(yOffset)", "label.align=left", "label.padding_left=\(rtl ? 0 : offset)",
+      "label.padding_right=\(rtl ? offset : 0)",
+    ]
+  }
+}
+
 /// Stacked 5-hour/weekly numbers drawn by zero-width overlays on top of the
 /// provider item. LTR (notch) overlays anchor to the item's left edge; RTL
 /// (regular right side) overlays anchor to its right edge.
@@ -254,11 +310,7 @@ struct FractionGeometry {
       numbersOffset = suffixPart + trailing
       suffixOffset = trailing
     } else {
-      let lead =
-        itemPaddingLeft
-        + (separator
-          ? Usage.separatorPadding.left + textWidth("·", size: size) + Usage.separatorPadding.right
-          : BarStyle.gutter)
+      let lead = usageLead(separator: separator, itemPaddingLeft: itemPaddingLeft, size: size)
       numbersOffset = lead + textWidth(icon, size: size) + Self.gap
       suffixOffset = numbersOffset + numberWidth + Self.gap
     }
