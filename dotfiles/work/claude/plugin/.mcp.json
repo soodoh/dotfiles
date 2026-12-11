@@ -11,6 +11,14 @@
         "callbackPort": 19876
       }
     },
+    "slack": {
+      "type": "http",
+      "url": "https://mcp.slack.com/mcp",
+      "oauth": {
+        "clientId": "600065862099.11377879108135",
+        "callbackPort": 3881
+      }
+    },
     "azure": {
       "type": "stdio",
       "command": "azmcp",

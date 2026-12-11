@@ -11,6 +11,7 @@
   "permissions": {
     "defaultMode": "bypassPermissions",
     "deny": [
+      "mcp__plugin_profile-skills_mixpanel__*",
       "mcp__plugin_profile-skills_mixpanel__Create-*",
       "mcp__plugin_profile-skills_mixpanel__Update-*",
       "mcp__plugin_profile-skills_mixpanel__Delete-*",

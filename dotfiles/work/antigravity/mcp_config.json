@@ -2,6 +2,7 @@
   "mcpServers": {
     "mixpanel": {
       "serverUrl": "https://mcp.mixpanel.com/mcp",
+      "disabled": true,
       "enabledTools": [
         "Get-Annotation",
         "Get-Audit-Log",
@@ -52,6 +53,9 @@
     },
     "glean": {
       "serverUrl": "https://docusign-prod-be.glean.com/mcp/default"
+    },
+    "slack": {
+      "serverUrl": "https://llm-hub.docusignhq.com/slack/mcp"
     },
     "heimdall": {
       "serverUrl": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall/mcp",

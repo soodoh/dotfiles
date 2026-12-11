@@ -11,6 +11,7 @@
     "mixpanel": {
       "description": "Read-only Mixpanel product analytics, event queries, reports, and experiment diagnostics.",
       "url": "https://mcp.mixpanel.com/mcp",
+      "enabled": false,
       "exposure": "hidden",
       "toolExposure": {
         "Get-*": "codemode",
@@ -30,6 +31,15 @@
       "exposure": "deferred",
       "oauth": {
         "callbackUrl": "http://localhost:19876/callback"
+      }
+    },
+    "slack": {
+      "description": "Search and read work Slack messages, channels, threads, users, and canvases; send messages and edit canvases.",
+      "url": "https://mcp.slack.com/mcp",
+      "exposure": "deferred",
+      "oauth": {
+        "clientId": "600065862099.11377879108135",
+        "callbackPort": 3881
       }
     },
     "gws-calendar": {

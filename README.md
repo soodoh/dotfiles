@@ -310,7 +310,12 @@ update install the native Herdr pane-state and Moshi notification hooks into
   `.mcp.json`. Their tools are named `mcp__plugin_<plugin>_<server>__<tool>`
   (`mcp__plugin_profile-skills_ynab__…`), which permission rules must use; a test
   checks every rule names a server a loaded plugin defines.
-- On work, authenticate Glean and Mixpanel from `/mcp`. Azure and
+- On work, authenticate Glean and Slack from `/mcp`. Slack uses Docusign's approved
+  Slack app (client ID and callback port 3881 in the plugin's `.mcp.json`). Mixpanel
+  is temporarily disabled: a server-wide deny rule hides its tools in Claude,
+  `enabled: false` turns it off in Pi, and `disabled: true` in agy. To re-enable it,
+  remove the deny rule and Pi's flag, and set agy's flag to `false` (agy's merge
+  never removes keys). Azure and
   Azure Test retain separate logins and read-only mode; Grafana dev/prod retain
   their existing bridge and write access. Azure DevOps keeps the existing PAT
   and pipeline capabilities, and Figma uses the work API key.
@@ -388,8 +393,9 @@ request there; both variables are global so Herdr panes and `agy -p` behave the 
   the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`. agy
   does not expand `${VAR}`; stdio servers inherit agy's environment, and a value
   that needs one goes through `sh -c` (Azure, Grafana, Azure DevOps). Glean and
-  Mixpanel authorize from `/mcp` (agy's OAuth redirect is fixed to
-  `antigravity.google`). The Google Workspace servers are not configured: their
+  Slack authorize from `/mcp` (agy's OAuth redirect is fixed to
+  `antigravity.google`, so Slack goes through LLM Hub's proxy and asks you to sign in
+  again about once a day). The Google Workspace servers are not configured: their
   OAuth client allows only the localhost callback Claude and Pi use.
 - **Skills and rules** are Claude's: the profile catalog is linked into
   `~/.gemini/antigravity-cli/skills`, and `~/.gemini/GEMINI.md` is the profile's
@@ -475,7 +481,7 @@ mise --env work-macos run update:acm
 
 - Open `pi` for the first time:
     - `/mcp login glean`
-    - `/mcp login mixpanel`
+    - `/mcp login slack`
     - `/mcp login gws-calendar`
     - `/mcp login gws-gmail`
     - `/mcp login gws-docs`
