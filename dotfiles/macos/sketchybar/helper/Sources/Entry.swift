@@ -32,7 +32,8 @@ struct Entry {
       let aerospace = AeroSpaceClient.live(environment: environment)
       let metricsController = MetricsController(
         bar: bar,
-        metrics: SystemMetrics.live(environment: environment, aerospace: aerospace)
+        metrics: SystemMetrics.live(environment: environment, aerospace: aerospace),
+        palette: palette
       )
       func workspaceController() -> WorkspaceController {
         WorkspaceController(

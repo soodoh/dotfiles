@@ -180,7 +180,7 @@ final class NativeTests {
     if checked == 0 { throw SkipCheck(reason: "no visible unbounded account labels") }
   }
   func checkGuardLayering(
-    _ controller: BarController, display: Display, key: String, point: CGPoint
+    _ controller: BarController, host: String, display: Display, key: String, point: CGPoint
   ) throws {
     let bar = controller.bar
     let displays: [Display] = try bar.query("displays")
@@ -192,7 +192,7 @@ final class NativeTests {
     }
     for open in [false, true] {
       for target in ["notch.clock", "notch.volume", "background", "left-edge", "right-edge"] {
-        if open { try self.open(bar, "notch.stats", at: point) }
+        if open { try self.open(bar, host, at: point) }
         let x: Double
         switch target {
         case "background": x = display.frame.x + 500
@@ -203,7 +203,7 @@ final class NativeTests {
         }
         // Any click outside the open popover closes it.
         click(CGPoint(x: x, y: point.y))
-        try waitPopup(bar, "notch.stats", "off")
+        try waitPopup(bar, host, "off")
         try requireEqual(try bar.query("bar", as: BarState.self).topmost, "off")
         let windows =
           (CGWindowListCopyWindowInfo(
@@ -230,36 +230,30 @@ final class NativeTests {
       }
     }
   }
-  func testNotchStatsAndOverflow() throws {
+  func testNotchLayeringAndOverflow() throws {
     let controller = try controller()
     let bar = controller.bar
     guard !nativeNotches().isEmpty else {
       throw SkipCheck(reason: "connect a notched display for native notch checks")
     }
     try withInput(bar) {
-      let stats: ItemState = try bar.query("notch.stats")
-      let (key, rect) = try unwrap(stats.boundingRects?.first { $0.value.origin[0] > -9000 })
+      let hosts = try bar.query("bar", as: BarState.self).items.filter {
+        $0.hasPrefix("notch.") && accountItem($0)
+      }
+      var visible: (String, String, ItemState.Rect)?
+      for name in hosts where visible == nil {
+        let item: ItemState = try bar.query(name)
+        visible = item.boundingRects?.first { $0.value.origin[0] > -9000 }.map {
+          (name, $0.key, $0.value)
+        }
+      }
+      let (host, key, rect) = try unwrap(visible)
       let displays: [Display] = try bar.query("displays")
       let display = try unwrap(displays.first { "display-\($0.arrangementId)" == key })
-      let point = center(rect)
-      defer { try? set(bar, "notch.stats", ["popup.drawing=off"]) }
-      try checkGuardLayering(controller, display: display, key: key, point: point)
-      try open(bar, "notch.stats", at: point)
-      let row: ItemState = try bar.query("notch.cpu")
-      try requireEqual(row.icon?.font, row.label?.font)
-      try requireEqual((row.icon?.width ?? 0) + (row.label?.width ?? 0), row.geometry?.width)
-      try requireEqual(row.label?.align, "right")
-      let rowRect = try unwrap(row.boundingRects?[key])
-      try require(
-        rowRect.origin[0] > -9000 && abs(center(rowRect).x - point.x) <= 2,
-        "Stats popup is not centered/rendered")
-      try controller.layout()
-      try waitPopup(bar, "notch.stats", "on")
-      click(CGPoint(x: point.x, y: center(rowRect).y))
-      Thread.sleep(forTimeInterval: 0.3)
-      try waitPopup(bar, "notch.stats", "on")
-      click(point)
-      try waitPopup(bar, "notch.stats", "off")
+      defer { try? set(bar, host, ["popup.drawing=off"]) }
+      try set(bar, host, ["popup.drawing=off"])
+      try checkGuardLayering(
+        controller, host: host, display: display, key: key, point: center(rect))
       let provider: ItemState = try bar.query("notch.ai_usage.providers")
       let state: BarState = try bar.query("bar")
       let names = state.items.filter { $0.hasPrefix("notch.") && accountItem($0) }
@@ -310,6 +304,6 @@ final class NativeTests {
   static var allTests = [
     ("native click-to-open account popups", testAccountPopups),
     ("native glyph bounds", testGlyphBounds),
-    ("native notch stats and overflow", testNotchStatsAndOverflow),
+    ("native notch layering and overflow", testNotchLayeringAndOverflow),
   ]
 }

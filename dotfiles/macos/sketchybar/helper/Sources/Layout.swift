@@ -13,8 +13,8 @@ enum MetricKind: String, CaseIterable {
   case clock
   case battery
   case volume
-  case ram
-  case cpu
+  /// CPU over RAM in one stacked item.
+  case system
 
   static var usageList: String {
     allCases.map(\.rawValue).joined(separator: "|")
@@ -22,8 +22,8 @@ enum MetricKind: String, CaseIterable {
 }
 
 struct Section {
-  enum Kind { case text, metric, separator, icon }
-  enum Placement { case row, popup, hidden, besideNotch }
+  enum Kind { case text, metric, stacked, separator, icon }
+  enum Placement { case row, hidden, besideNotch }
   var name: String
   var kind: Kind
   var placement: Placement = .row
@@ -43,35 +43,60 @@ struct Section {
     Section(
       name: "volume", kind: .metric, metric: .volume, updateFrequency: 0,
       subscriptions: ["volume_change"]),
-    Section(
-      name: "ram", kind: .metric, placement: .popup, metric: .ram, updateFrequency: 120,
-      icon: ""),
-    Section(
-      name: "cpu", kind: .metric, placement: .popup, metric: .cpu, updateFrequency: 10,
-      icon: "󰻠"),
+    Section(name: "system", kind: .stacked, metric: .system, updateFrequency: 10),
     Section(
       name: "right_separator.ai", kind: .separator, placement: .hidden, initiallyHidden: true),
     Section(
       name: "ai_usage.providers", kind: .text, placement: .besideNotch, updateFrequency: 0,
       initiallyHidden: true),
   ]
+  /// Zero-width overlays that draw a stacked item's numbers.
+  var overlays: [String] { kind == .stacked ? Stacked.overlays(name) : [] }
   static func reservedWidth(_ sections: [Section]) -> Int {
     var result = 0
-    var hasPopup = false
     for section in sections {
-      if section.placement == .popup {
-        hasPopup = true
-        continue
-      }
       if section.placement == .hidden || section.placement == .besideNotch { continue }
       switch section.kind {
       case .metric: result += 44 + BarStyle.metricGap + 2 * BarStyle.gutter
+      case .stacked: result += Stacked.width
       case .text: result += 128 + 2 * BarStyle.gutter
       case .icon: result += 12 + 2 * BarStyle.gutter
       case .separator: result += BarStyle.separatorWidth + 2 * BarStyle.separatorGutter
       }
     }
-    return result + (hasPopup ? 12 + 2 * BarStyle.gutter : 0)
+    return result
+  }
+}
+
+/// CPU over RAM, each line led by its title, drawn like the stacked usage
+/// numbers: zero-width overlays right-anchored to an empty fixed-width host
+/// that reserves their space. Titles use the overlay's icon slot.
+enum Stacked {
+  static let lines = [(part: "top", title: "CPU"), (part: "bottom", title: "RAM")]
+  static let parts = lines.map(\.part)
+  static func overlays(_ host: String) -> [String] { parts.map { "\(host).\($0)" } }
+  static let titleSize = FractionGeometry.numberSize
+  /// Reserving the widest value keeps the host from resizing as values change.
+  static let geometry = FractionGeometry(
+    icon: "", top: "100%", bottom: "100%", suffix: "", size: FractionGeometry.numberSize,
+    separator: false, itemPaddingLeft: 0, trailing: BarStyle.gutter, rtl: true)
+  /// One title column for both lines, so their values start at the same x.
+  /// Rendered advance exceeds glyph-path bounds; leave slack.
+  static let titleWidth = lines.map { textWidth($0.title, size: titleSize) }.max()! + 2
+  /// Leading gutter, title column and gap, then the number column and its gutter.
+  static var width: Int {
+    BarStyle.gutter + titleWidth + BarStyle.metricGap + geometry.numberWidth
+      + geometry.numbersOffset
+  }
+  static func overlayProperties(_ part: String, title: String, color: String) -> [String] {
+    geometry.overlayProperties(part, text: "", color: color, rtl: true).filter {
+      $0 != "icon.drawing=off"
+    } + [
+      "icon.drawing=on", "icon=\(title)", "icon.font=FiraCode Nerd Font:Bold:\(titleSize).0",
+      "icon.color=\(color)", "icon.width=\(titleWidth)", "icon.align=left",
+      "icon.padding_left=0", "icon.padding_right=\(BarStyle.metricGap)",
+      "icon.y_offset=\(part == "top" ? 5 : -5)",
+    ]
   }
 }
 

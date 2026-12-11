@@ -45,6 +45,11 @@ final class LayoutTests {
     try controller.layout()
     try requireEqual(fake.items["clock"]?["display"], "1,3")
     try requireEqual(fake.items["notch.clock"]?["display"], "2")
+    // Stacked numbers follow their host's display, or they float on the other layout.
+    for name in ["system", "system.top", "system.bottom"] {
+      try requireEqual(fake.items[name]?["display"], "1,3")
+      try requireEqual(fake.items["notch." + name]?["display"], "2")
+    }
     try requireNil(fake.items["front_app"]?["display"])
     try requireNil(fake.items["space.1"]?["display"])
     for d in fake.displays {
@@ -60,7 +65,6 @@ final class LayoutTests {
     try requireNil(fake.items["bar.guard.2"])
     try requireNil(fake.items["bar.guard.3.anchor"])
     try requireEqual(fake.items["clock"]?["display"], "4")
-    try requireEqual(fake.items["notch.stats"]?["popup.drawing"], "off")
     let members = Set(fake.order)
     try controller.layout()
     try requireEqual(Set(fake.order), members)
@@ -113,7 +117,7 @@ final class LayoutTests {
   func testSectionGeometryAndMembership() throws {
     let fake = FakeBar()
     try fake.ready()
-    let metrics = ["cpu", "ram", "volume", "battery", "notch.volume", "notch.battery"]
+    let metrics = ["volume", "battery", "notch.volume", "notch.battery"]
     let clock = try unwrap(fake.items["clock"])
     for name in metrics {
       let item = try unwrap(fake.items[name])
@@ -121,12 +125,31 @@ final class LayoutTests {
       try requireEqual(item["icon.padding_left"], clock["label.padding_left"])
       try requireEqual(item["label.padding_right"], clock["label.padding_right"])
     }
-    for name in ["notch.cpu", "notch.ram"] {
-      let row = try unwrap(fake.items[name])
-      try requireEqual(row["position"], "popup.notch.stats")
-      try requireEqual(row["icon.font"], row["label.font"])
-      try requireEqual(Int(row["icon.width"]!)! + Int(row["label.width"]!)!, Int(row["width"]!)!)
-      try requireEqual(row["icon.padding_left"], row["label.padding_right"])
+    for prefix in ["", "notch."] {
+      let host = prefix + "system"
+      let item = try unwrap(fake.items[host])
+      try requireEqual(item["position"], "right")
+      let width = try unwrap(Int(item["width"] ?? ""))
+      // Visual left-to-right: the zero-width overlays sit at the host's right
+      // edge, so nothing may come between them and the host.
+      let visual = Array(fake.order.reversed())
+      let index = try unwrap(visual.firstIndex(of: host))
+      try requireEqual(Set(visual[(index + 1)...].prefix(2)), Set([host + ".top", host + ".bottom"]))
+      let overlays = try ["top", "bottom"].map { try unwrap(fake.items["\(host).\($0)"]) }
+      for overlay in overlays {
+        try requireEqual(overlay["width"], "0")
+        try requireEqual(overlay["position"], "right")
+        // Right-anchored title and value must stay inside the host's reserved
+        // width, or they paint over the neighboring item.
+        let parts = try ["icon.width", "icon.padding_right", "label.width"].map {
+          try unwrap(Int(overlay[$0] ?? ""))
+        }
+        try requireGreater(width, parts.reduce(0, +))
+        try require(parts[2] >= textWidth("100%", size: FractionGeometry.numberSize))
+        try require(parts[0] >= textWidth(overlay["icon"] ?? "", size: Stacked.titleSize))
+      }
+      // One title column, so CPU and RAM values start at the same x.
+      try requireEqual(overlays[0]["icon.width"], overlays[1]["icon.width"])
     }
     for prefix in ["", "notch."] {
       let separator = try unwrap(fake.items[prefix + "right_separator.system"])
@@ -136,10 +159,8 @@ final class LayoutTests {
       try requireEqual(separator["background.height"], fake.properties["height"])
     }
     let all = Section.defaults
-    let onePopup = all.filter { $0.name != "ram" }
-    let noPopup = all.filter { $0.placement != .popup }
-    try requireEqual(Section.reservedWidth(all), Section.reservedWidth(onePopup))
-    try requireGreater(Section.reservedWidth(onePopup), Section.reservedWidth(noPopup))
+    try requireGreater(
+      Section.reservedWidth(all), Section.reservedWidth(all.filter { $0.kind != .stacked }))
     try requireGreater(
       Section.reservedWidth(all), Section.reservedWidth(all.filter { $0.name != "volume" }))
     var controller = fake.controller()

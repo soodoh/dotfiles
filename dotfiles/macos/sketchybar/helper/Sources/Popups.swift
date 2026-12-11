@@ -2,10 +2,10 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Click-to-open popovers, shared by the notch statistics item and every
-/// provider item. One always-running `popup-watch` process routes every
-/// click: a click on a host toggles its popover and closes any other; a
-/// click anywhere outside the open popover closes it.
+/// Click-to-open popovers on every provider item. One always-running
+/// `popup-watch` process routes every click: a click on a host toggles its
+/// popover and closes any other; a click anywhere outside the open popover
+/// closes it.
 ///
 /// Sketchybar's own click events cannot do this. It only sees clicks on its
 /// windows, and on a notched display with an auto-hidden menu bar, macOS
@@ -15,7 +15,7 @@ extension BarController {
   var openPopupFile: URL { stateDirectory.appendingPathComponent("popup-open") }
   var popupWatchLock: URL { stateDirectory.appendingPathComponent("popup-watch.lock") }
 
-  func popupHost(_ name: String) -> Bool { name == "notch.stats" || accountItem(name) }
+  func popupHost(_ name: String) -> Bool { accountItem(name) }
 
   /// Styles `name` as a popover host. Clicks reach it through `popup-watch`.
   func addPopupHost(_ name: String, height: Int, to c: inout Commands) {

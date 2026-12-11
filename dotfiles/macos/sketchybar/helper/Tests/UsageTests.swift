@@ -98,7 +98,8 @@ final class UsageTests {
     // A provider switching to one-line text drops its overlays.
     try controller.render(snapshot([providerFixture("anthropic")]), now: testNow)
     try requireFalse(fake.order.contains { $0.contains("ai_usage.copilot") })
-    try requireFalse(fake.order.contains { $0.hasSuffix(".top") || $0.hasSuffix(".suffix") })
+    try requireFalse(
+      fake.order.contains { accountOrRow($0) && ($0.hasSuffix(".top") || $0.hasSuffix(".suffix")) })
     try requireEqual(fake.items["ai_usage.anthropic"]?["icon.drawing"], "off")
     try controller.render(snapshot([]), now: testNow)
     try requireFalse(fake.order.contains(where: usageOwned))
@@ -145,18 +146,18 @@ final class UsageTests {
     let controller = fake.controller()
     try controller.render(snapshot(), now: testNow)
     let claude = "ai_usage.anthropic"
-    let stats = "notch.stats"
+    let copilot = "ai_usage.copilot"
     func drawing(_ name: String) -> String { fake.items[name]?["popup.drawing"] ?? "off" }
     func click(_ x: Double, _ y: Double, onBar: Bool = true) throws {
       try controller.routeClick(at: CGPoint(x: x, y: y), onBar: onBar)
     }
     // Only the router toggles hosts; a Sketchybar click handler would toggle twice.
-    for host in [claude, stats] {
+    for host in [claude, copilot] {
       try requireEqual(fake.subscriptions[host] ?? [], [])
       try requireEqual(fake.items[host]?["script"] ?? "", "")
     }
     fake.rects[claude] = [100, 0, 80, 32]
-    fake.rects[stats] = [200, 0, 30, 32]
+    fake.rects[copilot] = [200, 0, 30, 32]
     fake.rects[claude + ".detail.0"] = [50, 40, 380, 26]
     fake.rects[claude + ".detail.4"] = [50, 144, 380, 26]
     // Clicking a host opens it; one popover at a time; clicking again closes.
@@ -164,9 +165,9 @@ final class UsageTests {
     try requireEqual(drawing(claude), "on")
     try click(210, 10)
     try requireEqual(drawing(claude), "off")
-    try requireEqual(drawing(stats), "on")
+    try requireEqual(drawing(copilot), "on")
     try click(210, 10)
-    try requireEqual(drawing(stats), "off")
+    try requireEqual(drawing(copilot), "off")
     // Host lookup only happens for clicks in the bar strip.
     try click(120, 10, onBar: false)
     try requireEqual(drawing(claude), "off")

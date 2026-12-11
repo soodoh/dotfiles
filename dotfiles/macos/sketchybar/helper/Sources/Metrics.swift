@@ -129,6 +129,14 @@ struct SystemMetrics {
     }
   }
 
+  /// CPU that is busy or saturated; RAM short enough that apps compete.
+  static func cpuLevel(_ percent: Int) -> UsageLevel {
+    percent >= 90 ? .error : percent >= 70 ? .warn : .ok
+  }
+  static func ramLevel(_ percent: Int) -> UsageLevel {
+    percent >= 90 ? .error : percent >= 80 ? .warn : .ok
+  }
+
   static func volumeIcon(volume: Int) -> String {
     switch volume {
     case 60...100: return "󰕾"
@@ -150,6 +158,7 @@ struct SystemMetrics {
 struct MetricsController {
   var bar: BarClient
   var metrics: SystemMetrics
+  var palette = Palette(environment: [:])
   var timeZone: TimeZone = .current
 
   func frontApp(
@@ -201,12 +210,17 @@ struct MetricsController {
       }
       guard let volume = resolved else { return }
       c.set(target, ["icon=\(SystemMetrics.volumeIcon(volume: volume))", "label=\(volume)%"])
-    case .cpu:
-      guard let percent = metrics.cpuPercent() else { return }
-      c.set(target, ["label=\(percent)%"])
-    case .ram:
-      guard let percent = metrics.ramPercent() else { return }
-      c.set(target, ["label=\(percent)%"])
+    case .system:
+      // CPU over RAM. A failed sample keeps that line's last value.
+      let samples = [
+        metrics.cpuPercent().map { ($0, SystemMetrics.cpuLevel($0)) },
+        metrics.ramPercent().map { ($0, SystemMetrics.ramLevel($0)) },
+      ]
+      for (overlay, sample) in zip(Stacked.overlays(target), samples) {
+        guard let (percent, level) = sample else { continue }
+        c.set(overlay, ["label=\(percent)%", "label.color=\(palette.color(level))"])
+      }
+      if c.args.isEmpty { return }
     }
     try bar.apply(c)
   }

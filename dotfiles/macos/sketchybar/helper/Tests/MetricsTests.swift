@@ -52,14 +52,14 @@ final class MetricsTests {
     var controller = fake.controller()
     controller.sections = [
       Section(
-        name: "custom.metric", kind: .metric, metric: .cpu, updateFrequency: 45,
+        name: "custom.metric", kind: .metric, metric: .volume, updateFrequency: 45,
         icon: "X", subscriptions: ["event_a", "event_b"]),
       Section(
         name: "custom.hidden", kind: .text, updateFrequency: 0, initiallyHidden: true),
     ]
 
     try controller.setup()
-    try require((fake.items["custom.metric"]?["script"] ?? "").contains("'metric' 'cpu'"))
+    try require((fake.items["custom.metric"]?["script"] ?? "").contains("'metric' 'volume'"))
     try requireEqual(fake.items["custom.metric"]?["update_freq"], "45")
     try requireEqual(fake.items["custom.metric"]?["icon"], "X")
     try requireEqual(fake.subscriptions["custom.metric"], ["event_a", "event_b"])
@@ -141,11 +141,30 @@ final class MetricsTests {
     try requireEqual(fake.items["battery"]?["icon"], "")
     try requireEqual(fake.items["battery"]?["label"], "95%")
 
-    try controller.metric(kind: .cpu, name: "cpu")
-    try requireEqual(fake.items["cpu"]?["label"], "18%")
-
-    try controller.metric(kind: .ram, name: "ram")
-    try requireEqual(fake.items["ram"]?["label"], "64%")
+    // CPU over RAM, on whichever host (regular or notch) ran the script.
+    let palette = Palette(environment: [:])
+    for host in ["system", "notch.system"] {
+      try controller.metric(kind: .system, name: host)
+      try requireEqual(fake.items[host + ".top"]?["label"], "18%")
+      try requireEqual(fake.items[host + ".bottom"]?["label"], "64%")
+      try requireEqual(fake.items[host + ".top"]?["label.color"], palette.accent)
+    }
+    // Load is colored per line; a failed sample keeps that line's last value.
+    var busy = controller
+    busy.metrics = makeMetrics(cpuPercent: 95, ramPercent: nil)
+    try busy.metric(kind: .system, name: "system")
+    try requireEqual(fake.items["system.top"]?["label"], "95%")
+    try requireEqual(fake.items["system.top"]?["label.color"], palette.error)
+    try requireEqual(fake.items["system.bottom"]?["label"], "64%")
+    busy.metrics = makeMetrics(cpuPercent: nil, ramPercent: nil)
+    let count = fake.mutations.count
+    try busy.metric(kind: .system, name: "system")
+    try requireEqual(fake.mutations.count, count)
+    try requireEqual(SystemMetrics.cpuLevel(69), .ok)
+    try requireEqual(SystemMetrics.cpuLevel(70), .warn)
+    try requireEqual(SystemMetrics.ramLevel(79), .ok)
+    try requireEqual(SystemMetrics.ramLevel(80), .warn)
+    try requireEqual(SystemMetrics.ramLevel(90), .error)
 
     // Parsers
     let parsedBatt = try unwrap(

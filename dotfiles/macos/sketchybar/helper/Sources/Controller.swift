@@ -43,6 +43,7 @@ struct BarController {
         "background.height=\(BarStyle.height)",
         "background.corner_radius=0", "background.border_width=0",
       ]
+    case .stacked: p += ["width=\(Stacked.width)", "icon.drawing=off", "label.drawing=off"]
     case .metric: break
     }
     return p
@@ -107,7 +108,6 @@ struct BarController {
       }
       c.set(name, style(section.kind))
     }
-    var popupItems: [String] = []
     for section in sections {
       let name = "notch." + section.name
       c.command("--clone", name, section.name)
@@ -119,7 +119,6 @@ struct BarController {
         ] + style(section.kind))
       if section.kind == .metric { c.set(name, ["label.max_chars=4"]) }
       switch section.placement {
-      case .popup: popupItems.append(name)
       case .hidden: c.set(name, ["drawing=off"])
       case .besideNotch:
         c.set(
@@ -131,25 +130,18 @@ struct BarController {
       case .row: break
       }
     }
-    if let first = popupItems.first {
-      c.command("--add", "item", "notch.stats", "right")
-      c.set(
-        "notch.stats",
-        ["display=0", "icon=", "icon.font=FiraCode Nerd Font:Bold:14.0"] + style(.icon))
-      addPopupHost("notch.stats", height: 30, to: &c)
-      c.command("--move", "notch.stats", "before", first)
-      for (index, name) in popupItems.enumerated() {
-        c.set(
-          name,
-          [
-            "position=popup.notch.stats", "icon=\(name.dropFirst(6).uppercased())", "width=120",
-            "padding_left=0", "padding_right=0",
-            "icon.font=FiraCode Nerd Font:Bold:12.0", "icon.width=60", "icon.align=left",
-            "icon.padding_left=12", "icon.padding_right=0",
-            "label.font=FiraCode Nerd Font:Bold:12.0", "label.width=60", "label.align=right",
-            "label.padding_left=0", "label.padding_right=12", "label.max_chars=0",
-          ])
-        if index > 0 { c.command("--move", name, "before", popupItems[index - 1]) }
+    for section in sections where section.kind == .stacked {
+      for host in [section.name, "notch." + section.name] {
+        for (line, overlay) in zip(Stacked.lines, Stacked.overlays(host)) {
+          c.command("--add", "item", overlay, "right")
+          c.set(
+            overlay,
+            Stacked.overlayProperties(line.part, title: line.title, color: palette.accent)
+              + (host == section.name ? [] : ["display=0"]))
+          // Right-side items are stored right-to-left: the overlays sit at
+          // the host's right edge and draw leftward over its reserved width.
+          c.command("--move", overlay, "before", host)
+        }
       }
     }
     try bar.apply(c)
@@ -253,15 +245,14 @@ struct BarController {
       }
     }
     for section in sections where state.items.contains(section.name) {
-      c.set(section.name, ["display=\(layout.regular)"])
+      for name in [section.name] + section.overlays where state.items.contains(name) {
+        c.set(name, ["display=\(layout.regular)"])
+      }
       if section.placement == .row, state.items.contains("notch." + section.name) {
         c.set("notch." + section.name, ["position=right"])
       }
     }
     fitNotchUsage(groups, available: layout.available, palette: palette, commands: &c)
-    if layout.notch == "0", state.items.contains("notch.stats") {
-      c.set("notch.stats", ["popup.drawing=off"])
-    }
     try bar.apply(c)
     try ensurePopupWatcher()
   }

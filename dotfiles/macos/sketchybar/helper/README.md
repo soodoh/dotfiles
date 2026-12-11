@@ -2,8 +2,8 @@
 
 The macOS-only Swift executable owns bar defaults, AeroSpace workspace items,
 front-app and system-metric items, right-side sections, display/notch layout,
-click guards, AI-usage items, and cached account/statistics popups—with no
-shell plugins.
+click guards, AI-usage items, and cached account popups—with no shell
+plugins.
 
 ## Responsibilities
 
@@ -11,8 +11,12 @@ shell plugins.
   differential app-icon refreshes, and in-process `NSWorkspace` PNG icon caching
   behind `AeroSpaceClient` and `BarClient`.
 - `Metrics.swift`: owns `front_app` updates and system-metric sampling and
-  formatting (`clock`, `battery`, `volume`, `cpu`, `ram`) behind
-  `SystemMetrics` and `BarClient`.
+  formatting (`clock`, `battery`, `volume`, and `system`, which stacks
+  `CPU 12%` over `RAM 53%`, values colored by load) behind `SystemMetrics`
+  and `BarClient`.
+  `system` uses the same right-anchored overlays as stacked usage numbers,
+  sized for `100%` so the item never resizes, on both regular and notched
+  layouts.
 - `Usage.swift`: decodes and validates the `ai-usage` snapshot, styles popup
   rows, computes stacked-number geometry, and invokes the CLI through the
   installed native mise profile. It never parses credentials or contacts
@@ -20,9 +24,8 @@ shell plugins.
 - `UsageBar.swift`: provider items, stacked 5-hour/weekly overlays, two-click
   reset confirmation, detached sign-in/reset actions, and the notch fit
   (stacked, then one line, then shrink/scroll).
-- `Popups.swift`: the one click-to-open popover implementation shared by the
-  notch statistics item and provider items, plus the always-running
-  `popup-watch` click router.
+- `Popups.swift`: the click-to-open popover implementation for provider
+  items, plus the always-running `popup-watch` click router.
 - `Controller.swift`: bar appearance and `--default` styling, `front_app`
   registration, the single right-section declaration, and native item
   lifecycle. Updates existing objects without closing open popups; removes
@@ -52,8 +55,7 @@ The helper draws what the snapshot says:
 - **Notch fit:** stacked numbers when everything fits at 12pt; otherwise those
   providers switch to `73% (2h)/26% (3d) ↻2` and the existing shrink/scroll applies.
   Refreshes keep the layout's choice.
-- **Popovers:** the notch statistics item and every provider item share one
-  implementation. Clicking a host toggles its popover and closes any other;
+- **Popovers:** every provider item shares one implementation. Clicking a host toggles its popover and closes any other;
   hovering does nothing; a click anywhere outside the open popover, its host,
   or the gap between closes it. Sketchybar's own click events cannot drive
   this: they only see clicks on its windows, and on a notched display with an
