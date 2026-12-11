@@ -86,7 +86,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "cargo:taplo-cli" = "0.10.0"
 "go:golang.org/x/tools/gopls" = "v0.25.0"
 "pipx:yamllint" = "1.38.0"
-"aqua:anthropics/claude-code" = "2.1.345"
+"aqua:anthropics/claude-code" = "2.1.346"
 "npm:@earendil-works/pi-coding-agent" = "1.9.1"
 # agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
 "npm:@upstash/context7-mcp" = "4.9.9"
