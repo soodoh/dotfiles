@@ -487,6 +487,8 @@ for installation and usage.
     az account set --subscription "$AZURE_SUBSCRIPTION_ID"
   ```
 
+  Sign-in frequency policy expires these logins, and only an interactive sign-in renews them. The `azure-auth` launch agent checks both profiles at login, on wake, and every 15 minutes, and shows a dialog when one has expired. **Sign in** opens the browser and keeps each profile's default subscription; **Later** waits an hour. Network failures and idle sessions never prompt. Check or sign in by hand with `mise run azure:status` and `mise run azure:login [dev|prod]`; logs are in `~/Library/Logs/azure-auth*.log`.
+
 - Install ACM ([Agent Capability Manager CLI](https://github.docusignhq.com/FrontEndShared/agent-capabilities#installation)) on the work Mac, then explicitly install or refresh the 1DS plugin:
 
 ```bash

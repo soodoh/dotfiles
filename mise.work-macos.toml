@@ -85,6 +85,26 @@ environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr
 stdout_path = "~/Library/Logs/tailscale-control-proxy.log"
 stderr_path = "~/Library/Logs/tailscale-control-proxy.error.log"
 
+# Sign-in frequency policy expires the Azure CLI profiles; ask to sign in again
+# at login, on wake, and every 15 minutes rather than when an agent fails.
+[bootstrap.macos.launchd.agents.azure-auth]
+program = "~/.local/bin/mise"
+args = [
+  "--env",
+  "work-macos",
+  "exec",
+  "--",
+  "bash",
+  "dotfiles/work/azure-auth.sh",
+  "prompt",
+]
+run_at_load = true
+start_interval = 900
+working_directory = "~/.local/share/dotfiles"
+environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", MISE_EXEC_AUTO_INSTALL = "false" }
+stdout_path = "~/Library/Logs/azure-auth.log"
+stderr_path = "~/Library/Logs/azure-auth.error.log"
+
 [bootstrap.user]
 login_shell = "/opt/homebrew/bin/fish"
 
@@ -141,6 +161,14 @@ config="$(jq -ce --arg name "$name" '.mcpServers[$name] // error("Unknown Worksp
 MCP_CLIENT_SECRET="${GWS_MCP_CLIENT_SECRET:?Load the work mise credentials first}" \
   claude mcp add-json --scope user --client-secret "$name" "$config"
 '''
+
+[tasks."azure:status"]
+description = "Report whether each Azure CLI profile is signed in"
+run = "bash dotfiles/work/azure-auth.sh check"
+
+[tasks."azure:login"]
+description = "Sign in to expired Azure CLI profiles, or to the named dev or prod profile"
+run = "bash dotfiles/work/azure-auth.sh login"
 
 [tasks."update:twg-skills"]
 description = "Refresh committed TWG skills from the pinned CLI without workstation setup"

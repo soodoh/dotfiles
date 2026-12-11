@@ -230,6 +230,16 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertNotIn("GOST_AUTH_PASSWORD", json.dumps(agent))
         self.assertEqual(agent["environment"]["MISE_EXEC_AUTO_INSTALL"], "false")
 
+    def test_work_azure_auth_agent_runs_its_script_with_work_credentials(self) -> None:
+        agent = self.work["bootstrap"]["macos"]["launchd"]["agents"]["azure-auth"]
+        # The script needs the decrypted tenant IDs, so the agent must select the
+        # work profile; without it every run fails before checking anything.
+        self.assertEqual(agent["args"][agent["args"].index("--env") + 1], "work-macos")
+        self.assertEqual(agent["environment"]["MISE_EXEC_AUTO_INSTALL"], "false")
+        scripts = [arg for arg in agent["args"] if arg.endswith(".sh")]
+        self.assertEqual(len(scripts), 1)
+        self.assertTrue((ROOT / scripts[0]).is_file())
+
     def test_work_http_proxy_uses_local_first_hop_for_the_entire_profile(self) -> None:
         environment = self.work_environment
         self.assertEqual(environment["HTTP_PROXY"], environment["HTTPS_PROXY"])
