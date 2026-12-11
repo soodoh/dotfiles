@@ -1789,7 +1789,7 @@ version = "2.6.10"
 backend = "npm:@biomejs/biome"
 
 [[tools."npm:@earendil-works/pi-coding-agent"]]
-version = "1.9.0"
+version = "1.9.1"
 backend = "npm:@earendil-works/pi-coding-agent"
 
 [[tools."npm:@upstash/context7-mcp"]]
