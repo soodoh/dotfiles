@@ -83,9 +83,13 @@ enum Stacked {
   /// One title column for both lines, so their values start at the same x.
   /// Rendered advance exceeds glyph-path bounds; leave slack.
   static let titleWidth = lines.map { textWidth($0.title, size: titleSize) }.max()! + 2
+  /// Space between a title and its value; wider than single-line metrics.
+  /// Sketchybar ignores icon padding on these zero-width overlays and starts
+  /// the value where the icon box ends, so the gap lives in the icon width.
+  static let titleGap = 2 * BarStyle.metricGap
   /// Leading gutter, title column and gap, then the number column and its gutter.
   static var width: Int {
-    BarStyle.gutter + titleWidth + BarStyle.metricGap + geometry.numberWidth
+    BarStyle.gutter + titleWidth + titleGap + geometry.numberWidth
       + geometry.numbersOffset
   }
   static func overlayProperties(_ part: String, title: String, color: String) -> [String] {
@@ -93,8 +97,8 @@ enum Stacked {
       $0 != "icon.drawing=off"
     } + [
       "icon.drawing=on", "icon=\(title)", "icon.font=FiraCode Nerd Font:Bold:\(titleSize).0",
-      "icon.color=\(color)", "icon.width=\(titleWidth)", "icon.align=left",
-      "icon.padding_left=0", "icon.padding_right=\(BarStyle.metricGap)",
+      "icon.color=\(color)", "icon.width=\(titleWidth + titleGap)", "icon.align=left",
+      "icon.padding_left=0", "icon.padding_right=0",
       "icon.y_offset=\(part == "top" ? 5 : -5)",
     ]
   }
