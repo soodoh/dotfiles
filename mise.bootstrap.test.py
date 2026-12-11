@@ -756,6 +756,8 @@ class MiseConfigurationTests(unittest.TestCase):
                         ).items():
                             if destination.startswith("~/.claude/") or destination == "~/.pi/agent/skills":
                                 continue  # Skill catalogs are tested separately against an existing home.
+                            if destination.startswith("~/.gemini/") and isinstance(source, dict):
+                                continue  # agy's merged settings and skill links are not single links.
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict):
                                 self.assertEqual(source["mode"], "template")

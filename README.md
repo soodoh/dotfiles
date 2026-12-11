@@ -343,6 +343,66 @@ Calendar. Check the consent screen before granting scopes. Claude stores the
 registrations locally; personal settings deny these five server names
 if you use both profiles on the same macOS account.
 
+### Antigravity CLI (agy)
+
+Both profiles install the same mise-pinned `agy` (`http:agy`; Renovate cannot see
+its build-stamped archives, so `python3 mise.lock.py update-unsupported` bumps it).
+`AGY_CLI_DISABLE_AUTO_UPDATE` keeps its self-updater from replacing the locked binary.
+On an already configured Mac (use `work-macos` on the work Mac):
+
+```bash
+mise --env personal-macos install http:agy npm:@upstash/context7-mcp
+mise --env personal-macos dot apply '~/.gemini/antigravity-cli/settings.json' \
+  '~/.gemini/config/mcp_config.json' '~/.gemini/antigravity-cli/skills' '~/.gemini/GEMINI.md'
+mise --env personal-macos run configure:agy-hooks
+```
+
+No sign-in is needed: agy runs in Gemini API key mode against CLIProxyAPI.
+`modelProvider: "gemini"` (common settings) plus mise's `GEMINI_API_KEY` (the
+CLIProxyAPI key) and `GOOGLE_GEMINI_BASE_URL` (the CLIProxyAPI endpoint) route every
+request there; both variables are global so Herdr panes and `agy -p` behave the same.
+
+- **Models.** CLIProxyAPI serves the Docusign Antigravity account under bare
+  Gemini ids, so agy's own `/model` catalog works as is, including effort variants,
+  context windows, and the `pro`/`flash` subagent tiers. `/model` and the saved
+  `model` use the label (`Gemini 4 Neon (High)`); `--model` takes the slug
+  `agy models` prints (`gemini-4-neon-high`). Each profile's `dotfiles/{personal,work}/antigravity/settings.json` owns
+  `model`, so every bootstrap resets agy to the profile's default.
+- **Another account** (the planned personal one) needs its own model prefix in
+  CLIProxyAPI, since bare ids already belong to Docusign. List its models in that
+  profile's `customModelsConfig.customModels`: an object keyed by CLIProxyAPI id
+  (a list is rejected, and agy then silently ignores all of its settings), each
+  with a `label` naming the account (`Gemini 4 Neon (Personal)`) and a `modelName`
+  of `gemini-api://<prefix>/<model>` with no host (agy requests everything after
+  the scheme from `GOOGLE_GEMINI_BASE_URL`). Then point `model` at one of those
+  labels. Custom models report no context window, and the `pro`/`flash` subagent
+  tiers keep using the bare ids. Merging never removes keys, so delete a retired
+  entry from `~/.gemini/antigravity-cli/settings.json` by hand.
+- **Permissions.** `toolPermission: "always-proceed"` matches Claude's bypass mode;
+  `ask` and `deny` rules still apply in the TUI (not in `agy -p`). agy matches MCP
+  rules by exact tool name only (`create_*` matches nothing), so personal's YNAB
+  `ask` rules list every write tool; recheck them against the server's tool list
+  when YNAB updates. Work limits Mixpanel to its read tools with `enabledTools`.
+- **MCP servers** merge from `dotfiles/common/antigravity/mcp_config.json`
+  (Context7, through its stdio server so the key comes from the environment) and
+  the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`. agy
+  does not expand `${VAR}`; stdio servers inherit agy's environment, and a value
+  that needs one goes through `sh -c` (Azure, Grafana, Azure DevOps). Glean and
+  Mixpanel authorize from `/mcp` (agy's OAuth redirect is fixed to
+  `antigravity.google`). The Google Workspace servers are not configured: their
+  OAuth client allows only the localhost callback Claude and Pi use.
+- **Skills and rules** are Claude's: the profile catalog is linked into
+  `~/.gemini/antigravity-cli/skills`, and `~/.gemini/GEMINI.md` is the profile's
+  Claude rule. Harness-specific skills (`review-and-fix`, `heimdall-loop`) and
+  ACM's 1DS skills have no agy copy.
+- **Hooks and statusline.** `configure:agy-hooks` (bootstrap and update) installs
+  Herdr and Moshi entries into `~/.gemini/config/hooks.json` beside aidev-track's.
+  The statusline (`pi-extensions/packages/statusline/src/agy-statusline.ts`)
+  resolves the session's label to the id agy requests (a custom model's URL, or a
+  built-in label's name without its effort) and shows the account CLIProxyAPI
+  routes it to, with usage, effort, Git, and context. Custom models report no
+  window, so their context is measured against Gemini's 1M input window.
+
 ### Browser automation (terminal-browser)
 
 Both macOS profiles use the upstream `terminal-browser` skill bundled with

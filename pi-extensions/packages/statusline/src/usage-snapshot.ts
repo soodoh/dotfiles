@@ -324,6 +324,32 @@ export function usageForClaudeCode(
 	}
 	const baseUrl = env.ANTHROPIC_BASE_URL?.trim();
 	if (!baseUrl) return viewFor(snapshot, "anthropic");
+	return usageThroughEndpoint(snapshot, baseUrl, modelId);
+}
+
+/**
+ * agy bills its Google sign-in (an Antigravity account) unless its settings
+ * select a Gemini API key; then requests follow `GOOGLE_GEMINI_BASE_URL`, and a
+ * key used directly against Google bills per token, which no provider tracks.
+ */
+export function usageForAgy(
+	snapshot: UsageSnapshotView | undefined,
+	env: Env,
+	usesApiKey: boolean,
+	modelId?: string,
+): UsageView | undefined {
+	if (!snapshot) return undefined;
+	if (!usesApiKey) return viewFor(snapshot, "antigravity");
+	const baseUrl = env.GOOGLE_GEMINI_BASE_URL?.trim();
+	return baseUrl ? usageThroughEndpoint(snapshot, baseUrl, modelId) : undefined;
+}
+
+/** The proxy's upstream for this model, else the gateway the endpoint names. */
+function usageThroughEndpoint(
+	snapshot: UsageSnapshotView,
+	baseUrl: string,
+	modelId: string | undefined,
+): UsageView | undefined {
 	const routed = routedProvider(snapshot, baseUrl, modelId);
 	return viewFor(
 		snapshot,

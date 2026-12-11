@@ -24,6 +24,11 @@ VISUAL = "nvim"
 LG_CONFIG_FILE = "{{ env.HOME }}/.config/lazygit/config.yml"
 SSH_AUTH_SOCK = "{{ env.HOME }}/.bitwarden-ssh-agent.sock"
 CLIPROXYAPI_BASE_URL = "https://llm.ts.diloreto.com/"
+# Gemini-protocol clients (agy, pi-web-access) reach models through CLIProxyAPI;
+# credentials.toml pairs GEMINI_API_KEY with it, so the key never goes to Google.
+GOOGLE_GEMINI_BASE_URL = "{{ env.CLIPROXYAPI_BASE_URL | trim_end(pat='/') }}"
+# mise pins agy; its self-updater would replace the locked binary.
+AGY_CLI_DISABLE_AUTO_UPDATE = "true"
 _.path = [
   "{{ env.HOME }}/.local/bin",
   "/opt/homebrew/bin",
@@ -83,6 +88,8 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "pipx:yamllint" = "1.38.0"
 "aqua:anthropics/claude-code" = "2.1.345"
 "npm:@earendil-works/pi-coding-agent" = "1.9.0"
+# agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
+"npm:@upstash/context7-mcp" = "4.9.8"
 "npm:awk-language-server" = "0.10.6"
 "npm:bash-language-server" = { version = "5.8.1", trust_policy_excludes = ["fastq@1.20.2"] }
 "npm:@biomejs/biome" = "2.6.10"
@@ -96,6 +103,22 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:vim-language-server" = "2.3.1"
 "npm:vscode-langservers-extracted" = "4.10.0"
 "npm:yaml-language-server" = "2.0.0"
+
+# Antigravity CLI. Google publishes only build-stamped archives (version-build);
+# the updater manifest names the current one. The archive's binary is renamed
+# to the command name Herdr and Moshi recognize.
+[tools."http:agy"]
+version = "1.5.28-5974023193100288"
+strip_components = 0
+rename_exe = "agy"
+version_list_url = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json"
+version_regex = 'antigravity-cli/([0-9.]+-[0-9]+)/'
+
+[tools."http:agy".platforms]
+linux-x64 = { url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{{ version }}/linux-x64/cli_linux_x64.tar.gz" }
+linux-arm64 = { url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{{ version }}/linux-arm/cli_linux_arm64.tar.gz" }
+macos-x64 = { url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{{ version }}/darwin-x64/cli_mac_x64.tar.gz" }
+macos-arm64 = { url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{{ version }}/darwin-arm/cli_mac_arm64.tar.gz" }
 
 [tools."github:zenbu-labs/terminal-browser"]
 version = "0.19.0"
@@ -305,6 +328,11 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 # own keys into the same file (see their settings.json/shared entries).
 "~/.claude/settings.json/common" = { source = "dotfiles/common/claude/settings.json", merge = true }
 "~/.claude/agents" = { source = "dotfiles/common/claude/agents", mode = "symlink-each", manifest = "git" }
+# agy rewrites settings.json at runtime (/model, /statusline), so mise merges the
+# keys it owns; profiles add their model catalog, default, and MCP servers.
+"~/.gemini/antigravity-cli/settings.json/common" = { source = "dotfiles/common/antigravity/settings.json", merge = true }
+"~/.gemini/antigravity-cli/settings.json/defaults" = { source = "dotfiles/common/antigravity/settings.defaults.json", merge = "missing" }
+"~/.gemini/config/mcp_config.json/common" = { source = "dotfiles/common/antigravity/mcp_config.json", merge = true }
 
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"
@@ -312,6 +340,7 @@ run = [
   { task = "bootstrap:pi" },
   { task = "configure:terminal-browser-skill" },
   { task = "configure:claude-hooks" },
+  { task = "configure:agy-hooks" },
   { task = "bootstrap:herdr-plugins" },
   { task = "configure:docker-compose-plugin" },
 ]
@@ -372,6 +401,17 @@ updated="$(jq --arg wrap '"$HOME/.config/claude-code/common/hooks/forward-when-s
   else . end' "$settings")"
 # Hooks are installer-owned: the profile's merged settings never declare them.
 printf '%s\n' "$updated" > "$settings"
+'''
+
+# Both installers own named entries in ~/.gemini/config/hooks.json, beside the
+# work profile's aidev-track entry, and are idempotent.
+[tasks."configure:agy-hooks"]
+description = "Install Herdr pane-state and (on macOS) Moshi hooks into the Antigravity CLI"
+run = '''
+set -e
+herdr integration install antigravity-cli
+[ "$(uname -s)" = Darwin ] || exit 0
+moshi-hook install --target antigravity
 '''
 
 [tasks."configure:terminal-browser-skill"]
@@ -467,6 +507,7 @@ bash dotfiles/work/gost-tailscale-control.test.sh
 python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
 python3 dotfiles/common/pi/settings.test.py
+python3 dotfiles/common/antigravity/settings.test.py
 HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
 '''
 
@@ -532,6 +573,7 @@ fi''',
   { task = "update:packages" },
   { task = "update:herdr-plugins" },
   { task = "configure:claude-hooks" },
+  { task = "configure:agy-hooks" },
 ]
 
 [tasks."update:tools"]

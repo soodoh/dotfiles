@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ynab": {
+      "command": "mcp-server-for-ynab",
+      "env": {
+        "YNAB_ALLOW_WRITES": "1",
+        "YNAB_DISABLE_AGENT_CONFIG_FALLBACK": "1"
+      }
+    }
+  }
+}

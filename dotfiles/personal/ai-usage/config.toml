@@ -1,3 +1,11 @@
 # Providers shown by Sketchybar and agent statuslines, in display order.
 # CLIProxyAPI holds every sign-in, including OpenRouter's key.
-providers = ["anthropic", "openrouter"]
+providers = ["anthropic", "openrouter", "antigravity"]
+
+# agy uses the Docusign Antigravity account until a personal one joins
+# CLIProxyAPI, so the account's own cap applies here too: $100 a week, reset
+# at midnight Pacific between Monday and Tuesday (see the work profile).
+[antigravity.weekly_budget]
+usd_per_week = 100
+week_starts = "tuesday"
+time_zone = "America/Los_Angeles"

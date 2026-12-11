@@ -122,6 +122,12 @@ fi
 # Pi-only skills; Claude-only ones ship in the profile's Claude plugin.
 "~/.pi/agent/skills" = { source = "dotfiles/work/pi/agent/skills", mode = "symlink-each", manifest = "git" }
 "~/.claude/rules/dotfiles-profile.md" = "dotfiles/work/agents/work-services.md"
+# agy: the profile's model catalog, default model, MCP servers, and permission rules
+# merge over the common layer; skills and global rules match Claude's.
+"~/.gemini/antigravity-cli/settings.json/shared" = { source = "dotfiles/work/antigravity/settings.json", merge = true }
+"~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/work/antigravity/mcp_config.json", merge = true }
+"~/.gemini/antigravity-cli/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
+"~/.gemini/GEMINI.md" = "dotfiles/work/agents/work-services.md"
 
 [tasks."configure:claude-workspace"]
 description = "Register one Google Workspace server with Claude's native OAuth credential store"

@@ -31,6 +31,8 @@ from mise_resolution import (
 
 ROOT = Path(__file__).resolve().parent
 UNSUPPORTED_TOOLS = {
+    # Shared tool: bumping it under one profile updates mise.toml for both.
+    "personal-macos": ("http:agy",),
     "work-macos": ("http:gcloud", "http:twg"),
 }
 # Atuin no longer publishes Intel macOS binaries; its other targets remain required.

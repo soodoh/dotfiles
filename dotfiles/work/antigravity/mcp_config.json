@@ -1,0 +1,110 @@
+{
+  "mcpServers": {
+    "mixpanel": {
+      "serverUrl": "https://mcp.mixpanel.com/mcp",
+      "enabledTools": [
+        "Get-Annotation",
+        "Get-Audit-Log",
+        "Get-Automation",
+        "Get-Automation-Run-History",
+        "Get-Business-Context",
+        "Get-Cohort",
+        "Get-Custom-Property",
+        "Get-Dashboard",
+        "Get-Events",
+        "Get-Experiment",
+        "Get-Experiment-Results-Interpretation-Guidance",
+        "Get-Experiment-Setup-Guidance",
+        "Get-Feature-Flag",
+        "Get-Feature-Flag-Lifecycle-Guidance",
+        "Get-Feature-Flag-Setup-Guidance",
+        "Get-Issues",
+        "Get-Lexicon-URL",
+        "Get-Live-Events",
+        "Get-Lookup-Table",
+        "Get-Metric",
+        "Get-Project-Token",
+        "Get-Projects",
+        "Get-Property-Values",
+        "Get-Query-Schema",
+        "Get-Report",
+        "Get-Tracking-Plan",
+        "Get-User-Replays-Data",
+        "List-Annotations",
+        "List-Automations",
+        "List-Cohorts",
+        "List-Dashboards",
+        "List-Experiments",
+        "List-Feature-Flags",
+        "List-Metrics",
+        "List-Organizations",
+        "List-Properties",
+        "List-Tracking-Plans",
+        "Search-Entities",
+        "Search-Prior-Experiments",
+        "Describe-Cohort-Schema",
+        "Explain-Experiment-Health-Check",
+        "Run-Query",
+        "Display-Query",
+        "Run-Experiment-Pre-Launch-Checks",
+        "Find-Duplicate-Groups"
+      ]
+    },
+    "glean": {
+      "serverUrl": "https://docusign-prod-be.glean.com/mcp/default"
+    },
+    "heimdall": {
+      "serverUrl": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall/mcp",
+      "enabledTools": [
+        "heimdall-query"
+      ]
+    },
+    "azure": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "h=$HOME; HOME=$h/.azure/prod AZURE_CONFIG_DIR=$h/.azure/prod/.azure exec azmcp server start --read-only"
+      ],
+      "env": {
+        "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
+      }
+    },
+    "azure-test": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "unset AZURE_SUBSCRIPTION_ID; h=$HOME; HOME=$h/.azure/dev AZURE_CONFIG_DIR=$h/.azure/dev/.azure exec azmcp server start --read-only"
+      ],
+      "env": {
+        "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
+      }
+    },
+    "grafana-prod": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "h=$HOME; HOME=$h/.azure/prod AZURE_CONFIG_DIR=$h/.azure/prod/.azure GRAFANA_AZURE_TENANT=\"$AZURE_PROD_TENANT_ID\" GRAFANA_AZURE_RESOURCE=\"$GRAFANA_PROD_AZURE_RESOURCE\" GRAFANA_URL=\"$GRAFANA_PROD_URL\" exec node \"$h/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts\""
+      ]
+    },
+    "grafana-dev": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "h=$HOME; HOME=$h/.azure/dev AZURE_CONFIG_DIR=$h/.azure/dev/.azure GRAFANA_AZURE_TENANT=\"$AZURE_DEV_TENANT_ID\" GRAFANA_AZURE_RESOURCE=\"$GRAFANA_DEV_AZURE_RESOURCE\" GRAFANA_URL=\"$GRAFANA_DEV_URL\" exec node \"$h/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts\""
+      ]
+    },
+    "azure-devops": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "PERSONAL_ACCESS_TOKEN=\"$ADO_MCP_PAT_BASIC\" exec mcp-server-azuredevops DocusignOrg --authentication pat --domains core --domains pipelines"
+      ]
+    },
+    "figma": {
+      "command": "figma-developer-mcp",
+      "args": [
+        "--stdio"
+      ]
+    }
+  }
+}

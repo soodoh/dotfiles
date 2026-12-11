@@ -1,0 +1,33 @@
+{
+  "model": "Gemini 4 Neon (High)",
+  "permissions": {
+    "ask": [
+      "mcp(ynab/approve_transactions)",
+      "mcp(ynab/create_account)",
+      "mcp(ynab/create_category)",
+      "mcp(ynab/create_category_group)",
+      "mcp(ynab/create_payee)",
+      "mcp(ynab/create_scheduled_transaction)",
+      "mcp(ynab/create_transaction)",
+      "mcp(ynab/create_transactions)",
+      "mcp(ynab/delete_scheduled_transaction)",
+      "mcp(ynab/delete_transaction)",
+      "mcp(ynab/import_transactions)",
+      "mcp(ynab/merge_category)",
+      "mcp(ynab/move_category_budget)",
+      "mcp(ynab/prepare_split_for_matching)",
+      "mcp(ynab/reassign_payee_transactions)",
+      "mcp(ynab/resume_operation)",
+      "mcp(ynab/retire_category)",
+      "mcp(ynab/undo_operation)",
+      "mcp(ynab/update_category)",
+      "mcp(ynab/update_category_group)",
+      "mcp(ynab/update_month_category)",
+      "mcp(ynab/update_payee)",
+      "mcp(ynab/update_scheduled_transaction)",
+      "mcp(ynab/update_transaction)",
+      "mcp(ynab/update_transactions)",
+      "mcp(ynab/ynab_write_tool_execute)"
+    ]
+  }
+}

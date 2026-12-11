@@ -1,0 +1,8 @@
+{
+  "modelProvider": "gemini",
+  "toolPermission": "always-proceed",
+  "statusLine": {
+    "type": "command",
+    "command": "bun \"$HOME/.local/share/dotfiles/pi-extensions/packages/statusline/src/agy-statusline.ts\""
+  }
+}
