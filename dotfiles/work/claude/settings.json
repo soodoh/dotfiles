@@ -11,7 +11,6 @@
   "permissions": {
     "defaultMode": "bypassPermissions",
     "deny": [
-      "mcp__plugin_profile-skills_mixpanel__*",
       "mcp__plugin_profile-skills_mixpanel__Create-*",
       "mcp__plugin_profile-skills_mixpanel__Update-*",
       "mcp__plugin_profile-skills_mixpanel__Delete-*",
@@ -23,6 +22,11 @@
       "mcp__plugin_profile-skills_mixpanel__Merge-*"
     ]
   },
+  "deniedMcpServers": [
+    {
+      "serverName": "plugin:profile-skills:mixpanel"
+    }
+  ],
   "statusLine": {
     "type": "command",
     "command": "bun \"$HOME/.local/share/dotfiles/pi-extensions/packages/statusline/src/claude-statusline.ts\"",

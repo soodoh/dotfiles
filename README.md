@@ -312,10 +312,11 @@ update install the native Herdr pane-state and Moshi notification hooks into
   checks every rule names a server a loaded plugin defines.
 - On work, authenticate Glean and Slack from `/mcp`. Slack uses Docusign's approved
   Slack app (client ID and callback port 3881 in the plugin's `.mcp.json`). Mixpanel
-  is temporarily disabled: a server-wide deny rule hides its tools in Claude,
-  `enabled: false` turns it off in Pi, and `disabled: true` in agy. To re-enable it,
-  remove the deny rule and Pi's flag, and set agy's flag to `false` (agy's merge
-  never removes keys). Azure and
+  is temporarily disabled: `deniedMcpServers` (which needs the plugin-qualified
+  name `plugin:profile-skills:mixpanel`) keeps Claude from loading it, Pi has
+  `enabled: false`, and agy has `disabled: true`. To re-enable it, remove Pi's flag,
+  set Claude's list to `[]`, and set agy's flag to `false`. A merge never removes keys,
+  so deleting Claude's or agy's entry would leave the old value in place. Azure and
   Azure Test retain separate logins and read-only mode; Grafana dev/prod retain
   their existing bridge and write access. Azure DevOps keeps the existing PAT
   and pipeline capabilities, and Figma uses the work API key.
