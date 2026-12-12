@@ -173,10 +173,10 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/mattpocock/skills.git",
       "skillPath": "skills/engineering/setup-matt-pocock-skills/SKILL.md",
-      "skillFolderHash": "7379433cdc4d65a022cf6747153be29e38a54fbf",
+      "skillFolderHash": "d14c4967adc140222e740cacb0080c1e1bad83b3",
       "pluginName": "mattpocock-skills",
       "installedAt": "2026-12-12T04:18:11.908Z",
-      "updatedAt": "2026-12-12T04:18:11.908Z"
+      "updatedAt": "2026-12-12T20:08:38.439Z"
     },
     "tdd": {
       "source": "mattpocock/skills",
@@ -223,10 +223,10 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/mattpocock/skills.git",
       "skillPath": "skills/engineering/wayfinder/SKILL.md",
-      "skillFolderHash": "c07afab997657c6a95f4a26bc335d6bc431e81a9",
+      "skillFolderHash": "1ff04a2f61432554ac7cac676c0b01e682474dd6",
       "pluginName": "mattpocock-skills",
       "installedAt": "2026-12-12T04:18:11.910Z",
-      "updatedAt": "2026-12-12T04:18:11.910Z"
+      "updatedAt": "2026-12-12T20:08:38.440Z"
     },
     "wizard": {
       "source": "mattpocock/skills",
