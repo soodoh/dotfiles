@@ -85,8 +85,10 @@ jobs:
           git add \
             mise.toml \
             mise.lock \
+            mise.personal.toml \
+            mise.personal.lock \
             mise.personal-macos.toml \
-            mise.personal-macos.lock \
+            mise.personal-linux.toml \
             mise.work-macos.toml \
             mise.work-macos.lock \
             dotfiles/common/nvim/lazy-lock.json \

@@ -1,7 +1,7 @@
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://llm.ts.diloreto.com",
-    "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/moshi-plugin:~/.config/claude-code/common/plugin:~/.config/claude-code/common/mods/model-router:~/.config/claude-code/profile/plugin"
+    "CLAUDE_CODE_PLUGIN_DIRS": "~/.config/claude-code/common/plugin:~/.config/claude-code/common/mods/model-router:~/.config/claude-code/profile/plugin"
   },
   "apiKeyHelper": "printenv CLIPROXYAPI_API_KEY || \"$HOME/.local/bin/mise\" -C \"$HOME\" exec -- printenv CLIPROXYAPI_API_KEY",
   "modelSettings": {

@@ -1,9 +1,8 @@
-# Pi session state: Herdr and Moshi
+# Pi session state: Herdr
 
-One locally maintained state owner, with separate Herdr and Moshi socket adapters.
-This replaces `herdr-agent-state` (which already incorporated `herdr-ui-prompts`)
-and the generated Moshi Pi hook. It does not change either daemon, pairing,
-notification preferences, or other agents' Moshi hooks.
+One locally maintained state owner with a Herdr socket adapter.
+This replaces `herdr-agent-state` (which already incorporated `herdr-ui-prompts`).
+It does not change the Herdr daemon or notification preferences.
 
 ## Semantics
 
@@ -16,28 +15,16 @@ Herdr receives these states. Its plugin-facing `done` means idle and unseen, not
 successful completion. `herdr-focus-notify` keeps its explicit `blocked`/`done`
 filter. This is not an attention-only notification-policy switch.
 
-Moshi receives `session_started` for working, `approval_required` for input, and
-one `task_complete` when an observed task settles with a normal assistant stop.
-Aborted, errored, and response-limit stops use `error`, never success. This is a
-lifecycle result, not proof that tests passed or the user's objective was met.
-Unknown outcomes, startup idle, and dialog closure alone do not complete a task.
-Instrumented continuations keep the original Pi session identity and retain
-working state while core queues or authoritative producers report more work or
-pending delivery. No time-based completion cooldown is used.
-
-Native `ui_prompt_start/end` spans supply human-input state. Moshi documents
-`approval_required` as covering permissions **and user answers**: our title is
-“Pi needs input”, not “needs approval”. No `actionId` or
-`toolName` is fabricated; answer in the terminal (including Moshi's terminal).
-A `PermissionResolved` update clears Moshi's input marker when the span ends,
-even if a later completion replaces a queued working update. A real quit emits
-`session.closed`; reload/new/resume/fork only tear down this runtime's transports.
+Native `ui_prompt_start/end` spans supply human-input state. Instrumented
+continuations keep the original Pi session identity and retain working state
+while core queues or authoritative producers report more work or pending
+delivery. No time-based completion cooldown is used.
 
 Only root `ctx.mode === "tui"` instances report. Child runtimes
 (`PI_SUBAGENT_CHILD=1`), RPC, JSON and print modes are silent. A root interactive
 fork remains eligible; transcript lineage alone does not identify a subagent.
-Moshi works outside Herdr. Herdr requires `HERDR_ENV=1`, socket and pane identity;
-a popup lacking pane identity cannot write Herdr state.
+Herdr requires `HERDR_ENV=1`, socket and pane identity; a popup lacking pane
+identity cannot write Herdr state.
 
 Native custom UI loaders/inspectors count as waiting spans too. Plain prose,
 uninstrumented built-in UI and arbitrary browser/shell input are not interpreted
@@ -132,47 +119,32 @@ contributions; simply appearing in FleetView does not register liveness.
 
 ## Transport, identity and privacy
 
-- `index.ts` owns all lifecycle decisions and wires `herdr.ts`, `moshi.ts`, and `liveness.ts`.
+- `index.ts` owns all lifecycle decisions and wires `herdr.ts` and `liveness.ts`.
 - Herdr retains its Apache-derived ordered transport inside `herdr.ts`: immutable
   identity snapshots, monotonic sequences, one pending request per method and
-  bounded 500/1500-ms attempts with obsolete-retry suppression.
-- Moshi uses its JSON-line, half-close, ack protocol inside `moshi.ts`: one
-  in-flight attempt, latest pending state plus at most one input-resolution
-  barrier, 1000-ms timeout and **no notification retries**. Both transports are
-  best-effort, cancel queued work on teardown and never start daemons.
-- `MOSHI_SOCKET_PATH` overrides the endpoint. Defaults match moshi-hook: macOS
-  `~/Library/Application Support/Moshi/moshi-hook.sock`, Linux
-  `$XDG_RUNTIME_DIR/moshi-hook.sock` or `/tmp/moshi-hook.sock`, Windows named pipe
-  `\\.\pipe\moshi-hook` (Windows is not tested).
-- Pi UUID, transcript path, cwd/project name, model and terminal identity are
-  preserved. Herdr prefers an absolute transcript path with UUID fallback;
-  Moshi requires a UUID. Herdr/Zellij identity comes from environment; tmux adds
-  one bounded 200-ms read-only identity query at session start.
-- Unlike the generated Moshi hook, this adapter sends generic titles, **not**
-  prompt/response excerpts, UI titles, sibling labels or error details. Terminal
-  and transcript metadata still reach the daemon; Moshi's normal cloud handling
-  of notification metadata remains in effect. No credentials are read here.
+  bounded 500/1500-ms attempts with obsolete-retry suppression. The transport is
+  best-effort, cancels queued work on teardown and never starts daemons.
+- Herdr prefers an absolute transcript path with Pi UUID fallback. It does not
+  send prompt/response excerpts, UI titles, sibling labels or error details. No
+  credentials are read here.
 
 ## Deployment and maintenance
 
 Both profiles load `packages/agent-state/index.ts` through the checkout symlink.
-They exclude `extensions/herdr-agent-state.ts` **and** `extensions/moshi-hooks.ts`;
-keep both exclusions, even when those files are absent or regenerated by installers.
-Do not load the old package alongside this one. `herdr integration status` checks
-the excluded standalone asset, not our package.
+They exclude `extensions/herdr-agent-state.ts`; keep the exclusion even when
+that file is absent or regenerated by installers. Do not load the old package
+alongside this one. `herdr integration status` checks the excluded standalone
+asset, not our package.
 
 On another checkout/workstation, reconcile dependencies to remove the previous
-patch before reloading Pi (no bootstrap, integration install or pairing required):
+patch before reloading Pi (no bootstrap or integration install required):
 
 ```sh
 bun install --cwd pi-extensions --frozen-lockfile
 ```
 
 Then use `/reload` or start a new Pi session. Validate compatibility on dependency
-upgrades; never edit `node_modules` to repair the protocol. Moshi behavior is
-verified against **moshi-hook 0.3.19** and its
-[category documentation](https://getmoshi.app/docs/hooks); notification delivery
-policy belongs to [Moshi](https://getmoshi.app/docs/notifications), not this module.
+upgrades; never edit `node_modules` to repair the protocol.
 
 ## Validation
 
@@ -182,26 +154,19 @@ node pi-extensions/packages/agent-state/integration-suite.test.mjs "$(mise which
 mise run validate:agents:integration
 ```
 
-Unit tests cover full report sequences, overlap, restoration, outcome handling,
-mode guards, unavailable evidence, registry ownership/reload, unmodified upstream
-providers, transport failure, coalescing and shutdown. Isolated host tests load
-both profile filters with and without legacy hooks, exercise Pi's actual native
+Unit tests cover full report sequences, overlap, restoration, mode guards,
+unavailable evidence, registry ownership/reload, unmodified upstream providers,
+transport failure, coalescing and shutdown. Isolated host tests load both
+profile filters with and without legacy hooks, exercise Pi's actual native
 prompt wrappers and the installed completion notifier. A separate full-entrypoint
 test checks upstream registration and disposal across reloads in both extension
 orders. Core activity, run records, dialog outcomes and socket transport are
-fixtures; no LLM/child runs or live desktop/mobile delivery are claimed.
+fixtures; no LLM/child runs or live desktop notifications are claimed.
 
-Optional local protocol smoke test (unpaired daemon, temporary home, loopback
-only; no workstation service changes):
-
-```sh
-python3 pi-extensions/packages/agent-state/moshi-daemon.test.py "$(command -v moshi-hook)"
-```
-
-Manual acceptance: in a new root Pi session, inside and outside Herdr, launch
-multiple async children, let the parent yield, and verify no completion until the
-parent's final continuation. Open/answer a native question, reload during active
-work, and check the actual desktop/mobile UI and notification preferences.
+Manual acceptance: in a new root Pi session inside Herdr, launch multiple async
+children, let the parent yield, and verify no completion until the parent's
+final continuation. Open/answer a native question, reload during active work,
+and check the actual desktop UI and notification preferences.
 
 ## Provenance
 
@@ -210,6 +175,4 @@ revision **8**, commit `9eb521456ac0d19d3ab3d9d7cea3cca10baa8a4c`:
 [original source](https://github.com/herdrdev/herdr/blob/9eb521456ac0d19d3ab3d9d7cea3cca10baa8a4c/src/integration/assets/pi/herdr-agent-state.ts).
 Original SHA-256: `9b1c41cd72520fc2abe5f2a2aec995c12a926cce844df472c7fd5fcae4f4dbfa`.
 The Apache-2.0 [license](LICENSE) is retained. These are locally maintained files,
-not an upstream-byte-parity copy. The Moshi adapter is locally authored against
-the documented categories and installed generated hook's wire contract; it does
-not vendor the generated hook.
+not an upstream-byte-parity copy.

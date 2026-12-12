@@ -19,17 +19,26 @@ RunCommand = Callable[..., subprocess.CompletedProcess[str]]
 
 CONFIG_FILES = (
     "mise.toml",
+    "mise.personal.toml",
     "mise.personal-macos.toml",
+    "mise.personal-linux.toml",
     "mise.work-macos.toml",
 )
 LOCK_FILES = (
     "mise.lock",
-    "mise.personal-macos.lock",
+    "mise.personal.lock",
     "mise.work-macos.lock",
 )
-PROFILES = ("personal-macos", "work-macos")
+LOCK_PROFILES = ("personal", "work-macos")
+PROFILES = ("personal,personal-macos", "personal,personal-linux", "work-macos")
 PLATFORMS = "linux-x64,linux-arm64,macos-x64,macos-arm64"
 PLATFORM_PREFIX = "platforms."
+
+
+def profile_config_files(profile: str | None) -> tuple[str, ...]:
+    if not profile:
+        return ("mise.toml",)
+    return ("mise.toml", *(f"mise.{env}.toml" for env in profile.split(",")))
 
 _PROJECTION_SECTIONS = ("settings", "tool_config", "alias", "plugins")
 _VERSION_PLACEHOLDER = re.compile(r"{{\s*version\s*}}")
@@ -360,7 +369,7 @@ def resolve_projected_configs(
     sources = (
         ("mise.toml",)
         if root_config_only or profile is None
-        else ("mise.toml", f"mise.{profile}.toml")
+        else profile_config_files(profile)
     )
     with tempfile.TemporaryDirectory(prefix="mise-resolve-projected-") as directory:
         stage = Path(directory)
@@ -394,7 +403,9 @@ def resolve_projected_configs(
                 projection["tools"] = projected_tools
             _write_projected_config(stage / source, projection)
             lock_name = source.replace(".toml", ".lock")
-            shutil.copy2(lock_root / lock_name, stage / lock_name)
+            lock_source = lock_root / lock_name
+            if lock_source.exists():
+                shutil.copy2(lock_source, stage / lock_name)
         return _read_mise_resolution(
             stage,
             profile=profile,
@@ -413,7 +424,7 @@ def resolve_profile_declarations(
     run_command: RunCommand = subprocess.run,
 ) -> ProfileResolution:
     """Resolve host-active, cross-OS projected, and pipx Python requests offline."""
-    sources = ("mise.toml", f"mise.{profile}.toml") if profile else ("mise.toml",)
+    sources = profile_config_files(profile)
     tools = {
         tool: (source, requests)
         for source in sources
@@ -484,7 +495,11 @@ def resolve_profile_declarations(
             for item in requests
             if isinstance(python := item.options.get("python"), str)
         }
-        lock_names = [source.replace(".toml", ".lock") for source in sources]
+        lock_names = [
+            lock_name
+            for source in sources
+            if (lock_name := source.replace(".toml", ".lock")) in locks
+        ]
         python_versions = {
             entry["version"]
             for name in lock_names

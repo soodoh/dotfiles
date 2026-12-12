@@ -98,6 +98,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:oxlint" = "1.97.0"
 "npm:prettier" = "3.10.2"
 "npm:pyright" = "1.1.414"
+"npm:t3" = "0.1.16"
 "npm:typescript-language-server" = "6.1.0"
 "npm:vim-language-server" = "2.3.1"
 "npm:vscode-langservers-extracted" = "4.10.0"
@@ -105,7 +106,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 
 # Antigravity CLI. Google publishes only build-stamped archives (version-build);
 # the updater manifest names the current one. The archive's binary is renamed
-# to the command name Herdr and Moshi recognize.
+# to the command name Herdr recognizes.
 [tools."http:agy"]
 version = "1.5.28-5974023193100288"
 strip_components = 0
@@ -142,7 +143,6 @@ bin_path = "bin"
 # Ordinary third-party taps are resolved natively by the minimum mise version.
 "brew:FelixKratz/formulae/sketchybar" = { version = "latest", os = "macos" }
 "brew:FelixKratz/formulae/borders" = { version = "latest", os = "macos" }
-"brew:rjyo/moshi/moshi-hook" = { version = "latest", os = "macos" }
 "brew:vjeantet/tap/alerter" = { version = "latest", os = "macos" }
 "brew-cask:nikitabobko/tap/aerospace" = { version = "latest", os = "macos" }
 "brew-cask:bitwarden" = { version = "latest", os = "macos" }
@@ -152,6 +152,7 @@ bin_path = "bin"
 "brew-cask:openwhispr" = { version = "latest", os = "macos" }
 "brew-cask:lunar" = { version = "latest", os = "macos" }
 "brew-cask:nextcloud" = { version = "latest", os = "macos" }
+"brew-cask:t3-code" = { version = "latest", os = "macos" }
 "brew-cask:zen" = { version = "latest", os = "macos" }
 "brew-cask:font-fira-code-nerd-font" = { version = "latest", os = "macos" }
 
@@ -257,24 +258,13 @@ working_directory = "~/.local/share/dotfiles"
 stdout_path = "~/Library/Logs/colima-default.log"
 stderr_path = "~/Library/Logs/colima-default.error.log"
 
-# mise installs the Homebrew formula and owns the user service and its tool PATH.
-# Use the shared tool configuration, as with Colima; no profile-specific tools needed.
-[bootstrap.macos.launchd.agents.moshi-hook]
-program = "~/.local/bin/mise"
-args = ["exec", "--", "/opt/homebrew/opt/moshi-hook/bin/moshi-hook", "serve"]
-run_at_load = true
-keep_alive = true
-working_directory = "~/.local/share/dotfiles"
-stdout_path = "~/Library/Logs/moshi-hook.log"
-stderr_path = "~/Library/Logs/moshi-hook.error.log"
-
 [bootstrap.hooks]
 pre-packages = '''
 # Bootstrap hooks do not export the profile selected by miserc.toml or --env.
 export MISE_ENV={{ mise_env | default(value=[]) | join(sep=",") | quote }}
 case "$MISE_ENV" in
-  personal-macos|work-macos) ;;
-  *) printf 'error: choose an explicit profile: mise --env personal-macos bootstrap or mise --env work-macos bootstrap\n' >&2; exit 64 ;;
+  personal,personal-macos|personal,personal-linux|work-macos) ;;
+  *) printf 'error: choose an explicit profile: mise --env personal,personal-macos bootstrap, mise --env personal,personal-linux bootstrap, or mise --env work-macos bootstrap\n' >&2; exit 64 ;;
 esac
 
 if [ "$(uname -s)" = Darwin ]; then
@@ -294,15 +284,10 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.config/.gitignore_global" = "dotfiles/common/gitignore_global"
 # Expose the checkout through native global folder-fragment discovery.
 "~/.config/mise/config.toml" = "dotfiles/common/mise/config.toml"
-# Credentials are global-only; a checkout alone remains usable by Renovate.
-# Link both overlays so --env can override the installed workstation profile.
-"~/.config/mise/conf.d/credentials.toml" = "dotfiles/common/mise/credentials.toml"
-"~/.config/mise/config.personal-macos.toml" = "dotfiles/personal/mise-credentials.toml"
-"~/.config/mise/config.work-macos.toml" = "dotfiles/work/mise-credentials.toml"
 "~/.config/mise/conf.d/dotfiles" = "."
 # Folder fragments share the enclosing global directory's lockfiles.
 "~/.config/mise/mise.lock" = "mise.lock"
-"~/.config/mise/mise.personal-macos.lock" = "mise.personal-macos.lock"
+"~/.config/mise/mise.personal.lock" = "mise.personal.lock"
 "~/.config/mise/mise.work-macos.lock" = "mise.work-macos.lock"
 "~/.config/atuin" = "dotfiles/common/atuin"
 "~/.config/fish/config.fish" = "dotfiles/common/fish/config.fish"
@@ -368,7 +353,7 @@ raw = true
 run = '''
 set -eu
 case "$(uname -s):${MISE_ENV:-}" in
-  Darwin:personal-macos|Darwin:work-macos) ;;
+  Darwin:personal,personal-macos|Darwin:work-macos) ;;
   *) printf 'error: choose a macOS profile with --env\n' >&2; exit 64 ;;
 esac
 mise --env "$MISE_ENV" bootstrap --upgrade --yes
@@ -384,43 +369,27 @@ description = "Install or update the root macOS Tailscale daemon outside Homebre
 raw = true
 run = "python3 dotfiles/common/mise/tailscale_macos.py"
 
-# Pi reports Herdr and Moshi state through pi-extensions/packages/agent-state.
-# Claude uses the vendor hooks; both installers are idempotent and need no pairing.
-# A turn that ends with background work pending is not done: Herdr's detection gets a
-# background-shell rule, and Moshi's Stop hook is re-wrapped after its installer resets
-# it (moshi-hook rewrites any Stop command naming it, keeping the tracked file stable).
+# Pi reports Herdr state through pi-extensions/packages/agent-state.
+# Claude uses the vendor hook; the installer is idempotent. A turn that ends with
+# background work pending is not done, so Herdr's detection gets a background-shell rule.
 [tasks."configure:claude-hooks"]
-description = "Install Herdr pane-state and (on macOS) Moshi hooks into Claude Code"
+description = "Install Herdr pane-state hooks into Claude Code"
 run = '''
 set -e
 herdr integration install claude
 python3 dotfiles/common/herdr/agent-detection.py claude
-[ "$(uname -s)" = Darwin ] || exit 0
-moshi-hook install --target claude
-settings="$HOME/.claude/settings.json"
-updated="$(jq --arg wrap '"$HOME/.config/claude-code/common/hooks/forward-when-settled" ' '
-  if .hooks.Stop then .hooks.Stop |= map(if .hooks then .hooks |= map(
-    (.command? // "") as $command
-    | if ($command | test("moshi-hook.* claude-hook$")) and ($command | startswith($wrap) | not)
-    then .command = $wrap + $command else . end) else . end)
-  else . end' "$settings")"
-# Hooks are installer-owned: the profile's merged settings never declare them.
-printf '%s\n' "$updated" > "$settings"
 '''
 
-# Both installers own named entries in ~/.gemini/config/hooks.json, beside the
-# work profile's aidev-track entry, and are idempotent. Like Claude, Herdr's agy
+# The installer owns named entries in ~/.gemini/config/hooks.json, beside the
+# work profile's aidev-track entry, and is idempotent. Like Claude, Herdr's agy
 # detection ignores pending background work once back at the prompt, so we write a
-# local agy manifest override. Moshi's antigravity-hook Stop already checks agy's
-# fullyIdle flag natively and suppresses task_complete until background work settles.
+# local agy manifest override.
 [tasks."configure:agy-hooks"]
-description = "Install Herdr pane-state and (on macOS) Moshi hooks into the Antigravity CLI"
+description = "Install Herdr pane-state hooks into the Antigravity CLI"
 run = '''
 set -e
 herdr integration install antigravity-cli
 python3 dotfiles/common/herdr/agent-detection.py agy
-[ "$(uname -s)" = Darwin ] || exit 0
-moshi-hook install --target antigravity
 '''
 
 [tasks."configure:terminal-browser-skill"]
@@ -479,7 +448,7 @@ depends = [
 [tasks."validate:bootstrap-plans"]
 description = "Verify macOS profile bootstrap plans on Darwin"
 run = '''if [ "$(uname -s)" = Darwin ]; then
-  mise --env personal-macos bootstrap plan >/dev/null
+  mise --env personal,personal-macos bootstrap plan >/dev/null
   mise --env work-macos bootstrap plan >/dev/null
 fi'''
 
@@ -565,7 +534,7 @@ run = "git diff --check"
 description = "Update all explicitly managed dependency groups"
 run = [
   '''case "${MISE_ENV:-}" in
-  personal-macos|work-macos) ;;
+  personal,personal-macos|personal,personal-linux|work-macos) ;;
   *) printf 'error: choose an active profile with --env\n' >&2; exit 64 ;;
 esac''',
   { task = "update:tools" },

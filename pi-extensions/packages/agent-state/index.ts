@@ -4,36 +4,29 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createHerdr, type HerdrDeps } from "./herdr";
 import { createLiveness } from "./liveness";
-import { createMoshi, type MoshiDeps } from "./moshi";
 
 export type Snapshot = {
 	state: "working" | "blocked" | "idle";
 	previous?: "working" | "blocked" | "idle";
-	/** Only present when an observed task settles, never for initial idle. */
-	outcome?: "stop" | "aborted" | "error" | "length";
 };
 
-export type AgentStateDeps = HerdrDeps &
-	MoshiDeps & {
-		livenessHost?: Record<PropertyKey, unknown>;
-	};
+export type AgentStateDeps = HerdrDeps & {
+	livenessHost?: Record<PropertyKey, unknown>;
+};
 
-/** Root TUI owner: one lifecycle calculation, one adapter per destination. */
+/** Root TUI owner: one lifecycle calculation, one Herdr adapter. */
 export function createAgentState(deps: AgentStateDeps = {}) {
 	return function agentState(pi: ExtensionAPI) {
 		const env = deps.env ?? process.env;
 		if (env.PI_SUBAGENT_CHILD === "1") return;
 		const liveness = createLiveness(deps.livenessHost);
 		let herdr: ReturnType<typeof createHerdr>;
-		let moshi: ReturnType<typeof createMoshi> | undefined;
 		let context: ExtensionContext | undefined;
 		let closed = false;
 		let ready = false;
 		let parentActive = false;
 		let nativePrompt = false;
 		let busyCount = 0;
-		let hadWork = false;
-		let outcome: Snapshot["outcome"];
 		let lastState: Snapshot["state"] | undefined;
 		let scheduled: ReturnType<typeof setImmediate> | undefined;
 		let poll: ReturnType<typeof setTimeout> | undefined;
@@ -79,22 +72,14 @@ export function createAgentState(deps: AgentStateDeps = {}) {
 			}
 			if (!ready && state !== "blocked" && !parentActive && busyCount === 0)
 				return;
-			if (background === true || parentActive || busyCount > 0) hadWork = true;
-			if (state === lastState && !(state === "idle" && hadWork && outcome))
-				return;
+			if (state === lastState) return;
 			const previous = lastState;
 			lastState = state;
 			const snapshot: Snapshot = {
 				state,
 				previous,
-				...(state === "idle" && hadWork && outcome ? { outcome } : {}),
 			};
 			herdr?.update(snapshot, context);
-			moshi?.update(snapshot, context);
-			if (state === "idle") {
-				hadWork = false;
-				outcome = undefined;
-			}
 		}
 
 		function schedule() {
@@ -132,9 +117,7 @@ export function createAgentState(deps: AgentStateDeps = {}) {
 				return;
 			}
 			herdr = createHerdr(deps);
-			moshi = createMoshi(deps);
 			herdr?.associate(ctx, event.reason);
-			moshi.associate(ctx);
 			context = ctx;
 			parentActive = !ctx.isIdle();
 			schedule();
@@ -151,24 +134,7 @@ export function createAgentState(deps: AgentStateDeps = {}) {
 			if (!context) return;
 			context = ctx;
 			parentActive = true;
-			hadWork = true;
-			outcome = undefined;
 			schedule();
-		});
-
-		pi.on("agent_end", (event) => {
-			if (closed || !context) return;
-			const last = [...event.messages]
-				.reverse()
-				.find((message) => message.role === "assistant");
-			const reason = last?.stopReason;
-			outcome =
-				reason === "stop" ||
-				reason === "aborted" ||
-				reason === "error" ||
-				reason === "length"
-					? reason
-					: undefined;
 		});
 
 		pi.on("agent_settled", (_event, ctx) => {
@@ -190,7 +156,7 @@ export function createAgentState(deps: AgentStateDeps = {}) {
 			schedule();
 		});
 
-		pi.on("session_shutdown", async (event, ctx) => {
+		pi.on("session_shutdown", () => {
 			closed = true;
 			context = undefined;
 			if (scheduled) clearImmediate(scheduled);
@@ -198,7 +164,6 @@ export function createAgentState(deps: AgentStateDeps = {}) {
 			for (const unsubscribe of unsubscribes) unsubscribe();
 			liveness.close();
 			herdr?.close();
-			await moshi?.close(event.reason === "quit" ? ctx : undefined);
 		});
 	};
 }

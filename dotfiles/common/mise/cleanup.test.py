@@ -406,7 +406,7 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(
                         cleanup.cleanup(
                             apply=False,
-                            profile="personal-macos",
+                            profile="personal,personal-macos",
                             platform=fake.platform,
                         ),
                         0,
@@ -416,7 +416,7 @@ class CleanupTests(unittest.TestCase):
                     ) as refusal:
                         cleanup.cleanup(
                             apply=True,
-                            profile="personal-macos",
+                            profile="personal,personal-macos",
                             platform=fake.platform,
                         )
                 self.assertIn(str(refusal.exception), err.getvalue())
@@ -1174,7 +1174,7 @@ class CleanupTests(unittest.TestCase):
             self.assertRaises(subprocess.TimeoutExpired),
         ):
             cleanup.cleanup(
-                apply=True, profile="personal-macos", platform=fake.platform
+                apply=True, profile="personal,personal-macos", platform=fake.platform
             )
         self.assertIn(
             ("/bin/launchctl", "kickstart", "-k", f"gui/{fake.uid}/dev.mise.colima-default"),
@@ -1195,7 +1195,7 @@ class CleanupTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(
                 cleanup.cleanup(
-                    apply=True, profile="personal-macos", platform=fake.platform
+                    apply=True, profile="personal,personal-macos", platform=fake.platform
                 ),
                 0,
             )

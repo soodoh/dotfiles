@@ -3,19 +3,12 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-	createHostJiti,
-	resolvePiHost,
-	startUnixJsonServer,
-} from "../../test-support/pi-host.mjs";
+import { createHostJiti, resolvePiHost } from "../../test-support/pi-host.mjs";
 
 const [launcher, order] = process.argv.slice(2);
 const root = resolve(import.meta.dirname, "../../..");
 const host = resolvePiHost(launcher);
 assert.ok(process.env.PI_CODING_AGENT_DIR.startsWith(process.env.HOME));
-const moshiEndpoint = join(process.env.TMPDIR, "m.sock");
-const moshiServer = await startUnixJsonServer(moshiEndpoint, { ack: "{}\n" });
-process.env.MOSHI_SOCKET_PATH = moshiEndpoint;
 const pi = await import(pathToFileURL(join(host.root, "dist/index.js")).href);
 const bus = pi.createEventBus();
 const paths = [
@@ -143,7 +136,6 @@ try {
 	}
 } finally {
 	observer?.close();
-	await moshiServer.close();
 }
 assert.deepEqual(errors, []);
 assert.equal(

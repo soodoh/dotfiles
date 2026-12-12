@@ -21,7 +21,7 @@ class PluginTests(unittest.TestCase):
         self.env = {
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
-            "MISE_ENV": "personal-macos",
+            "MISE_ENV": "personal,personal-macos",
             "PATH": os.environ["PATH"],
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
@@ -124,7 +124,7 @@ class PluginTests(unittest.TestCase):
         self.registry.write_text(json.dumps([self.entry]))
 
     def test_bootstrap_installs_once_and_update_applies_only_changed_pin(self):
-        for profile in ("personal-macos", "work-macos"):
+        for profile in ("personal,personal-macos", "work-macos"):
             with self.subTest(profile=profile):
                 self.env["MISE_ENV"] = profile
                 plugin.reconcile("bootstrap", self.old, self.spec, host=self.host)
@@ -510,7 +510,7 @@ class RunActionTests(unittest.TestCase):
                 base_env = {
                     "HOME": str(self.home),
                     "XDG_CONFIG_HOME": str(self.home / f"cfg-{system_name}"),
-                    "MISE_ENV": "personal-macos",
+                    "MISE_ENV": "personal,personal-macos",
                     "PATH": os.environ["PATH"],
                     "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": os.devnull,

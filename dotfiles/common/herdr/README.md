@@ -19,15 +19,15 @@ is disabled by default. Restored layouts/native agent conversations do **not**
 mean arbitrary old processes survive a server restart.
 
 The locally maintained [`agent-state`](../../../pi-extensions/packages/agent-state/README.md)
-extension owns Pi lifecycle reporting to Herdr and Moshi. The Herdr adapter derives
+extension owns Pi lifecycle reporting to Herdr. The Herdr adapter derives
 from the official revision **8** reporter, with its license and provenance retained;
 it is no longer an unmodified vendored asset. Both profiles deploy it through the
 existing Pi-package symlink. An ownership-safe adapter consumes upstream's
 versioned host-liveness protocol independently of Herdr, without a dependency patch.
 
-Both profiles exclude `extensions/herdr-agent-state.ts` and `extensions/moshi-hooks.ts`.
-This prevents generated hooks from reporting alongside our adapters without
-removing those files or affecting unrelated extensions. Reconcile dependencies
+Both profiles exclude `extensions/herdr-agent-state.ts`.
+This prevents generated hooks from reporting alongside our adapter without
+removing that file or affecting unrelated extensions. Reconcile dependencies
 with `bun install --cwd pi-extensions --frozen-lockfile`, then `/reload`. Do not run
 a workstation bootstrap or upstream integration installer for this change.
 `herdr integration status` checks the excluded standalone path, not our package.
@@ -44,9 +44,7 @@ manifests; their hooks only report session identity.
   `~/.config/herdr/agent-detection/agy.toml`: the cached remote manifest plus a
   rule matching the active task panel under the prompt box (running commands,
   timers, workflows, or subagents) and the built-in `N task(s) · /tasks` footer,
-  below upstream's active-turn working and blocked priorities. (Moshi's
-  `antigravity-hook Stop` already respects `agy`'s `fullyIdle` flag natively and
-  needs no wrapper.)
+  below upstream's active-turn working and blocked priorities.
 
 A local override shadows later remote updates until the task runs again
 (`herdr server agent-manifests` shows both versions). The script removes each
@@ -184,7 +182,7 @@ the native mise package phase supplies the declared alerter formula. Desired ful
   `plugin install --ref <SHA> --yes` for absent plugins or healthy managed
   installations at a different pin. Matching healthy installations are no-ops,
   with no network/build. Reconciliation never resolves the latest upstream version.
-- `mise --env personal-macos run update:herdr-plugins` (or `work-macos`) remains
+- `mise --env personal,personal-macos run update:herdr-plugins` (or `work-macos`) remains
   a plugin-only entry point with the same reconciliation behavior. The grouped
   `update` includes it after native package updates.
 - An explicit profile is required on macOS. Linux manages only Sesh; no notifier
@@ -250,7 +248,7 @@ Provision on macOS through mise (substitute `work-macos` as appropriate):
 
 ```sh
 mise install cargo:eza
-mise --env personal-macos run update:herdr-plugins
+mise --env personal,personal-macos run update:herdr-plugins
 ```
 
 On Linux, `mise run update:herdr-plugins` installs only Sesh. Normal workstation
@@ -328,17 +326,17 @@ The shared [`agent-state`](../../../pi-extensions/packages/agent-state/README.md
 extension reports parent activity, pending continuations, subagent liveness and
 completion delivery, native prompt spans, and independent counted external
 busy contributions. Its Herdr adapter requires `HERDR_ENV=1`, a socket and
-pane ID; its Moshi adapter also works outside Herdr. Native parent prompts take
+pane ID. Native parent prompts take
 precedence over work. Missing subagent evidence retains working
 state instead of guessing completion. Initial idle waits for all restoration
 handlers; teardown never manufactures completion.
 
 The former `herdr-ui-prompts` companion is consolidated here. Native spans include
 the question tool's `ui.custom` and custom loaders/inspectors. Arbitrary
-shell/browser input and uninstrumented built-in UI are not covered. Neither
-adapter sends prompt titles or sibling labels. Anonymous `herdr:blocked` events
+shell/browser input and uninstrumented built-in UI are not covered. The adapter
+does not send prompt titles or sibling labels. Anonymous `herdr:blocked` events
 are ignored, including third-party legacy blockers. A child asks its supervisor;
-only when the parent opens a native prompt does either adapter signal human input.
+only when the parent opens a native prompt does the adapter signal human input.
 The notification plugin's explicit `blocked`/`done` filter is unchanged.
 The macOS notification plugin supplies app activation and Herdr-pane focus, not
 exact parity with the old terminal-notifier/Ghostty-window AppleScript bridge.

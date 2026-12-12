@@ -21,7 +21,7 @@ function runHost(mode, profile = "personal", { legacy = false } = {}) {
 		: "integration-host.test.mjs";
 	const sentinel =
 		'throw new Error("legacy notification hook must not load");\n';
-	const legacyNames = ["herdr-agent-state", "moshi-hooks"];
+	const legacyNames = ["herdr-agent-state"];
 
 	runIsolatedWorker([join(packageDir, program), launcher, mode, profile], {
 		prefix: "agent-state-pi-test-",

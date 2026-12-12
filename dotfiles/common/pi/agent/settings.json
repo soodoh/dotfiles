@@ -13,8 +13,7 @@
   "enableSkillCommands": true,
   "extensions": [
     "extensions/*.ts",
-    "-extensions/herdr-agent-state.ts",
-    "-extensions/moshi-hooks.ts"
+    "-extensions/herdr-agent-state.ts"
   ],
   "packages": [
     {

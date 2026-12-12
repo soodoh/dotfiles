@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from mise_resolution import (
     CONFIG_FILES,
     LOCK_FILES,
+    LOCK_PROFILES,
     PLATFORMS,
     PROFILES,
     LockRecords,
@@ -23,6 +24,7 @@ from mise_resolution import (
     expand_http_url,
     isolated_mise_env,
     platform_artifact,
+    profile_config_files,
     read_tool_declarations,
     resolve_profile_declarations,
     set_tool_locking,
@@ -35,7 +37,7 @@ UNSUPPORTED_TOOLS = {
 }
 MANUAL_MERGE_TOOLS = {
     # Shared tool: bumping it under one profile updates mise.toml for both.
-    "personal-macos": ("http:agy",),
+    "personal": ("http:agy",),
 }
 # Atuin no longer publishes Intel macOS binaries; its other targets remain required.
 UNAVAILABLE_ARCHIVES = {"aqua:atuinsh/atuin": {"macos-x64"}}
@@ -80,7 +82,7 @@ def generate_profile_lockfiles(
     tools: tuple[str, ...] = (),
     run_command: RunCommand = subprocess.run,
 ) -> dict[str, bytes]:
-    if profile not in PROFILES:
+    if profile not in LOCK_PROFILES:
         raise KeyError(profile)
     profile_lock = f"mise.{profile}.lock"
     files = ("mise.toml", f"mise.{profile}.toml", "mise.lock", profile_lock)
@@ -105,17 +107,15 @@ def generate_profile_lockfiles(
 def merge_profile_lockfiles(
     results: dict[str, dict[str, bytes]],
 ) -> dict[str, bytes]:
-    personal_shared = results["personal-macos"]["mise.lock"]
+    personal_shared = results["personal"]["mise.lock"]
     work_shared = results["work-macos"]["mise.lock"]
     if personal_shared != work_shared:
         raise RuntimeError(
-            "personal-macos and work-macos generated different shared mise.lock files"
+            "personal and work-macos generated different shared mise.lock files"
         )
     return {
         "mise.lock": personal_shared,
-        "mise.personal-macos.lock": results["personal-macos"][
-            "mise.personal-macos.lock"
-        ],
+        "mise.personal.lock": results["personal"]["mise.personal.lock"],
         "mise.work-macos.lock": results["work-macos"]["mise.work-macos.lock"],
     }
 
@@ -128,7 +128,7 @@ def generate_lockfiles(
 ) -> dict[str, bytes]:
     profile_tools: dict[str, tuple[str, ...]] = {}
     if tools:
-        for profile in PROFILES:
+        for profile in LOCK_PROFILES:
             declared = set(configured_tools(root, profile))
             profile_tools[profile] = tuple(tool for tool in tools if tool in declared)
         matched = {tool for selected in profile_tools.values() for tool in selected}
@@ -136,7 +136,7 @@ def generate_lockfiles(
         if unknown:
             raise ValueError(f"unknown tool(s) for lock refresh: {', '.join(unknown)}")
 
-    with ThreadPoolExecutor(max_workers=len(PROFILES)) as executor:
+    with ThreadPoolExecutor(max_workers=len(LOCK_PROFILES)) as executor:
         futures = {
             profile: executor.submit(
                 generate_profile_lockfiles,
@@ -145,7 +145,7 @@ def generate_lockfiles(
                 tools=profile_tools.get(profile, ()),
                 run_command=run_command,
             )
-            for profile in PROFILES
+            for profile in LOCK_PROFILES
             if not tools or profile_tools[profile]
         }
         results = {
@@ -157,7 +157,7 @@ def generate_lockfiles(
                     f"mise.{profile}.lock": (root / f"mise.{profile}.lock").read_bytes(),
                 }
             )
-            for profile in PROFILES
+            for profile in LOCK_PROFILES
         }
     candidates = merge_profile_lockfiles(results)
     validate_toml_candidates(candidates)
@@ -223,7 +223,7 @@ def refresh_lockfiles(
 
 def configured_tools(root: Path, profile: str) -> tuple[str, ...]:
     tools: dict[str, None] = {}
-    for config_name in ("mise.toml", f"mise.{profile}.toml"):
+    for config_name in profile_config_files(profile):
         with (root / config_name).open("rb") as config_file:
             for tool in tomllib.load(config_file).get("tools", {}):
                 tools[tool] = None
@@ -252,7 +252,7 @@ def update_tools(
     run_command: RunCommand = subprocess.run,
 ) -> None:
     with staged_repository(root, locked=False) as stage:
-        for profile in PROFILES:
+        for profile in LOCK_PROFILES:
             run_mise(
                 stage,
                 "--env",
@@ -480,6 +480,10 @@ def validate_lockfiles(
                     f"{resolution.warnings}"
                 )
             for match in resolution.matches:
+                if match.lock_name not in matches:
+                    raise ValueError(
+                        f"{match.source}: {match.tool}: no committed lockfile {match.lock_name}"
+                    )
                 requests = matches[match.lock_name].setdefault(
                     (match.tool, match.version), []
                 )

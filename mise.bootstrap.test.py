@@ -106,7 +106,7 @@ class MisePolicyTests(unittest.TestCase):
             upgrade_calls,
             [("--env", "work-macos", "upgrade", "--bump", "http:fixture")],
         )
-        self.assertEqual(lock_profiles, set(mise_lock.PROFILES))
+        self.assertEqual(lock_profiles, set(mise_lock.LOCK_PROFILES))
 
     def test_manual_merge_tools_disable_automerge_in_renovate(self) -> None:
         mise_lock = load_mise_lock_module()
@@ -184,7 +184,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 (
                     "Darwin",
                     [
-                        "--env personal-macos bootstrap plan",
+                        "--env personal,personal-macos bootstrap plan",
                         "--env work-macos bootstrap plan",
                     ],
                 ),
@@ -207,22 +207,51 @@ class MiseConfigurationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.base = load_toml("mise.toml")
-        cls.personal = load_toml("mise.personal-macos.toml")
+        cls.personal = load_toml("mise.personal.toml")
+        cls.personal_macos = load_toml("mise.personal-macos.toml")
+        cls.personal_linux = load_toml("mise.personal-linux.toml")
         cls.work = load_toml("mise.work-macos.toml")
         cls.shared_environment = cls.base["env"] | load_toml(
             "dotfiles/common/mise/credentials.toml"
         )["env"]
-        cls.personal_environment = cls.personal.get("env", {}) | load_toml(
+        cls.personal_environment = cls.personal.get("env", {}) | cls.personal_macos.get(
+            "env", {}
+        ) | load_toml(
             "dotfiles/personal/mise-credentials.toml"
         )["env"]
         cls.work_environment = cls.work["env"] | load_toml(
             "dotfiles/work/mise-credentials.toml"
         )["env"]
 
+    @classmethod
+    def profile_configs(cls, profile: str) -> tuple[dict, ...]:
+        mapping = {
+            "personal,personal-macos": (cls.base, cls.personal, cls.personal_macos),
+            "personal,personal-linux": (cls.base, cls.personal, cls.personal_linux),
+            "work-macos": (cls.base, cls.work),
+        }
+        return mapping[profile]
+
+    @classmethod
+    def profile_dotfiles(cls, profile: str) -> dict:
+        merged: dict = {}
+        for config in cls.profile_configs(profile):
+            merged |= config.get("dotfiles", {})
+        return merged
+
+    @classmethod
+    def profile_tools(cls, profile: str) -> dict:
+        merged: dict = {}
+        for config in cls.profile_configs(profile):
+            merged |= config.get("tools", {})
+        return merged
+
     def test_brew_casks_are_explicitly_macos_only(self) -> None:
         for config_name, config in (
             ("mise.toml", self.base),
-            ("mise.personal-macos.toml", self.personal),
+            ("mise.personal.toml", self.personal),
+            ("mise.personal-macos.toml", self.personal_macos),
+            ("mise.personal-linux.toml", self.personal_linux),
             ("mise.work-macos.toml", self.work),
         ):
             packages = config.get("bootstrap", {}).get("packages", {})
@@ -236,9 +265,10 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_work_tailscale_control_proxy_is_profile_scoped(self) -> None:
         self.assertIn("brew:gost", self.work["bootstrap"]["packages"])
         self.assertNotIn("brew:gost", self.base["bootstrap"]["packages"])
-        self.assertNotIn(
-            "brew:gost", self.personal.get("bootstrap", {}).get("packages", {})
-        )
+        for config in (self.personal, self.personal_macos, self.personal_linux):
+            self.assertNotIn(
+                "brew:gost", config.get("bootstrap", {}).get("packages", {})
+            )
 
         managed_directory = self.work["bootstrap"]["directories"]["/etc/tailscale"]
         self.assertEqual(managed_directory["owner"], "root")
@@ -410,65 +440,6 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertFalse(agent.get("keep_alive", False))
         self.assertGreaterEqual(agent.get("throttle_interval", 0), 10)
 
-    def test_moshi_launch_agent_has_one_shared_owner(self) -> None:
-        agents = self.base["bootstrap"]["macos"]["launchd"]["agents"]
-        self.assertIn("moshi-hook", agents)
-        for profile in (self.personal, self.work):
-            profile_agents = (
-                profile.get("bootstrap", {})
-                .get("macos", {})
-                .get("launchd", {})
-                .get("agents", {})
-            )
-            self.assertNotIn("moshi-hook", profile_agents)
-
-    def test_moshi_launch_command_gets_mise_path_without_shell_activation(self) -> None:
-        mise = shutil.which("mise")
-        self.assertIsNotNone(mise)
-        agent = self.base["bootstrap"]["macos"]["launchd"]["agents"]["moshi-hook"]
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            checkout = home / "checkouts/dotfiles"
-            checkout.mkdir(parents=True)
-            repo_alias = home / agent["working_directory"].removeprefix("~/")
-            repo_alias.parent.mkdir(parents=True)
-            repo_alias.symlink_to(checkout, target_is_directory=True)
-            tools = home / "tools"
-            tools.mkdir()
-            herdr = tools / "herdr"
-            herdr.write_text("#!/bin/sh\nexit 0\n")
-            herdr.chmod(0o755)
-            moshi = home / "moshi-hook"
-            moshi.write_text(
-                '#!/bin/sh\n[ "$1" = serve ] || exit 64\ncommand -v herdr\n'
-            )
-            moshi.chmod(0o755)
-            (checkout / "mise.toml").write_text(
-                f"[env]\n_.path = [{json.dumps(str(tools))}]\n"
-            )
-            environment = {
-                "HOME": str(home),
-                "PATH": os.defpath,  # launchd-like environment, no interactive activation.
-                "MISE_TRUSTED_CONFIG_PATHS": str(checkout),
-            }
-            self.assertIsNone(shutil.which("herdr", path=environment["PATH"]))
-            # Replace only the daemon with a probe; run the declared mise exec arguments.
-            arguments = [
-                str(moshi) if arg.endswith("/moshi-hook") else arg
-                for arg in agent["args"]
-            ]
-            result = subprocess.run(
-                [mise, *arguments],
-                cwd=repo_alias,
-                check=False,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), str(herdr))
-
     def test_node_version_matches_nvmrc(self) -> None:
         self.assertEqual(
             tool_version(self.base["tools"]["node"]),
@@ -600,7 +571,12 @@ class MiseConfigurationTests(unittest.TestCase):
         tool = "npm:@earendil-works/pi-coding-agent"
         # An exactly pinned npm tool exercises real lock generation without downloads.
         # Neither trusted nor safe Renovate may need runner-specific overrides.
-        for profile in (None, "personal-macos", "work-macos"):
+        for profile in (
+            None,
+            "personal,personal-macos",
+            "personal,personal-linux",
+            "work-macos",
+        ):
             for mode in ("trusted", "safe"):
                 with self.subTest(profile=profile, mode=mode):  # noqa: SIM117
                     with tempfile.TemporaryDirectory() as directory:
@@ -643,17 +619,26 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertIsNotNone(mise)
         # Run the real hook, but no actual packages, tools, services or dotfiles.
         # The nested mise and uname stubs make this safe on every CI platform.
+        miserc_sources = {
+            "personal,personal-macos": ROOT / "dotfiles/personal/miserc.toml",
+            "personal,personal-linux": ROOT / "dotfiles/personal/miserc.linux.toml",
+            "work-macos": ROOT / "dotfiles/work/miserc.toml",
+        }
         cases = (
             (None, [], {}, None),
-            (None, ["--env", "personal-macos"], {}, "personal-macos"),
+            (None, ["--env", "personal,personal-macos"], {}, "personal,personal-macos"),
+            (None, ["--env", "personal,personal-linux"], {}, "personal,personal-linux"),
             (None, [], {"MISE_ENV": "work-macos"}, "work-macos"),
-            ("personal-macos", [], {}, "personal-macos"),
+            ("personal,personal-macos", [], {}, "personal,personal-macos"),
+            ("personal,personal-linux", [], {}, "personal,personal-linux"),
             ("work-macos", [], {}, "work-macos"),
-            ("personal-macos", ["--env", "work-macos"], {}, "work-macos"),
-            ("work-macos", [], {"MISE_ENV": "personal-macos"}, "personal-macos"),
-            ("work-macos", ["--env", "personal-macos"], {"MISE_ENV": "work-macos"}, "personal-macos"),
-            ("personal-macos", ["--env", "unknown"], {}, None),
-            ("personal-macos", ["--env", "personal-macos,work-macos"], {}, None),
+            ("personal,personal-macos", ["--env", "work-macos"], {}, "work-macos"),
+            ("work-macos", [], {"MISE_ENV": "personal,personal-macos"}, "personal,personal-macos"),
+            ("work-macos", ["--env", "personal,personal-macos"], {"MISE_ENV": "work-macos"}, "personal,personal-macos"),
+            ("personal,personal-macos", ["--env", "unknown"], {}, None),
+            ("personal,personal-macos", ["--env", "personal-macos"], {}, None),
+            ("personal,personal-macos", ["--env", "personal"], {}, None),
+            ("personal,personal-macos", ["--env", "personal,personal-macos,work-macos"], {}, None),
         )
         for installed, flags, overrides, expected in cases:
             with self.subTest(installed=installed, flags=flags, overrides=overrides):
@@ -663,7 +648,7 @@ class MiseConfigurationTests(unittest.TestCase):
                     config.mkdir(parents=True)
                     if installed:
                         shutil.copy2(
-                            ROOT / "dotfiles" / installed.removesuffix("-macos") / "miserc.toml",
+                            miserc_sources[installed],
                             config / "miserc.toml",
                         )
                     stage = home / "checkout"
@@ -726,10 +711,7 @@ class MiseConfigurationTests(unittest.TestCase):
         # Isolate all state and start without inherited shell configuration.
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
-            profile_config = self.personal if profile == "personal" else self.work
-            for destination, source in (
-                self.base["dotfiles"] | profile_config["dotfiles"]
-            ).items():
+            for destination, source in self.profile_dotfiles(profile).items():
                 if not destination.startswith("~/.config/mise/"):
                     continue
                 target = home / destination.removeprefix("~/")
@@ -749,39 +731,43 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_native_dotfiles_apply_installs_mise_layout_and_reapplies_from_both_discovery_paths(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        for profile in ("personal", "work"):
+        cases = (
+            ("personal,personal-macos", ROOT / "dotfiles/personal/miserc.toml", True),
+            ("personal,personal-linux", ROOT / "dotfiles/personal/miserc.linux.toml", False),
+            ("work-macos", ROOT / "dotfiles/work/miserc.toml", True),
+        )
+        for profile, expected_miserc, has_credentials in cases:
             with tempfile.TemporaryDirectory() as directory:
                 home = Path(directory).resolve()
                 environment = {
                     "HOME": str(home), "PATH": os.defpath,
-                    # dot apply reloads config after installing the global links.
-                    # This keyless fixture tests links, not decryption policy.
-                    "MISE_AGE_STRICT": "false",
                     "MISE_DATA_DIR": str(home / "data"),
                     "MISE_CACHE_DIR": str(home / "cache"),
                     "MISE_STATE_DIR": str(home / "state"),
                     "MISE_TRUSTED_CONFIG_PATHS": f"{ROOT}:{home}",
+                    "MISE_CEILING_PATHS": MISE_CEILING_PATHS,
                 }
+                if has_credentials:
+                    # dot apply reloads config after installing the global links.
+                    # This keyless fixture tests links, not decryption policy.
+                    environment["MISE_AGE_STRICT"] = "false"
                 with self.subTest(profile=profile):
                     # Dotfiles only, in a disposable home: no bootstrap, packages,
                     # shell changes, macOS defaults, services, or application tasks.
                     result = subprocess.run(
-                        [mise, "--env", f"{profile}-macos", "dot", "apply", "--yes"],
+                        [mise, "--env", profile, "dot", "apply", "--yes"],
                         cwd=ROOT, env=environment, capture_output=True, text=True,
                         timeout=30, check=False,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     config = home / ".config/mise"
-                    self.assertEqual(
-                        (config / "miserc.toml").resolve(),
-                        ROOT / "dotfiles" / profile / "miserc.toml",
-                    )
+                    self.assertEqual((config / "miserc.toml").resolve(), expected_miserc)
                     self.assertEqual((config / "conf.d/dotfiles").resolve(), ROOT)
                     for name in LOCK_FILES:
                         self.assertEqual((config / name).resolve(), ROOT / name)
                     # Repeat from both discovery paths without --env: installed
                     # miserc must select the same profile, with stable source paths.
-                    profile_config = self.personal if profile == "personal" else self.work
+                    expected_dotfiles = self.profile_dotfiles(profile)
                     for cwd in (ROOT, home):
                         result = subprocess.run(
                             [mise, "dot", "apply", "--yes"],
@@ -789,9 +775,7 @@ class MiseConfigurationTests(unittest.TestCase):
                             timeout=30, check=False,
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        for destination, source in (
-                            self.base["dotfiles"] | profile_config["dotfiles"]
-                        ).items():
+                        for destination, source in expected_dotfiles.items():
                             if destination.startswith("~/.claude/") or destination == "~/.pi/agent/skills":
                                 continue  # Skill catalogs are tested separately against an existing home.
                             if destination.startswith("~/.gemini/") and isinstance(source, dict):
@@ -814,10 +798,48 @@ class MiseConfigurationTests(unittest.TestCase):
                             else:
                                 self.assertEqual(target.resolve(), (ROOT / source).resolve())
 
+    def test_personal_linux_loads_without_age_keys_and_resolves_shared_personal_layer(self) -> None:
+        mise = shutil.which("mise")
+        self.assertIsNotNone(mise)
+        profile = "personal,personal-linux"
+        with self.workstation_home(profile) as (home, environment):
+            # Strict age decryption stays enabled with no age.txt: personal-linux
+            # must link zero encrypted files and resolve mise.toml + mise.personal.toml.
+            self.assertFalse((home / ".config/mise/age.txt").exists())
+            for credential_file in (
+                ".config/mise/conf.d/credentials.toml",
+                ".config/mise/config.personal-macos.toml",
+                ".config/mise/config.work-macos.toml",
+            ):
+                self.assertFalse((home / credential_file).exists(), credential_file)
+            for cwd in (home, ROOT):
+                with self.subTest(cwd=cwd):
+                    env_result = subprocess.run(
+                        [mise, "env", "--json"],
+                        cwd=cwd, env=environment, capture_output=True, text=True,
+                        timeout=30, check=False,
+                    )
+                    self.assertEqual(env_result.returncode, 0, env_result.stderr)
+                    tools_result = subprocess.run(
+                        [mise, "ls", "--current", "--json"],
+                        cwd=cwd, env=environment, capture_output=True, text=True,
+                        timeout=30, check=False,
+                    )
+                    self.assertEqual(tools_result.returncode, 0, tools_result.stderr)
+                    self.assertNotIn("Failed to resolve", tools_result.stderr)
+                    selected = {
+                        tool: [record["requested_version"] for record in records]
+                        for tool, records in json.loads(tools_result.stdout).items()
+                    }
+                    self.assertEqual(
+                        selected,
+                        host_tool_versions(self.profile_tools(profile)),
+                    )
+
     def test_claude_profile_switch_reconciles_skills_without_overwriting_local_skills(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        with self.workstation_home("personal") as (home, environment):
+        with self.workstation_home("personal,personal-macos") as (home, environment):
             claude = home / ".claude"
             skills = claude / "skills"
             local_skill = skills / "local-only/SKILL.md"
@@ -833,10 +855,13 @@ class MiseConfigurationTests(unittest.TestCase):
             pi_settings.parent.mkdir(parents=True, exist_ok=True)
             pi_runtime = {"lastChangelogVersion": "0.0.1", "deviceId": "device", "defaultThinkingLevel": "runtime-choice"}
             pi_settings.write_text(json.dumps(pi_runtime | {"defaultModel": "runtime-choice"}))
-            for profile, config in (("work", self.work), ("personal", self.personal)):
+            for profile, mise_env, config in (
+                ("work", "work-macos", self.work),
+                ("personal", "personal,personal-macos", self.personal),
+            ):
                 with self.subTest(profile=profile):
                     result = subprocess.run(
-                        [mise, "--env", f"{profile}-macos", "dot", "apply", "--yes",
+                        [mise, "--env", mise_env, "dot", "apply", "--yes",
                          "~/.claude/settings.json", "~/.claude/skills", "~/.claude/agents",
                          "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents",
                          "~/.pi/agent/skills", "~/.pi/agent/settings.json"],
@@ -900,7 +925,7 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_workstation_profiles_require_age_keys(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        for profile in ("personal", "work"):
+        for profile in ("personal,personal-macos", "work-macos"):
             with self.workstation_home(profile) as (home, environment):
                 for cwd in (home, ROOT):
                     with self.subTest(profile=profile, cwd=cwd):
@@ -925,8 +950,26 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertIsNotNone(age)
         self.assertIsNotNone(keygen)
         # Use disposable keys and public fixture values, never workstation identities.
-        for profile in ("personal", "work"):
+        profile_overlays = {
+            "personal,personal-macos": (
+                "personal",
+                ".config/mise/config.personal-macos.toml",
+                ".config/mise/config.work-macos.toml",
+                "work-macos",
+            ),
+            "work-macos": (
+                "work",
+                ".config/mise/config.work-macos.toml",
+                ".config/mise/config.personal-macos.toml",
+                "personal,personal-macos",
+            ),
+        }
+        for profile, (scope, own_file, other_file, other_profile) in profile_overlays.items():
             with self.workstation_home(profile) as (home, environment):
+                # Each macOS profile links only shared credentials and its own overlay.
+                self.assertTrue((home / own_file).exists())
+                self.assertFalse((home / other_file).exists())
+
                 identity = home / ".config/mise/age.txt"
                 # mise's Rust age 0.12 crate only reads classic X25519 identities;
                 # age 1.4.0+ defaults age-keygen to post-quantum hybrid keys.
@@ -947,16 +990,15 @@ class MiseConfigurationTests(unittest.TestCase):
                 self.assertNotIn("No age identities found", wrong_identity.stderr)
 
                 expected = {}
-                for scope, destination in (
+                for layer, destination in (
                     ("shared", ".config/mise/conf.d/credentials.toml"),
-                    ("personal", ".config/mise/config.personal-macos.toml"),
-                    ("work", ".config/mise/config.work-macos.toml"),
+                    (scope, own_file),
                 ):
                     target = home / destination
                     original = target.read_text()
                     declarations = tomllib.loads(original)["env"]
                     # Paths are also valid fixture values for the work CA setting.
-                    value = str(home / f"{scope}-fixture.pem")
+                    value = str(home / f"{layer}-fixture.pem")
                     Path(value).touch()
                     encrypted = subprocess.run(
                         [age, "-r", recipient],
@@ -965,31 +1007,34 @@ class MiseConfigurationTests(unittest.TestCase):
                         check=True,
                     ).stdout
                     ciphertext = base64.b64encode(encrypted).decode().rstrip("=")
-                    expected[scope] = {}
+                    expected[layer] = {}
                     for name, specification in declarations.items():
                         if isinstance(specification, dict) and "age" in specification:
                             original = original.replace(specification["age"], ciphertext)
-                            expected[scope][name] = value
+                            expected[layer][name] = value
                     # Replace only this temporary home's symlink, never its source.
                     target.unlink()
                     target.write_text(original)
 
-                other = "work" if profile == "personal" else "personal"
-                for selected, flags in ((profile, []), (other, ["--env", f"{other}-macos"])):
+                for flags, include_own in (([], True), (["--env", other_profile], False)):
                     for cwd in (home, ROOT):
-                        with self.subTest(profile=profile, selected=selected, cwd=cwd):
+                        with self.subTest(profile=profile, flags=flags, cwd=cwd):
                             result = subprocess.run(
                                 [mise, *flags, "env", "--json"], cwd=cwd, env=environment,
                                 capture_output=True, text=True, timeout=30, check=False,
                             )
                             self.assertEqual(result.returncode, 0, result.stderr)
                             resolved = json.loads(result.stdout)
-                            active = expected["shared"] | expected[selected]
+                            active = (
+                                expected["shared"] | expected[scope]
+                                if include_own
+                                else expected["shared"]
+                            )
                             self.assertTrue(active)
                             for name, value in active.items():
                                 self.assertEqual(resolved.get(name), value, name)
-                            excluded = expected["personal" if selected == "work" else "work"]
-                            self.assertTrue(excluded.keys().isdisjoint(resolved))
+                            if not include_own:
+                                self.assertTrue(expected[scope].keys().isdisjoint(resolved))
 
     def test_dependency_configs_load_without_credentials_or_decryption_overrides(self) -> None:
         mise = shutil.which("mise")
@@ -1006,7 +1051,8 @@ class MiseConfigurationTests(unittest.TestCase):
             for arguments in (
                 ("config",),
                 ("ls",),
-                ("--env", "personal-macos", "env", "--json"),
+                ("--env", "personal,personal-macos", "env", "--json"),
+                ("--env", "personal,personal-linux", "env", "--json"),
                 ("--env", "work-macos", "env", "--json"),
             ):
                 with self.subTest(arguments=arguments):
@@ -1035,7 +1081,7 @@ class MiseConfigurationTests(unittest.TestCase):
         )
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        with self.workstation_home("work") as (home, workstation_environment):
+        with self.workstation_home("work-macos") as (home, workstation_environment):
             certificate = home / "certificate.pem"
             certificate.touch()
             for ssl_cert_file in (None, str(certificate)):
@@ -1159,16 +1205,20 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_workstation_profiles_select_locked_tools_and_allow_project_overrides(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        for profile in ("personal", "work"):
-            profile_config = self.personal if profile == "personal" else self.work
+        for profile in (
+            "personal,personal-macos",
+            "personal,personal-linux",
+            "work-macos",
+        ):
             with self.workstation_home(profile) as (home, environment):
                 project = home / "other-project"
                 project.mkdir()
                 # Selection needs no secrets; strict decryption is tested separately.
-                environment["MISE_AGE_STRICT"] = "false"
+                if profile != "personal,personal-linux":
+                    environment["MISE_AGE_STRICT"] = "false"
                 for cwd in (home, ROOT, project):
                     with self.subTest(profile=profile, cwd=cwd):
-                        expected = self.base["tools"] | profile_config["tools"]
+                        expected = self.profile_tools(profile)
                         if cwd == project:
                             (project / "mise.toml").write_text(
                                 '[tools]\n"aqua:starship/starship" = "1.0.0"\n'
@@ -1199,11 +1249,16 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_workstation_profile_can_be_overridden_explicitly(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        for profile, other in (("personal", "work"), ("work", "personal")):
+        for profile, other in (
+            ("personal,personal-macos", "work-macos"),
+            ("work-macos", "personal,personal-macos"),
+            ("personal,personal-linux", "work-macos"),
+        ):
             with self.workstation_home(profile) as (home, environment):
-                environment["MISE_AGE_STRICT"] = "false"
+                if profile != "personal,personal-linux":
+                    environment["MISE_AGE_STRICT"] = "false"
                 result = subprocess.run(
-                    [mise, "--env", f"{other}-macos", "ls", "--current", "--json"],
+                    [mise, "--env", other, "ls", "--current", "--json"],
                     cwd=home, env=environment, capture_output=True, text=True,
                     timeout=30, check=False,
                 )
@@ -1213,10 +1268,9 @@ class MiseConfigurationTests(unittest.TestCase):
                     tool: [record["requested_version"] for record in records]
                     for tool, records in json.loads(result.stdout).items()
                 }
-                other_config = self.personal if other == "personal" else self.work
                 self.assertEqual(
                     selected,
-                    host_tool_versions(self.base["tools"] | other_config["tools"]),
+                    host_tool_versions(self.profile_tools(other)),
                 )
 
     def test_workstation_global_settings_work_without_shell_exports(self) -> None:
@@ -1225,7 +1279,11 @@ class MiseConfigurationTests(unittest.TestCase):
         credential_command = load_toml(
             str(ROOT / self.base["dotfiles"]["~/.config/mise/config.toml"])
         )["settings"]["github"]["credential_command"]
-        for profile in ("personal", "work"):
+        for profile in (
+            "personal,personal-macos",
+            "personal,personal-linux",
+            "work-macos",
+        ):
             with self.workstation_home(profile) as (home, environment):
                 for cwd in (home, ROOT):
                     for setting, expected in (
@@ -1249,7 +1307,11 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_workstation_global_tasks_run_in_the_checkout_with_selected_profile(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        for profile in ("personal", "work"):
+        for profile in (
+            "personal,personal-macos",
+            "personal,personal-linux",
+            "work-macos",
+        ):
             with self.workstation_home(profile) as (home, environment):
                 # Exercise native task loading with a harmless task beside the real
                 # config, without editing the checkout or executing a setup task.
@@ -1260,7 +1322,8 @@ class MiseConfigurationTests(unittest.TestCase):
                     '[tasks.profile-probe]\n'
                     'run = \'printf "%s\\n%s\\n" "$PWD" "$MISE_ENV"\'\n'
                 )
-                environment["MISE_AGE_STRICT"] = "false"
+                if profile != "personal,personal-linux":
+                    environment["MISE_AGE_STRICT"] = "false"
                 # Metadata validates the real tasks' directory; executing the probe
                 # additionally checks native profile propagation to child processes.
                 for cwd in (home, ROOT):
@@ -1279,7 +1342,7 @@ class MiseConfigurationTests(unittest.TestCase):
                     timeout=20, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), [str(ROOT), f"{profile}-macos"])
+                self.assertEqual(result.stdout.splitlines(), [str(ROOT), profile])
 
     def test_work_gcloud_archives_are_verified_on_each_supported_platform(self) -> None:
         # MSF's Google Cloud CLI needs a Python runtime and verified downloads.
@@ -1308,14 +1371,14 @@ class MiseConfigurationTests(unittest.TestCase):
         shared_agent = self.base["bootstrap"]["macos"]["launchd"]["agents"]["aerospace"]
         work_agent = self.work["bootstrap"]["macos"]["launchd"]["agents"]["aerospace"]
         personal_agents = (
-            self.personal.get("bootstrap", {})
+            self.personal_macos.get("bootstrap", {})
             .get("macos", {})
             .get("launchd", {})
             .get("agents", {})
         )
 
         for profile, agent in (
-            (self.personal, personal_agents.get("aerospace", shared_agent)),
+            (self.personal_macos, personal_agents.get("aerospace", shared_agent)),
             (self.work, work_agent),
         ):
             environment = self.base["env"] | profile.get("env", {})

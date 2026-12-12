@@ -1,10 +1,3 @@
-[tools]
-"aqua:aws/aws-cli" = "2.43.7"
-"aqua:opentofu/opentofu" = "1.13.11"
-"npm:@oliverames/mcp-server-for-ynab" = "6.2.1"
-"pipx:ansible-core" = "2.22.1"
-"pipx:ansible-lint" = "26.11.1"
-
 [bootstrap.packages]
 "brew-cask:discord" = { version = "latest", os = "macos" }
 "brew-cask:anki" = { version = "latest", os = "macos" }
@@ -21,25 +14,6 @@ login_shell = "/opt/homebrew/bin/fish"
 [dotfiles]
 "~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
 "~/.config/mise/miserc.toml" = "dotfiles/personal/miserc.toml"
-"~/.gitconfig" = "dotfiles/personal/gitconfig"
-# Merged over the common layer: the profile's model and enabled models win on every apply.
-"~/.pi/agent/settings.json/shared" = { source = "dotfiles/personal/pi/agent/settings.json", merge = true }
-"~/.config/ai-usage/config.toml" = "dotfiles/personal/ai-usage/config.toml"
-"~/.pi/agent/mcp.json" = "dotfiles/personal/pi/agent/mcp.json"
-"~/.pi/agent/AGENTS.md" = "dotfiles/personal/pi/agent/AGENTS.md"
-"~/.agents" = "dotfiles/personal/agents"
-"~/.config/claude-code/profile" = "dotfiles/personal/claude"
-# Claude Code rewrites settings.json (and replaces any link) at runtime, so mise
-# merges only the keys it owns; runtime preferences are seeded once.
-"~/.claude/settings.json/shared" = { source = "dotfiles/personal/claude/settings.json", merge = true }
-"~/.claude/settings.json/defaults" = { source = "dotfiles/personal/claude/settings.defaults.json", merge = "missing" }
-"~/.claude/skills" = { source = "dotfiles/personal/agents/skills", mode = "symlink-each", manifest = "git" }
-# Pi-only skills; Claude-only ones ship in the profile's Claude plugin.
-"~/.pi/agent/skills" = { source = "dotfiles/personal/pi/agent/skills", mode = "symlink-each", manifest = "git" }
-"~/.claude/rules/dotfiles-profile.md" = "dotfiles/personal/claude/ynab.md"
-# agy: the profile's model catalog, default model, MCP servers, and permission rules
-# merge over the common layer; skills and global rules match Claude's.
-"~/.gemini/antigravity-cli/settings.json/shared" = { source = "dotfiles/personal/antigravity/settings.json", merge = true }
-"~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/personal/antigravity/mcp_config.json", merge = true }
-"~/.gemini/antigravity-cli/skills" = { source = "dotfiles/personal/agents/skills", mode = "symlink-each", manifest = "git" }
-"~/.gemini/GEMINI.md" = "dotfiles/personal/claude/ynab.md"
+# Credentials are macOS workstation-only; a checkout alone or Linux profile loads none.
+"~/.config/mise/conf.d/credentials.toml" = "dotfiles/common/mise/credentials.toml"
+"~/.config/mise/config.personal-macos.toml" = "dotfiles/personal/mise-credentials.toml"

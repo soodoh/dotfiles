@@ -10,15 +10,14 @@ export type SocketLike = {
 export type ConnectSocket = (endpoint: string) => SocketLike;
 
 /**
- * Single-flight, key-coalescing JSON-line Unix socket queue shared by agent-state
- * destination adapters. Never throws and never leaves open handles at shutdown.
+ * Single-flight, key-coalescing JSON-line Unix socket queue for the agent-state
+ * adapter. Never throws and never leaves open handles at shutdown.
  */
 export function createSocketQueue<K extends string>(options: {
 	endpoint: string;
 	connect?: ConnectSocket;
 	timeoutMs: number;
 	retryTimeoutMs?: number;
-	halfClose?: boolean;
 }) {
 	const connect: ConnectSocket =
 		options.connect ?? ((endpoint) => net.createConnection(endpoint));
@@ -49,7 +48,6 @@ export function createSocketQueue<K extends string>(options: {
 				socket.on("connect", () => {
 					if (finished) return;
 					socket?.write(line);
-					if (options.halfClose) socket?.end();
 				});
 				socket.on("data", () => finish(true));
 				timer = setTimeout(() => finish(false), timeoutMs);
@@ -86,11 +84,8 @@ export function createSocketQueue<K extends string>(options: {
 	}
 
 	return {
-		enqueue(key: K, line: string, clearKeys?: readonly K[]) {
+		enqueue(key: K, line: string) {
 			if (closed) return;
-			if (clearKeys) {
-				for (const other of clearKeys) pending.delete(other);
-			}
 			// At most one pending report per key; reinsertion preserves order.
 			pending.delete(key);
 			pending.set(key, line);
@@ -102,9 +97,6 @@ export function createSocketQueue<K extends string>(options: {
 			pending.clear();
 			cancelAttempt?.();
 			return true;
-		},
-		async sendImmediate(line: string) {
-			await attempt(line, options.timeoutMs);
 		},
 	};
 }

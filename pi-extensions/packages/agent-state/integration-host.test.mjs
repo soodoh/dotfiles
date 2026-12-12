@@ -25,13 +25,8 @@ const agentDir = process.env.PI_CODING_AGENT_DIR;
 assert.ok(agentDir.startsWith(process.env.HOME));
 mkdirSync(join(process.cwd(), ".git"), { recursive: true });
 const endpoint = join(process.env.TMPDIR, "h.sock");
-const moshiEndpoint = join(process.env.TMPDIR, "m.sock");
 const herdrServer = await startUnixJsonServer(endpoint);
-const moshiServer = await startUnixJsonServer(moshiEndpoint);
 const requests = herdrServer.messages;
-const moshiRequests = moshiServer.messages;
-process.env.MOSHI_SOCKET_PATH = moshiEndpoint;
-const rootTui = ["tui", "outside", "popup"].includes(mode);
 if (mode !== "outside") {
 	process.env.HERDR_ENV = "1";
 	process.env.HERDR_SOCKET_PATH = endpoint;
@@ -108,7 +103,7 @@ const waitForAnswer = () => {
 const tick = async () => {
 	for (let n = 0; n < 3; n++)
 		await new Promise((resolve) => setImmediate(resolve));
-	await Promise.all([herdrServer.waitIdle(), moshiServer.waitIdle()]);
+	await herdrServer.waitIdle();
 };
 const states = () =>
 	requests
@@ -219,7 +214,6 @@ try {
 		await dispatch("session_start", { reason: "startup" });
 		bridge.sessionStarted({ hasUI: mode === "tui", runs: [] });
 		await dispatch("resources_discover", { reason: "startup" });
-		assert.ok(!moshiRequests.some((r) => r.category === "task_complete"));
 		idle = false;
 		await dispatch("agent_start");
 		if (mode === "tui") {
@@ -256,15 +250,11 @@ try {
 				const waiter = pending.pop();
 				await tick();
 				if (mode === "tui") assert.equal(lastState(), "blocked");
-				if (rootTui)
-					assert.equal(moshiRequests.at(-1).category, "approval_required");
 				if (outcome === "error") waiter.reject(new Error("fixture failure"));
 				else waiter.resolve(outcome === "cancel" ? undefined : "answer");
 				await completion;
 				await tick();
 				if (mode === "tui") assert.equal(lastState(), "working");
-				if (rootTui)
-					assert.equal(moshiRequests.at(-1).eventName, "PermissionResolved");
 			}
 		}
 		if (mode === "tui") {
@@ -327,13 +317,9 @@ try {
 				assert.equal(request.params.source, "herdr:pi");
 				assert.equal(request.params.agent, "pi");
 			}
-		} else {
-			assert.deepEqual(requests, []);
-			if (!rootTui) assert.deepEqual(moshiRequests, []);
-		}
-		if (rootTui) {
+
 			// Native notifier batching: no child-process activity remains, but delivery
-			// itself must keep BOTH destinations busy, including outside Herdr.
+			// itself must keep Herdr busy until the parent continuation settles.
 			idle = false;
 			await dispatch("agent_start");
 			const delivered = notifier.deliver({
@@ -354,7 +340,7 @@ try {
 			idle = true;
 			await dispatch("agent_settled");
 			assert.equal(notifier.hasPendingDelivery(), true);
-			assert.ok(!moshiRequests.some((r) => r.category === "task_complete"));
+			assert.equal(lastState(), "working");
 			await Promise.all([
 				delivered,
 				new Promise((resolve) => setTimeout(resolve, 200)),
@@ -362,7 +348,7 @@ try {
 			await tick();
 			assert.equal(pendingMessages, true);
 			assert.equal(notifier.hasPendingDelivery(), true);
-			assert.ok(!moshiRequests.some((r) => r.category === "task_complete"));
+			assert.equal(lastState(), "working");
 			pendingMessages = false;
 			idle = false;
 			await dispatch("agent_start");
@@ -373,35 +359,24 @@ try {
 			});
 			idle = true;
 			await dispatch("agent_settled");
-			assert.equal(
-				moshiRequests.filter((r) => r.category === "task_complete").length,
-				1,
-			);
-			const count = moshiRequests.length;
+			assert.equal(lastState(), "idle");
+			const settledCount = requests.length;
 			await dispatch("agent_settled");
-			assert.equal(moshiRequests.length, count);
+			assert.equal(requests.length, settledCount);
 			// Restore authoritative activity without the Herdr bridge at all.
 			activeRuns.set("restored", { id: "restored", agent: "fixture" });
 			await shutdown();
 			await load();
 			await dispatch("session_start", { reason: "reload" });
 			await dispatch("resources_discover", { reason: "reload" });
-			assert.equal(moshiRequests.at(-1).category, "session_started");
-			assert.equal(
-				moshiRequests.filter((r) => r.category === "task_complete").length,
-				1,
-			);
-			assert.ok(!moshiRequests.some((r) => r.category === "session_ended"));
-			assert.ok(
-				!JSON.stringify(moshiRequests).includes("sensitive fixture title"),
-			);
-			assert.ok(moshiRequests.every((r) => r.sessionId === "session-uuid"));
+			assert.equal(lastState(), "working");
+			assert.ok(!JSON.stringify(requests).includes("sensitive fixture title"));
+		} else {
+			assert.deepEqual(requests, []);
 		}
 	}
 } finally {
 	await shutdown();
-	await Promise.all([herdrServer.close(), moshiServer.close()]);
+	await herdrServer.close();
 }
-console.log(
-	`PASS ${mode} (${profile}): ${requests.length} Herdr and ${moshiRequests.length} Moshi reports`,
-);
+console.log(`PASS ${mode} (${profile}): ${requests.length} Herdr reports`);

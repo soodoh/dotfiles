@@ -469,11 +469,11 @@ def main(
     refresh = bool(args)
     is_darwin = sys.platform == "darwin" if darwin is None else darwin
     if not is_darwin or env.env_get("MISE_ENV") not in {
-        "personal-macos",
+        "personal,personal-macos",
         "work-macos",
     }:
         print(
-            "Choose personal-macos or work-macos on the Mac before maintaining Tailscale.",
+            "Choose personal,personal-macos or work-macos on the Mac before maintaining Tailscale.",
             file=sys.stderr,
         )
         return 2

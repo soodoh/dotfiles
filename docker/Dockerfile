@@ -1,0 +1,33 @@
+FROM ghcr.io/jdx/mise:2026.12.7-debian@sha256:84fba5201a45a7ec3bde239717cc14b6b6e24239d33d6c98320f5d3d72ca18f5
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      build-essential \
+      fish \
+      locales \
+      node-gyp \
+      openssh-client \
+      procps \
+      python3 \
+      tzdata \
+    && sed -i '/^# *en_US.UTF-8 UTF-8/s/^# *//' /etc/locale.gen \
+    && locale-gen \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 dev \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/dev --shell /usr/bin/fish dev
+
+ENV LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    MISE_DATA_DIR=/home/dev/.local/share/mise \
+    MISE_CONFIG_DIR=/home/dev/.config/mise \
+    MISE_CACHE_DIR=/home/dev/.cache/mise \
+    MISE_STATE_DIR=/home/dev/.local/state/mise \
+    PATH=/home/dev/.local/share/mise/shims:/home/dev/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+USER dev
+WORKDIR /home/dev
+
+CMD ["/usr/bin/fish"]

@@ -1,8 +1,9 @@
 # mise development environments
 
-This repository is the canonical configuration for two explicit macOS profiles:
+This repository is the canonical configuration for three explicit profiles:
 
-- `personal-macos`
+- `personal,personal-macos`
+- `personal,personal-linux`
 - `work-macos`
 
 The shared mise layer owns pinned runtimes, portable tools, common dotfiles, macOS defaults, packages, LaunchAgents, and lifecycle tasks. Each profile owns its identity, agent configuration, complete skill catalog, applications, and credential policy.
@@ -79,14 +80,15 @@ chmod 600 ~/.config/mise/age.txt
   bootstrap installs packages:
 
 ```bash
-mise --env personal-macos dot apply --yes
+mise --env personal,personal-macos dot apply --yes
+# Or on personal Linux: mise --env personal,personal-linux dot apply --yes
 # Or on the work Mac: mise --env work-macos dot apply --yes
 mise bootstrap
 ```
 
 Global `miserc.toml` now selects the profile for plain `mise bootstrap`; no Fish
-profile or `MISE_ENV` export is needed. `mise --env personal-macos bootstrap` (or
-`work-macos`) also works when you want to select the profile explicitly.
+profile or `MISE_ENV` export is needed. `mise --env personal,personal-macos bootstrap`
+(or `personal,personal-linux` / `work-macos`) also works when you want to select the profile explicitly.
 
 Run `mise dot apply` and `mise bootstrap` (which applies dotfiles too) from this
 checkout, `~/Projects/dotfiles`, not from `~` or through `~/.local/share/dotfiles`.
@@ -113,8 +115,8 @@ Mise uses its standard `~/.config/mise` directory, without Fish-specific configu
 overrides. Shared bootstrap links this checkout as `conf.d/dotfiles`, plus the three
 committed `mise*.lock` files beside global `config.toml`: folder fragments share the
 enclosing global directory's lockfiles. Each explicit profile links its own
-`dotfiles/{personal,work}/miserc.toml` as global `miserc.toml`, selecting
-`personal-macos` or `work-macos` before config discovery. There is no default profile
+`dotfiles/{personal,work}/miserc*.toml` as global `miserc.toml`, selecting
+`personal,personal-macos`, `personal,personal-linux`, or `work-macos` before config discovery. There is no default profile
 in the checkout. `--env` can override the installed choice, including outside this
 repository; project `.miserc.toml` files can override it too.
 
@@ -132,7 +134,8 @@ After pulling the credential-config split, install the new global links once fro
 this checkout (choose your profile):
 
 ```bash
-mise --env personal-macos dot apply --yes
+mise --env personal,personal-macos dot apply --yes
+# Or: mise --env personal,personal-linux dot apply --yes
 # Or: mise --env work-macos dot apply --yes
 ```
 
@@ -196,10 +199,10 @@ Both profiles install the same mise-pinned Claude Code. On an already configured
 Mac, run these from this checkout (use `work-macos` on the work Mac):
 
 ```bash
-mise --env personal-macos install aqua:anthropics/claude-code
-mise --env personal-macos dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
+mise --env personal,personal-macos install aqua:anthropics/claude-code
+mise --env personal,personal-macos dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
   '~/.claude/settings.json' '~/.claude/skills' '~/.claude/agents' '~/.claude/rules/dotfiles-profile.md'
-mise --env personal-macos run configure:terminal-browser-skill
+mise --env personal,personal-macos run configure:terminal-browser-skill
 ```
 
 Open a fresh Fish shell and run `claude auth login` with the account approved
@@ -368,10 +371,10 @@ separate weekly PR that requires manual merge).
 On an already configured Mac (use `work-macos` on the work Mac):
 
 ```bash
-mise --env personal-macos install http:agy npm:@upstash/context7-mcp
-mise --env personal-macos dot apply '~/.gemini/antigravity-cli/settings.json' \
+mise --env personal,personal-macos install http:agy npm:@upstash/context7-mcp
+mise --env personal,personal-macos dot apply '~/.gemini/antigravity-cli/settings.json' \
   '~/.gemini/config/mcp_config.json' '~/.gemini/antigravity-cli/skills' '~/.gemini/GEMINI.md'
-mise --env personal-macos run configure:agy-hooks
+mise --env personal,personal-macos run configure:agy-hooks
 ```
 
 No sign-in is needed: agy runs in Gemini API key mode against CLIProxyAPI.
@@ -458,17 +461,6 @@ for installation and usage.
 - Open `pi` for the first time: no `/login` is needed. Pi reaches CLIProxyAPI through
   the mise environment, and accounts are signed in at CLIProxyAPI's dashboard
   (`<base>/management.html`).
-- Pair [Moshi hooks](https://getmoshi.app/docs/hooks) once per Mac:
-    - mise installs the Homebrew formula; the shared `mise.toml` LaunchAgent runs it through `mise exec`, supplying mise's tool PATH without shell activation. Bootstrap registers and starts `dev.mise.moshi-hook`; do not also start the Homebrew service.
-    - Copy the pairing token from **Settings > Hooks** in the Moshi app, then run the following locally (not over SSH):
-
-      ```bash
-      moshi-hook pair --token "$(pbpaste)"
-      moshi-hook status
-      ```
-
-    - Bootstrap already installs the Claude hooks, and Pi uses its local extension, so do not run a bare `moshi-hook install`; it also generates Pi hooks that this setup disables.
-    - If the running daemon does not pick up the new pairing, restart it with `launchctl kickstart -k "gui/$(id -u)/dev.mise.moshi-hook"`, then check `moshi-hook status` again. This is a troubleshooting restart, not a required service-start step after bootstrap.
 
 ### Manual steps for Work macOS
 
@@ -551,7 +543,7 @@ there is time to read warnings and errors.
 Apply pauses running managed services only when they hold a planned removal
 open. Other services with stale executables restart after verified pruning;
 current services that do not block a removal stay running. This covers
-AeroSpace, SketchyBar, Borders, Colima/Lima, Moshi Hook, and the work-only GOST
+AeroSpace, SketchyBar, Borders, Colima/Lima, and the work-only GOST
 proxy. The root Tailscale daemon is outside Homebrew and is not restarted
 by cleanup. Colima is shut down gracefully. Cleanup attempts to restore
 stopped services even if pruning fails, and reports any removals still pending.
@@ -571,7 +563,7 @@ cleanup does not stop processes or restart services there.
 For routine workstation upgrades, run locally with the selected macOS profile:
 
 ```bash
-mise --env personal-macos run upgrade
+mise --env personal,personal-macos run upgrade
 mise --env work-macos run upgrade
 ```
 
@@ -632,11 +624,13 @@ Encrypted environment values are workstation-only native global configuration:
 | `dotfiles/personal/mise-credentials.toml` | `~/.config/mise/config.personal-macos.toml` |
 | `dotfiles/work/mise-credentials.toml` | `~/.config/mise/config.work-macos.toml` |
 
-Both profile files are linked, but mise loads only the selected profile's values.
-The work file also owns its proxy and certificate environment. `age.strict = true`
-remains enabled: installed workstations fail closed on missing or invalid identities,
-inside and outside the checkout, without Fish exports. The separate global
-`config.toml` remains settings-only and supplies the host-aware GitHub credential command.
+Each macOS profile links only the shared credential file and its own profile
+overlay (`personal,personal-linux` links none, so containers and headless Linux
+hosts need no `age.txt`). The work file also owns its proxy and certificate
+environment. `age.strict = true` remains enabled: macOS workstations fail closed
+on missing or invalid identities, inside and outside the checkout, without Fish
+exports. The separate global `config.toml` remains settings-only and supplies
+the host-aware GitHub credential command.
 
 A fresh dependency checkout does not load these workstation files. Renovate (trusted
 or safe mode) and CI can generate locks without an age identity, decryption overrides,

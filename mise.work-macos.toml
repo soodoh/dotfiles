@@ -128,6 +128,9 @@ fi
 [dotfiles]
 "~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
 "~/.config/mise/miserc.toml" = "dotfiles/work/miserc.toml"
+# Credentials are macOS workstation-only; a checkout alone or Linux profile loads none.
+"~/.config/mise/conf.d/credentials.toml" = "dotfiles/common/mise/credentials.toml"
+"~/.config/mise/config.work-macos.toml" = "dotfiles/work/mise-credentials.toml"
 "~/.gitconfig" = "dotfiles/work/gitconfig"
 # Merged over the common layer: the profile's model and enabled models win on every apply.
 "~/.pi/agent/settings.json/shared" = { source = "dotfiles/work/pi/agent/settings.json", merge = true }

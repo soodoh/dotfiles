@@ -99,13 +99,11 @@ test("upstream supervisor attention stays working; only the parent's prompt bloc
 		HERDR_ENV: process.env.HERDR_ENV,
 		HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
 		HERDR_PANE_ID: process.env.HERDR_PANE_ID,
-		MOSHI_SOCKET_PATH: process.env.MOSHI_SOCKET_PATH,
 		PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
 	};
 	process.env.HERDR_ENV = "1";
 	process.env.HERDR_SOCKET_PATH = herdrSocket;
 	process.env.HERDR_PANE_ID = "fixture";
-	process.env.MOSHI_SOCKET_PATH = join(dir, "unused-moshi.sock");
 	process.env.PI_SUBAGENT_CHILD = "0";
 
 	const bus = events();

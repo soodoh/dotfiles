@@ -29,9 +29,11 @@ def load_module() -> ModuleType:
 
 def write_minimal_repository(root: Path) -> None:
     (root / "mise.toml").write_text("[tool_config]\nlocked = true\n")
-    for profile in ("personal-macos", "work-macos"):
+    for profile in ("personal", "work-macos"):
         (root / f"mise.{profile}.toml").write_text("[tools]\n")
-    for name in ("mise.lock", "mise.personal-macos.lock", "mise.work-macos.lock"):
+    for overlay in ("personal-macos", "personal-linux"):
+        (root / f"mise.{overlay}.toml").write_text("")
+    for name in ("mise.lock", "mise.personal.lock", "mise.work-macos.lock"):
         (root / name).write_bytes(VALID_LOCK)
 
 
@@ -430,7 +432,7 @@ class MiseLockTests(unittest.TestCase):
             self.assertIn("checksum", str(error.exception))
 
     def test_check_reports_missing_or_malformed_input_file(self) -> None:
-        for name in ("mise.work-macos.lock", "mise.personal-macos.toml"):
+        for name in ("mise.work-macos.lock", "mise.personal.toml", "mise.personal-linux.toml"):
             for content in (None, 'tools = ['):
                 with self.subTest(name=name, content=content), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -482,22 +484,22 @@ class MiseLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "mise.lock").write_bytes(b"same")
-            (root / "mise.personal-macos.lock").write_bytes(b"old")
+            (root / "mise.personal.lock").write_bytes(b"old")
             candidates = {
                 "mise.lock": b"same",
-                "mise.personal-macos.lock": b"new",
+                "mise.personal.lock": b"new",
                 "mise.work-macos.lock": b"new",
             }
             self.assertEqual(
                 self.module.plan_changes(root, candidates, self.module.LOCK_FILES),
-                ("mise.personal-macos.lock", "mise.work-macos.lock"),
+                ("mise.personal.lock", "mise.work-macos.lock"),
             )
 
     def test_profile_results_must_agree_on_shared_lock(self) -> None:
         agreeing = {
-            "personal-macos": {
+            "personal": {
                 "mise.lock": VALID_LOCK,
-                "mise.personal-macos.lock": b"[tools.personal]\n",
+                "mise.personal.lock": b"[tools.personal]\n",
             },
             "work-macos": {
                 "mise.lock": VALID_LOCK,
@@ -514,7 +516,7 @@ class MiseLockTests(unittest.TestCase):
                 "mise.lock": b"[tools.different]\n",
             },
         }
-        with self.assertRaisesRegex(RuntimeError, "personal-macos and work-macos"):
+        with self.assertRaisesRegex(RuntimeError, "personal and work-macos"):
             self.module.merge_profile_lockfiles(disagreeing)
 
     def test_profile_generation_uses_an_isolated_unlocked_copy(self) -> None:
@@ -537,7 +539,7 @@ class MiseLockTests(unittest.TestCase):
                     tuple(command[3:]),
                     (
                         "--env",
-                        "personal-macos",
+                        "personal",
                         "lock",
                         "--quiet",
                         "--platform",
@@ -547,7 +549,7 @@ class MiseLockTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
             generated = self.module.generate_profile_lockfiles(
-                root, "personal-macos", run_command=fake_run
+                root, "personal", run_command=fake_run
             )
             self.assertEqual(generated["mise.lock"], VALID_LOCK)
             self.assertEqual(len(observed_roots), 1)
@@ -565,7 +567,7 @@ class MiseLockTests(unittest.TestCase):
 
             def invalid_toml_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
                 stage = Path(kwargs["cwd"])
-                personal_lock = stage / "mise.personal-macos.lock"
+                personal_lock = stage / "mise.personal.lock"
                 if personal_lock.exists():
                     personal_lock.write_bytes(b"not toml = [")
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
@@ -582,7 +584,7 @@ class MiseLockTests(unittest.TestCase):
             changed_content = b"[tools.changed]\n"
             candidates = {
                 "mise.lock": VALID_LOCK,
-                "mise.personal-macos.lock": changed_content,
+                "mise.personal.lock": changed_content,
                 "mise.work-macos.lock": VALID_LOCK,
             }
             replacements: list[str] = []
@@ -595,10 +597,10 @@ class MiseLockTests(unittest.TestCase):
             changed = self.module.publish_candidates(
                 root, candidates, self.module.LOCK_FILES
             )
-            self.assertEqual(changed, ("mise.personal-macos.lock",))
-            self.assertEqual(replacements, ["mise.personal-macos.lock"])
+            self.assertEqual(changed, ("mise.personal.lock",))
+            self.assertEqual(replacements, ["mise.personal.lock"])
             self.assertEqual(
-                (root / "mise.personal-macos.lock").read_bytes(), changed_content
+                (root / "mise.personal.lock").read_bytes(), changed_content
             )
 
     def test_failed_update_never_unlocks_the_tracked_configuration(self) -> None:
@@ -662,7 +664,7 @@ class MiseLockTests(unittest.TestCase):
                 '[tools]\n"http:work-only" = "3.0.0"\n'
             )
             self.module.MANUAL_MERGE_TOOLS = {
-                "personal-macos": ("http:shared",),
+                "personal": ("http:shared",),
                 "work-macos": ("http:work-only",),
             }
             upgrade_calls: list[tuple[str, ...]] = []
@@ -684,7 +686,7 @@ class MiseLockTests(unittest.TestCase):
             self.assertEqual(
                 upgrade_calls,
                 [
-                    ("--env", "personal-macos", "upgrade", "--bump", "http:shared"),
+                    ("--env", "personal", "upgrade", "--bump", "http:shared"),
                     ("--env", "work-macos", "upgrade", "--bump", "http:work-only"),
                 ],
             )
@@ -693,7 +695,7 @@ class MiseLockTests(unittest.TestCase):
                 [
                     (
                         "--env",
-                        "personal-macos",
+                        "personal",
                         "lock",
                         "--quiet",
                         "--platform",

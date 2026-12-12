@@ -14,13 +14,10 @@ if (process.argv[2] !== "worker") {
 	runSessionWorker(process.argv[2], new URL(import.meta.url));
 } else {
 	const herdrEndpoint = join(process.env.TMPDIR, "h.sock");
-	const moshiEndpoint = join(process.env.TMPDIR, "m.sock");
 	const herdrServer = await startUnixJsonServer(herdrEndpoint);
-	const moshiServer = await startUnixJsonServer(moshiEndpoint);
 	process.env.HERDR_ENV = "1";
 	process.env.HERDR_SOCKET_PATH = herdrEndpoint;
 	process.env.HERDR_PANE_ID = "w1:p1";
-	process.env.MOSHI_SOCKET_PATH = moshiEndpoint;
 	const jiti = await createHostJiti(
 		fileURLToPath(
 			new URL("../../node_modules/pi-subagents/package.json", import.meta.url),
@@ -39,8 +36,6 @@ if (process.argv[2] !== "worker") {
 		herdrServer.messages
 			.filter((r) => r.method === "pane.report_agent")
 			.map((r) => r.params.state);
-	const completions = () =>
-		moshiServer.messages.filter((r) => r.category === "task_complete");
 	const entered = Promise.withResolvers();
 	const releaseSibling = Promise.withResolvers();
 	const firstResponse = Promise.withResolvers();
@@ -100,7 +95,7 @@ if (process.argv[2] !== "worker") {
 	try {
 		const running = fixture.session.prompt("Initial work");
 		while (!requests) await new Promise((resolve) => setImmediate(resolve));
-		await Promise.all([herdrServer.waitIdle(30), moshiServer.waitIdle(30)]);
+		await herdrServer.waitIdle(30);
 		assert.equal(states().at(-1), "working");
 		const before = states().length;
 		firstResponse.resolve();
@@ -115,14 +110,12 @@ if (process.argv[2] !== "worker") {
 			"Native deferred actions changed visibility; revisit the liveness requirement",
 		);
 		assert.ok(!states().slice(before).includes("idle"));
-		assert.deepEqual(completions(), []);
 		releaseSibling.resolve();
 		await running;
-		await Promise.all([herdrServer.waitIdle(30), moshiServer.waitIdle(30)]);
+		await herdrServer.waitIdle(30);
 		assert.equal(requests, 2);
 		assert.equal(starts, 2);
 		assert.deepEqual(states().slice(before), ["idle"]);
-		assert.equal(completions().length, 1);
 		assert.deepEqual(fixture.errors, []);
 		await fixture.session.extensionRunner.emit({
 			type: "session_shutdown",
@@ -131,7 +124,7 @@ if (process.argv[2] !== "worker") {
 	} finally {
 		releaseActivity();
 		fixture.session.dispose();
-		await Promise.all([herdrServer.close(), moshiServer.close()]);
+		await herdrServer.close();
 	}
 	console.log(
 		"PASS agent state: native deferred settled wake, slow sibling and authoritative handoff liveness",

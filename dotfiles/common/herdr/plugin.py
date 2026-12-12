@@ -246,8 +246,8 @@ def reconcile(action, pin, spec, *, host: Host = DEFAULT_HOST):
         return
     if host.system() == "Darwin":
         require(
-            host.env_get("MISE_ENV") in ("personal-macos", "work-macos"),
-            "choose --env personal-macos or --env work-macos",
+            host.env_get("MISE_ENV") in ("personal,personal-macos", "work-macos"),
+            "choose --env personal,personal-macos or --env work-macos",
         )
     require(
         isinstance(pin, str) and SHA.fullmatch(pin),
