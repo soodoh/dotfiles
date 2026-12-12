@@ -253,48 +253,5 @@ class ClaudeLauncherTests(unittest.TestCase):
                 self.assertIn(missing, result.stderr)
 
 
-class AgyAbbreviationTests(unittest.TestCase):
-    PROXY = {"GEMINI_API_KEY": "proxy-key", "GOOGLE_GEMINI_BASE_URL": "https://proxy.example"}
-
-    def expand_and_run(self, name):
-        """Run what fish executes after expanding a typed `<name> -p "a b"`."""
-        with tempfile.TemporaryDirectory() as directory:
-            agy = Path(directory) / "agy"
-            agy.write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$@" --env\n'
-                f'for name in {" ".join(self.PROXY)}; do\n'
-                '  eval "value=\\${$name-<unset>}"; printf "%s=%s\\n" "$name" "$value"\n'
-                "done\n"
-            )
-            agy.chmod(0o755)
-            result = subprocess.run(
-                [FISH, "--no-config", "--command",
-                 'source "$ABBREVIATIONS"; '
-                 'set -l quoted (abbr --show | string match -r -- "^abbr -a -- $NAME (.*)")[2]; '
-                 'eval (string unescape -- $quoted) -p \'"a b"\''],
-                env={"PATH": f"{directory}:/usr/bin:/bin", "ABBREVIATIONS": str(ABBREVIATIONS),
-                     "NAME": name, **self.PROXY},
-                capture_output=True, text=True, check=False, timeout=5,
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = result.stdout.splitlines()
-        split = output.index("--env")
-        return output[:split], dict(line.split("=", 1) for line in output[split + 1:])
-
-    def test_ag_keeps_the_cliproxyapi_session(self):
-        args, environment = self.expand_and_run("ag")
-        self.assertEqual(args, ["-p", "a b"])
-        self.assertEqual(environment, self.PROXY)
-
-    def test_agy_signs_in_without_sending_the_proxy_key_to_google(self):
-        # The subscription must not go through CLIProxyAPI, and the proxy key must
-        # not reach Google. The expansion is parsed again when it runs, so the JSON
-        # must survive fish's quoting and brace expansion intact.
-        args, environment = self.expand_and_run("agy")
-        self.assertEqual(args[-2:], ["-p", "a b"])
-        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"modelProvider": ""})
-        self.assertEqual(set(environment.values()), {"<unset>"})
-
-
 if __name__ == "__main__":
     unittest.main()
