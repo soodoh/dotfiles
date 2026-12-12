@@ -1,4 +1,5 @@
 {
+  "altScreenMode": "always",
   "colorScheme": "dark",
   "editorMode": "vim",
   "vimInsertFirst": true,
