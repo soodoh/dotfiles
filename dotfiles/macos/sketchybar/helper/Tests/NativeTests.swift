@@ -151,7 +151,7 @@ final class NativeTests {
     let bar = try controller().bar
     let state: BarState = try bar.query("bar")
     var checked = 0
-    for name in state.items.filter(accountItem) {
+    for name in state.items.filter(usageBarItem) {
       let item: ItemState = try bar.query(name)
       let frames = (item.boundingRects ?? [:]).values.filter { $0.origin[0] > -9000 }
       guard !frames.isEmpty, item.geometry?.scrollTexts != "on" else { continue }
@@ -256,7 +256,7 @@ final class NativeTests {
         controller, host: host, display: display, key: key, point: center(rect))
       let provider: ItemState = try bar.query("notch.ai_usage.providers")
       let state: BarState = try bar.query("bar")
-      let names = state.items.filter { $0.hasPrefix("notch.") && accountItem($0) }
+      let names = state.items.filter { $0.hasPrefix("notch.") && usageBarItem($0) }
       let drawings = try names.map {
         ($0, try bar.query($0, as: ItemState.self).geometry?.drawing ?? "on")
       }

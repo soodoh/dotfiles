@@ -14,6 +14,7 @@ struct NotchUsageGroup {
       overlays[part] = try bar.query("\(name).\(part)")
     }
   }
+  var isProviderIcon: Bool { providerIconItem(name) }
   var isFraction: Bool { overlays["top"] != nil && overlays["bottom"] != nil }
   /// A one-line item whose reset time is drawn by its suffix overlay.
   var hasReset: Bool { !isFraction && overlays["suffix"] != nil }
@@ -23,7 +24,7 @@ struct NotchUsageGroup {
     let inline = " " + overlayText("suffix")
     return label.hasSuffix(inline) ? String(label.dropLast(inline.count)) : label
   }
-  var separator: Bool { item.icon?.drawing == "on" }
+  var separator: UsageSeparator { UsageSeparator(item: item) }
   /// Glyphs never contain spaces; inline labels append text after one.
   var glyph: String { String((item.label?.value ?? "").prefix { $0 != " " }) }
   /// Overlays keep their text while hidden, so either mode can be restored.
@@ -61,8 +62,17 @@ private func applyFractionOverlays(
   if preserveScrolling {
     return ["label=\(icon)", "label.color=\(hostColor)"]
   }
+  if icon.isEmpty {
+    // SketchyBar collapses empty dynamic labels to zero width, ignoring padding.
+    // Reserve the overlay area via a fixed label width while keeping the item dynamic.
+    return [
+      "label=", "label.color=\(hostColor)", "label.width=\(geometry.reserved)",
+      "label.padding_right=0",
+    ]
+  }
   return [
-    "label=\(icon)", "label.color=\(hostColor)", "label.padding_right=\(geometry.reserved)",
+    "label=\(icon)", "label.color=\(hostColor)", "label.width=dynamic",
+    "label.padding_right=\(geometry.reserved)",
   ]
 }
 
@@ -81,7 +91,8 @@ private func applyResetOverlay(
   p.append("position=\(notch ? "e" : "right")")
   c.set("\(name).suffix", p)
   return [
-    "label=\(hostLabel)", "label.color=\(color)", "label.padding_right=\(geometry.reserved)",
+    "label=\(hostLabel)", "label.color=\(color)", "label.width=dynamic",
+    "label.padding_right=\(geometry.reserved)",
   ]
 }
 
@@ -104,7 +115,8 @@ extension BarController {
       var previous = anchor
       for (index, entry) in entries.enumerated() {
         let name = prefix + "ai_usage." + entry.itemId
-        let separator = index > 0
+        let separator = entry.separator
+        let pad = separator.iconPadding
         let trailing = index == entries.count - 1 ? BarStyle.gutter : 0
         let itemPaddingLeft = notch && index == 0 ? BarStyle.notchInset : 0
         wanted.insert(name)
@@ -116,12 +128,11 @@ extension BarController {
           [
             "position=\(notch ? "e" : "right")", "drawing=on", "width=dynamic",
             "padding_left=\(itemPaddingLeft)", "padding_right=0", "background.drawing=off",
-            "icon=·", "icon.drawing=\(separator ? "on" : "off")", "icon.width=dynamic",
-            "icon.color=\(palette.dimmed)", "icon.padding_left=\(Usage.separatorPadding.left)",
-            "icon.padding_right=\(Usage.separatorPadding.right)",
-            "label.drawing=on", "label.width=dynamic",
-            "label.padding_left=\(separator ? 0 : BarStyle.gutter)", "update_freq=0",
-            "updates=on", "click_script=",
+            "icon=\(separator.glyph)", "icon.drawing=\(separator.iconDrawing ? "on" : "off")",
+            "icon.width=dynamic", "icon.color=\(palette.dimmed)",
+            "icon.padding_left=\(pad.left)", "icon.padding_right=\(pad.right)",
+            "label.drawing=on", "label.padding_left=\(separator.labelPaddingLeft)",
+            "update_freq=0", "updates=on", "click_script=",
           ]
         // Notch font size and scroll caps belong to layout; keep them across refreshes.
         if !notch || !state.items.contains(name) {
@@ -131,85 +142,106 @@ extension BarController {
           ]
         }
         var sequence = [name]
-        if case .fraction(let top, let topLevel, let bottom, let bottomLevel, let suffix) =
-          entry.compact
-        {
-          let overlays = ["top", "bottom", "suffix"].map { "\(name).\($0)" }
-          for overlay in overlays {
-            wanted.insert(overlay)
-            if !state.items.contains(overlay) { c.command("--clone", overlay, anchor) }
-          }
-          let scrolling =
-            notch
-            && ["top", "bottom"].contains { part in
-              let overlay = "\(name).\(part)"
-              guard state.items.contains(overlay) else { return false }
-              return (try? bar.query(overlay, as: ItemState.self))?.geometry?.scrollTexts == "on"
-            }
-          let geometry = FractionGeometry(
-            icon: entry.icon, top: top, bottom: bottom, suffix: suffix, size: size,
-            separator: separator, itemPaddingLeft: itemPaddingLeft, trailing: trailing,
-            rtl: !notch)
-          let hostColor = topLevel == .dim && bottomLevel == .dim ? palette.dimmed : palette.accent
-          properties += applyFractionOverlays(
-            name: name, icon: entry.icon,
-            top: (top, palette.color(topLevel)),
-            bottom: (bottom, palette.color(bottomLevel)),
-            suffix: (suffix, hostColor),
-            geometry: geometry, notch: notch, hostColor: hostColor,
-            preserveScrolling: scrolling, commands: &c)
-          sequence = notch ? overlays + [name] : [name] + overlays
-        } else if case .text(let text, let level) = entry.compact,
-          let (value, reset) = splitReset(text)
-        {
-          let overlay = name + ".suffix"
-          wanted.insert(overlay)
-          // The notch layout may have switched a reset item to inline scrolling; keep its choice.
-          // A suffix left by a stacked fraction says nothing about that.
-          var inline = false
-          if notch, state.items.contains(overlay), !state.items.contains(name + ".top") {
-            inline = try bar.query(overlay, as: ItemState.self).geometry?.drawing == "off"
-          }
-          if !state.items.contains(overlay) { c.command("--clone", overlay, anchor) }
-          let label = "\(entry.icon)\(iconGap(entry.icon))\(value)"
-          let color = palette.color(level)
-          if inline {
-            c.set(overlay, ["drawing=off", "label=\(reset)", "label.color=\(color)"])
-            properties += [
-              "label=\(label) \(reset)", "label.color=\(color)", "label.padding_right=\(trailing)",
-            ]
-          } else {
-            let geometry = ResetGeometry(
-              label: label, reset: reset, size: size, separator: separator,
-              itemPaddingLeft: itemPaddingLeft, trailing: trailing, rtl: !notch)
-            properties += applyResetOverlay(
-              name: name, hostLabel: label, reset: reset, color: color,
-              geometry: geometry, notch: notch, commands: &c)
-          }
-          sequence = notch ? [overlay, name] : [name, overlay]
-        } else if case .text(let text, let level) = entry.compact {
+        switch entry.kind {
+        case .providerIcon(let dimmed):
           properties += [
-            "label=\(entry.icon)\(iconGap(entry.icon))\(text)",
-            "label.color=\(palette.color(level))", "label.padding_right=\(trailing)",
+            "label=\(entry.icon)",
+            "label.color=\(dimmed ? palette.dimmed : palette.accent)",
+            "label.width=dynamic",
+            "label.padding_right=\(Usage.groupIconGap)",
           ]
-        }
-        c.set(name, properties)
-        addPopupHost(name, height: 16, to: &c)
-        for item in sequence {
-          c.command("--move", item, notch ? "after" : "before", previous)
-          previous = item
-        }
-        for (rowIndex, usageRow) in entry.popup.enumerated() {
-          let row = PopupRow(usageRow)
-          let hasSubtitle =
-            row.kind == .header && rowIndex + 1 < entry.popup.count
-            && entry.popup[rowIndex + 1].kind == PopupRow.Kind.subtitle.rawValue
-          let detail = name + ".detail.\(rowIndex)"
-          wanted.insert(detail)
-          if !state.items.contains(detail) { c.command("--add", "item", detail, "popup." + name) }
-          let click = row.action.map { script(["action"] + $0.arguments) } ?? ""
-          c.set(detail, row.properties(palette: palette, clickScript: click, hasSubtitle: hasSubtitle))
-          if rowIndex > 0 { c.command("--move", detail, "after", name + ".detail.\(rowIndex - 1)") }
+          c.set(name, properties)
+          for item in sequence {
+            c.command("--move", item, notch ? "after" : "before", previous)
+            previous = item
+          }
+        case .account(let compact, let popup):
+          if case .fraction(let top, let topLevel, let bottom, let bottomLevel, let suffix) =
+            compact
+          {
+            let overlays = ["top", "bottom", "suffix"].map { "\(name).\($0)" }
+            for overlay in overlays {
+              wanted.insert(overlay)
+              if !state.items.contains(overlay) { c.command("--clone", overlay, anchor) }
+            }
+            let scrolling =
+              notch
+              && ["top", "bottom"].contains { part in
+                let overlay = "\(name).\(part)"
+                guard state.items.contains(overlay) else { return false }
+                return (try? bar.query(overlay, as: ItemState.self))?.geometry?.scrollTexts == "on"
+              }
+            let geometry = FractionGeometry(
+              icon: entry.icon, top: top, bottom: bottom, suffix: suffix, size: size,
+              separator: separator, itemPaddingLeft: itemPaddingLeft, trailing: trailing,
+              rtl: !notch)
+            let hostColor =
+              topLevel == .dim && bottomLevel == .dim ? palette.dimmed : palette.accent
+            properties += applyFractionOverlays(
+              name: name, icon: entry.icon,
+              top: (top, palette.color(topLevel)),
+              bottom: (bottom, palette.color(bottomLevel)),
+              suffix: (suffix, hostColor),
+              geometry: geometry, notch: notch, hostColor: hostColor,
+              preserveScrolling: scrolling, commands: &c)
+            sequence = notch ? overlays + [name] : [name] + overlays
+          } else if case .text(let text, let level) = compact,
+            let (value, reset) = splitReset(text)
+          {
+            let overlay = name + ".suffix"
+            wanted.insert(overlay)
+            // The notch layout may have switched a reset item to inline scrolling; keep its choice.
+            // A suffix left by a stacked fraction says nothing about that.
+            var inline = false
+            if notch, state.items.contains(overlay), !state.items.contains(name + ".top") {
+              inline = try bar.query(overlay, as: ItemState.self).geometry?.drawing == "off"
+            }
+            if !state.items.contains(overlay) { c.command("--clone", overlay, anchor) }
+            let label = entry.icon.isEmpty ? value : "\(entry.icon)\(iconGap(entry.icon))\(value)"
+            let color = palette.color(level)
+            if inline {
+              c.set(overlay, ["drawing=off", "label=\(reset)", "label.color=\(color)"])
+              properties += [
+                "label=\(label) \(reset)", "label.color=\(color)", "label.width=dynamic",
+                "label.padding_right=\(trailing)",
+              ]
+            } else {
+              let geometry = ResetGeometry(
+                label: label, reset: reset, size: size, separator: separator,
+                itemPaddingLeft: itemPaddingLeft, trailing: trailing, rtl: !notch)
+              properties += applyResetOverlay(
+                name: name, hostLabel: label, reset: reset, color: color,
+                geometry: geometry, notch: notch, commands: &c)
+            }
+            sequence = notch ? [overlay, name] : [name, overlay]
+          } else if case .text(let text, let level) = compact {
+            let label = entry.icon.isEmpty ? text : "\(entry.icon)\(iconGap(entry.icon))\(text)"
+            properties += [
+              "label=\(label)", "label.color=\(palette.color(level))", "label.width=dynamic",
+              "label.padding_right=\(trailing)",
+            ]
+          }
+          c.set(name, properties)
+          addPopupHost(name, height: 16, to: &c)
+          for item in sequence {
+            c.command("--move", item, notch ? "after" : "before", previous)
+            previous = item
+          }
+          for (rowIndex, usageRow) in popup.enumerated() {
+            let row = PopupRow(usageRow)
+            let hasSubtitle =
+              row.kind == .header && rowIndex + 1 < popup.count
+              && popup[rowIndex + 1].kind == PopupRow.Kind.subtitle.rawValue
+            let detail = name + ".detail.\(rowIndex)"
+            wanted.insert(detail)
+            if !state.items.contains(detail) { c.command("--add", "item", detail, "popup." + name) }
+            let click = row.action.map { script(["action"] + $0.arguments) } ?? ""
+            c.set(
+              detail, row.properties(palette: palette, clickScript: click, hasSubtitle: hasSubtitle))
+            if rowIndex > 0 {
+              c.command("--move", detail, "after", name + ".detail.\(rowIndex - 1)")
+            }
+          }
         }
       }
     }
@@ -308,7 +340,10 @@ func fitNotchUsage(
     group.name == mains.last?.name ? BarStyle.gutter : 0
   }
   func separatorPart(_ group: NotchUsageGroup) -> (String, Int) {
-    group.separator ? ("·", Usage.separatorPadding.left + Usage.separatorPadding.right) : ("", 0)
+    let sep = group.separator
+    guard sep.iconDrawing else { return ("", 0) }
+    let pad = sep.iconPadding
+    return (sep.glyph, pad.left + pad.right)
   }
   func fractionGeometry(_ group: NotchUsageGroup, size: Int, maxChars: Int) -> FractionGeometry {
     FractionGeometry(
@@ -329,7 +364,7 @@ func fitNotchUsage(
     "\(group.resetHost) \(group.overlayText("suffix"))"
   }
   func scrollableLength(_ group: NotchUsageGroup) -> Int {
-    guard group.item.geometry?.drawing == "on" else { return 0 }
+    guard group.item.geometry?.drawing == "on", !group.isProviderIcon else { return 0 }
     if group.isFraction {
       return max(
         group.overlayText("top").unicodeScalars.count,
@@ -347,6 +382,16 @@ func fitNotchUsage(
       let (index, group) = pair
       let cap = effectiveCap(caps[index], index: index)
       let (icon, padding) = separatorPart(group)
+      if group.isProviderIcon {
+        return sum
+          + groupWidth(
+            [
+              UsagePart(
+                text: group.item.label?.value ?? "", icon: icon, iconPadding: padding,
+                extra: Usage.groupIconGap)
+            ],
+            size: size)
+      }
       if group.isFraction {
         let geometry = fractionGeometry(group, size: size, maxChars: cap)
         return sum
@@ -428,8 +473,8 @@ func fitNotchUsage(
           color: color, geometry: geometry, notch: true, commands: &c)
       } else {
         host += [
-          "label=\(inlineResetText(group))", "label.padding_right=\(trailing(group))",
-          "label.max_chars=\(cap)", "scroll_texts=on",
+          "label=\(inlineResetText(group))", "label.width=dynamic",
+          "label.padding_right=\(trailing(group))", "label.max_chars=\(cap)", "scroll_texts=on",
         ]
         c.set("\(group.name).suffix", ["drawing=off"])
       }

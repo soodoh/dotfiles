@@ -375,7 +375,7 @@ final class UsageTests {
   func testMultiAccountItemsStackIndependentlyWithIsolatedPopups() throws {
     let fake = FakeBar()
     try fake.ready()
-    let controller = fake.controller()
+    var controller = fake.controller()
     var antigravity = providerFixture("antigravity")
     antigravity["icon"] = "\u{F1A0}"
     antigravity["accounts"] = [
@@ -407,16 +407,68 @@ final class UsageTests {
         ],
       ],
     ]
-    try controller.render(snapshot([antigravity]), now: testNow)
+    let multiUsage = try snapshot([providerFixture(), antigravity, fractionFixture()])
+    try controller.render(multiUsage, now: testNow)
+    let palette = Palette(environment: [:])
+    for prefix in ["", "notch."] {
+      let anchor = prefix + "ai_usage.providers"
+      let copilot = prefix + "ai_usage.copilot"
+      let groupIcon = prefix + "ai_usage.antigravity.icon"
+      let ent = prefix + "ai_usage.antigravity__ent1"
+      let pers = prefix + "ai_usage.antigravity__pers1"
+      let claude = prefix + "ai_usage.anthropic"
+      let expected =
+        prefix.isEmpty
+        ? [
+          anchor, copilot, copilot + ".suffix", groupIcon, ent, ent + ".suffix", pers,
+          pers + ".top", pers + ".bottom", pers + ".suffix", claude, claude + ".top",
+          claude + ".bottom", claude + ".suffix",
+        ]
+        : [
+          anchor, copilot + ".suffix", copilot, groupIcon, ent + ".suffix", ent, pers + ".top",
+          pers + ".bottom", pers + ".suffix", pers, claude + ".top", claude + ".bottom",
+          claude + ".suffix", claude,
+        ]
+      let visual = prefix.isEmpty ? Array(fake.order.reversed()) : fake.order
+      try requireEqual(visual.filter { expected.contains($0) }, expected)
+      // Shared provider icon owns the group middot separator and is not a popup host.
+      try requireEqual(fake.items[groupIcon]?["icon"], Usage.groupSeparator)
+      try requireEqual(fake.items[groupIcon]?["icon.drawing"], "on")
+      try requireEqual(fake.items[groupIcon]?["label"], "\u{F1A0}")
+      try requireEqual(fake.items[groupIcon]?["label.color"], palette.accent)
+      try requireEqual(fake.items[groupIcon]?["label.padding_right"], String(Usage.groupIconGap))
+      try requireNil(fake.items[groupIcon]?["popup.align"])
+      // First account immediately follows the icon without repeating it or adding a separator.
+      try requireEqual(fake.items[ent]?["icon.drawing"], "off")
+      try requireEqual(fake.items[ent]?["label.padding_left"], "0")
+      try requireEqual(fake.items[ent]?["label"], "48%")
+      try requireEqual(fake.items[ent + ".suffix"]?["label"], "(3d5h)")
+      try requireNil(fake.items[ent + ".top"])
+      // Subsequent account uses the intra-group │ separator and reserves stacked space via fixed label width.
+      try requireEqual(fake.items[pers]?["icon"], Usage.accountSeparator)
+      try requireEqual(fake.items[pers]?["icon.drawing"], "on")
+      try requireEqual(fake.items[pers]?["label"], "")
+      try requireEqual(fake.items[pers]?["label.padding_right"], "0")
+      let reserved = try unwrap(Int(fake.items[pers]?["label.width"] ?? ""))
+      try requireGreater(reserved, 0)
+      try requireEqual(fake.items[pers + ".top"]?["label"], "15% (2h)")
+      try requireEqual(fake.items[pers + ".bottom"]?["label"], "30% (3d)")
+      if prefix.isEmpty {
+        try requireEqual(fake.items[pers + ".top"]?["label.width"], String(reserved))
+      } else {
+        try requireEqual(
+          fake.items[pers + ".top"]?["label.padding_left"],
+          fake.items[pers + ".bottom"]?["label.padding_left"])
+        let lead = try unwrap(Int(fake.items[pers + ".top"]?["label.padding_left"] ?? ""))
+        try requireGreater(lead, 0)
+      }
+      // Next provider group starts with a middot separator again.
+      try requireEqual(fake.items[claude]?["icon"], Usage.groupSeparator)
+      try requireEqual(fake.items[claude]?["icon.drawing"], "on")
+    }
+    let groupIcon = "ai_usage.antigravity.icon"
     let ent = "ai_usage.antigravity__ent1"
     let pers = "ai_usage.antigravity__pers1"
-    // Enterprise keeps its one-line small reset overlay; personal keeps its stacked layout.
-    try requireEqual(fake.items[ent]?["label"], "\u{F1A0} 48%")
-    try requireEqual(fake.items[ent + ".suffix"]?["label"], "(3d5h)")
-    try requireNil(fake.items[ent + ".top"])
-    try requireEqual(fake.items[pers]?["label"], "\u{F1A0}")
-    try requireEqual(fake.items[pers + ".top"]?["label"], "15% (2h)")
-    try requireEqual(fake.items[pers + ".bottom"]?["label"], "30% (3d)")
     // Subtitle sits underneath the header with full width and tighter vertical spacing.
     try requireEqual(fake.items[ent + ".detail.0"]?["icon"], "Antigravity")
     try requireEqual(fake.items[ent + ".detail.0"]?["icon.max_chars"], "0")
@@ -429,17 +481,56 @@ final class UsageTests {
     let parentIndent = try unwrap(Int(fake.items[ent + ".detail.4"]?["icon.padding_left"] ?? ""))
     let resetIndent = try unwrap(Int(fake.items[ent + ".detail.5"]?["icon.padding_left"] ?? ""))
     try requireGreater(resetIndent, parentIndent)
-    // Clicking each account opens only that account's popup.
+    // Clicking each account opens only that account's popup; clicking the provider icon does nothing.
+    fake.rects[groupIcon] = [70, 0, 24, 32]
     fake.rects[ent] = [100, 0, 70, 32]
     fake.rects[pers] = [180, 0, 70, 32]
+    try controller.routeClick(at: CGPoint(x: 80, y: 10), onBar: true)
+    try requireEqual(fake.items[groupIcon]?["popup.drawing"], "off")
+    try requireEqual(fake.items[ent]?["popup.drawing"], "off")
+    try requireEqual(fake.items[pers]?["popup.drawing"], "off")
     try controller.routeClick(at: CGPoint(x: 120, y: 10), onBar: true)
     try requireEqual(fake.items[ent]?["popup.drawing"], "on")
     try requireEqual(fake.items[pers]?["popup.drawing"], "off")
+    // Clicking the provider icon while a popover is open dismisses it without opening another.
+    try controller.routeClick(at: CGPoint(x: 80, y: 10), onBar: true)
+    try requireEqual(fake.items[ent]?["popup.drawing"], "off")
+    try requireEqual(fake.items[groupIcon]?["popup.drawing"], "off")
     try controller.routeClick(at: CGPoint(x: 200, y: 10), onBar: true)
     try requireEqual(fake.items[ent]?["popup.drawing"], "off")
     try requireEqual(fake.items[pers]?["popup.drawing"], "on")
-    // Dropping back to one account cleans up both multi-account items.
+    // Notch shrink & scroll shrinks the shared icon without scrolling and preserves iconless fraction width across refreshes.
+    fake.displays = [display(1, native: 73, width: 700)]
+    controller.notches = { [NotchedDisplay(id: 73, notchWidth: 185)] }
+    try controller.layout()
+    let notchIcon = "notch." + groupIcon
+    let notchPers = "notch." + pers
+    try requireEqual(fake.items[notchIcon]?["label.font.size"], "9")
+    try requireEqual(fake.items[notchIcon]?["scroll_texts"], "off")
+    try requireEqual(fake.items[notchIcon]?["label.max_chars"], "0")
+    try requireEqual(fake.items[notchPers + ".top"]?["scroll_texts"], "on")
+    let scrolledWidth = try unwrap(fake.items[notchPers]?["label.width"])
+    try controller.render(multiUsage, now: testNow)
+    try requireEqual(fake.items[notchPers]?["label.width"], scrolledWidth)
+    try requireEqual(fake.items[notchPers + ".top"]?["scroll_texts"], "on")
+    // All-dimmed accounts dim the shared provider icon; one active account keeps it accented.
+    var dimmedAntigravity = antigravity
+    dimmedAntigravity["accounts"] = [
+      ["id": "ent1", "compact": ["kind": "text", "text": "48% (3d5h)", "level": "dim"], "popup": []],
+      [
+        "id": "pers1",
+        "compact": [
+          "kind": "fraction", "top": "15% (2h)", "topLevel": "dim", "bottom": "30% (3d)",
+          "bottomLevel": "dim", "suffix": "",
+        ], "popup": [],
+      ],
+    ]
+    try controller.render(snapshot([dimmedAntigravity]), now: testNow)
+    try requireEqual(fake.items[groupIcon]?["icon.drawing"], "off")
+    try requireEqual(fake.items[groupIcon]?["label.color"], palette.dimmed)
+    // Dropping back to one account cleans up the shared icon and multi-account items.
     try controller.render(snapshot([providerFixture("antigravity")]), now: testNow)
+    try requireNil(fake.items[groupIcon])
     try requireNil(fake.items[ent])
     try requireNil(fake.items[pers])
     try require(fake.items["ai_usage.antigravity"] != nil)

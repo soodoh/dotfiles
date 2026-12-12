@@ -79,7 +79,7 @@ enum Stacked {
   /// Reserving the widest value keeps the host from resizing as values change.
   static let geometry = FractionGeometry(
     icon: "", top: "100%", bottom: "100%", suffix: "", size: FractionGeometry.numberSize,
-    separator: false, itemPaddingLeft: 0, trailing: BarStyle.gutter, rtl: true)
+    separator: .leading, itemPaddingLeft: 0, trailing: BarStyle.gutter, rtl: true)
   /// One title column for both lines, so their values start at the same x.
   /// Rendered advance exceeds glyph-path bounds; leave slack.
   static let titleWidth = lines.map { textWidth($0.title, size: titleSize) }.max()! + 2

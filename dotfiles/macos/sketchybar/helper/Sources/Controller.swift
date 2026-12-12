@@ -227,7 +227,7 @@ struct BarController {
     let layout = DisplayLayout(
       displays: displays, notches: native, bar: state, reserved: Section.reservedWidth(sections))
     let names = state.items.filter {
-      $0 == "notch.ai_usage.providers" || ($0.hasPrefix("notch.") && accountItem($0))
+      $0 == "notch.ai_usage.providers" || ($0.hasPrefix("notch.") && usageBarItem($0))
     }
     let groups = try names.map { try NotchUsageGroup(name: $0, state: state, bar: bar) }
     var c = guardCommands(displays: displays, state: state)

@@ -46,7 +46,10 @@ account sign-ins belong to CLIProxyAPI.
 The helper draws what the snapshot says:
 
 - **Compact items:** one item per account (falling back to one provider item
-  when signed out or unconfigured), with its glyph and middot separators.
+  when signed out or unconfigured), with middot (`·`) separators between
+  provider groups. Multi-account providers render one shared non-clickable
+  provider icon (`ai_usage.<provider>.icon`) followed by each account's own
+  clickable item separated by `│`.
   Accounts reporting both a 5-hour and a weekly window show a stacked fraction
   (5-hour % used over weekly % used, each with its time to reset, as `73% (2h)`
   over `26% (3d)`, left-aligned and colored by level, then `↻n` resets).

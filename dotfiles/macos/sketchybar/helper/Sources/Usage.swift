@@ -1,6 +1,6 @@
 import Foundation
 
-// Item names: ai_usage.<provider>[__<account>][.top|.bottom|.suffix|.detail.N],
+// Item names: ai_usage.<provider>.icon or ai_usage.<provider>[__<account>][.top|.bottom|.suffix|.detail.N],
 // each with an optional notch. prefix. "providers" and "refresh" are fixed bar items.
 let providerIdPattern = "[a-z][a-z0-9-]{0,31}"
 let usageAccountIdPattern = "[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
@@ -9,11 +9,11 @@ let reservedUsageNames: Set<String> = ["providers", "refresh"]
 
 func usageComponents(_ name: String) -> (prefix: String, provider: String, part: String)? {
   guard
-    let match = name.range(
-      of: "^(notch[.])?ai_usage[.](\(usageItemIdPattern))(([.](top|bottom|suffix))|([.]detail[.][0-9]+))?$",
-      options: .regularExpression)
+    name.range(
+      of:
+        "^(notch[.])?ai_usage[.]((\(providerIdPattern)[.]icon)|(\(usageItemIdPattern)(([.](top|bottom|suffix))|([.]detail[.][0-9]+))?))$",
+      options: .regularExpression) != nil
   else { return nil }
-  _ = match
   var rest = Substring(name)
   var prefix = ""
   if rest.hasPrefix("notch.") {
@@ -34,9 +34,16 @@ func usageOwned(_ name: String) -> Bool {
   return !reservedUsageNames.contains(String(name[range.upperBound...]))
 }
 
-/// The click target that owns a provider's popup.
+/// The click target that owns a provider's or account's popup.
 func accountItem(_ name: String) -> Bool { usageComponents(name)?.part == "" }
-/// Any item rendered for a provider (target, overlays, popup rows).
+/// Non-clickable leading icon for a multi-account provider group.
+func providerIconItem(_ name: String) -> Bool { usageComponents(name)?.part == "icon" }
+/// Top-level bar item rendered for usage (a clickable account or a group icon).
+func usageBarItem(_ name: String) -> Bool {
+  let part = usageComponents(name)?.part
+  return part == "" || part == "icon"
+}
+/// Any item rendered for a provider (group icon, target, overlays, popup rows).
 func accountOrRow(_ name: String) -> Bool { usageComponents(name) != nil }
 func usageParent(_ name: String) -> String? {
   usageComponents(name).map { "\($0.prefix)ai_usage.\($0.provider)" }
@@ -64,6 +71,13 @@ enum UsageCompact: Decodable, Equatable {
         bottomLevel: try c.decode(UsageLevel.self, forKey: .bottomLevel),
         suffix: try c.decode(String.self, forKey: .suffix))
     default: throw HelperError("Unknown compact kind")
+    }
+  }
+  var isDimmed: Bool {
+    switch self {
+    case .text(_, let level): return level == .dim
+    case .fraction(_, let topLevel, _, let bottomLevel, _):
+      return topLevel == .dim && bottomLevel == .dim
     }
   }
 }
@@ -125,11 +139,18 @@ struct UsageProvider: Decodable {
 }
 
 struct UsageBarEntry {
+  enum Kind {
+    /// Leading non-clickable provider icon for a multi-account provider group.
+    case providerIcon(dimmed: Bool)
+    /// Clickable single-account provider or individual account in a group.
+    case account(compact: UsageCompact, popup: [UsageRow])
+  }
   var itemId: String
   var providerId: String
+  /// Glyph drawn in the item's label; empty for accounts grouped under a shared provider icon.
   var icon: String
-  var compact: UsageCompact
-  var popup: [UsageRow]
+  var separator: UsageSeparator
+  var kind: Kind
 }
 
 struct UsageSnapshot: Decodable {
@@ -137,26 +158,35 @@ struct UsageSnapshot: Decodable {
   var generatedAt: Double
   var providers: [UsageProvider]
   var barEntries: [UsageBarEntry] {
-    providers.flatMap { provider -> [UsageBarEntry] in
+    providers.enumerated().flatMap { providerIndex, provider -> [UsageBarEntry] in
+      let groupSeparator: UsageSeparator = providerIndex == 0 ? .leading : .group
       guard let accounts = provider.accounts, !accounts.isEmpty else {
         return [
           UsageBarEntry(
             itemId: provider.id, providerId: provider.id, icon: provider.icon,
-            compact: provider.compact, popup: provider.popup)
+            separator: groupSeparator,
+            kind: .account(compact: provider.compact, popup: provider.popup))
         ]
       }
       if accounts.count == 1, let only = accounts.first {
         return [
           UsageBarEntry(
             itemId: provider.id, providerId: provider.id, icon: provider.icon,
-            compact: only.compact, popup: only.popup)
+            separator: groupSeparator,
+            kind: .account(compact: only.compact, popup: only.popup))
         ]
       }
-      return accounts.map { account in
+      let allDimmed = accounts.allSatisfy { $0.compact.isDimmed }
+      let header = UsageBarEntry(
+        itemId: "\(provider.id).icon", providerId: provider.id, icon: provider.icon,
+        separator: groupSeparator, kind: .providerIcon(dimmed: allDimmed))
+      let items = accounts.enumerated().map { accountIndex, account in
         UsageBarEntry(
-          itemId: "\(provider.id)__\(account.id)", providerId: provider.id, icon: provider.icon,
-          compact: account.compact, popup: account.popup)
+          itemId: "\(provider.id)__\(account.id)", providerId: provider.id, icon: "",
+          separator: accountIndex == 0 ? .none : .account,
+          kind: .account(compact: account.compact, popup: account.popup))
       }
+      return [header] + items
     }
   }
   static func decode(_ data: Data) throws -> UsageSnapshot {
@@ -303,13 +333,61 @@ func splitReset(_ text: String) -> (value: String, reset: String)? {
   return (value, String(text[range].dropFirst()))
 }
 
-/// Pixels before a provider item's text: its leading padding, then either the
-/// middot separator or the bar gutter.
-func usageLead(separator: Bool, itemPaddingLeft: Int, size: Int) -> Int {
-  itemPaddingLeft
-    + (separator
-      ? Usage.separatorPadding.left + textWidth("·", size: size) + Usage.separatorPadding.right
-      : BarStyle.gutter)
+/// Leading separator drawn in an item's icon slot before its usage label.
+enum UsageSeparator: Equatable {
+  /// First item on the bar: no separator glyph, leading bar gutter.
+  case leading
+  /// First account immediately after its provider-group icon item: no separator, no gutter.
+  case none
+  /// Between provider groups: `·` with wide padding.
+  case group
+  /// Between accounts in the same provider group: `│` with tighter padding.
+  case account
+
+  init(item: ItemState) {
+    if item.icon?.drawing == "on" {
+      self = item.icon?.value == Usage.accountSeparator ? .account : .group
+    } else {
+      self = (item.label?.paddingLeft ?? 0) > 0 ? .leading : .none
+    }
+  }
+
+  var glyph: String {
+    switch self {
+    case .leading, .none: return ""
+    case .group: return Usage.groupSeparator
+    case .account: return Usage.accountSeparator
+    }
+  }
+
+  var iconDrawing: Bool {
+    switch self {
+    case .group, .account: return true
+    case .leading, .none: return false
+    }
+  }
+
+  var iconPadding: (left: Int, right: Int) {
+    switch self {
+    case .group: return Usage.separatorPadding
+    case .account: return Usage.accountSeparatorPadding
+    case .leading, .none: return (0, 0)
+    }
+  }
+
+  var labelPaddingLeft: Int { self == .leading ? BarStyle.gutter : 0 }
+
+  /// Pixels before an item's label text: its leading padding, then either its
+  /// separator icon (with padding) or the leading bar gutter.
+  func leadWidth(itemPaddingLeft: Int, size: Int) -> Int {
+    switch self {
+    case .leading: return itemPaddingLeft + BarStyle.gutter
+    case .none: return itemPaddingLeft
+    case .group, .account:
+      let pad = iconPadding
+      return itemPaddingLeft + pad.left + textWidth(glyph, size: size) + pad.right
+    }
+  }
 }
 
 /// A one-line item's reset time, drawn smaller and closer to its value by the
@@ -326,15 +404,15 @@ struct ResetGeometry {
   var yOffset: Int
 
   init(
-    label: String, reset: String, size: Int, resetSize: Int = Self.size, separator: Bool,
-    itemPaddingLeft: Int, trailing: Int, rtl: Bool
+    label: String, reset: String, size: Int, resetSize: Int = Self.size,
+    separator: UsageSeparator, itemPaddingLeft: Int, trailing: Int, rtl: Bool
   ) {
     self.resetSize = resetSize
     reserved = Self.gap + textWidth(reset, size: resetSize) + trailing
     offset =
       rtl
       ? trailing
-      : usageLead(separator: separator, itemPaddingLeft: itemPaddingLeft, size: size)
+      : separator.leadWidth(itemPaddingLeft: itemPaddingLeft, size: size)
         + textWidth(label, size: size) + Self.gap
     yOffset = -Int((Double(size - resetSize) * 0.3).rounded())
   }
@@ -364,7 +442,8 @@ struct FractionGeometry {
   var maxChars: Int
   var numberWidth: Int
   var suffixWidth: Int
-  /// Extra label padding on the item that reserves room for the overlays.
+  /// Space reserved on the host item for the overlays (label right padding when
+  /// the host carries a glyph, or fixed label width when the host is iconless).
   var reserved: Int
   /// Distance from the anchored edge to the overlays' text box.
   var numbersOffset: Int
@@ -372,7 +451,7 @@ struct FractionGeometry {
 
   init(
     icon: String, top: String, bottom: String, suffix: String, size: Int,
-    numberSize: Int = Self.numberSize, maxChars: Int = 0, separator: Bool,
+    numberSize: Int = Self.numberSize, maxChars: Int = 0, separator: UsageSeparator,
     itemPaddingLeft: Int, trailing: Int, rtl: Bool
   ) {
     self.size = size
@@ -390,13 +469,14 @@ struct FractionGeometry {
     numberWidth = max(lineWidth(top), lineWidth(bottom)) + 4
     suffixWidth = suffix.isEmpty ? 0 : textWidth(suffix, size: size)
     let suffixPart = suffix.isEmpty ? 0 : Self.gap + suffixWidth
-    reserved = Self.gap + numberWidth + suffixPart + trailing
+    let iconGap = icon.isEmpty ? 0 : Self.gap
+    reserved = iconGap + numberWidth + suffixPart + trailing
     if rtl {
       numbersOffset = suffixPart + trailing
       suffixOffset = trailing
     } else {
-      let lead = usageLead(separator: separator, itemPaddingLeft: itemPaddingLeft, size: size)
-      numbersOffset = lead + textWidth(icon, size: size) + Self.gap
+      let lead = separator.leadWidth(itemPaddingLeft: itemPaddingLeft, size: size)
+      numbersOffset = lead + textWidth(icon, size: size) + iconGap
       suffixOffset = numbersOffset + numberWidth + Self.gap
     }
   }
@@ -442,7 +522,11 @@ struct FractionGeometry {
 }
 
 enum Usage {
+  static let groupSeparator = "·"
+  static let accountSeparator = "│"
   static let separatorPadding = (left: 10, right: 15)
+  static let accountSeparatorPadding = (left: 4, right: 10)
+  static let groupIconGap = FractionGeometry.gap
   static let overlays = ["top", "bottom", "suffix"]
 }
 
