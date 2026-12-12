@@ -111,12 +111,14 @@ as more providers share model names.
 - **Accounts:** sign them in at CLIProxyAPI's dashboard (`<base>/management.html`).
   A provider without an account shows a lock; its popover's **Open CLIProxyAPI…**
   row opens the dashboard.
-- **Disabled account:** still polled and shown dimmed (with a **Disabled in
-  CLIProxyAPI** status and **Open CLIProxyAPI…** action in its popover), but
-  excluded from `usedPercent` quota gating and sign-in notifications.
+- **Disabled account:** still polled and shown dimmed in Sketchybar (with a
+  **Disabled in CLIProxyAPI** status and **Open CLIProxyAPI…** action in its
+  popover), but excluded from statuslines (while another account is routable),
+  `usedPercent` quota gating, and sign-in notifications.
 - **Signed-out account:** CLIProxyAPI reports `requires_sign_in`, or the provider
-  rejects its token. That account shows a lock (`!` in statuslines) beside the
-  others, keeps its last numbers, and notifies once (enabled accounts only).
+  rejects its token. That account shows a lock in Sketchybar beside the others,
+  keeps its last numbers, is omitted from statuslines while another account is
+  routable, and notifies once (enabled accounts only).
 - **Management key rejected:** every CLIProxyAPI-backed provider shows a lock and
   notifies once; it retries by itself once `CLIPROXYAPI_MANAGEMENT_KEY` changes,
   or on **Retry**. A rejected LLM Hub key behaves the same with its own secret.
@@ -194,9 +196,11 @@ Per provider: `id`, `name`, `icon`, `auth` (`ok`, `signed_out` for missing
 configuration or no account, `reauth_required` for a rejected key or when every
 account must sign in again), `stale`, `fetchedAt`, `baseUrls` (endpoints a harness
 may point at), `usedPercent` (the least-used account's highest unscoped window,
-unrounded), `brief` (statusline text without reset times: 5-hour then weekly,
-`73% 26%`, else one number; accounts comma-separated; `!` for sign-in problems, a
-trailing ` !` when stale), `briefParts` (the same text in parts; `dim` marks the
+unrounded), `brief` (statusline text for routable accounts—excluding disabled,
+signed-out, and unavailable/quota-blocked accounts while another can take
+traffic—without reset times: 5-hour then weekly, `73% 26%`, else one number;
+multiple routable accounts comma-separated; `!` when no account can be billed,
+a trailing ` !` when stale), `briefParts` (the same text in parts; `dim` marks the
 weekly % for statuslines to draw faint), `compact` (Sketchybar fallback: one-line text, or
 a 5-hour/weekly `fraction` with per-line levels, each line with its time to reset
 as `73% (2h)` over `26% (3d)`, and a `↻n` suffix), `popup` rows (with optional

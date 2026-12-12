@@ -80,6 +80,7 @@ export type AccountRef = {
 	label?: string;
 	disabled?: boolean;
 	signIn?: boolean;
+	unavailable?: boolean;
 };
 
 /**
@@ -102,21 +103,25 @@ export async function readAccounts<T extends AccountRef>(
 	const accounts = await Promise.all(
 		refs.map(async (ref): Promise<AccountData> => {
 			const last = previous.get(ref.id);
-			const disabled = ref.disabled ? { disabled: true as const } : {};
+			const flags = {
+				...(ref.disabled ? { disabled: true as const } : {}),
+				...(ref.unavailable ? { unavailable: true as const } : {}),
+			};
 			const kept: AccountData = {
 				...(last ?? { windows: [] }),
 				id: ref.id,
 				account: last?.account ?? ref.label,
 			};
 			delete kept.disabled;
+			delete kept.unavailable;
 			delete kept.problem;
 			delete kept.signIn;
-			if (ref.signIn) return { ...kept, ...disabled, signIn: true };
+			if (ref.signIn) return { ...kept, ...flags, signIn: true };
 			try {
 				const data = await read(ref, last);
 				return {
 					...data,
-					...disabled,
+					...flags,
 					id: ref.id,
 					account: data.account ?? ref.label,
 					observedAt: ctx.now,
@@ -124,9 +129,9 @@ export async function readAccounts<T extends AccountRef>(
 			} catch (error) {
 				if (error instanceof ManagementAuthError) throw error;
 				if (error instanceof AuthError)
-					return { ...kept, ...disabled, signIn: true };
+					return { ...kept, ...flags, signIn: true };
 				errors.push(error);
-				return { ...kept, ...disabled, problem: describeError(error) };
+				return { ...kept, ...flags, problem: describeError(error) };
 			}
 		}),
 	);

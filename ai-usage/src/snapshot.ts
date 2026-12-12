@@ -624,14 +624,26 @@ export function providerCompact(
 	};
 }
 
-/** Statusline parts per account, comma-separated; `!` for an account to sign in. */
+/** Accounts CLIProxyAPI will currently route requests to. */
+function routableAccounts(accounts: AccountData[]): AccountData[] {
+	return accounts.filter(
+		(account) => !account.disabled && !account.signIn && !account.unavailable,
+	);
+}
+
+/**
+ * Statusline parts for the accounts CLIProxyAPI is routing to: routable
+ * accounts first, falling back to enabled live accounts (e.g. when every active
+ * account is cooling down), then all accounts when everything is disabled.
+ * Comma-separated when more than one account remains.
+ */
 export function providerBriefParts(
 	accounts: AccountData[] | undefined,
 	auth: AuthStatus,
 	f: Formatter,
 	stale = false,
 ): BriefPart[] {
-	if (auth !== "ok" || !accounts || accounts.length <= 1)
+	if (auth !== "ok" || !accounts || accounts.length === 0)
 		return briefPartsFor(
 			accounts?.[0],
 			auth,
@@ -639,7 +651,16 @@ export function providerBriefParts(
 			stale,
 			accounts?.[0]?.disabled,
 		);
-	const groups = accounts.map((account) =>
+	const routable = routableAccounts(accounts);
+	const enabled =
+		routable.length > 0
+			? routable
+			: accounts.filter((account) => !account.disabled && !account.signIn);
+	const shown = enabled.length > 0 ? enabled : accounts;
+	if (shown.length === 1) {
+		return briefPartsFor(shown[0], "ok", f, stale, shown[0]?.disabled);
+	}
+	const groups = shown.map((account) =>
 		account.signIn
 			? [{ text: "!", ...(account.disabled ? { dim: true } : {}) }]
 			: briefPartsFor(account, "ok", f, false, account.disabled),

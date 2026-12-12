@@ -458,8 +458,41 @@ describe("several accounts of one provider", () => {
 		});
 		expect(
 			providerBriefParts(accounts, "ok", f).map((part) => part.text),
-		).toEqual(["!,", "80%", "90%"]);
+		).toEqual(["80%", "90%"]);
 		expect(providerUsedPercent(accounts, NOW)).toBe(90);
+	});
+
+	test("statusline brief shows only routable accounts, falling back when none are routable", () => {
+		const accounts: AccountData[] = [
+			{ ...claude("off", 48, 48), disabled: true },
+			{ ...claude("cooling", 100, 95), unavailable: true },
+			claude("active", 12, 34),
+		];
+		expect(providerBriefParts(accounts, "ok", f, true)).toEqual([
+			{ text: "12%" },
+			{ text: "34%", dim: true },
+			{ text: "!" },
+		]);
+		// When every enabled account is cooling down, keep showing those rather than disabled siblings.
+		const allCooling: AccountData[] = [
+			{ ...claude("off", 48, 48), disabled: true },
+			{ ...claude("cooling", 100, 95), unavailable: true },
+		];
+		expect(providerBriefParts(allCooling, "ok", f)).toEqual([
+			{ text: "100%" },
+			{ text: "95%", dim: true },
+		]);
+		// When every account is disabled, fall back to showing them dimmed.
+		const allDisabled: AccountData[] = [
+			{ ...claude("off1", 48, 50), disabled: true },
+			{ ...claude("off2", 10, 20), disabled: true },
+		];
+		expect(providerBriefParts(allDisabled, "ok", f)).toEqual([
+			{ text: "48%", dim: true },
+			{ text: "50%,", dim: true },
+			{ text: "10%", dim: true },
+			{ text: "20%", dim: true },
+		]);
 	});
 
 	test("each account keeps its own stacked or single-line layout and isolated popup", () => {

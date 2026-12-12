@@ -93,6 +93,8 @@ export type AccountData = ProviderData & {
 	disabled?: boolean;
 	/** CLIProxyAPI must sign this account in again; numbers are last observed. */
 	signIn?: boolean;
+	/** Unavailable or quota-blocked in CLIProxyAPI: temporarily out of routing. */
+	unavailable?: boolean;
 	/** This account's lookup failed; numbers are last observed. */
 	problem?: string;
 };

@@ -99,12 +99,8 @@ describe("refresh through CLIProxyAPI", () => {
 			kind: "status",
 			title: "Disabled in CLIProxyAPI",
 		});
-		expect(view?.brief).toBe("45%, 100%, 10%");
-		expect(view?.briefParts).toEqual([
-			{ text: "45%," },
-			{ text: "100%," },
-			{ text: "10%", dim: true },
-		]);
+		expect(view?.brief).toBe("45%, 100%");
+		expect(view?.briefParts).toEqual([{ text: "45%," }, { text: "100%" }]);
 		// Requests rotate only across enabled accounts; the disabled 10% is not headroom.
 		expect(view?.usedPercent).toBe(45);
 		expect(snapshot.routes).toEqual({
@@ -119,6 +115,39 @@ describe("refresh through CLIProxyAPI", () => {
 		expect(readFileSync(h.paths.snapshot, "utf8")).not.toContain(
 			CPA_ENV.CLIPROXYAPI_MANAGEMENT_KEY,
 		);
+	});
+
+	test("unavailable or quota-blocked accounts stay out of statusline brief until they recover", async () => {
+		let blocked = true;
+		const h = setup({
+			providers: ["openai"],
+			routes: cliproxyRoutes({
+				credentials: () => [
+					credential("codex", "aaa", {
+						email: "a@example.com",
+						quota_blocked: blocked,
+					}),
+					credential("codex", "bbb", { email: "b@example.com" }),
+					credential("codex", "ccc", {
+						email: "c@example.com",
+						unavailable: blocked,
+					}),
+				],
+				upstream: {
+					[USAGE]: byAccount({ aaa: 100, bbb: 25, ccc: 90 }),
+					[CREDITS]: () => json({ credits: [] }),
+				},
+			}),
+		});
+		const duringCooldown = (await h.service.refresh()).providers[0];
+		expect(duringCooldown?.brief).toBe("25%");
+		// Sketchybar still shows all three accounts individually.
+		expect(duringCooldown?.accounts).toHaveLength(3);
+
+		blocked = false;
+		h.advance(5 * 60_000);
+		const recovered = (await h.service.refresh()).providers[0];
+		expect(recovered?.brief).toBe("100%, 25%, 90%");
 	});
 
 	test("an account CLIProxyAPI signed out keeps its numbers and asks once", async () => {
@@ -146,7 +175,7 @@ describe("refresh through CLIProxyAPI", () => {
 		const snapshot = await h.service.refresh();
 		const view = snapshot.providers[0];
 		expect(view?.auth).toBe("ok");
-		expect(view?.brief).toBe("10%, !, !");
+		expect(view?.brief).toBe("10%");
 		expect(view?.popup).toContainEqual({
 			kind: "action",
 			title: "Open CLIProxyAPI…",
@@ -188,7 +217,7 @@ describe("refresh through CLIProxyAPI", () => {
 		expect(snapshot.providers.map((view) => view.id)).toEqual(["anthropic"]);
 		// Providers without accounts, or never read, bill no session: not listed.
 		expect(snapshot.hidden.map((view) => [view.id, view.brief])).toEqual([
-			["openai", "10%, !"],
+			["openai", "10%"],
 		]);
 		expect(
 			h.calls.some((call) => call.url.startsWith("https://hub.example/")),

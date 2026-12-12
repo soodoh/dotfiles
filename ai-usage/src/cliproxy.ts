@@ -34,6 +34,8 @@ export type CliproxyCredential = {
 	disabled: boolean;
 	/** CLIProxyAPI reports that this account must be signed in again. */
 	signIn: boolean;
+	/** CLIProxyAPI reports this account as unavailable or quota-blocked for routing. */
+	unavailable: boolean;
 	plan?: string;
 	organizationType?: string;
 	rateLimitTier?: string;
@@ -105,6 +107,10 @@ function parseCredential(value: unknown): CliproxyCredential | undefined {
 			nonEmptyString(value.label),
 		disabled: value.disabled === true,
 		signIn: value.requires_sign_in === true,
+		unavailable:
+			value.unavailable === true ||
+			value.quota_blocked === true ||
+			nonEmptyString(value.recovery_stage) === "quota_blocked",
 		plan: nonEmptyString(idToken.plan_type),
 		organizationType: nonEmptyString(value.organization_type),
 		rateLimitTier: nonEmptyString(value.rate_limit_tier),
