@@ -61,13 +61,13 @@ export function cliproxy(ctx: ProviderContext): Cliproxy {
 	return ctx.cliproxy;
 }
 
-/** Enabled CLIProxyAPI credentials of one upstream type, in a stable order. */
+/** CLIProxyAPI credentials of one upstream type (including disabled), in a stable order. */
 export async function credentialsOf(
 	ctx: ProviderContext,
 	types: string[],
 ): Promise<CliproxyCredential[]> {
 	return (await cliproxy(ctx).credentials())
-		.filter((item) => types.includes(item.provider) && !item.disabled)
+		.filter((item) => types.includes(item.provider))
 		.sort(
 			(a, b) =>
 				(a.label ?? "").localeCompare(b.label ?? "") ||
@@ -75,7 +75,12 @@ export async function credentialsOf(
 		);
 }
 
-export type AccountRef = { id: string; label?: string; signIn?: boolean };
+export type AccountRef = {
+	id: string;
+	label?: string;
+	disabled?: boolean;
+	signIn?: boolean;
+};
 
 /**
  * Read every account. A failing account keeps its last observation and
@@ -97,27 +102,31 @@ export async function readAccounts<T extends AccountRef>(
 	const accounts = await Promise.all(
 		refs.map(async (ref): Promise<AccountData> => {
 			const last = previous.get(ref.id);
+			const disabled = ref.disabled ? { disabled: true as const } : {};
 			const kept: AccountData = {
 				...(last ?? { windows: [] }),
 				id: ref.id,
 				account: last?.account ?? ref.label,
 			};
+			delete kept.disabled;
 			delete kept.problem;
 			delete kept.signIn;
-			if (ref.signIn) return { ...kept, signIn: true };
+			if (ref.signIn) return { ...kept, ...disabled, signIn: true };
 			try {
 				const data = await read(ref, last);
 				return {
 					...data,
+					...disabled,
 					id: ref.id,
 					account: data.account ?? ref.label,
 					observedAt: ctx.now,
 				};
 			} catch (error) {
 				if (error instanceof ManagementAuthError) throw error;
-				if (error instanceof AuthError) return { ...kept, signIn: true };
+				if (error instanceof AuthError)
+					return { ...kept, ...disabled, signIn: true };
 				errors.push(error);
-				return { ...kept, problem: describeError(error) };
+				return { ...kept, ...disabled, problem: describeError(error) };
 			}
 		}),
 	);

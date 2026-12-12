@@ -15,7 +15,8 @@ only Sketchybar and desktop notifications are macOS-specific.
 subscription sign-ins. ai-usage reads each account through CLIProxyAPI's
 management API: `requests/api-call` sends the provider request with the stored
 credential, substituting its token server-side, so no provider token is stored
-on this Mac. Every enabled CLIProxyAPI account of a provider appears.
+on this Mac. Every CLIProxyAPI account of a provider appears, including
+disabled ones (shown dimmed and annotated in their popover).
 
 | Provider      | Accounts                                                | Shows                                                                                                   | Resets         |
 | ------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
@@ -110,9 +111,12 @@ as more providers share model names.
 - **Accounts:** sign them in at CLIProxyAPI's dashboard (`<base>/management.html`).
   A provider without an account shows a lock; its popover's **Open CLIProxyAPI…**
   row opens the dashboard.
+- **Disabled account:** still polled and shown dimmed (with a **Disabled in
+  CLIProxyAPI** status and **Open CLIProxyAPI…** action in its popover), but
+  excluded from `usedPercent` quota gating and sign-in notifications.
 - **Signed-out account:** CLIProxyAPI reports `requires_sign_in`, or the provider
   rejects its token. That account shows a lock (`!` in statuslines) beside the
-  others, keeps its last numbers, and notifies once.
+  others, keeps its last numbers, and notifies once (enabled accounts only).
 - **Management key rejected:** every CLIProxyAPI-backed provider shows a lock and
   notifies once; it retries by itself once `CLIPROXYAPI_MANAGEMENT_KEY` changes,
   or on **Retry**. A rejected LLM Hub key behaves the same with its own secret.

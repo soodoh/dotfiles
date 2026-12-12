@@ -167,7 +167,7 @@ export class UsageService {
 		);
 	}
 
-	/** Once per account, when CLIProxyAPI first reports it signed out. */
+	/** Once per enabled account, when CLIProxyAPI first reports it signed out. */
 	private reportSignIns(
 		id: ProviderId,
 		before: ProviderState["data"],
@@ -175,10 +175,12 @@ export class UsageService {
 	): void {
 		if (!this.shown(id)) return;
 		const was = new Set(
-			(before?.accounts ?? []).filter((a) => a.signIn).map((a) => a.id),
+			(before?.accounts ?? [])
+				.filter((a) => a.signIn && !a.disabled)
+				.map((a) => a.id),
 		);
 		for (const account of after?.accounts ?? []) {
-			if (account.signIn && !was.has(account.id)) {
+			if (account.signIn && !account.disabled && !was.has(account.id)) {
 				this.notify(
 					id,
 					`Sign ${account.account ?? "an account"} in again in CLIProxyAPI.`,

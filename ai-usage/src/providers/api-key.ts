@@ -59,6 +59,7 @@ export function openRouterKeys(config: unknown): AccountRef[] {
 	].flatMap((value) => (Array.isArray(value) ? value : []));
 	const refs: AccountRef[] = [];
 	for (const group of groups) {
+		// CLIProxyAPI skips disabled openai-compatibility groups when registering auths.
 		if (!isRecord(group) || group.disabled === true) continue;
 		let host: string | undefined;
 		try {

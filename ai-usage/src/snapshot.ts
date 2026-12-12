@@ -161,6 +161,7 @@ export function compactFor(
 	auth: AuthStatus,
 	stale: boolean,
 	f: Formatter,
+	dim = false,
 ): Compact {
 	if (auth !== "ok") return { kind: "text", text: "\u{F033E}", level: "dim" };
 	if (!data) return { kind: "text", text: "?", level: "dim" };
@@ -178,7 +179,7 @@ export function compactFor(
 			const time = timeToReset(window, f);
 			return {
 				text: time ? `${used}% (${time})` : `${used}%`,
-				level: levelForUsed(used),
+				level: dim ? ("dim" as const) : levelForUsed(used),
 			};
 		};
 		const top = line(session);
@@ -210,7 +211,7 @@ export function compactFor(
 		return {
 			kind: "text",
 			text: `${text}${staleMark}`,
-			level: levelForUsed(used),
+			level: dim ? "dim" : levelForUsed(used),
 		};
 	}
 	if (data.balance) {
@@ -218,7 +219,11 @@ export function compactFor(
 			data.balance.kind === "spent"
 				? `${money(data.balance.usd)} spent`
 				: money(data.balance.usd);
-		return { kind: "text", text: `${text}${staleMark}`, level: "ok" };
+		return {
+			kind: "text",
+			text: `${text}${staleMark}`,
+			level: dim ? "dim" : "ok",
+		};
 	}
 	return { kind: "text", text: `?${staleMark}`, level: "dim" };
 }
@@ -235,33 +240,36 @@ export function briefPartsFor(
 	auth: AuthStatus,
 	f: Formatter,
 	stale = false,
+	dim = false,
 ): BriefPart[] {
 	if (auth !== "ok") return [{ text: "!" }];
+	const finish = (parts: BriefPart[]): BriefPart[] =>
+		dim ? parts.map((part) => ({ ...part, dim: true })) : parts;
 	const mark = stale ? [{ text: "!" }] : [];
 	const windows = primaryWindows(data);
 	const session = windows.find((window) => window.kind === "session");
 	const weekly = windows.find((window) => window.kind === "weekly");
 	if (session && weekly) {
-		return [
+		return finish([
 			{ text: `${usedPercent(session, f.now)}%` },
 			{ text: `${usedPercent(weekly, f.now)}%`, dim: true },
 			...mark,
-		];
+		]);
 	}
 	if (windows.length > 0) {
 		const tightest = windows.reduce((a, b) =>
 			usedPercent(b, f.now) > usedPercent(a, f.now) ? b : a,
 		);
-		return [{ text: `${usedPercent(tightest, f.now)}%` }, ...mark];
+		return finish([{ text: `${usedPercent(tightest, f.now)}%` }, ...mark]);
 	}
 	if (data?.balance) {
 		const text =
 			data.balance.kind === "spent"
 				? `${money(data.balance.usd)} spent`
 				: money(data.balance.usd);
-		return [{ text }, ...mark];
+		return finish([{ text }, ...mark]);
 	}
-	return [{ text: "?" }];
+	return finish([{ text: "?" }]);
 }
 
 /** Plain statusline text: the parts joined by spaces. */
@@ -571,12 +579,12 @@ export function providerCompact(
 	f: Formatter,
 ): Compact {
 	if (auth !== "ok" || !accounts || accounts.length <= 1)
-		return compactFor(accounts?.[0], auth, stale, f);
+		return compactFor(accounts?.[0], auth, stale, f, accounts?.[0]?.disabled);
 	const parts = accounts.map(
 		(account): Compact =>
 			account.signIn
 				? { kind: "text", text: LOCK, level: "dim" }
-				: compactFor(account, "ok", false, f),
+				: compactFor(account, "ok", false, f, account.disabled),
 	);
 	const resets = accounts.reduce(
 		(sum, account) =>
@@ -624,9 +632,17 @@ export function providerBriefParts(
 	stale = false,
 ): BriefPart[] {
 	if (auth !== "ok" || !accounts || accounts.length <= 1)
-		return briefPartsFor(accounts?.[0], auth, f, stale);
+		return briefPartsFor(
+			accounts?.[0],
+			auth,
+			f,
+			stale,
+			accounts?.[0]?.disabled,
+		);
 	const groups = accounts.map((account) =>
-		account.signIn ? [{ text: "!" }] : briefPartsFor(account, "ok", f),
+		account.signIn
+			? [{ text: "!", ...(account.disabled ? { dim: true } : {}) }]
+			: briefPartsFor(account, "ok", f, false, account.disabled),
 	);
 	const parts = groups.flatMap((group, index) =>
 		index < groups.length - 1
@@ -644,7 +660,7 @@ export function providerUsedPercent(
 	now: number,
 ): number | undefined {
 	const used = (accounts ?? []).flatMap((account) => {
-		if (account.signIn) return [];
+		if (account.signIn || account.disabled) return [];
 		// Unrounded, so quota gates never round 94.99% up to 95%.
 		const windows = primaryWindows(account).map((window) =>
 			window.resetAt !== undefined && window.resetAt <= now
@@ -676,13 +692,20 @@ function accountRows(
 		account.observedAt !== undefined
 			? ` · last observed ${f.clock(account.observedAt)} (${f.ago(account.observedAt)})`
 			: "";
+	const disabledPrefix =
+		several && account.disabled ? "Disabled in CLIProxyAPI · " : "";
 	if (account.signIn) {
-		rows.push({ kind: "note", value: `Sign in again in CLIProxyAPI${last}` });
+		rows.push({
+			kind: "note",
+			value: `${disabledPrefix}Sign in again in CLIProxyAPI${last}`,
+		});
 	} else if (account.problem) {
 		rows.push({
 			kind: "note",
-			value: `Lookup failed: ${account.problem}${last}`,
+			value: `${disabledPrefix}Lookup failed: ${account.problem}${last}`,
 		});
+	} else if (several && account.disabled) {
+		rows.push({ kind: "note", value: "Disabled in CLIProxyAPI" });
 	}
 	const empty =
 		account.windows.length === 0 &&
@@ -712,8 +735,16 @@ function statusFor(
 	if (accounts.length === 0) return "No account in CLIProxyAPI";
 	if (liveAccounts(state.data).length === 0)
 		return "Sign-in needed in CLIProxyAPI";
+	if (accounts.every((account) => account.disabled))
+		return stale
+			? "Disabled in CLIProxyAPI · Stale data"
+			: "Disabled in CLIProxyAPI";
 	if (accounts.some((account) => account.signIn || account.problem))
 		return "Some accounts need attention";
+	if (accounts.some((account) => account.disabled))
+		return stale
+			? "Stale data · some accounts disabled"
+			: "Current · some accounts disabled";
 	return stale ? "Stale data" : "Current";
 }
 
@@ -744,6 +775,13 @@ function headerRows(
 }
 
 function accountStatusFor(account: AccountData, stale: boolean): string {
+	if (account.disabled) {
+		if (account.signIn) return "Disabled in CLIProxyAPI · Sign-in needed";
+		if (account.problem) return "Disabled in CLIProxyAPI · Lookup failed";
+		return stale
+			? "Disabled in CLIProxyAPI · Stale data"
+			: "Disabled in CLIProxyAPI";
+	}
 	if (account.signIn) return "Sign-in needed in CLIProxyAPI";
 	if (account.problem) return "Lookup failed";
 	return stale ? "Stale data" : "Current";
@@ -772,7 +810,7 @@ function accountPopupFor(
 	const openDashboard: Row = {
 		kind: "action",
 		title: "Open CLIProxyAPI…",
-		value: "Sign accounts in there",
+		value: account.signIn ? "Sign accounts in there" : "Enable account there",
 		action: { type: "login", provider: id },
 	};
 	rows.push(
@@ -788,6 +826,8 @@ function accountPopupFor(
 		rows.push({ kind: "spacer" }, openDashboard);
 	} else if (account.problem) {
 		rows.push({ kind: "spacer" }, retry);
+	} else if (provider.source === "cliproxyapi" && account.disabled) {
+		rows.push({ kind: "spacer" }, openDashboard);
 	}
 	if (
 		state?.lastError &&
@@ -879,7 +919,7 @@ export function popupFor(
 		if (
 			provider.source === "cliproxyapi" &&
 			!state?.auth &&
-			accounts.some((account) => account.signIn)
+			accounts.some((account) => account.signIn || account.disabled)
 		) {
 			rows.push({ kind: "spacer" }, openDashboard);
 		}
@@ -942,7 +982,7 @@ export function buildSnapshot(options: {
 							id: account.id,
 							compact: account.signIn
 								? { kind: "text", text: LOCK, level: "dim" }
-								: compactFor(account, "ok", accountStale, f),
+								: compactFor(account, "ok", accountStale, f, account.disabled),
 							popup: accountPopupFor(id, account, state, accountStale, f),
 						};
 					})

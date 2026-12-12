@@ -54,13 +54,16 @@ describe("refresh through CLIProxyAPI", () => {
 				credentials: () => [
 					credential("codex", "bbb", { email: "b@example.com" }),
 					credential("codex", "aaa", { email: "a@example.com" }),
-					credential("codex", "off", { disabled: true }),
+					credential("codex", "off", {
+						email: "c@example.com",
+						disabled: true,
+					}),
 					credential("claude", "ccc"),
 				],
 				upstream: {
 					[USAGE]: (call) => {
 						calls.push(call);
-						return byAccount({ aaa: 45, bbb: 100 })(call);
+						return byAccount({ aaa: 45, bbb: 100, off: 10 })(call);
 					},
 					[CREDITS]: () => json({ credits: [] }),
 				},
@@ -79,16 +82,30 @@ describe("refresh through CLIProxyAPI", () => {
 		});
 		const snapshot = await h.service.refresh();
 		const view = snapshot.providers[0];
-		// Disabled accounts are skipped; order is stable by account label.
-		expect(calls.map((call) => call.authIndex)).toEqual(["aaa", "bbb"]);
+		// Disabled accounts are still read; order is stable by account label.
+		expect(calls.map((call) => call.authIndex)).toEqual(["aaa", "bbb", "off"]);
 		expect(calls[0]?.header.Authorization).toBe("Bearer $TOKEN$");
 		expect(view?.compact).toEqual({
 			kind: "text",
-			text: "45% (2d), 100% (2d)",
+			text: "45% (2d), 100% (2d), 10% (2d)",
 			level: "ok",
 		});
-		expect(view?.brief).toBe("45%, 100%");
-		// Requests rotate to the account with headroom; gate on that one.
+		expect(view?.accounts.find((a) => a.id === "off")?.compact).toEqual({
+			kind: "text",
+			text: "10% (2d)",
+			level: "dim",
+		});
+		expect(view?.accounts.find((a) => a.id === "off")?.popup).toContainEqual({
+			kind: "status",
+			title: "Disabled in CLIProxyAPI",
+		});
+		expect(view?.brief).toBe("45%, 100%, 10%");
+		expect(view?.briefParts).toEqual([
+			{ text: "45%," },
+			{ text: "100%," },
+			{ text: "10%", dim: true },
+		]);
+		// Requests rotate only across enabled accounts; the disabled 10% is not headroom.
 		expect(view?.usedPercent).toBe(45);
 		expect(snapshot.routes).toEqual({
 			baseUrls: [CPA],
@@ -112,9 +129,13 @@ describe("refresh through CLIProxyAPI", () => {
 				credentials: () => [
 					credential("codex", "aaa"),
 					credential("codex", "bbb", { requires_sign_in: signedOut }),
+					credential("codex", "ccc", {
+						disabled: true,
+						requires_sign_in: signedOut,
+					}),
 				],
 				upstream: {
-					[USAGE]: byAccount({ aaa: 10, bbb: 20 }),
+					[USAGE]: byAccount({ aaa: 10, bbb: 20, ccc: 30 }),
 					[CREDITS]: () => json({ credits: [] }),
 				},
 			}),
@@ -125,13 +146,14 @@ describe("refresh through CLIProxyAPI", () => {
 		const snapshot = await h.service.refresh();
 		const view = snapshot.providers[0];
 		expect(view?.auth).toBe("ok");
-		expect(view?.brief).toBe("10%, !");
+		expect(view?.brief).toBe("10%, !, !");
 		expect(view?.popup).toContainEqual({
 			kind: "action",
 			title: "Open CLIProxyAPI…",
 			value: "Sign accounts in there",
 			action: { type: "login", provider: "openai" },
 		});
+		// Disabled accounts do not fire sign-in notifications.
 		expect(h.notifications).toEqual([
 			"ChatGPT needs attention: Sign bbb@example.com in again in CLIProxyAPI.",
 		]);

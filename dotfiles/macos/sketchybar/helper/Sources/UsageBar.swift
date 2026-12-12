@@ -150,12 +150,13 @@ extension BarController {
             icon: entry.icon, top: top, bottom: bottom, suffix: suffix, size: size,
             separator: separator, itemPaddingLeft: itemPaddingLeft, trailing: trailing,
             rtl: !notch)
+          let hostColor = topLevel == .dim && bottomLevel == .dim ? palette.dimmed : palette.accent
           properties += applyFractionOverlays(
             name: name, icon: entry.icon,
             top: (top, palette.color(topLevel)),
             bottom: (bottom, palette.color(bottomLevel)),
-            suffix: (suffix, palette.accent),
-            geometry: geometry, notch: notch, hostColor: palette.accent,
+            suffix: (suffix, hostColor),
+            geometry: geometry, notch: notch, hostColor: hostColor,
             preserveScrolling: scrolling, commands: &c)
           sequence = notch ? overlays + [name] : [name] + overlays
         } else if case .text(let text, let level) = entry.compact,

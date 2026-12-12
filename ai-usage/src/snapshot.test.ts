@@ -561,4 +561,62 @@ describe("several accounts of one provider", () => {
 			value: "Dec 06, 14:00 · 2h",
 		});
 	});
+
+	test("disabled accounts render dimmed, annotate their popover, and never count as headroom", () => {
+		const snapshot = buildSnapshot({
+			config: {
+				providers: ["anthropic"],
+				refreshMinutes: 5,
+				settings: {},
+				warnings: [],
+			},
+			state: {
+				version: 1,
+				providers: {
+					anthropic: {
+						fetchedAt: NOW - 60_000,
+						data: {
+							accounts: [
+								{
+									...claude("off", 95, 26),
+									account: "paused@example.com",
+									disabled: true,
+									observedAt: NOW - 60_000,
+								},
+							],
+						},
+					},
+				},
+			},
+			availability: () => ({ ready: true }),
+			now: NOW,
+			timeZone: "UTC",
+		});
+		const view = snapshot.providers[0];
+		expect(view?.auth).toBe("ok");
+		expect(view?.usedPercent).toBeUndefined();
+		expect(view?.compact).toEqual({
+			kind: "fraction",
+			top: "95% (2h)",
+			topLevel: "dim",
+			bottom: "26% (3d)",
+			bottomLevel: "dim",
+			suffix: "↻2",
+		});
+		expect(view?.accounts[0]?.compact).toEqual(view?.compact);
+		expect(view?.briefParts).toEqual([
+			{ text: "95%", dim: true },
+			{ text: "26%", dim: true },
+		]);
+		expect(view?.accounts[0]?.popup).toContainEqual({
+			kind: "status",
+			title: "Disabled in CLIProxyAPI",
+		});
+		expect(view?.accounts[0]?.popup).toContainEqual({
+			kind: "action",
+			title: "Open CLIProxyAPI…",
+			value: "Enable account there",
+			action: { type: "login", provider: "anthropic" },
+		});
+	});
 });

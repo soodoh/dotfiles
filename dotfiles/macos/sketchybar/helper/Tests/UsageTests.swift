@@ -172,6 +172,25 @@ final class UsageTests {
     try requireEqual(fake.items["ai_usage.anthropic.top"]?["drawing"], "on")
   }
 
+  func testDimmedFractionDimsHostAndSuffix() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    var fixture = fractionFixture(suffix: "↻2")
+    fixture["compact"] = [
+      "kind": "fraction", "top": "95% (2h)", "topLevel": "dim", "bottom": "26% (3d)",
+      "bottomLevel": "dim", "suffix": "↻2",
+    ]
+    try fake.controller().render(snapshot([fixture]), now: testNow)
+    let dimmed = Palette(environment: [:]).dimmed
+    for prefix in ["", "notch."] {
+      let host = prefix + "ai_usage.anthropic"
+      try requireEqual(fake.items[host]?["label.color"], dimmed)
+      try requireEqual(fake.items["\(host).top"]?["label.color"], dimmed)
+      try requireEqual(fake.items["\(host).bottom"]?["label.color"], dimmed)
+      try requireEqual(fake.items["\(host).suffix"]?["label.color"], dimmed)
+    }
+  }
+
   func testStackedNumbersShareLeftEdge() throws {
     let fake = FakeBar()
     try fake.ready()
@@ -526,6 +545,7 @@ final class UsageTests {
     ("render order, overlays, and removal", testRenderOrderOverlaysAndRemoval),
     ("reset splits only one-line values", testResetSplitsOnlyOneLineValues),
     ("empty reset suffix hidden", testEmptySuffixIsHidden),
+    ("dimmed fraction dims host and suffix", testDimmedFractionDimsHostAndSuffix),
     ("stacked numbers share a left edge", testStackedNumbersShareLeftEdge),
     ("click routing opens and dismisses popovers", testClickRoutingOpensAndDismissesPopovers),
     ("layout starts one popup watcher", testLayoutStartsOnePopupWatcher),

@@ -89,6 +89,8 @@ export type AccountData = ProviderData & {
 	id: string;
 	/** When its numbers were observed; kept from earlier refreshes on failure. */
 	observedAt?: number;
+	/** Disabled in CLIProxyAPI: out of routing, usage still read and shown dimmed. */
+	disabled?: boolean;
 	/** CLIProxyAPI must sign this account in again; numbers are last observed. */
 	signIn?: boolean;
 	/** This account's lookup failed; numbers are last observed. */
