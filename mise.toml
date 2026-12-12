@@ -24,7 +24,7 @@ VISUAL = "nvim"
 LG_CONFIG_FILE = "{{ env.HOME }}/.config/lazygit/config.yml"
 SSH_AUTH_SOCK = "{{ env.HOME }}/.bitwarden-ssh-agent.sock"
 CLIPROXYAPI_BASE_URL = "https://llm.ts.diloreto.com/"
-# Gemini-protocol clients (agy, pi-web-access) reach models through CLIProxyAPI;
+# agy (and other Gemini-protocol clients) reach models through CLIProxyAPI;
 # credentials.toml pairs GEMINI_API_KEY with it, so the key never goes to Google.
 GOOGLE_GEMINI_BASE_URL = "{{ env.CLIPROXYAPI_BASE_URL | trim_end(pat='/') }}"
 # mise pins agy; its self-updater would replace the locked binary.

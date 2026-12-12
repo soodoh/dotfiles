@@ -1,4 +1,19 @@
 {
-  "provider": "brave",
-  "workflow": "none"
+  "provider": "exa",
+  "workflow": "none",
+  "webSearch": {
+    "allowedProviders": ["exa"]
+  },
+  "fetchRouting": {
+    "providers": ["http"]
+  },
+  "pdf": {
+    "provider": "unpdf"
+  },
+  "youtube": {
+    "enabled": false
+  },
+  "video": {
+    "enabled": false
+  }
 }
