@@ -640,6 +640,84 @@ class MiseLockTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Failed to resolve"):
                 self.module.check_lockfiles(root, run_command=warn_run)
 
+    def test_manual_and_auto_unsupported_tools_do_not_overlap(self) -> None:
+        auto_tools = {
+            tool for tools in self.module.UNSUPPORTED_TOOLS.values() for tool in tools
+        }
+        manual_tools = {
+            tool for tools in self.module.MANUAL_MERGE_TOOLS.values() for tool in tools
+        }
+        self.assertEqual(auto_tools & manual_tools, set())
+
+    def test_update_manual_tools_scopes_lock_refresh_to_manual_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_minimal_repository(root)
+            (root / "mise.toml").write_text(
+                '[tool_config]\nlocked = true\n[tools]\n'
+                '"http:shared" = "1.0.0"\n'
+                '"http:other" = "2.0.0"\n'
+            )
+            (root / "mise.work-macos.toml").write_text(
+                '[tools]\n"http:work-only" = "3.0.0"\n'
+            )
+            self.module.MANUAL_MERGE_TOOLS = {
+                "personal-macos": ("http:shared",),
+                "work-macos": ("http:work-only",),
+            }
+            upgrade_calls: list[tuple[str, ...]] = []
+            lock_calls: list[tuple[str, ...]] = []
+
+            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                args = tuple(command[3:])
+                if args[2] == "upgrade":
+                    self.assertEqual(kwargs["env"].get("MISE_LOCKFILE"), "0")
+                    upgrade_calls.append(args)
+                elif args[2] == "lock":
+                    self.assertNotEqual(kwargs["env"].get("MISE_LOCKFILE"), "0")
+                    lock_calls.append(args)
+                else:
+                    raise AssertionError(f"unexpected mise command: {args}")
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            self.module.update_manual_tools(root, run_command=fake_run)
+            self.assertEqual(
+                upgrade_calls,
+                [
+                    ("--env", "personal-macos", "upgrade", "--bump", "http:shared"),
+                    ("--env", "work-macos", "upgrade", "--bump", "http:work-only"),
+                ],
+            )
+            self.assertEqual(
+                sorted(lock_calls),
+                [
+                    (
+                        "--env",
+                        "personal-macos",
+                        "lock",
+                        "--quiet",
+                        "--platform",
+                        self.module.PLATFORMS,
+                        "http:shared",
+                    ),
+                    (
+                        "--env",
+                        "work-macos",
+                        "lock",
+                        "--quiet",
+                        "--platform",
+                        self.module.PLATFORMS,
+                        "http:shared",
+                        "http:work-only",
+                    ),
+                ],
+            )
+            self.assertTrue(
+                tomllib.loads((root / "mise.toml").read_text())["tool_config"][
+                    "locked"
+                ]
+            )
+
     def test_set_tool_locking_stops_at_array_of_tables_headers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

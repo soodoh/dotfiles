@@ -75,6 +75,15 @@
       "groupName": "Python runtime",
       "groupSlug": "python-runtime",
       "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Require manual merge for Antigravity CLI updates if Renovate tracks http: tools",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["http:agy"],
+      "groupName": "Antigravity CLI",
+      "groupSlug": "antigravity-cli",
+      "automerge": false,
+      "platformAutomerge": false
     }
   ]
 }

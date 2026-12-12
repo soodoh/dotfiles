@@ -108,6 +108,34 @@ class MisePolicyTests(unittest.TestCase):
         )
         self.assertEqual(lock_profiles, set(mise_lock.PROFILES))
 
+    def test_manual_merge_tools_disable_automerge_in_renovate(self) -> None:
+        mise_lock = load_mise_lock_module()
+        renovate = json.loads((ROOT / "renovate.json").read_text())
+        rules = renovate["packageRules"]
+        automerge_indices = [
+            index for index, rule in enumerate(rules) if rule.get("automerge") is True
+        ]
+        last_automerge_index = max(automerge_indices, default=-1)
+        manual_tools = {
+            tool for tools in mise_lock.MANUAL_MERGE_TOOLS.values() for tool in tools
+        }
+        self.assertTrue(manual_tools)
+        for tool in sorted(manual_tools):
+            matching = [
+                (index, rule)
+                for index, rule in enumerate(rules)
+                if "mise" in rule.get("matchManagers", [])
+                and tool in rule.get("matchDepNames", [])
+                and rule.get("automerge") is False
+                and rule.get("platformAutomerge") is False
+                and bool(rule.get("groupName"))
+            ]
+            with self.subTest(tool=tool):
+                self.assertTrue(
+                    any(index > last_automerge_index for index, _ in matching),
+                    f"{tool} must override earlier automerge rules and isolate from group:allNonMajor",
+                )
+
 
 class MiseConfigurationTests(unittest.TestCase):
     def test_agent_validation_has_a_dependency_install_prerequisite(self) -> None:

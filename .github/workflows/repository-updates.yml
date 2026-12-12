@@ -130,3 +130,77 @@ jobs:
             --auto \
             --squash \
             --match-head-commit "$(git rev-parse HEAD)"
+
+  update-agy:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      UPDATE_BRANCH: automation/update-agy
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5
+        with:
+          version: 2026.12.6
+          install: true
+          install_args: "python"
+          cache: true
+
+      - name: Update Antigravity CLI pin and lockfile
+        run: python3 mise.lock.py update-manual
+
+      - name: Validate Antigravity CLI update
+        run: |
+          mise run validate:locks
+          git diff --check
+
+      - name: Stage Antigravity CLI update
+        id: changes
+        shell: bash
+        run: |
+          git add mise.toml mise.lock
+          if git diff --cached --quiet; then
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            agy_version="$(python3 -c 'import tomllib; print(tomllib.load(open("mise.toml", "rb"))["tools"]["http:agy"]["version"])')"
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+            echo "version=$agy_version" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Push update branch
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          # Use a trusted user token so this push and PR can trigger validation.
+          GH_TOKEN: ${{ secrets.REPOSITORY_UPDATES_TOKEN }}
+          AGY_VERSION: ${{ steps.changes.outputs.version }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          git switch -C "$UPDATE_BRANCH"
+          git commit -m "chore(agents): update agy to $AGY_VERSION"
+          git push --force origin "HEAD:$UPDATE_BRANCH"
+
+      - name: Open pull request for manual merge
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.REPOSITORY_UPDATES_TOKEN }}
+          AGY_VERSION: ${{ steps.changes.outputs.version }}
+        shell: bash
+        run: |
+          existing_pr="$(gh pr list --head "$UPDATE_BRANCH" --state open --json number --jq '.[0].number')"
+          if [[ -z "$existing_pr" ]]; then
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$UPDATE_BRANCH" \
+              --title "chore(agents): update agy to $AGY_VERSION" \
+              --body $'Updates the pinned Antigravity CLI (`http:agy`) and its committed lockfile entries.\n\nLock validation passed before this PR was opened. Auto-merge is intentionally disabled so `agy` updates are reviewed and merged manually. After pulling, apply the committed pin with `MISE_ENV=<profile> mise bootstrap`.'
+          else
+            gh pr edit "$existing_pr" --title "chore(agents): update agy to $AGY_VERSION"
+          fi

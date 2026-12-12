@@ -31,9 +31,11 @@ from mise_resolution import (
 
 ROOT = Path(__file__).resolve().parent
 UNSUPPORTED_TOOLS = {
+    "work-macos": ("http:gcloud", "http:twg"),
+}
+MANUAL_MERGE_TOOLS = {
     # Shared tool: bumping it under one profile updates mise.toml for both.
     "personal-macos": ("http:agy",),
-    "work-macos": ("http:gcloud", "http:twg"),
 }
 # Atuin no longer publishes Intel macOS binaries; its other targets remain required.
 UNAVAILABLE_ARCHIVES = {"aqua:atuinsh/atuin": {"macos-x64"}}
@@ -52,13 +54,17 @@ def mise_environment(root: Path) -> dict[str, str]:
 def run_mise(
     root: Path,
     *arguments: str,
+    env_overrides: dict[str, str] | None = None,
     run_command: RunCommand = subprocess.run,
 ) -> None:
+    env = mise_environment(root)
+    if env_overrides:
+        env.update(env_overrides)
     try:
         run_command(
             ["mise", "--cd", str(root), *arguments],
             cwd=root,
-            env=mise_environment(root),
+            env=env,
             check=True,
         )
     except FileNotFoundError as error:
@@ -71,6 +77,7 @@ def generate_profile_lockfiles(
     root: Path,
     profile: str,
     *,
+    tools: tuple[str, ...] = (),
     run_command: RunCommand = subprocess.run,
 ) -> dict[str, bytes]:
     if profile not in PROFILES:
@@ -86,6 +93,7 @@ def generate_profile_lockfiles(
             "--quiet",
             "--platform",
             PLATFORMS,
+            *tools,
             run_command=run_command,
         )
         return {
@@ -115,19 +123,42 @@ def merge_profile_lockfiles(
 def generate_lockfiles(
     root: Path,
     *,
+    tools: tuple[str, ...] = (),
     run_command: RunCommand = subprocess.run,
 ) -> dict[str, bytes]:
+    profile_tools: dict[str, tuple[str, ...]] = {}
+    if tools:
+        for profile in PROFILES:
+            declared = set(configured_tools(root, profile))
+            profile_tools[profile] = tuple(tool for tool in tools if tool in declared)
+        matched = {tool for selected in profile_tools.values() for tool in selected}
+        unknown = [tool for tool in tools if tool not in matched]
+        if unknown:
+            raise ValueError(f"unknown tool(s) for lock refresh: {', '.join(unknown)}")
+
     with ThreadPoolExecutor(max_workers=len(PROFILES)) as executor:
         futures = {
             profile: executor.submit(
                 generate_profile_lockfiles,
                 root,
                 profile,
+                tools=profile_tools.get(profile, ()),
                 run_command=run_command,
             )
             for profile in PROFILES
+            if not tools or profile_tools[profile]
         }
-        results = {profile: futures[profile].result() for profile in PROFILES}
+        results = {
+            profile: (
+                futures[profile].result()
+                if profile in futures
+                else {
+                    "mise.lock": (root / "mise.lock").read_bytes(),
+                    f"mise.{profile}.lock": (root / f"mise.{profile}.lock").read_bytes(),
+                }
+            )
+            for profile in PROFILES
+        }
     candidates = merge_profile_lockfiles(results)
     validate_toml_candidates(candidates)
     return candidates
@@ -203,10 +234,11 @@ def finalize_staged_update(
     root: Path,
     stage: Path,
     *,
+    tools: tuple[str, ...] = (),
     run_command: RunCommand = subprocess.run,
 ) -> None:
     set_tool_locking(stage, locked=True)
-    lock_candidates = generate_lockfiles(stage, run_command=run_command)
+    lock_candidates = generate_lockfiles(stage, tools=tools, run_command=run_command)
     candidates = {
         **{name: (stage / name).read_bytes() for name in CONFIG_FILES},
         **lock_candidates,
@@ -228,6 +260,7 @@ def update_tools(
                 "upgrade",
                 "--bump",
                 *configured_tools(stage, profile),
+                env_overrides={"MISE_LOCKFILE": "0"},
                 run_command=run_command,
             )
         finalize_staged_update(root, stage, run_command=run_command)
@@ -247,9 +280,39 @@ def update_unsupported_tools(
                 "upgrade",
                 "--bump",
                 *tools,
+                env_overrides={"MISE_LOCKFILE": "0"},
                 run_command=run_command,
             )
         finalize_staged_update(root, stage, run_command=run_command)
+
+
+def update_manual_tools(
+    root: Path,
+    *,
+    run_command: RunCommand = subprocess.run,
+) -> None:
+    tools = tuple(
+        dict.fromkeys(
+            tool
+            for profile_tools in MANUAL_MERGE_TOOLS.values()
+            for tool in profile_tools
+        )
+    )
+    if not tools:
+        return
+    with staged_repository(root, locked=False) as stage:
+        for profile, profile_tools in MANUAL_MERGE_TOOLS.items():
+            run_mise(
+                stage,
+                "--env",
+                profile,
+                "upgrade",
+                "--bump",
+                *profile_tools,
+                env_overrides={"MISE_LOCKFILE": "0"},
+                run_command=run_command,
+            )
+        finalize_staged_update(root, stage, tools=tools, run_command=run_command)
 
 
 def _read_validation_input(root: Path, name: str) -> dict[str, Any]:
@@ -459,7 +522,8 @@ def main() -> None:
         description="Update and verify repository mise lockfiles"
     )
     parser.add_argument(
-        "action", choices=("check", "refresh", "update", "update-unsupported")
+        "action",
+        choices=("check", "refresh", "update", "update-unsupported", "update-manual"),
     )
     arguments = parser.parse_args()
     if arguments.action == "check":
@@ -468,6 +532,8 @@ def main() -> None:
         refresh_lockfiles(ROOT)
     elif arguments.action == "update-unsupported":
         update_unsupported_tools(ROOT)
+    elif arguments.action == "update-manual":
+        update_manual_tools(ROOT)
     else:
         update_tools(ROOT)
 

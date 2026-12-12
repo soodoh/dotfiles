@@ -720,6 +720,25 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                 "a trusted user token must publish updates so PR validation can run",
             )
 
+    def test_manual_merge_update_job_never_enables_automerge(self) -> None:
+        manual_jobs = [
+            (job_name, job)
+            for job_name, job in self.update_workflow["jobs"].items()
+            if any(
+                re.search(r"\bpython3\s+mise\.lock\.py\s+update-manual\b", step.get("run", ""))
+                for step in job["steps"]
+            )
+        ]
+        self.assertTrue(manual_jobs)
+        for job_name, job in manual_jobs:
+            with self.subTest(job=job_name):
+                for step in job["steps"]:
+                    self.assertNotRegex(
+                        step.get("run", ""),
+                        r"\bgh\s+pr\s+merge\b",
+                        "manual-merge update jobs must not auto-merge their pull requests",
+                    )
+
     def test_tool_cache_round_trip_preserves_the_selected_cli(self) -> None:
         # Cache's glob resolver selects paths without implicit descendants, then
         # tar recursively archives each match. Excluding bin is insufficient if

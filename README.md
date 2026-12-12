@@ -362,7 +362,8 @@ if you use both profiles on the same macOS account.
 ### Antigravity CLI (agy)
 
 Both profiles install the same mise-pinned `agy` (`http:agy`; Renovate cannot see
-its build-stamped archives, so `python3 mise.lock.py update-unsupported` bumps it).
+its build-stamped archives, so `python3 mise.lock.py update-manual` bumps it in a
+separate weekly PR that requires manual merge).
 `AGY_CLI_DISABLE_AUTO_UPDATE` keeps its self-updater from replacing the locked binary.
 On an already configured Mac (use `work-macos` on the work Mac):
 
