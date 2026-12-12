@@ -1,4 +1,3 @@
-import { rmSync } from "node:fs";
 import { Cliproxy } from "./cliproxy";
 import type { UsageConfig } from "./config";
 import { desktopEffects, type Effects } from "./effects";
@@ -46,7 +45,7 @@ function backoff(failures: number): number {
 	return Math.min(MAX_BACKOFF_MS, 60_000 * 2 ** Math.max(0, failures - 1));
 }
 
-/** Older states stored one account per provider; they are simply refetched. */
+/** Discard malformed provider data so it is refetched. */
 function validState(value: unknown): ProviderState | undefined {
 	if (!isRecord(value)) return undefined;
 	const state = { ...value } as ProviderState;
@@ -284,8 +283,6 @@ export class UsageService {
 	async refreshLocked(
 		options: { force?: boolean; only?: ProviderId[] } = {},
 	): Promise<Snapshot> {
-		// Sign-ins now live in CLIProxyAPI; never keep the old tokens around.
-		rmSync(this.paths.legacyCredentials, { force: true });
 		const state = this.loadState();
 		const cliproxy = this.cliproxy();
 		// Hidden providers too, so a statusline has usage for whichever bills its

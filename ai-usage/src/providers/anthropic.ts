@@ -127,7 +127,6 @@ export function parseAnthropicUsage(body: unknown): UsageWindow[] {
 			scoped,
 			usedPercent: Math.max(0, Math.min(100, used)),
 			resetAt: timestamp(window.resets_at),
-			windowSeconds: kind === "session" ? 5 * 3600 : 7 * 86400,
 		});
 	}
 	// Newer per-model weekly limits moved into `limits`.
@@ -146,7 +145,6 @@ export function parseAnthropicUsage(body: unknown): UsageWindow[] {
 			scoped: true,
 			usedPercent: Math.max(0, Math.min(100, used)),
 			resetAt: timestamp(entry.resets_at),
-			windowSeconds: 7 * 86400,
 		});
 	}
 	return windows;

@@ -45,9 +45,8 @@ export function retryAfterMs(
 
 /**
  * One bounded retry for network failures and transient 5xx; never for 4xx/429.
- * Pass `retry: false` for requests that consume a single-use input (OAuth
- * codes, rotating refresh tokens): a timed-out first attempt may already have
- * spent it.
+ * Pass `retry: false` for non-idempotent requests (such as spending a limit
+ * reset): a timed-out first attempt may already have completed.
  */
 export async function send(
 	fetchImpl: FetchLike,

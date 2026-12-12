@@ -272,18 +272,6 @@ export function briefPartsFor(
 	return finish([{ text: "?" }]);
 }
 
-/** Plain statusline text: the parts joined by spaces. */
-export function briefFor(
-	data: ProviderData | undefined,
-	auth: AuthStatus,
-	f: Formatter,
-	stale = false,
-): string {
-	return briefPartsFor(data, auth, f, stale)
-		.map((part) => part.text)
-		.join(" ");
-}
-
 const RESET_KINDS: Record<string, string> = {
 	session: "Session reset",
 	weekly: "Weekly reset",
@@ -542,16 +530,6 @@ function resetRows(
 }
 
 const LOCK = "\u{F033E}";
-const LEVELS: Level[] = ["ok", "warn", "error"];
-
-/** Requests rotate across accounts, so the one with the most headroom sets the color. */
-function bestLevel(levels: Level[]): Level {
-	const live = levels.filter((level) => level !== "dim");
-	if (live.length === 0) return "dim";
-	return (
-		LEVELS[Math.min(...live.map((level) => LEVELS.indexOf(level)))] ?? "ok"
-	);
-}
 
 /** Who can be billed: accounts CLIProxyAPI has not signed out. */
 function liveAccounts(data: ProviderState["data"]): AccountData[] {
@@ -569,59 +547,6 @@ export function providerAuth(
 	if (accounts && liveAccounts(state.data).length === 0)
 		return "reauth_required";
 	return "ok";
-}
-
-/** One account as before; several side by side, separated by commas. */
-export function providerCompact(
-	accounts: AccountData[] | undefined,
-	auth: AuthStatus,
-	stale: boolean,
-	f: Formatter,
-): Compact {
-	if (auth !== "ok" || !accounts || accounts.length <= 1)
-		return compactFor(accounts?.[0], auth, stale, f, accounts?.[0]?.disabled);
-	const parts = accounts.map(
-		(account): Compact =>
-			account.signIn
-				? { kind: "text", text: LOCK, level: "dim" }
-				: compactFor(account, "ok", false, f, account.disabled),
-	);
-	const resets = accounts.reduce(
-		(sum, account) =>
-			account.signIn ? sum : sum + resetCount(availableResets(account, f.now)),
-		0,
-	);
-	const fractions = parts.filter(
-		(part): part is Extract<Compact, { kind: "fraction" }> =>
-			part.kind === "fraction",
-	);
-	if (fractions.length === parts.length) {
-		return {
-			kind: "fraction",
-			top: fractions.map((part) => part.top).join(", "),
-			topLevel: bestLevel(fractions.map((part) => part.topLevel)),
-			bottom: fractions.map((part) => part.bottom).join(", "),
-			bottomLevel: bestLevel(fractions.map((part) => part.bottomLevel)),
-			suffix: [resets > 0 ? `↻${resets}` : "", stale ? "!" : ""]
-				.filter(Boolean)
-				.join(" "),
-		};
-	}
-	return {
-		kind: "text",
-		text: `${parts
-			.map((part) =>
-				part.kind === "text" ? part.text : `${part.top} · ${part.bottom}`,
-			)
-			.join(", ")}${stale ? " !" : ""}`,
-		level: bestLevel(
-			parts.map((part) =>
-				part.kind === "text"
-					? part.level
-					: bestLevel([part.topLevel, part.bottomLevel]),
-			),
-		),
-	};
 }
 
 /** Accounts CLIProxyAPI will currently route requests to. */
@@ -696,37 +621,31 @@ export function providerUsedPercent(
 function accountRows(
 	id: ProviderId,
 	account: AccountData,
-	several: boolean,
 	auth: AuthStatus,
 	f: Formatter,
 ): Row[] {
 	const rows: Row[] = [];
-	const label = account.account ?? "Unnamed account";
-	if (several || account.account) {
+	if (account.account) {
 		rows.push({
 			kind: "detail",
 			title: "Account",
-			value: several && account.plan ? `${label} · ${account.plan}` : label,
+			value: account.account,
 		});
 	}
 	const last =
 		account.observedAt !== undefined
 			? ` · last observed ${f.clock(account.observedAt)} (${f.ago(account.observedAt)})`
 			: "";
-	const disabledPrefix =
-		several && account.disabled ? "Disabled in CLIProxyAPI · " : "";
 	if (account.signIn) {
 		rows.push({
 			kind: "note",
-			value: `${disabledPrefix}Sign in again in CLIProxyAPI${last}`,
+			value: `Sign in again in CLIProxyAPI${last}`,
 		});
 	} else if (account.problem) {
 		rows.push({
 			kind: "note",
-			value: `${disabledPrefix}Lookup failed: ${account.problem}${last}`,
+			value: `Lookup failed: ${account.problem}${last}`,
 		});
-	} else if (several && account.disabled) {
-		rows.push({ kind: "note", value: "Disabled in CLIProxyAPI" });
 	}
 	const empty =
 		account.windows.length === 0 &&
@@ -835,13 +754,7 @@ function accountPopupFor(
 		action: { type: "login", provider: id },
 	};
 	rows.push(
-		...accountRows(
-			id,
-			account,
-			false,
-			account.signIn ? "reauth_required" : "ok",
-			f,
-		),
+		...accountRows(id, account, account.signIn ? "reauth_required" : "ok", f),
 	);
 	if (provider.source === "cliproxyapi" && account.signIn) {
 		rows.push({ kind: "spacer" }, openDashboard);
@@ -869,22 +782,18 @@ function accountPopupFor(
 	return rows;
 }
 
+/** Provider-level fallback popup (setup, auth errors, empty accounts, status). */
 export function popupFor(
 	id: ProviderId,
 	state: ProviderState | undefined,
 	availability: Availability,
-	auth: AuthStatus,
 	stale: boolean,
 	f: Formatter,
 ): Row[] {
 	const provider = PROVIDERS[id];
 	const accounts = state?.data?.accounts;
-	const single = accounts?.length === 1 ? accounts[0] : undefined;
-	if (single && availability.ready && !state?.auth) {
-		return accountPopupFor(id, single, state, stale, f);
-	}
 	const rows: Row[] = [
-		...headerRows(provider.name, single?.plan, state?.fetchedAt, f),
+		...headerRows(provider.name, undefined, state?.fetchedAt, f),
 		{ kind: "status", title: statusFor(availability, state, stale, f) },
 		{ kind: "divider" },
 	];
@@ -913,52 +822,27 @@ export function popupFor(
 			},
 			retry,
 		);
-	}
-	if (accounts) {
-		if (auth !== "ok" && state?.fetchedAt !== undefined && accounts.length) {
+		if (state.fetchedAt !== undefined && accounts?.length) {
 			rows.push({
 				kind: "note",
 				value: `Last data from ${f.clock(state.fetchedAt)} (${f.ago(state.fetchedAt)})`,
 			});
 		}
-		if (accounts.length === 0 && availability.ready && !state?.auth) {
-			rows.push(
-				{
-					kind: "note",
-					value:
-						NO_ACCOUNT[id] ??
-						`Sign a ${provider.name} account in to CLIProxyAPI`,
-				},
-				openDashboard,
-				retry,
-			);
-		}
-		for (const [index, account] of accounts.entries()) {
-			if (index > 0) rows.push({ kind: "spacer" });
-			rows.push(...accountRows(id, account, accounts.length > 1, auth, f));
-		}
-		if (
-			provider.source === "cliproxyapi" &&
-			!state?.auth &&
-			accounts.some((account) => account.signIn || account.disabled)
-		) {
-			rows.push({ kind: "spacer" }, openDashboard);
-		}
+	} else if (accounts?.length === 0) {
+		rows.push(
+			{
+				kind: "note",
+				value:
+					NO_ACCOUNT[id] ?? `Sign a ${provider.name} account in to CLIProxyAPI`,
+			},
+			openDashboard,
+			retry,
+		);
 	}
 	if (state?.lastError && state.lastAttemptAt !== undefined && !state.auth) {
 		rows.push({
 			kind: "note",
 			value: `Last lookup failed at ${f.clock(state.lastAttemptAt)}: ${state.lastError}`,
-		});
-	} else if (
-		accounts?.length &&
-		stale &&
-		state?.fetchedAt !== undefined &&
-		auth === "ok"
-	) {
-		rows.push({
-			kind: "note",
-			value: `Last observed at ${f.clock(state.fetchedAt)} (${f.ago(state.fetchedAt)})`,
 		});
 	}
 	return rows;
@@ -1016,8 +900,12 @@ export function buildSnapshot(options: {
 			usedPercent: providerUsedPercent(accounts, options.now),
 			brief: briefParts.map((part) => part.text).join(" "),
 			briefParts,
-			compact: providerCompact(accounts, auth, stale, f),
-			popup: popupFor(id, state, availability, auth, stale, f),
+			compact:
+				accountViews[0]?.compact ?? compactFor(undefined, auth, stale, f),
+			popup:
+				accountViews.length === 1 && accountViews[0]
+					? accountViews[0].popup
+					: popupFor(id, state, availability, stale, f),
 			accounts: accountViews,
 		};
 	};

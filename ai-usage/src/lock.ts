@@ -24,8 +24,8 @@ export type Lock = { release(): void };
 
 /**
  * Kernel advisory lock: released automatically if the process dies, so there
- * is no stale-lease recovery. Only one ai-usage process renews tokens or
- * writes state at a time.
+ * is no stale-lease recovery. Only one ai-usage process refreshes or writes
+ * state at a time.
  */
 export function tryLock(path: string): Lock | undefined {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

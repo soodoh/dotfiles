@@ -232,7 +232,6 @@ export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 						kind,
 						usedPercent: Math.max(0, Math.min(100, (1 - remaining) * 100)),
 						resetAt: timestamp(bucket.resetTime ?? bucket.reset_time),
-						windowSeconds: seconds,
 					},
 				];
 			},
@@ -421,7 +420,6 @@ async function readEnterprise(
 				// Spend can pass the cap before it is enforced; show it.
 				usedPercent: Math.max(0, (used.usd / budget.usd) * 100),
 				resetAt: week.end,
-				windowSeconds: Math.round((week.end - week.start) / 1000),
 			},
 		],
 		balance: {

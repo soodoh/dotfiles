@@ -5,15 +5,13 @@ import {
 	parseAnthropicUsage,
 } from "./providers/anthropic";
 import { budgetWeek, parseAntigravityQuota } from "./providers/antigravity";
+import { parseCopilotUsage } from "./providers/copilot";
 import {
-	liteLlmDuration,
-	openRouterKeys,
 	parseLiteLlmBudgetExceeded,
 	parseLiteLlmUsage,
-	parseOpenRouterKey,
-} from "./providers/api-key";
-import { parseCopilotUsage } from "./providers/copilot";
+} from "./providers/llm-hub";
 import { parseOpenAiResetCredits, parseOpenAiUsage } from "./providers/openai";
+import { openRouterKeys, parseOpenRouterKey } from "./providers/openrouter";
 import { NOW } from "./test-support";
 
 const hour = 3_600_000;
@@ -262,7 +260,7 @@ describe("Copilot usage", () => {
 	});
 });
 
-describe("API-key balances", () => {
+describe("LLM Hub usage", () => {
 	test("LiteLLM uses the key budget, else the team-member budget LiteLLM enforces", () => {
 		const reset = "2027-01-01T00:00:00Z";
 		const key = (max_budget: number | null) => ({
@@ -301,7 +299,6 @@ describe("API-key balances", () => {
 				kind: "other",
 				usedPercent: 25,
 				resetAt: Date.UTC(2027, 0, 1),
-				windowSeconds: 30 * 86400,
 				countdown: true,
 			},
 		]);
@@ -339,13 +336,10 @@ describe("API-key balances", () => {
 				},
 			})?.windows[0]?.usedPercent,
 		).toBe(100);
-		expect([
-			liteLlmDuration("1mo"),
-			liteLlmDuration("24h"),
-			liteLlmDuration("soon"),
-		]).toEqual([30 * 86400, 86400, undefined]);
 	});
+});
 
+describe("OpenRouter usage", () => {
 	test("OpenRouter key limits", () => {
 		expect(
 			parseOpenRouterKey({ data: { limit_remaining: 12.4, limit: 20 } }),
@@ -425,16 +419,11 @@ describe("Antigravity quota", () => {
 			],
 		});
 		expect(
-			windows.map(({ id, kind, usedPercent, windowSeconds }) => [
-				id,
-				kind,
-				usedPercent,
-				windowSeconds,
-			]),
+			windows.map(({ id, kind, usedPercent }) => [id, kind, usedPercent]),
 		).toEqual([
-			["five", "session", 75, 18000],
-			["week", "weekly", 100, 604800],
-			["day", "other", 50, 86400],
+			["five", "session", 75],
+			["week", "weekly", 100],
+			["day", "other", 50],
 		]);
 	});
 
@@ -476,17 +465,12 @@ describe("Antigravity quota", () => {
 			],
 		});
 		expect(
-			windows.map(({ label, kind, scoped, windowSeconds }) => [
-				label,
-				kind,
-				scoped ?? false,
-				windowSeconds,
-			]),
+			windows.map(({ label, kind, scoped }) => [label, kind, scoped ?? false]),
 		).toEqual([
-			["Gemini 5-hour", "session", false, 18000],
-			["Gemini Weekly", "weekly", false, 604800],
-			["Claude/GPT 5-hour", "session", true, 18000],
-			["Claude/GPT Weekly", "weekly", true, 604800],
+			["Gemini 5-hour", "session", false],
+			["Gemini Weekly", "weekly", false],
+			["Claude/GPT 5-hour", "session", true],
+			["Claude/GPT Weekly", "weekly", true],
 		]);
 	});
 });

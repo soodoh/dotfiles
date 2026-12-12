@@ -2,12 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { parseConfig } from "./config";
 import { Formatter } from "./format";
 import {
-	briefFor,
+	type AuthStatus,
 	briefPartsFor,
 	buildSnapshot,
 	compactFor,
 	providerBriefParts,
-	providerCompact,
 	providerUsedPercent,
 } from "./snapshot";
 import { NOW } from "./test-support";
@@ -15,6 +14,14 @@ import { type AccountData, PROVIDER_IDS, type ProviderData } from "./types";
 
 const f = new Formatter(NOW, "UTC");
 const hour = 3_600_000;
+const brief = (
+	data: ProviderData | undefined,
+	auth: AuthStatus,
+	stale = false,
+) =>
+	briefPartsFor(data, auth, f, stale)
+		.map((part) => part.text)
+		.join(" ");
 
 const anthropicData = (session: number, weekly: number): ProviderData => ({
 	windows: [
@@ -112,7 +119,7 @@ describe("compact display", () => {
 			level: "ok",
 		});
 		// Statuslines show the number alone, without time to reset.
-		expect(briefFor(weekly, "ok", f)).toBe("39%");
+		expect(brief(weekly, "ok")).toBe("39%");
 		// Short windows (5-hour) show the number alone.
 		const session: ProviderData = {
 			windows: [
@@ -128,7 +135,7 @@ describe("compact display", () => {
 		expect(compactFor(session, "ok", false, f)).toMatchObject({
 			text: "39%",
 		});
-		expect(briefFor(session, "ok", f)).toBe("39%");
+		expect(brief(session, "ok")).toBe("39%");
 		const monthly: ProviderData = {
 			windows: [
 				{
@@ -145,7 +152,7 @@ describe("compact display", () => {
 			text: "73% (20d)",
 			level: "warn",
 		});
-		expect(briefFor(monthly, "ok", f)).toBe("73%");
+		expect(brief(monthly, "ok")).toBe("73%");
 		expect(
 			compactFor(
 				{ windows: [], balance: { kind: "spent", usd: 42 } },
@@ -158,7 +165,7 @@ describe("compact display", () => {
 			text: "\u{F033E}",
 			level: "dim",
 		});
-		expect(briefFor(weekly, "signed_out", f)).toBe("!");
+		expect(brief(weekly, "signed_out")).toBe("!");
 	});
 
 	test("budgets show % used and days until they reset", () => {
@@ -180,7 +187,7 @@ describe("compact display", () => {
 			text: "0% (26d)",
 			level: "ok",
 		});
-		expect(briefFor(budget, "ok", f)).toBe("0%");
+		expect(brief(budget, "ok")).toBe("0%");
 		// Other windows without a countdown flag show the number alone.
 		const unflagged: ProviderData = {
 			windows: budget.windows.map((window) => ({
@@ -197,20 +204,20 @@ describe("compact display", () => {
 			{ text: "10%" },
 			{ text: "80%", dim: true },
 		]);
-		expect(briefFor(anthropicData(10, 80), "ok", f)).toBe("10% 80%");
+		expect(brief(anthropicData(10, 80), "ok")).toBe("10% 80%");
 		// Stale numbers stay visible but marked, as in the bar.
-		expect(briefFor(anthropicData(10, 80), "ok", f, true)).toBe("10% 80% !");
+		expect(brief(anthropicData(10, 80), "ok", true)).toBe("10% 80% !");
 		const weeklyAndBudget: ProviderData = {
 			windows: [
 				{ id: "weekly", label: "Weekly", kind: "weekly", usedPercent: 30 },
 				{ id: "budget", label: "Budget", kind: "other", usedPercent: 60 },
 			],
 		};
-		expect(briefFor(weeklyAndBudget, "ok", f)).toBe("60%");
+		expect(brief(weeklyAndBudget, "ok")).toBe("60%");
 		expect(
-			briefFor({ windows: [], balance: { kind: "left", usd: 12.4 } }, "ok", f),
+			brief({ windows: [], balance: { kind: "left", usd: 12.4 } }, "ok"),
 		).toBe("$12.40");
-		expect(briefFor(undefined, "ok", f)).toBe("?");
+		expect(brief(undefined, "ok")).toBe("?");
 	});
 
 	test("a window whose reset passed counts as unused", () => {
@@ -225,7 +232,7 @@ describe("compact display", () => {
 				},
 			],
 		};
-		expect(briefFor(rolled, "ok", f)).toBe("0%");
+		expect(brief(rolled, "ok")).toBe("0%");
 		// Rounding to 100% is not the same as used up: no countdown yet.
 		const almost: ProviderData = {
 			windows: [
@@ -429,16 +436,8 @@ describe("several accounts of one provider", () => {
 		id,
 	});
 
-	test("stack 5-hour and weekly per account, colored by the one with headroom", () => {
+	test("headroom follows the least-used billable account; statusline lists routable accounts", () => {
 		const accounts = [claude("a", 100, 95), claude("b", 10, 20)];
-		expect(providerCompact(accounts, "ok", false, f)).toEqual({
-			kind: "fraction",
-			top: "100% (2h), 10% (2h)",
-			topLevel: "ok",
-			bottom: "95% (3d), 20% (3d)",
-			bottomLevel: "ok",
-			suffix: "↻4",
-		});
 		expect(
 			providerBriefParts(accounts, "ok", f).map((part) => part.text),
 		).toEqual(["100%", "95%,", "10%", "20%"]);
@@ -446,16 +445,11 @@ describe("several accounts of one provider", () => {
 		expect(providerUsedPercent(accounts, NOW)).toBe(20);
 	});
 
-	test("an account to sign in again is a lock, never counted as headroom", () => {
+	test("an account to sign in again is never counted as headroom or shown while another is active", () => {
 		const accounts = [
 			{ ...claude("a", 5, 5), signIn: true },
 			claude("b", 80, 90),
 		];
-		expect(providerCompact(accounts, "ok", true, f)).toEqual({
-			kind: "text",
-			text: "\u{F033E}, 80% (2h) · 90% (3d) !",
-			level: "warn",
-		});
 		expect(
 			providerBriefParts(accounts, "ok", f).map((part) => part.text),
 		).toEqual(["80%", "90%"]);

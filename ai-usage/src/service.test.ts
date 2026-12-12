@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { tryLock } from "./lock";
 import {
 	CPA,
@@ -85,16 +85,11 @@ describe("refresh through CLIProxyAPI", () => {
 		// Disabled accounts are still read; order is stable by account label.
 		expect(calls.map((call) => call.authIndex)).toEqual(["aaa", "bbb", "off"]);
 		expect(calls[0]?.header.Authorization).toBe("Bearer $TOKEN$");
-		expect(view?.compact).toEqual({
-			kind: "text",
-			text: "45% (2d), 100% (2d), 10% (2d)",
-			level: "ok",
-		});
-		expect(view?.accounts.find((a) => a.id === "off")?.compact).toEqual({
-			kind: "text",
-			text: "10% (2d)",
-			level: "dim",
-		});
+		expect(view?.accounts.map((a) => [a.id, a.compact])).toEqual([
+			["aaa", { kind: "text", text: "45% (2d)", level: "ok" }],
+			["bbb", { kind: "text", text: "100% (2d)", level: "error" }],
+			["off", { kind: "text", text: "10% (2d)", level: "dim" }],
+		]);
 		expect(view?.accounts.find((a) => a.id === "off")?.popup).toContainEqual({
 			kind: "status",
 			title: "Disabled in CLIProxyAPI",
@@ -176,7 +171,7 @@ describe("refresh through CLIProxyAPI", () => {
 		const view = snapshot.providers[0];
 		expect(view?.auth).toBe("ok");
 		expect(view?.brief).toBe("10%");
-		expect(view?.popup).toContainEqual({
+		expect(view?.accounts.find((a) => a.id === "bbb")?.popup).toContainEqual({
 			kind: "action",
 			title: "Open CLIProxyAPI…",
 			value: "Sign accounts in there",
@@ -358,7 +353,7 @@ describe("refresh through CLIProxyAPI", () => {
 		h.advance(5 * 60_000);
 		const view = (await h.service.refresh()).providers[0];
 		expect(view?.brief).toBe("60%, 20%");
-		expect(view?.popup).toContainEqual(
+		expect(view?.accounts.find((a) => a.id === "bbb")?.popup).toContainEqual(
 			expect.objectContaining({
 				kind: "note",
 				value: expect.stringContaining("Lookup failed: HTTP 503"),
@@ -418,14 +413,6 @@ describe("refresh through CLIProxyAPI", () => {
 		});
 		expect(h.calls).toHaveLength(0);
 		expect(h.mode(h.paths.snapshot)).toBe(0o600);
-	});
-
-	test("old sign-in tokens are deleted", async () => {
-		const h = setup({ providers: [], routes: cliproxyRoutes({}) });
-		mkdirSync(h.paths.stateDir, { recursive: true });
-		writeFileSync(h.paths.legacyCredentials, '{"openai":{"refresh":"x"}}');
-		await h.service.refresh();
-		expect(existsSync(h.paths.legacyCredentials)).toBe(false);
 	});
 
 	test("sign-in opens CLIProxyAPI's dashboard", () => {
@@ -554,17 +541,15 @@ describe("Antigravity", () => {
 		expect(calls.filter((call) => call.startsWith("home"))).toContain(
 			"home summary",
 		);
-		expect(view?.popup).toContainEqual({
-			kind: "detail",
-			title: "Account",
-			value: "work@example.com · Gemini Enterprise Standard",
+		expect(view?.accounts.find((a) => a.id === "work")?.popup).toContainEqual({
+			kind: "subtitle",
+			title: "Gemini Enterprise Standard",
 		});
-		expect(view?.popup).toContainEqual({
-			kind: "detail",
-			title: "Account",
-			value: "home@example.com · Google AI Pro",
+		expect(view?.accounts.find((a) => a.id === "home")?.popup).toContainEqual({
+			kind: "subtitle",
+			title: "Google AI Pro",
 		});
-		expect(view?.popup).toContainEqual(
+		expect(view?.accounts.find((a) => a.id === "odd")?.popup).toContainEqual(
 			expect.objectContaining({
 				kind: "note",
 				value: expect.stringContaining(
@@ -778,9 +763,9 @@ describe("reset", () => {
 			credit("credit_1", 1),
 		]);
 		await h.service.refresh();
-		const offered = (await h.service.snapshot()).providers[0]?.popup.find(
-			(row) => row.action?.type === "reset",
-		);
+		const offered = (await h.service.snapshot()).providers[0]?.accounts
+			.find((a) => a.id === "aaa")
+			?.popup.find((row) => row.action?.type === "reset");
 		expect(offered?.action).toEqual({
 			type: "reset",
 			provider: "openai",

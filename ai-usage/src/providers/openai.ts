@@ -105,7 +105,6 @@ export function parseOpenAiUsage(body: unknown): Omit<ProviderData, "resets"> {
 			kind,
 			usedPercent: Math.max(0, Math.min(100, used)),
 			resetAt: timestamp(window.reset_at ?? window.resets_at),
-			windowSeconds: seconds,
 		});
 	}
 	const credits = isRecord(root.credits) ? root.credits : undefined;

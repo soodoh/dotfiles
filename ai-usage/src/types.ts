@@ -24,7 +24,6 @@ export type UsageWindow = {
 	kind: WindowKind;
 	usedPercent: number;
 	resetAt?: number;
-	windowSeconds?: number;
 	/** Model-scoped windows appear in the popover only, never in compact text. */
 	scoped?: boolean;
 	/** Show time until reset beside the number (long billing periods and budgets). */

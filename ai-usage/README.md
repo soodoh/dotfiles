@@ -149,7 +149,7 @@ mise -C ~/.local/share/dotfiles exec -- bun ~/.local/share/dotfiles/ai-usage/src
 
 ```text
 refresh [--force] [--provider <id>] [--wait] [--quiet]
-snapshot | status | line [--active <id>]
+snapshot | status
 login <id>
 reset <id> <reset-id> [--account <auth-index>]
 ```
@@ -161,11 +161,7 @@ always the soonest-expiring one: the popover offers only that one, ChatGPT
 re-lists its credits first and refuses a later one, and Claude's claim rejects
 unknown or out-of-order grants itself, sparing the hourly grant read. It then
 asks CLIProxyAPI to end that account's cooldown, drops the spent reset from
-stored data, and refreshes that provider. `line` prints statusline text from the
-cached snapshot for harnesses without a richer adapter (the shown providers, or
-with `--active` that provider, shown or hidden), and prints nothing once
-the snapshot is over an hour old (the usage service is not running), like the Pi
-and Claude Code statuslines.
+stored data, and refreshes that provider.
 
 ## Files
 
@@ -173,9 +169,6 @@ and Claude Code statuslines.
 | ------------------------------------ | -------------------------------------------------------------------- |
 | `~/.local/state/ai-usage/state.json` | Last observations per account, backoff, model routes, key problems   |
 | `~/.cache/ai-usage/snapshot.json`    | Versioned (`schema: 1`), credential-free contract for every renderer |
-
-A `credentials.json` left by earlier versions, which signed in to providers
-directly, is deleted on refresh.
 
 Overrides for tests and experiments: `AI_USAGE_CONFIG`, `AI_USAGE_STATE_DIR`,
 `AI_USAGE_SNAPSHOT`, `AI_USAGE_NO_NOTIFY=1`.
@@ -201,12 +194,14 @@ signed-out, and unavailable/quota-blocked accounts while another can take
 traffic—without reset times: 5-hour then weekly, `73% 26%`, else one number;
 multiple routable accounts comma-separated; `!` when no account can be billed,
 a trailing ` !` when stale), `briefParts` (the same text in parts; `dim` marks the
-weekly % for statuslines to draw faint), `compact` (Sketchybar fallback: one-line text, or
-a 5-hour/weekly `fraction` with per-line levels, each line with its time to reset
-as `73% (2h)` over `26% (3d)`, and a `↻n` suffix), `popup` rows (with optional
+weekly % for statuslines to draw faint), `compact` and `popup` (provider-level
+fallback for setup/error/empty-account states and `status`, or the single
+account's view), and `accounts` (per-account `{ id, compact, popup }` entries
+rendered individually by Sketchybar; compact text is one-line or a
+5-hour/weekly `fraction` with per-line levels, each line with its time to reset
+as `73% (2h)` over `26% (3d)`, and a `↻n` suffix; popup rows include optional
 `subtitle` plan rows underneath `header` and indented `subdetail` reset rows
-underneath window rows), and `accounts` (per-account `{ id, compact, popup }`
-entries rendered individually by Sketchybar). Action rows
+underneath window rows). Action rows
 carry `reset` (with the reset `id` and the CLIProxyAPI `account`), `login`, or
 `retry`, with validated ids. In one-line Sketchybar text, weekly and monthly
 limits and dollar budgets add time to reset, as `73% (3d)` (5-hour windows show
