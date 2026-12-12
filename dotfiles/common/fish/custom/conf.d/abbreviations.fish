@@ -12,6 +12,15 @@ if test -L ~/.config/claude-code/profile
     and source ~/.config/claude-code/profile/launchers.fish
 end
 
+# agy stays in Gemini API key mode against CLIProxyAPI wherever it runs unexpanded
+# (Herdr panes, scripts, `agy -p`), so `ag` is a shorthand for it. A typed `agy`
+# expands to a personal Google sign-in session instead: the Antigravity
+# subscription must not go through CLIProxyAPI. The empty modelProvider overrides
+# the merged "gemini" for this session only, and the proxy key and endpoint are
+# removed so neither reaches Google. Abbreviations expand once, so `ag` stays `agy`.
+abbr -a ag         agy
+abbr -a agy        "env -u GEMINI_API_KEY -u GOOGLE_GEMINI_BASE_URL agy --settings '{\"modelProvider\":\"\"}'"
+
 ########### START Git abbreviations
 # Core
 abbr -a g          git

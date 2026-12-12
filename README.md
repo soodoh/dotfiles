@@ -373,18 +373,33 @@ mise --env personal-macos dot apply '~/.gemini/antigravity-cli/settings.json' \
 mise --env personal-macos run configure:agy-hooks
 ```
 
-No sign-in is needed: agy runs in Gemini API key mode against CLIProxyAPI.
+The `agy` binary needs no sign-in: it runs in Gemini API key mode against CLIProxyAPI.
 `modelProvider: "gemini"` (common settings) plus mise's `GEMINI_API_KEY` (the
 CLIProxyAPI key) and `GOOGLE_GEMINI_BASE_URL` (the CLIProxyAPI endpoint) route every
-request there; both variables are global so Herdr panes and `agy -p` behave the same.
+request there; both variables are global so Herdr panes, scripts, and `agy -p`
+behave the same. At an interactive fish prompt, type `ag` for this proxy session;
+a typed `agy` expands to the personal sign-in session below.
 
 - **Models.** CLIProxyAPI serves the Docusign Antigravity account under bare
   Gemini ids, so agy's own `/model` catalog works as is, including effort variants,
   context windows, and the `pro`/`flash` subagent tiers. `/model` and the saved
   `model` use the label (`Gemini 4 Neon (High)`); `--model` takes the slug
-  `agy models` prints (`gemini-4-neon-high`). Each profile's `dotfiles/{personal,work}/antigravity/settings.json` owns
-  `model`, so every bootstrap resets agy to the profile's default.
-- **Another account** (the planned personal one) needs its own model prefix in
+  `agy models` prints (`gemini-4-neon-high`).- **Personal subscription.** The personal Antigravity subscription must not go
+  through CLIProxyAPI, so in both profiles a typed `agy` is a fish abbreviation
+  (`dotfiles/common/fish/custom/conf.d/abbreviations.fish`) that removes
+  `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` and passes
+  `--settings '{"modelProvider":""}'`, which switches one session to Google sign-in
+  without saving to `settings.json`. `ag` expands to the bare binary, and fish
+  never expands an abbreviation twice, so `ag` stays on the proxy. Run `agy` once
+  without arguments to sign in. Both modes share `~/.gemini/antigravity-cli`, so
+  `/model` changes and `--continue` cross between them; built-in labels work in
+  both, but a custom `gemini-api://` model does not work signed in. Without
+  `GEMINI_API_KEY`, the statusline does not attribute the session to a
+  CLIProxyAPI account.
+api://` model does not
+  work signed in. Without `GEMINI_API_KEY`, the statusline does not attribute the
+  session to a CLIProxyAPI account.
+- **Another proxied account** needs its own model prefix in
   CLIProxyAPI, since bare ids already belong to Docusign. List its models in that
   profile's `customModelsConfig.customModels`: an object keyed by CLIProxyAPI id
   (a list is rejected, and agy then silently ignores all of its settings), each
