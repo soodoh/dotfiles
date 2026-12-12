@@ -429,7 +429,10 @@ api://` model does not
   Claude rule. Harness-specific skills (`review-and-fix`, `heimdall-loop`) and
   ACM's 1DS skills have no agy copy.
 - **Hooks and statusline.** `configure:agy-hooks` (bootstrap and update) installs
-  Herdr and Moshi entries into `~/.gemini/config/hooks.json` beside aidev-track's.
+  Herdr and Moshi entries into `~/.gemini/config/hooks.json` beside aidev-track's,
+  and writes a local Herdr `agy.toml` detection override so pending background tasks
+  and subagents keep the pane marked working (Moshi's `antigravity-hook Stop`
+  already respects `agy`'s `fullyIdle` flag natively).
   The statusline (`pi-extensions/packages/statusline/src/agy-statusline.ts`)
   resolves the session's label to the id agy requests (a custom model's URL, or a
   built-in label's name without its effort) and shows the account CLIProxyAPI

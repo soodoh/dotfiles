@@ -394,7 +394,7 @@ description = "Install Herdr pane-state and (on macOS) Moshi hooks into Claude C
 run = '''
 set -e
 herdr integration install claude
-python3 dotfiles/common/herdr/agent-detection.py
+python3 dotfiles/common/herdr/agent-detection.py claude
 [ "$(uname -s)" = Darwin ] || exit 0
 moshi-hook install --target claude
 settings="$HOME/.claude/settings.json"
@@ -409,12 +409,16 @@ printf '%s\n' "$updated" > "$settings"
 '''
 
 # Both installers own named entries in ~/.gemini/config/hooks.json, beside the
-# work profile's aidev-track entry, and are idempotent.
+# work profile's aidev-track entry, and are idempotent. Like Claude, Herdr's agy
+# detection ignores pending background work once back at the prompt, so we write a
+# local agy manifest override. Moshi's antigravity-hook Stop already checks agy's
+# fullyIdle flag natively and suppresses task_complete until background work settles.
 [tasks."configure:agy-hooks"]
 description = "Install Herdr pane-state and (on macOS) Moshi hooks into the Antigravity CLI"
 run = '''
 set -e
 herdr integration install antigravity-cli
+python3 dotfiles/common/herdr/agent-detection.py agy
 [ "$(uname -s)" = Darwin ] || exit 0
 moshi-hook install --target antigravity
 '''
@@ -489,6 +493,7 @@ run = [
   "python3 dotfiles/work/agents/twg-skills.py check",
   "python3 dotfiles/personal/agents/skills/finance-review/scripts/check_archive.test.py",
   "python3 .github/workflows/mise-cache-key.test.py",
+  "python3 dotfiles/common/herdr/agent-detection.test.py",
   "python3 dotfiles/common/herdr/plugin.test.py",
   "python3 dotfiles/common/herdr/process-icons/icons.test.py",
   # Remove this narrow exception once actionlint supports GitHub-hosted Ubuntu 26 upstream.

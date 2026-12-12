@@ -32,13 +32,25 @@ with `bun install --cwd pi-extensions --frozen-lockfile`, then `/reload`. Do not
 a workstation bootstrap or upstream integration installer for this change.
 `herdr integration status` checks the excluded standalone path, not our package.
 
-Claude Code state comes from Herdr's screen manifest; hook reports do not override it.
-Upstream reads "· N MCP tasks still running" as working but not "· N shells still
-running", so `configure:claude-hooks` (bootstrap and update) writes
-`~/.config/herdr/agent-detection/claude.toml`: the cached remote manifest plus one
-derived shell rule. A local override shadows later remote updates until the task runs
-again (`herdr server agent-manifests` shows both versions). The script removes its
-override once upstream matches shells or the source rule changes shape.
+Claude Code and Antigravity CLI (`agy`) state both come from Herdr's screen
+manifests; their hooks only report session identity.
+
+- Claude: upstream reads "· N MCP tasks still running" as working but not "· N
+  shells still running", so `configure:claude-hooks` (bootstrap and update)
+  writes `~/.config/herdr/agent-detection/claude.toml`: the cached remote
+  manifest plus one derived shell rule.
+- `agy`: upstream ignores background tasks and subagents once `agy` is back at
+  its prompt, so `configure:agy-hooks` (bootstrap and update) writes
+  `~/.config/herdr/agent-detection/agy.toml`: the cached remote manifest plus a
+  rule matching the active task panel under the prompt box (running commands,
+  timers, workflows, or subagents) and the built-in `N task(s) · /tasks` footer,
+  below upstream's active-turn working and blocked priorities. (Moshi's
+  `antigravity-hook Stop` already respects `agy`'s `fullyIdle` flag natively and
+  needs no wrapper.)
+
+A local override shadows later remote updates until the task runs again
+(`herdr server agent-manifests` shows both versions). The script removes each
+override once upstream matches the same signals or the manifest changes shape.
 
 ## Browser panes (macOS)
 
