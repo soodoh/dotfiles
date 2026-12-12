@@ -340,11 +340,16 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"
 run = [
-  { task = "bootstrap:pi" },
+  # Pi extension dependencies
+  "bun ci --cwd pi-extensions",
+  # Neovim plugins from lazy-lock.json
+  "nvim --headless '+Lazy! restore' +qa",
+  # Herdr plugins pinned in vars and repository-local plugins
+  "python3 dotfiles/common/herdr/plugin.py bootstrap",
+  # Managed integrations (shared with update)
   { task = "configure:terminal-browser-skill" },
   { task = "configure:claude-hooks" },
   { task = "configure:agy-hooks" },
-  { task = "bootstrap:herdr-plugins" },
   { task = "configure:docker-compose-plugin" },
 ]
 
@@ -378,9 +383,6 @@ fi
 description = "Install or update the root macOS Tailscale daemon outside Homebrew"
 raw = true
 run = "python3 dotfiles/common/mise/tailscale_macos.py"
-
-[tasks."bootstrap:pi"]
-run = "bun ci --cwd pi-extensions"
 
 # Pi reports Herdr and Moshi state through pi-extensions/packages/agent-state.
 # Claude uses the vendor hooks; both installers are idempotent and need no pairing.
@@ -420,10 +422,6 @@ moshi-hook install --target antigravity
 [tasks."configure:terminal-browser-skill"]
 description = "Link terminal-browser's bundled skill into Pi and Claude Code on macOS"
 run = '[ "$(uname -s)" != Darwin ] || python3 dotfiles/macos/herdr/browser.py configure-skill'
-
-[tasks."bootstrap:herdr-plugins"]
-description = "Reconcile Herdr plugins to committed pins and link repository plugins; preserve unsafe or disabled state"
-run = "python3 dotfiles/common/herdr/plugin.py bootstrap"
 
 [tasks."update:herdr-plugins"]
 description = "Reconcile committed Herdr plugin pins (same behavior as bootstrap)"

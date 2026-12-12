@@ -4,7 +4,7 @@
 
 ```sh
 mise install aqua:herdrdev/herdr
-mise run bootstrap:pi
+bun ci --cwd pi-extensions
 ```
 
 The declared Aqua registry backend is `aqua:herdrdev/herdr`; `mise.toml` owns its
@@ -82,8 +82,8 @@ is unavailable. To open a link in terminal-browser instead, select it (Claude
 Code and Herdr copy selections) and press **Ctrl+Space, then b**.
 
 The `dotfiles.browser-links` plugin declares only the browser tab pane, so it
-adds no link handler. The macOS `bootstrap:herdr-plugins` and
-`update:herdr-plugins` tasks link it.
+adds no link handler. The macOS `bootstrap` and `update:herdr-plugins` tasks
+link it.
 
 ### Remote access over Tailscale SSH
 
@@ -163,7 +163,7 @@ HERDR_SCROLL_COPY=0 ~/.local/share/dotfiles/dotfiles/macos/herdr/attach-over-ssh
 
 ## Notification plugin provisioning
 
-`bootstrap:herdr-plugins` manages both `fullerzz/herdr-plugin-sesh` (Linux/macOS)
+`bootstrap` (via `dotfiles/common/herdr/plugin.py`) manages both `fullerzz/herdr-plugin-sesh` (Linux/macOS)
 and `yankewei/herdr-focus-notify` (macOS only). Both macOS profiles run it after
 the native mise package phase supplies the declared alerter formula. Desired full SHAs are
 `vars.herdr_sesh_ref` and `vars.herdr_focus_notify_ref` in `mise.toml`.
@@ -222,7 +222,7 @@ when none is running. Each change is checked after 150 ms and again after 1 s,
 because Fish retitles a pane before forking and wrappers can exec later.
 It classifies the foreground process-group leader, so Pi's tool commands keep the Pi icon.
 
-`bootstrap:herdr-plugins` and `update:herdr-plugins` relink it in place on Linux and
+`bootstrap` and `update:herdr-plugins` relink it in place on Linux and
 macOS, which refreshes Herdr's cached manifest. Disabled or differently sourced
 registrations are left alone. After the first link, the watcher starts at the next
 tab focus or new pane.
@@ -238,11 +238,11 @@ Provision on macOS through mise (substitute `work-macos` as appropriate):
 
 ```sh
 mise install cargo:eza
-mise --env personal-macos run bootstrap:herdr-plugins
+mise --env personal-macos run update:herdr-plugins
 ```
 
-On Linux, `mise run bootstrap:herdr-plugins` installs only Sesh. Normal workstation
-bootstrap includes this task; no separate manual Herdr installation is needed.
+On Linux, `mise run update:herdr-plugins` installs only Sesh. Normal workstation
+bootstrap includes Herdr plugin reconciliation; no separate manual Herdr installation is needed.
 `eza` is pinned via Cargo because upstream does not publish macOS binaries; mise
 already owns Rust, Go, zoxide and fzf. If a stale local `cargo-binstall` shim prevents
 installation, use `MISE_CARGO_BINSTALL=false mise install cargo:eza` to build from source.
