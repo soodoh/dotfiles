@@ -12,8 +12,9 @@ plugins.
   behind `AeroSpaceClient` and `BarClient`.
 - `Metrics.swift`: owns `front_app` updates and system-metric sampling and
   formatting (`clock`, `battery`, `volume`, and `system`, which stacks
-  `CPU 12%` over `RAM 53%`, values colored by load) behind `SystemMetrics`
-  and `BarClient`.
+  `CPU 12%` over `RAM 53%`), behind `SystemMetrics` and `BarClient`. CPU, RAM
+  (>70% warn, >90% error), and discharging battery (<30% warn, <10% error)
+  percentages share the `ai-usage` warning/error palette.
   `system` uses the same right-anchored overlays as stacked usage numbers,
   sized for `100%` so the item never resizes, on both regular and notched
   layouts.

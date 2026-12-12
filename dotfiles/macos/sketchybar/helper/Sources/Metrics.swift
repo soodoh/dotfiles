@@ -129,12 +129,16 @@ struct SystemMetrics {
     }
   }
 
-  /// CPU that is busy or saturated; RAM short enough that apps compete.
-  static func cpuLevel(_ percent: Int) -> UsageLevel {
-    percent >= 90 ? .error : percent >= 70 ? .warn : .ok
+  /// Matches ai-usage and statusline context thresholds: warn above 70% used,
+  /// error above 90% used.
+  static func usedLevel(_ percent: Int) -> UsageLevel {
+    percent > 90 ? .error : percent > 70 ? .warn : .ok
   }
-  static func ramLevel(_ percent: Int) -> UsageLevel {
-    percent >= 90 ? .error : percent >= 80 ? .warn : .ok
+
+  /// Mirror of `usedLevel` for remaining charge (<30% warn, <10% error),
+  /// matching `batteryIcon`'s low/empty breakpoints; charging clears the warning.
+  static func batteryLevel(percentage: Int, charging: Bool) -> UsageLevel {
+    charging ? .ok : usedLevel(100 - percentage)
   }
 
   static func volumeIcon(volume: Int) -> String {
@@ -198,7 +202,10 @@ struct MetricsController {
     case .battery:
       guard let state = metrics.battery() else { return }
       let icon = SystemMetrics.batteryIcon(percentage: state.percentage, charging: state.charging)
-      c.set(target, ["icon=\(icon)", "label=\(state.percentage)%"])
+      let level = SystemMetrics.batteryLevel(percentage: state.percentage, charging: state.charging)
+      c.set(
+        target,
+        ["icon=\(icon)", "label=\(state.percentage)%", "label.color=\(palette.color(level))"])
     case .volume:
       let resolved: Int?
       if sender == "volume_change", let info, !info.isEmpty {
@@ -213,8 +220,8 @@ struct MetricsController {
     case .system:
       // CPU over RAM. A failed sample keeps that line's last value.
       let samples = [
-        metrics.cpuPercent().map { ($0, SystemMetrics.cpuLevel($0)) },
-        metrics.ramPercent().map { ($0, SystemMetrics.ramLevel($0)) },
+        metrics.cpuPercent().map { ($0, SystemMetrics.usedLevel($0)) },
+        metrics.ramPercent().map { ($0, SystemMetrics.usedLevel($0)) },
       ]
       for (overlay, sample) in zip(Stacked.overlays(target), samples) {
         guard let (percent, level) = sample else { continue }

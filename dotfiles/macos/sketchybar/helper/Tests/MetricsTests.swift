@@ -137,34 +137,65 @@ final class MetricsTests {
     try controller.metric(kind: .clock, name: "clock")
     try requireEqual(fake.items["clock"]?["label"], "Tue 11/14 22:13")
 
+    let palette = Palette(environment: [:])
     try controller.metric(kind: .battery, name: "battery")
     try requireEqual(fake.items["battery"]?["icon"], "")
     try requireEqual(fake.items["battery"]?["label"], "95%")
+    try requireEqual(fake.items["battery"]?["label.color"], palette.accent)
+
+    // Low battery uses warning/error colors on battery power; charging clears them.
+    var lowBattery = controller
+    lowBattery.metrics = makeMetrics(battery: (25, false))
+    try lowBattery.metric(kind: .battery, name: "battery")
+    try requireEqual(fake.items["battery"]?["label"], "25%")
+    try requireEqual(fake.items["battery"]?["label.color"], palette.warning)
+
+    lowBattery.metrics = makeMetrics(battery: (8, false))
+    try lowBattery.metric(kind: .battery, name: "notch.battery")
+    try requireEqual(fake.items["notch.battery"]?["label"], "8%")
+    try requireEqual(fake.items["notch.battery"]?["label.color"], palette.error)
+
+    lowBattery.metrics = makeMetrics(battery: (8, true))
+    try lowBattery.metric(kind: .battery, name: "notch.battery")
+    try requireEqual(fake.items["notch.battery"]?["icon"], "")
+    try requireEqual(fake.items["notch.battery"]?["label.color"], palette.accent)
 
     // CPU over RAM, on whichever host (regular or notch) ran the script.
-    let palette = Palette(environment: [:])
     for host in ["system", "notch.system"] {
       try controller.metric(kind: .system, name: host)
       try requireEqual(fake.items[host + ".top"]?["label"], "18%")
       try requireEqual(fake.items[host + ".bottom"]?["label"], "64%")
       try requireEqual(fake.items[host + ".top"]?["label.color"], palette.accent)
+      try requireEqual(fake.items[host + ".bottom"]?["label.color"], palette.accent)
     }
     // Load is colored per line; a failed sample keeps that line's last value.
     var busy = controller
-    busy.metrics = makeMetrics(cpuPercent: 95, ramPercent: nil)
+    busy.metrics = makeMetrics(cpuPercent: 95, ramPercent: 75)
     try busy.metric(kind: .system, name: "system")
     try requireEqual(fake.items["system.top"]?["label"], "95%")
     try requireEqual(fake.items["system.top"]?["label.color"], palette.error)
-    try requireEqual(fake.items["system.bottom"]?["label"], "64%")
+    try requireEqual(fake.items["system.bottom"]?["label"], "75%")
+    try requireEqual(fake.items["system.bottom"]?["label.color"], palette.warning)
+
+    busy.metrics = makeMetrics(cpuPercent: 40, ramPercent: nil)
+    try busy.metric(kind: .system, name: "system")
+    try requireEqual(fake.items["system.top"]?["label"], "40%")
+    try requireEqual(fake.items["system.top"]?["label.color"], palette.accent)
+    try requireEqual(fake.items["system.bottom"]?["label"], "75%")
+
     busy.metrics = makeMetrics(cpuPercent: nil, ramPercent: nil)
     let count = fake.mutations.count
     try busy.metric(kind: .system, name: "system")
     try requireEqual(fake.mutations.count, count)
-    try requireEqual(SystemMetrics.cpuLevel(69), .ok)
-    try requireEqual(SystemMetrics.cpuLevel(70), .warn)
-    try requireEqual(SystemMetrics.ramLevel(79), .ok)
-    try requireEqual(SystemMetrics.ramLevel(80), .warn)
-    try requireEqual(SystemMetrics.ramLevel(90), .error)
+    try requireEqual(SystemMetrics.usedLevel(70), .ok)
+    try requireEqual(SystemMetrics.usedLevel(71), .warn)
+    try requireEqual(SystemMetrics.usedLevel(90), .warn)
+    try requireEqual(SystemMetrics.usedLevel(91), .error)
+    try requireEqual(SystemMetrics.batteryLevel(percentage: 30, charging: false), .ok)
+    try requireEqual(SystemMetrics.batteryLevel(percentage: 29, charging: false), .warn)
+    try requireEqual(SystemMetrics.batteryLevel(percentage: 10, charging: false), .warn)
+    try requireEqual(SystemMetrics.batteryLevel(percentage: 9, charging: false), .error)
+    try requireEqual(SystemMetrics.batteryLevel(percentage: 5, charging: true), .ok)
 
     // Parsers
     let parsedBatt = try unwrap(
