@@ -124,11 +124,13 @@ as more providers share model names.
 
 ## Several accounts
 
-Accounts of one provider share its bar item, side by side and comma-separated:
-`45% (2d), 100% (11h)`, or stacked 5-hour over weekly for Claude. CLIProxyAPI
-rotates requests across them, so the item's color and the quota gate
-(`usedPercent`) follow the account with the most headroom. The popover lists
-each account with its own **Use reset** row.
+Each account of a provider gets its own Sketchybar item (`accounts[]` in the
+snapshot) with its own compact layout—so a 5-hour + weekly account keeps its
+stacked numbers beside a weekly-only or signed-out account—and clicking an
+account opens a popover showing only that account's details and **Use reset**
+row. CLIProxyAPI rotates requests across accounts, so the provider-level statusline
+summary and quota gate (`usedPercent`) still follow the account with the most
+headroom.
 
 ## Commands
 
@@ -191,9 +193,12 @@ may point at), `usedPercent` (the least-used account's highest unscoped window,
 unrounded), `brief` (statusline text without reset times: 5-hour then weekly,
 `73% 26%`, else one number; accounts comma-separated; `!` for sign-in problems, a
 trailing ` !` when stale), `briefParts` (the same text in parts; `dim` marks the
-weekly % for statuslines to draw faint), `compact` (Sketchybar: one-line text, or
+weekly % for statuslines to draw faint), `compact` (Sketchybar fallback: one-line text, or
 a 5-hour/weekly `fraction` with per-line levels, each line with its time to reset
-as `73% (2h)` over `26% (3d)`, and a `↻n` suffix), and `popup` rows. Action rows
+as `73% (2h)` over `26% (3d)`, and a `↻n` suffix), `popup` rows (with optional
+`subtitle` plan rows underneath `header` and indented `subdetail` reset rows
+underneath window rows), and `accounts` (per-account `{ id, compact, popup }`
+entries rendered individually by Sketchybar). Action rows
 carry `reset` (with the reset `id` and the CLIProxyAPI `account`), `login`, or
 `retry`, with validated ids. In one-line Sketchybar text, weekly and monthly
 limits and dollar budgets add time to reset, as `73% (3d)` (5-hour windows show

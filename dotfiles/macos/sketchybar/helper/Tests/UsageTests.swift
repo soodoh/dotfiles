@@ -44,6 +44,38 @@ final class UsageTests {
             ["kind": "action", "action": ["type": "open", "provider": "copilot", "url": "https://evil.example"]]
           ])
       ],
+      // Account ids and per-account popup actions are validated on decode.
+      [
+        {
+          var p = providerFixture("antigravity")
+          p["accounts"] = [
+            ["id": "bad id", "compact": ["kind": "text", "text": "10%", "level": "ok"], "popup": []]
+          ]
+          return p
+        }()
+      ],
+      [
+        {
+          var p = providerFixture("antigravity")
+          p["accounts"] = [
+            ["id": "dup", "compact": ["kind": "text", "text": "10%", "level": "ok"], "popup": []],
+            ["id": "dup", "compact": ["kind": "text", "text": "20%", "level": "ok"], "popup": []],
+          ]
+          return p
+        }()
+      ],
+      [
+        {
+          var p = providerFixture("antigravity")
+          p["accounts"] = [
+            [
+              "id": "acct1", "compact": ["kind": "text", "text": "10%", "level": "ok"],
+              "popup": [["kind": "action", "action": ["type": "login", "provider": "anthropic"]]],
+            ]
+          ]
+          return p
+        }()
+      ],
     ] {
       try requireThrows(try snapshot(invalid))
     }
@@ -271,11 +303,16 @@ final class UsageTests {
     }
   }
 
-  func testNotchStacksWhenRoomAndFallsBackToOneLine() throws {
+  func testNotchKeepsStackingAcrossShrinkAndScroll() throws {
     let fake = FakeBar()
     try fake.ready()
     var controller = fake.controller()
-    let usage = try snapshot()
+    var claudeFixture = fractionFixture()
+    claudeFixture["compact"] = [
+      "kind": "fraction", "top": "100% (4d21h)", "topLevel": "error", "bottom": "26% (6d12h)",
+      "bottomLevel": "ok", "suffix": "↻2",
+    ]
+    let usage = try snapshot([providerFixture(), claudeFixture])
     try controller.render(usage, now: testNow)
     fake.displays = [display(1, native: 73, width: 1512)]
     controller.notches = { [NotchedDisplay(id: 73, notchWidth: 185)] }
@@ -283,27 +320,110 @@ final class UsageTests {
     let claude = "notch.ai_usage.anthropic"
     try requireEqual(fake.items[claude]?["label"], "\u{EC82}")
     try requireEqual(fake.items[claude + ".top"]?["drawing"], "on")
-    // Too narrow for stacked numbers: one line, then the existing shrink/scroll.
+    try requireEqual(fake.items[claude + ".top"]?["scroll_texts"], "off")
+    // Too narrow for full width: stacked numbers stay stacked and scroll in place.
     fake.displays = [display(1, native: 73, width: 700)]
     try controller.layout()
-    try requireEqual(fake.items[claude]?["label"], "\u{EC82}  73%/26% ↻2")
-    try requireEqual(fake.items[claude + ".top"]?["drawing"], "off")
-    try requireEqual(fake.items[claude]?["label.color"], Palette(environment: [:]).warning)
+    try requireEqual(fake.items[claude]?["label"], "\u{EC82}")
+    try requireEqual(fake.items[claude]?["scroll_texts"], "off")
+    try requireEqual(fake.items[claude + ".top"]?["drawing"], "on")
+    try requireEqual(fake.items[claude + ".bottom"]?["drawing"], "on")
+    try requireEqual(fake.items[claude + ".top"]?["scroll_texts"], "on")
+    let topCap = try unwrap(Int(fake.items[claude + ".top"]?["label.max_chars"] ?? ""))
+    try requireGreater(topCap, 0)
     let copilot = "notch.ai_usage.copilot"
     try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73% (20d)")
     try requireEqual(fake.items[copilot + ".suffix"]?["drawing"], "off")
-    // A refresh keeps the layout's one-line choice instead of flickering.
+    // A refresh preserves the notch scroll layout instead of flickering.
     try controller.render(usage, now: testNow)
-    try requireEqual(fake.items[claude]?["label"], "\u{EC82}  73%/26% ↻2")
-    try requireEqual(fake.items[claude + ".top"]?["drawing"], "off")
+    try requireEqual(fake.items[claude]?["label"], "\u{EC82}")
+    try requireEqual(fake.items[claude + ".top"]?["drawing"], "on")
+    try requireEqual(fake.items[claude + ".top"]?["scroll_texts"], "on")
+    try requireEqual(fake.items[claude + ".top"]?["label.max_chars"], String(topCap))
     try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73% (20d)")
     try requireEqual(fake.items[copilot + ".suffix"]?["drawing"], "off")
+    // Widening the display restores full stacked layout without scrolling.
     fake.displays = [display(1, native: 73, width: 1512)]
     try controller.layout()
     try requireEqual(fake.items[claude]?["label"], "\u{EC82}")
+    try requireEqual(fake.items[claude + ".top"]?["scroll_texts"], "off")
+    try requireEqual(fake.items[claude + ".top"]?["label.max_chars"], "0")
     try requireEqual(fake.items[claude + ".suffix"]?["drawing"], "on")
     try requireEqual(fake.items[copilot]?["label"], "\u{F09B} 73%")
     try requireEqual(fake.items[copilot + ".suffix"]?["drawing"], "on")
+  }
+
+  func testMultiAccountItemsStackIndependentlyWithIsolatedPopups() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    let controller = fake.controller()
+    var antigravity = providerFixture("antigravity")
+    antigravity["icon"] = "\u{F1A0}"
+    antigravity["accounts"] = [
+      [
+        "id": "ent1",
+        "compact": ["kind": "text", "text": "48% (3d5h)", "level": "ok"],
+        "popup": [
+          ["kind": "header", "title": "Antigravity", "value": "Updated at 19:34"],
+          ["kind": "subtitle", "title": "Gemini Enterprise Standard"],
+          ["kind": "status", "title": "Current"],
+          ["kind": "divider"],
+          ["kind": "detail", "title": "Weekly budget", "value": "48% used"],
+          ["kind": "subdetail", "title": "Resets", "value": "Dec 15, 00:00 · 3d5h"],
+        ],
+      ],
+      [
+        "id": "pers1",
+        "compact": [
+          "kind": "fraction", "top": "15% (2h)", "topLevel": "ok", "bottom": "30% (3d)",
+          "bottomLevel": "ok", "suffix": "",
+        ],
+        "popup": [
+          ["kind": "header", "title": "Antigravity", "value": "Updated at 19:34"],
+          ["kind": "subtitle", "title": "Google AI Pro"],
+          ["kind": "status", "title": "Current"],
+          ["kind": "divider"],
+          ["kind": "detail", "title": "Gemini 5-hour", "value": "15% used"],
+          ["kind": "subdetail", "title": "Resets", "value": "Dec 11, 21:34 · 2h"],
+        ],
+      ],
+    ]
+    try controller.render(snapshot([antigravity]), now: testNow)
+    let ent = "ai_usage.antigravity__ent1"
+    let pers = "ai_usage.antigravity__pers1"
+    // Enterprise keeps its one-line small reset overlay; personal keeps its stacked layout.
+    try requireEqual(fake.items[ent]?["label"], "\u{F1A0} 48%")
+    try requireEqual(fake.items[ent + ".suffix"]?["label"], "(3d5h)")
+    try requireNil(fake.items[ent + ".top"])
+    try requireEqual(fake.items[pers]?["label"], "\u{F1A0}")
+    try requireEqual(fake.items[pers + ".top"]?["label"], "15% (2h)")
+    try requireEqual(fake.items[pers + ".bottom"]?["label"], "30% (3d)")
+    // Subtitle sits underneath the header with full width and tighter vertical spacing.
+    try requireEqual(fake.items[ent + ".detail.0"]?["icon"], "Antigravity")
+    try requireEqual(fake.items[ent + ".detail.0"]?["icon.max_chars"], "0")
+    try requireEqual(fake.items[ent + ".detail.1"]?["icon"], "Gemini Enterprise Standard")
+    try requireEqual(fake.items[ent + ".detail.1"]?["icon.width"], String(PopupRow.width))
+    let headerHeight = try unwrap(Int(fake.items[ent + ".detail.0"]?["background.height"] ?? ""))
+    let detailHeight = try unwrap(Int(fake.items[ent + ".detail.4"]?["background.height"] ?? ""))
+    try requireGreater(detailHeight, headerHeight)
+    // Subdetail ("Resets") is indented further than its parent detail row.
+    let parentIndent = try unwrap(Int(fake.items[ent + ".detail.4"]?["icon.padding_left"] ?? ""))
+    let resetIndent = try unwrap(Int(fake.items[ent + ".detail.5"]?["icon.padding_left"] ?? ""))
+    try requireGreater(resetIndent, parentIndent)
+    // Clicking each account opens only that account's popup.
+    fake.rects[ent] = [100, 0, 70, 32]
+    fake.rects[pers] = [180, 0, 70, 32]
+    try controller.routeClick(at: CGPoint(x: 120, y: 10), onBar: true)
+    try requireEqual(fake.items[ent]?["popup.drawing"], "on")
+    try requireEqual(fake.items[pers]?["popup.drawing"], "off")
+    try controller.routeClick(at: CGPoint(x: 200, y: 10), onBar: true)
+    try requireEqual(fake.items[ent]?["popup.drawing"], "off")
+    try requireEqual(fake.items[pers]?["popup.drawing"], "on")
+    // Dropping back to one account cleans up both multi-account items.
+    try controller.render(snapshot([providerFixture("antigravity")]), now: testNow)
+    try requireNil(fake.items[ent])
+    try requireNil(fake.items[pers])
+    try require(fake.items["ai_usage.antigravity"] != nil)
   }
 
   func testCliSnapshotContract() throws {
@@ -410,7 +530,8 @@ final class UsageTests {
     ("click routing opens and dismisses popovers", testClickRoutingOpensAndDismissesPopovers),
     ("layout starts one popup watcher", testLayoutStartsOnePopupWatcher),
     ("popover actions arm and launch", testActionsArmResetsAndLaunchDetached),
-    ("notch stacking and one-line fallback", testNotchStacksWhenRoomAndFallsBackToOneLine),
+    ("notch keeps stacking across shrink and scroll", testNotchKeepsStackingAcrossShrinkAndScroll),
+    ("multi-account stacking and isolated popups", testMultiAccountItemsStackIndependentlyWithIsolatedPopups),
     ("TS -> Swift snapshot contract", testCliSnapshotContract),
   ]
 }

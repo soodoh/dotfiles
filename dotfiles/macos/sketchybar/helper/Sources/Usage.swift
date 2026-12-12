@@ -1,14 +1,16 @@
 import Foundation
 
-// Item names: ai_usage.<provider>[.top|.bottom|.suffix|.detail.N], each with
-// an optional notch. prefix. "providers" and "refresh" are fixed bar items.
+// Item names: ai_usage.<provider>[__<account>][.top|.bottom|.suffix|.detail.N],
+// each with an optional notch. prefix. "providers" and "refresh" are fixed bar items.
 let providerIdPattern = "[a-z][a-z0-9-]{0,31}"
+let usageAccountIdPattern = "[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
+let usageItemIdPattern = "\(providerIdPattern)(__\(usageAccountIdPattern))?"
 let reservedUsageNames: Set<String> = ["providers", "refresh"]
 
 func usageComponents(_ name: String) -> (prefix: String, provider: String, part: String)? {
   guard
     let match = name.range(
-      of: "^(notch[.])?ai_usage[.](\(providerIdPattern))(([.](top|bottom|suffix))|([.]detail[.][0-9]+))?$",
+      of: "^(notch[.])?ai_usage[.](\(usageItemIdPattern))(([.](top|bottom|suffix))|([.]detail[.][0-9]+))?$",
       options: .regularExpression)
   else { return nil }
   _ = match
@@ -105,6 +107,12 @@ struct UsageRow: Decodable {
   var action: RowAction?
 }
 
+struct UsageAccount: Decodable {
+  var id: String
+  var compact: UsageCompact
+  var popup: [UsageRow]
+}
+
 struct UsageProvider: Decodable {
   var id: String
   var name: String
@@ -113,12 +121,44 @@ struct UsageProvider: Decodable {
   var stale: Bool
   var compact: UsageCompact
   var popup: [UsageRow]
+  var accounts: [UsageAccount]?
+}
+
+struct UsageBarEntry {
+  var itemId: String
+  var providerId: String
+  var icon: String
+  var compact: UsageCompact
+  var popup: [UsageRow]
 }
 
 struct UsageSnapshot: Decodable {
   var schema: Int
   var generatedAt: Double
   var providers: [UsageProvider]
+  var barEntries: [UsageBarEntry] {
+    providers.flatMap { provider -> [UsageBarEntry] in
+      guard let accounts = provider.accounts, !accounts.isEmpty else {
+        return [
+          UsageBarEntry(
+            itemId: provider.id, providerId: provider.id, icon: provider.icon,
+            compact: provider.compact, popup: provider.popup)
+        ]
+      }
+      if accounts.count == 1, let only = accounts.first {
+        return [
+          UsageBarEntry(
+            itemId: provider.id, providerId: provider.id, icon: provider.icon,
+            compact: only.compact, popup: only.popup)
+        ]
+      }
+      return accounts.map { account in
+        UsageBarEntry(
+          itemId: "\(provider.id)__\(account.id)", providerId: provider.id, icon: provider.icon,
+          compact: account.compact, popup: account.popup)
+      }
+    }
+  }
   static func decode(_ data: Data) throws -> UsageSnapshot {
     let snapshot = try JSONDecoder().decode(Self.self, from: data)
     guard snapshot.schema == 1 else { throw HelperError("Unsupported usage snapshot schema") }
@@ -135,13 +175,29 @@ struct UsageSnapshot: Decodable {
           throw HelperError("Invalid popup action")
         }
       }
+      if let accounts = provider.accounts {
+        let accountIds = accounts.map(\.id)
+        guard Set(accountIds).count == accountIds.count,
+          accountIds.allSatisfy({ matches($0, accountIdPattern) })
+        else { throw HelperError("Invalid account ids") }
+        for account in accounts {
+          for action in account.popup.compactMap(\.action) {
+            guard action.isValid, action.provider == provider.id else {
+              throw HelperError("Invalid popup action")
+            }
+          }
+        }
+      }
     }
     return snapshot
   }
 }
 
 struct PopupRow: Equatable {
-  enum Kind: String { case detail, header, status, divider, spacer, note, action }
+  enum Kind: String { case detail, subdetail, header, subtitle, status, divider, spacer, note, action }
+  static let width = 400
+  static let titleWidth = 150
+  static let valueWidth = width - titleWidth
   var kind: Kind = .detail
   var title: String = ""
   var value: String = ""
@@ -159,35 +215,56 @@ struct PopupRow: Equatable {
       action: row.action)
   }
 
-  func properties(palette: Palette, clickScript: String = "") -> [String] {
+  func properties(palette: Palette, clickScript: String = "", hasSubtitle: Bool = false) -> [String] {
     var p = [
-      "drawing=on", "width=380", "padding_left=0", "padding_right=0", "update_freq=0",
+      "drawing=on", "width=\(Self.width)", "padding_left=0", "padding_right=0", "update_freq=0",
       "updates=on", "script=", "click_script=\(clickScript)",
-      "background.drawing=off",
+      "background.drawing=on", "background.color=0x00000000", "background.height=26",
+      "background.corner_radius=0",
       "icon=\(title)", "icon.drawing=on", "icon.font=FiraCode Nerd Font:Bold:12.0",
-      "icon.color=\(palette.dimmed)", "icon.width=130", "icon.align=left", "icon.padding_left=12",
-      "icon.padding_right=0", "icon.max_chars=0",
+      "icon.color=\(palette.dimmed)", "icon.width=\(Self.titleWidth)", "icon.align=left",
+      "icon.padding_left=12", "icon.padding_right=0", "icon.max_chars=0", "icon.y_offset=0",
       "label=\(value)", "label.drawing=on", "label.font=FiraCode Nerd Font:Bold:12.0",
-      "label.color=\(palette.accent)", "label.width=250", "label.align=right",
-      "label.padding_left=0", "label.padding_right=12", "label.max_chars=0", "scroll_texts=off",
+      "label.color=\(palette.accent)", "label.width=\(Self.valueWidth)", "label.align=right",
+      "label.padding_left=0", "label.padding_right=12", "label.max_chars=0", "label.y_offset=0",
+      "scroll_texts=off",
     ]
     switch kind {
     case .header:
       p += [
-        "icon.width=200", "icon.color=\(palette.accent)", "icon.max_chars=24", "label.width=180",
+        "icon.width=220", "icon.color=\(palette.accent)", "icon.max_chars=0", "label.width=180",
         "label.font=FiraCode Nerd Font:Bold:10.0", "label.color=\(palette.dimmed)",
       ]
-    case .status: p += ["icon.width=380", "label.width=0"]
+      if hasSubtitle {
+        p += ["background.height=20", "icon.y_offset=-2", "label.y_offset=-2"]
+      }
+    case .subtitle:
+      p += [
+        "background.height=18", "icon.width=\(Self.width)",
+        "icon.font=FiraCode Nerd Font:Bold:11.0", "icon.color=\(palette.accent)",
+        "icon.y_offset=2", "label.width=0",
+      ]
+    case .status: p += ["background.height=24", "icon.width=\(Self.width)", "label.width=0"]
     case .divider:
       p += [
-        "width=356", "icon.width=0", "label.width=0", "background.drawing=on",
+        "width=\(Self.width - 24)", "icon.width=0", "label.width=0", "background.drawing=on",
         "background.height=1", "background.color=\(palette.border)", "padding_left=12",
         "padding_right=12",
       ]
+    case .subdetail:
+      p += [
+        "background.height=22", "icon.padding_left=24",
+        "icon.font=FiraCode Nerd Font:Bold:11.0", "icon.color=\(palette.dimmed)",
+        "icon.y_offset=2", "label.font=FiraCode Nerd Font:Bold:11.0",
+        "label.color=\(palette.dimmed)", "label.y_offset=2",
+      ]
+    case .spacer:
+      p += ["background.drawing=off", "background.height=0"]
     case .note:
       p += [
-        "icon.width=0", "label.width=380", "label.align=left", "label.padding_left=12",
-        "label.font=FiraCode Nerd Font:Bold:10.0", "label.color=\(palette.dimmed)",
+        "background.height=22", "icon.width=0", "label.width=\(Self.width)", "label.align=left",
+        "label.padding_left=12", "label.font=FiraCode Nerd Font:Bold:10.0",
+        "label.color=\(palette.dimmed)",
       ]
     case .action:
       p += [
@@ -196,7 +273,7 @@ struct PopupRow: Equatable {
         "background.color=\(palette.itemBackground)", "background.corner_radius=4",
         "background.height=22",
       ]
-    case .detail, .spacer: break
+    case .detail: break
     }
     return p
   }
@@ -215,16 +292,6 @@ extension Palette {
 
 /// Glyph-to-text spacing: the Codicon brand glyphs are wider than their advance.
 func iconGap(_ icon: String) -> String { ["\u{EC81}", "\u{EC82}"].contains(icon) ? "  " : " " }
-
-func inlineText(_ provider: UsageProvider) -> (text: String, level: UsageLevel) {
-  switch provider.compact {
-  case .text(let text, let level): return (text, level)
-  case .fraction(let top, let topLevel, let bottom, let bottomLevel, let suffix):
-    let rank: [UsageLevel: Int] = [.dim: 0, .ok: 1, .warn: 2, .error: 3]
-    let level = (rank[topLevel] ?? 0) >= (rank[bottomLevel] ?? 0) ? topLevel : bottomLevel
-    return ("\(top)/\(bottom)\(suffix.isEmpty ? "" : " \(suffix)")", level)
-  }
-}
 
 /// A one-line value and its trailing reset time, such as `95%` and `(21d)`.
 /// Text holding several parentheticals (several accounts) stays whole.
@@ -250,6 +317,7 @@ func usageLead(separator: Bool, itemPaddingLeft: Int, size: Int) -> Int {
 struct ResetGeometry {
   static let size = FractionGeometry.numberSize
   static let gap = 2
+  var resetSize: Int
   /// Extra label padding on the item that reserves room for the overlay.
   var reserved: Int
   /// Distance from the anchored edge to the overlay's text.
@@ -258,26 +326,27 @@ struct ResetGeometry {
   var yOffset: Int
 
   init(
-    label: String, reset: String, size: Int, separator: Bool, itemPaddingLeft: Int, trailing: Int,
-    rtl: Bool
+    label: String, reset: String, size: Int, resetSize: Int = Self.size, separator: Bool,
+    itemPaddingLeft: Int, trailing: Int, rtl: Bool
   ) {
-    reserved = Self.gap + textWidth(reset, size: Self.size) + trailing
+    self.resetSize = resetSize
+    reserved = Self.gap + textWidth(reset, size: resetSize) + trailing
     offset =
       rtl
       ? trailing
       : usageLead(separator: separator, itemPaddingLeft: itemPaddingLeft, size: size)
         + textWidth(label, size: size) + Self.gap
-    yOffset = -Int((Double(size - Self.size) * 0.3).rounded())
+    yOffset = -Int((Double(size - resetSize) * 0.3).rounded())
   }
 
   func overlayProperties(text: String, color: String, rtl: Bool) -> [String] {
     [
       "drawing=on", "width=0", "padding_left=0", "padding_right=0", "icon.drawing=off",
       "background.drawing=off", "label=\(text)", "label.color=\(color)", "label.drawing=on",
-      "label.font=FiraCode Nerd Font:Bold:\(Self.size).0", "label.max_chars=0",
-      "scroll_texts=off", "updates=off", "script=", "click_script=", "label.width=dynamic",
-      "label.y_offset=\(yOffset)", "label.align=left", "label.padding_left=\(rtl ? 0 : offset)",
-      "label.padding_right=\(rtl ? offset : 0)",
+      "label.font=FiraCode Nerd Font:Bold:\(resetSize).0", "label.font.size=\(resetSize)",
+      "label.max_chars=0", "scroll_texts=off", "updates=off", "script=", "click_script=",
+      "label.width=dynamic", "label.y_offset=\(yOffset)", "label.align=left",
+      "label.padding_left=\(rtl ? 0 : offset)", "label.padding_right=\(rtl ? offset : 0)",
     ]
   }
 }
@@ -288,6 +357,11 @@ struct ResetGeometry {
 struct FractionGeometry {
   static let numberSize = 9
   static let gap = 5
+  static func numberSize(for hostSize: Int) -> Int { hostSize >= 11 ? Self.numberSize : 8 }
+
+  var size: Int
+  var numberSize: Int
+  var maxChars: Int
   var numberWidth: Int
   var suffixWidth: Int
   /// Extra label padding on the item that reserves room for the overlays.
@@ -297,12 +371,23 @@ struct FractionGeometry {
   var suffixOffset: Int
 
   init(
-    icon: String, top: String, bottom: String, suffix: String, size: Int, separator: Bool,
+    icon: String, top: String, bottom: String, suffix: String, size: Int,
+    numberSize: Int = Self.numberSize, maxChars: Int = 0, separator: Bool,
     itemPaddingLeft: Int, trailing: Int, rtl: Bool
   ) {
+    self.size = size
+    self.numberSize = numberSize
+    self.maxChars = maxChars
+    func lineWidth(_ text: String) -> Int {
+      if maxChars > 0, text.unicodeScalars.count > maxChars {
+        // Measure monospaced cells with non-whitespace glyphs so trailing spaces
+        // in a scroll slice do not collapse glyph-path bounds.
+        return textWidth(String(repeating: "0", count: maxChars), size: numberSize)
+      }
+      return textWidth(text, size: numberSize)
+    }
     // Rendered advance exceeds glyph-path bounds; clipped boxes need slack.
-    numberWidth = max(
-      textWidth(top, size: Self.numberSize), textWidth(bottom, size: Self.numberSize)) + 4
+    numberWidth = max(lineWidth(top), lineWidth(bottom)) + 4
     suffixWidth = suffix.isEmpty ? 0 : textWidth(suffix, size: size)
     let suffixPart = suffix.isEmpty ? 0 : Self.gap + suffixWidth
     reserved = Self.gap + numberWidth + suffixPart + trailing
@@ -316,26 +401,38 @@ struct FractionGeometry {
     }
   }
 
-  func overlayProperties(_ part: String, text: String, color: String, rtl: Bool) -> [String] {
+  func overlayProperties(
+    _ part: String, text: String, color: String, rtl: Bool, includeScroll: Bool = true
+  ) -> [String] {
     let offset = part == "suffix" ? suffixOffset : numbersOffset
+    let scrolls = part != "suffix" && maxChars > 0 && text.unicodeScalars.count > maxChars
+    let cap = scrolls ? maxChars : 0
     var p = [
       "drawing=on", "width=0", "padding_left=0", "padding_right=0", "icon.drawing=off",
       "background.drawing=off", "label=\(text)", "label.color=\(color)", "label.drawing=on",
-      "label.max_chars=0", "scroll_texts=off", "updates=off", "script=", "click_script=",
+      "updates=off", "script=", "click_script=",
     ]
+    if includeScroll {
+      p += [
+        "label.max_chars=\(cap)", "scroll_texts=\(scrolls ? "on" : "off")",
+        "label.scroll_duration=100",
+      ]
+    }
     if part == "suffix" {
       p += [
+        "label.font=FiraCode Nerd Font:Bold:\(size).0", "label.font.size=\(size)",
         "label.width=dynamic", "label.y_offset=0", "label.align=left",
         "label.padding_left=\(rtl ? 0 : offset)", "label.padding_right=\(rtl ? offset : 0)",
       ]
     } else {
+      let yOffset = numberSize >= 9 ? 5 : 4
       // Each item's window is its fixed label box, so the box spans from the
       // anchored edge through the number column. Both lines start at the
       // column's left edge so their percentages align whatever follows them:
       // LTR insets that edge from the box start; RTL's box starts there.
       p += [
-        "label.font=FiraCode Nerd Font:Bold:\(Self.numberSize).0",
-        "label.y_offset=\(part == "top" ? 5 : -5)", "label.align=left",
+        "label.font=FiraCode Nerd Font:Bold:\(numberSize).0", "label.font.size=\(numberSize)",
+        "label.y_offset=\(part == "top" ? yOffset : -yOffset)", "label.align=left",
         "label.width=\(offset + numberWidth)", "label.padding_left=\(rtl ? 0 : offset)",
         "label.padding_right=0",
       ]

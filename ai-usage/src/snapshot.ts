@@ -35,8 +35,10 @@ export type RowAction =
 export type Row = {
 	kind:
 		| "header"
+		| "subtitle"
 		| "status"
 		| "detail"
+		| "subdetail"
 		| "divider"
 		| "spacer"
 		| "note"
@@ -44,6 +46,14 @@ export type Row = {
 	title?: string;
 	value?: string;
 	action?: RowAction;
+};
+
+/** One bar entry and popover for a single upstream account. */
+export type AccountView = {
+	/** Stable identifier within the provider (CLIProxyAPI auth index or "key"). */
+	id: string;
+	compact: Compact;
+	popup: Row[];
 };
 
 export type AuthStatus = "ok" | "signed_out" | "reauth_required";
@@ -73,6 +83,8 @@ export type ProviderView = ProviderIdentity & {
 	briefParts: BriefPart[];
 	compact: Compact;
 	popup: Row[];
+	/** Per-account bar entries and popovers when the provider has live accounts. */
+	accounts: AccountView[];
 };
 
 /** Where a harness pointed at CLIProxyAPI is billed, by requested model id. */
@@ -383,7 +395,7 @@ function dataRows(id: ProviderId, data: ProviderData, f: Formatter): Row[] {
 		});
 		if (window.resetAt !== undefined && window.resetAt > f.now) {
 			rows.push({
-				kind: "detail",
+				kind: "subdetail",
 				title: "Resets",
 				value: f.resetDate(window.resetAt),
 			});
@@ -711,6 +723,91 @@ const NO_ACCOUNT: Partial<Record<ProviderId, string>> = {
 	antigravity: "Sign an Antigravity account in to CLIProxyAPI",
 };
 
+function headerRows(
+	name: string,
+	plan: string | undefined,
+	updatedAt: number | undefined,
+	f: Formatter,
+): Row[] {
+	const rows: Row[] = [
+		{
+			kind: "header",
+			title: name,
+			value:
+				updatedAt !== undefined
+					? `Updated at ${f.clock(updatedAt)}`
+					: "Not yet updated",
+		},
+	];
+	if (plan) rows.push({ kind: "subtitle", title: plan });
+	return rows;
+}
+
+function accountStatusFor(account: AccountData, stale: boolean): string {
+	if (account.signIn) return "Sign-in needed in CLIProxyAPI";
+	if (account.problem) return "Lookup failed";
+	return stale ? "Stale data" : "Current";
+}
+
+function accountPopupFor(
+	id: ProviderId,
+	account: AccountData,
+	state: ProviderState | undefined,
+	stale: boolean,
+	f: Formatter,
+): Row[] {
+	const provider = PROVIDERS[id];
+	const updatedAt = account.observedAt ?? state?.fetchedAt;
+	const rows: Row[] = [
+		...headerRows(provider.name, account.plan, updatedAt, f),
+		{ kind: "status", title: accountStatusFor(account, stale) },
+		{ kind: "divider" },
+	];
+	const retry: Row = {
+		kind: "action",
+		title: "Retry",
+		value: "Check again now",
+		action: { type: "retry", provider: id },
+	};
+	const openDashboard: Row = {
+		kind: "action",
+		title: "Open CLIProxyAPI…",
+		value: "Sign accounts in there",
+		action: { type: "login", provider: id },
+	};
+	rows.push(
+		...accountRows(
+			id,
+			account,
+			false,
+			account.signIn ? "reauth_required" : "ok",
+			f,
+		),
+	);
+	if (provider.source === "cliproxyapi" && account.signIn) {
+		rows.push({ kind: "spacer" }, openDashboard);
+	} else if (account.problem) {
+		rows.push({ kind: "spacer" }, retry);
+	}
+	if (
+		state?.lastError &&
+		state.lastAttemptAt !== undefined &&
+		!state.auth &&
+		!account.problem
+	) {
+		rows.push({
+			kind: "note",
+			value: `Last lookup failed at ${f.clock(state.lastAttemptAt)}: ${state.lastError}`,
+		});
+	} else if (stale && updatedAt !== undefined && !account.signIn) {
+		rows.push({
+			kind: "note",
+			value: `Last observed at ${f.clock(updatedAt)} (${f.ago(updatedAt)})`,
+		});
+	}
+	return rows;
+}
+
 export function popupFor(
 	id: ProviderId,
 	state: ProviderState | undefined,
@@ -722,15 +819,11 @@ export function popupFor(
 	const provider = PROVIDERS[id];
 	const accounts = state?.data?.accounts;
 	const single = accounts?.length === 1 ? accounts[0] : undefined;
+	if (single && availability.ready && !state?.auth) {
+		return accountPopupFor(id, single, state, stale, f);
+	}
 	const rows: Row[] = [
-		{
-			kind: "header",
-			title: `${provider.name}${single?.plan ? ` · ${single.plan}` : ""}`,
-			value:
-				state?.fetchedAt !== undefined
-					? `Updated at ${f.clock(state.fetchedAt)}`
-					: "Not yet updated",
-		},
+		...headerRows(provider.name, single?.plan, state?.fetchedAt, f),
 		{ kind: "status", title: statusFor(availability, state, stale, f) },
 		{ kind: "divider" },
 	];
@@ -839,6 +932,21 @@ export function buildSnapshot(options: {
 			state?.fetchedAt !== undefined &&
 			options.now - state.fetchedAt > staleAfter;
 		const briefParts = providerBriefParts(accounts, auth, f, stale);
+		const accountViews: AccountView[] =
+			availability.ready && !state?.auth && accounts?.length
+				? accounts.map((account) => {
+						const observedAt = account.observedAt ?? state?.fetchedAt;
+						const accountStale =
+							observedAt !== undefined && options.now - observedAt > staleAfter;
+						return {
+							id: account.id,
+							compact: account.signIn
+								? { kind: "text", text: LOCK, level: "dim" }
+								: compactFor(account, "ok", accountStale, f),
+							popup: accountPopupFor(id, account, state, accountStale, f),
+						};
+					})
+				: [];
 		return {
 			...identity(id),
 			auth,
@@ -849,6 +957,7 @@ export function buildSnapshot(options: {
 			briefParts,
 			compact: providerCompact(accounts, auth, stale, f),
 			popup: popupFor(id, state, availability, auth, stale, f),
+			accounts: accountViews,
 		};
 	};
 	// A hidden provider without accounts bills no session; listing it would only add a lock.

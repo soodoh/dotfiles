@@ -94,13 +94,16 @@ function bounded(text: string): string {
 }
 
 const NAMED_WINDOWS: Record<string, number> = {
+	hour: 3600,
 	hourly: 3600,
-	"five-hour": 5 * 3600,
 	five_hour: 5 * 3600,
+	"5_hour": 5 * 3600,
+	"5_hours": 5 * 3600,
 	daily: 86400,
 	day: 86400,
 	weekly: 7 * 86400,
 	week: 7 * 86400,
+	"1_week": 7 * 86400,
 };
 const UNIT_SECONDS: Record<string, number> = {
 	m: 60,
@@ -109,24 +112,80 @@ const UNIT_SECONDS: Record<string, number> = {
 	w: 7 * 86400,
 };
 
-/** A bucket's stated `window` ("5h", "weekly", "24h", …) in seconds. */
+function normalizeWindowToken(window: string): string {
+	return window
+		.trim()
+		.toLowerCase()
+		.replace(/^(?:quota_)?window[\s_-]+/, "")
+		.replace(/^rolling[\s_-]+/, "")
+		.replace(/[\s-]+/g, "_");
+}
+
+/** A bucket's stated `window` ("5h", "weekly", "QUOTA_WINDOW_FIVE_HOUR", …) in seconds. */
 function windowSeconds(window: string | undefined): number | undefined {
-	const value = window?.trim().toLowerCase() ?? "";
-	const named = NAMED_WINDOWS[value];
+	if (!window) return undefined;
+	const token = normalizeWindowToken(window);
+	const named = NAMED_WINDOWS[token];
 	if (named) return named;
-	const match = /^(\d+)\s*([mhdw])$/.exec(value);
+	const match =
+		/^(\d+)_?(m(?:in(?:ute)?s?)?|h(?:(?:ou)?rs?)?|d(?:ays?)?|w(?:eeks?)?)$/.exec(
+			token,
+		);
+	const unit = match?.[2]?.[0] ?? "";
 	return match
-		? Number(match[1]) * (UNIT_SECONDS[match[2] ?? ""] ?? 0) || undefined
+		? Number(match[1]) * (UNIT_SECONDS[unit] ?? 0) || undefined
 		: undefined;
 }
 
-function windowKind(window: string | undefined): WindowKind {
-	const value = window?.trim().toLowerCase();
-	if (value === "monthly" || value === "month") return "monthly";
+function classifyWindow(
+	window: string | undefined,
+	...fallbacks: (string | undefined)[]
+): { kind: WindowKind; seconds: number | undefined } {
+	const token = window ? normalizeWindowToken(window) : "";
 	const seconds = windowSeconds(window);
-	if (seconds === 5 * 3600) return "session";
-	if (seconds === 7 * 86400) return "weekly";
-	return "other";
+	if (token === "monthly" || token === "month")
+		return { kind: "monthly", seconds };
+	if (seconds === 5 * 3600) return { kind: "session", seconds };
+	if (seconds === 7 * 86400) return { kind: "weekly", seconds };
+	if (seconds !== undefined) return { kind: "other", seconds };
+	for (const hint of fallbacks) {
+		if (!hint) continue;
+		if (/\b(?:five[\s_-]?hour|5[\s_-]?h(?:ou)?r?s?)\b/i.test(hint)) {
+			return { kind: "session", seconds: 5 * 3600 };
+		}
+		if (/\b(?:weekly|7[\s_-]?d(?:ay)?s?|1[\s_-]?w(?:eek)?)\b/i.test(hint)) {
+			return { kind: "weekly", seconds: 7 * 86400 };
+		}
+		if (/\bmonthly\b/i.test(hint)) {
+			return { kind: "monthly", seconds: undefined };
+		}
+	}
+	return { kind: "other", seconds: undefined };
+}
+
+function shortGroupName(name: string): string {
+	return name
+		.trim()
+		.replace(/\s+models?$/i, "")
+		.replace(/\s+and\s+/gi, "/");
+}
+
+function shortWindowLabel(
+	kind: WindowKind,
+	seconds: number | undefined,
+	displayName: string | undefined,
+	window: string | undefined,
+): string {
+	if (kind === "session") return "5-hour";
+	if (kind === "weekly") return "Weekly";
+	if (kind === "monthly") return "Monthly";
+	if (seconds === 86400) return "Daily";
+	if (seconds === 3600) return "Hourly";
+	const cleaned = displayName
+		?.trim()
+		.replace(/\s+(?:limit\s+)?remaining$/i, "")
+		.replace(/\s+limit$/i, "");
+	return cleaned || window || "Quota";
 }
 
 const KIND_ORDER: Record<WindowKind, number> = {
@@ -159,19 +218,21 @@ export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 				);
 				if (remaining === undefined) return [];
 				const window = nonEmptyString(bucket.window);
+				const id =
+					nonEmptyString(bucket.bucketId ?? bucket.bucket_id) ??
+					`group-${groupIndex}-bucket-${bucketIndex}`;
+				const displayName = nonEmptyString(
+					bucket.displayName ?? bucket.display_name,
+				);
+				const { kind, seconds } = classifyWindow(window, displayName, id);
 				return [
 					{
-						id:
-							nonEmptyString(bucket.bucketId ?? bucket.bucket_id) ??
-							`group-${groupIndex}-bucket-${bucketIndex}`,
-						label:
-							nonEmptyString(bucket.displayName ?? bucket.display_name) ??
-							window ??
-							"Quota",
-						kind: windowKind(window),
+						id,
+						label: shortWindowLabel(kind, seconds, displayName, window),
+						kind,
 						usedPercent: Math.max(0, Math.min(100, (1 - remaining) * 100)),
 						resetAt: timestamp(bucket.resetTime ?? bucket.reset_time),
-						windowSeconds: windowSeconds(window),
+						windowSeconds: seconds,
 					},
 				];
 			},
@@ -182,14 +243,14 @@ export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 	const tightest = (windows: UsageWindow[]) =>
 		Math.max(...windows.map((window) => window.usedPercent));
 	pools.sort((a, b) => tightest(b.windows) - tightest(a.windows));
-	return pools.flatMap(({ name, windows }, index) =>
-		windows.map((window) => ({
+	return pools.flatMap(({ name, windows }, index) => {
+		const prefix = pools.length > 1 && name ? shortGroupName(name) : undefined;
+		return windows.map((window) => ({
 			...window,
-			label:
-				pools.length > 1 && name ? `${name} ${window.label}` : window.label,
+			label: prefix ? `${prefix} ${window.label}` : window.label,
 			...(index > 0 ? { scoped: true } : {}),
-		})),
-	);
+		}));
+	});
 }
 
 /** Merge consumer summaries: hosts can each return part of the account's groups. */

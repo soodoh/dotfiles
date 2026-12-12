@@ -21,9 +21,9 @@ plugins.
   rows, computes stacked-number geometry, and invokes the CLI through the
   installed native mise profile. It never parses credentials or contacts
   providers itself.
-- `UsageBar.swift`: provider items, stacked 5-hour/weekly overlays, two-click
-  reset confirmation, detached sign-in/reset actions, and the notch fit
-  (stacked, then one line, then shrink/scroll).
+- `UsageBar.swift`: per-account items, shared stacked 5-hour/weekly and reset
+  overlays, two-click reset confirmation, detached sign-in/reset actions, and
+  the notch fit (stacked shrink, then stacked proportional scrolling).
 - `Popups.swift`: the click-to-open popover implementation for provider
   items, plus the always-running `popup-watch` click router.
 - `Controller.swift`: bar appearance and `--default` styling, `front_app`
@@ -44,20 +44,22 @@ numbers, popover rows) belong to [`ai-usage`](../../../../ai-usage/README.md);
 account sign-ins belong to CLIProxyAPI.
 The helper draws what the snapshot says:
 
-- **Compact items:** one item per provider, with its glyph and middot
-  separators. Providers reporting both a 5-hour and a weekly window show a
-  stacked fraction (5-hour % used over weekly % used, each with its time to
-  reset, as `73% (2h)` over `26% (3d)`, left-aligned and colored by level, then `↻n` resets). Zero-width overlays draw the numbers: on the regular
-  right side they anchor to the item's right edge, in the left-to-right notch
-  area to its left edge; the item reserves label space for them. Others show
-  one line, such as `73% (20d)` or `$12.40`; a single trailing reset time is
-  drawn by the same suffix overlay at the stacked numbers' smaller size, close
-  to its value. Several accounts of one provider share its item,
-  comma-separated, as plain text. A lock means a sign-in or key is needed.
-- **Notch fit:** stacked numbers and small reset times when everything fits at
-  12pt; otherwise those providers switch to `73% (2h)/26% (3d) ↻2` and
-  `73% (20d)` and the existing shrink/scroll applies.
-  Refreshes keep the layout's choice.
+- **Compact items:** one item per account (falling back to one provider item
+  when signed out or unconfigured), with its glyph and middot separators.
+  Accounts reporting both a 5-hour and a weekly window show a stacked fraction
+  (5-hour % used over weekly % used, each with its time to reset, as `73% (2h)`
+  over `26% (3d)`, left-aligned and colored by level, then `↻n` resets).
+  Zero-width overlays draw the numbers: on the regular right side they anchor to
+  the item's right edge, in the left-to-right notch area to its left edge; the
+  item reserves label space for them. Others show one line, such as `73% (20d)`
+  or `$12.40`; a single trailing reset time is drawn by the same suffix overlay
+  at the stacked numbers' smaller size, close to its value. A lock means a
+  sign-in or key is needed.
+- **Notch fit:** shrinks fonts from 12pt down to 9pt (8pt stacked numbers)
+  while preserving stacked numbers and small reset times; if still tight,
+  stacked items stay stacked and scroll their `.top`/`.bottom` overlays in place
+  while one-line reset items inline and scroll. Refreshes preserve the layout's
+  scrolling choice.
 - **Popovers:** every provider item shares one implementation. Clicking a host toggles its popover and closes any other;
   hovering does nothing; a click anywhere outside the open popover, its host,
   or the gap between closes it. Sketchybar's own click events cannot drive

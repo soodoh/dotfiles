@@ -437,6 +437,58 @@ describe("Antigravity quota", () => {
 			["day", "other", 50, 86400],
 		]);
 	});
+
+	test("shortens verbose model-family labels and classifies consumer 5h + weekly windows", () => {
+		const windows = parseAntigravityQuota({
+			groups: [
+				{
+					displayName: "Gemini Models",
+					buckets: [
+						{
+							bucketId: "gemini-5h",
+							displayName: "Five Hour Limit Remaining",
+							window: "QUOTA_WINDOW_FIVE_HOUR",
+							remainingFraction: 0.7,
+						},
+						{
+							bucketId: "gemini-weekly",
+							displayName: "Weekly Limit Remaining",
+							remainingFraction: 0.6,
+						},
+					],
+				},
+				{
+					displayName: "Claude and GPT models",
+					buckets: [
+						{
+							bucketId: "cg-5h",
+							displayName: "Five Hour Limit Remaining",
+							remainingFraction: 0.9,
+						},
+						{
+							bucketId: "cg-weekly",
+							displayName: "Weekly Limit Remaining",
+							window: "QUOTA_WINDOW_WEEKLY",
+							remainingFraction: 0.85,
+						},
+					],
+				},
+			],
+		});
+		expect(
+			windows.map(({ label, kind, scoped, windowSeconds }) => [
+				label,
+				kind,
+				scoped ?? false,
+				windowSeconds,
+			]),
+		).toEqual([
+			["Gemini 5-hour", "session", false, 18000],
+			["Gemini Weekly", "weekly", false, 604800],
+			["Claude/GPT 5-hour", "session", true, 18000],
+			["Claude/GPT Weekly", "weekly", true, 604800],
+		]);
+	});
 });
 
 describe("Antigravity budget week", () => {

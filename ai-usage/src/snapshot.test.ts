@@ -461,4 +461,104 @@ describe("several accounts of one provider", () => {
 		).toEqual(["!,", "80%", "90%"]);
 		expect(providerUsedPercent(accounts, NOW)).toBe(90);
 	});
+
+	test("each account keeps its own stacked or single-line layout and isolated popup", () => {
+		const snapshot = buildSnapshot({
+			config: {
+				providers: ["antigravity"],
+				refreshMinutes: 5,
+				settings: {},
+				warnings: [],
+			},
+			state: {
+				version: 1,
+				providers: {
+					antigravity: {
+						fetchedAt: NOW - 60_000,
+						data: {
+							accounts: [
+								{
+									id: "ent_1",
+									account: "work@company.example",
+									plan: "Gemini Enterprise Standard",
+									observedAt: NOW - 60_000,
+									windows: [
+										{
+											id: "weekly-budget",
+											label: "Weekly budget",
+											kind: "weekly",
+											usedPercent: 48,
+											resetAt: NOW + 77 * hour,
+										},
+									],
+								},
+								{
+									id: "pers_1",
+									account: "me@gmail.example",
+									plan: "Google AI Pro",
+									observedAt: NOW - 60_000,
+									windows: [
+										{
+											id: "g-5h",
+											label: "Gemini 5-hour",
+											kind: "session",
+											usedPercent: 15,
+											resetAt: NOW + 2 * hour,
+										},
+										{
+											id: "g-wk",
+											label: "Gemini Weekly",
+											kind: "weekly",
+											usedPercent: 30,
+											resetAt: NOW + 72 * hour,
+										},
+									],
+								},
+							],
+						},
+					},
+				},
+			},
+			availability: () => ({ ready: true }),
+			now: NOW,
+			timeZone: "UTC",
+		});
+		const ag = snapshot.providers[0];
+		expect(ag?.accounts).toHaveLength(2);
+		const [enterprise, personal] = ag?.accounts ?? [];
+		expect(enterprise?.compact).toEqual({
+			kind: "text",
+			text: "48% (3d5h)",
+			level: "ok",
+		});
+		expect(personal?.compact).toEqual({
+			kind: "fraction",
+			top: "15% (2h)",
+			topLevel: "ok",
+			bottom: "30% (3d)",
+			bottomLevel: "ok",
+			suffix: "",
+		});
+		// Plan sits in its own subtitle row below the provider header, never truncated into the title.
+		expect(enterprise?.popup.slice(0, 3)).toEqual([
+			{ kind: "header", title: "Antigravity", value: "Updated at 11:59" },
+			{ kind: "subtitle", title: "Gemini Enterprise Standard" },
+			{ kind: "status", title: "Current" },
+		]);
+		expect(personal?.popup.slice(0, 3)).toEqual([
+			{ kind: "header", title: "Antigravity", value: "Updated at 11:59" },
+			{ kind: "subtitle", title: "Google AI Pro" },
+			{ kind: "status", title: "Current" },
+		]);
+		// Each popup shows only its own account and indents window reset rows as subdetails.
+		expect(JSON.stringify(enterprise?.popup)).not.toContain("me@gmail.example");
+		expect(JSON.stringify(personal?.popup)).not.toContain(
+			"work@company.example",
+		);
+		expect(personal?.popup).toContainEqual({
+			kind: "subdetail",
+			title: "Resets",
+			value: "Dec 06, 14:00 · 2h",
+		});
+	});
 });
