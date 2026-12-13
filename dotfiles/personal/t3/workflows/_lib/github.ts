@@ -295,23 +295,31 @@ export function createIssue(
   });
 }
 
+export interface IssueRelations {
+  readonly openBlockers: ReadonlyArray<number>;
+  readonly subIssueCount: number;
+}
+
 /**
- * Checks whether a GitHub issue has any open `blockedBy` dependencies via GraphQL.
- * Fails open to `[]` if the repo/API doesn't expose issue dependencies yet.
+ * Queries both open `blockedBy` dependencies and `subIssuesSummary.total` in one GraphQL call.
+ * Fails open to `{ openBlockers: [], subIssueCount: 0 }` if the API does not expose them.
  */
-export function getOpenBlockerNumbers(
+export function getIssueRelations(
   repo: string,
   number: number,
-): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
+): T3WorkflowTypes.Effect<IssueRelations> {
   return Effect.gen(function* () {
     const [owner, name] = repo.split("/");
-    if (!owner || !name) return [];
+    if (!owner || !name) return { openBlockers: [], subIssueCount: 0 };
     const query = `
       query($owner: String!, $name: String!, $number: Int!) {
         repository(owner: $owner, name: $name) {
           issue(number: $number) {
             blockedBy(first: 25) {
               nodes { number state }
+            }
+            subIssuesSummary {
+              total
             }
           }
         }
@@ -322,7 +330,7 @@ export function getOpenBlockerNumbers(
         "api",
         "graphql",
         "-H",
-        "GraphQL-Features: issue_dependencies",
+        "GraphQL-Features: issue_dependencies, sub_issues",
         "-f",
         `query=${query}`,
         "-F",
@@ -334,7 +342,7 @@ export function getOpenBlockerNumbers(
       ],
       { allowFailure: true },
     );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return [];
+    if (res.exitCode !== 0 || !res.stdout.trim()) return { openBlockers: [], subIssueCount: 0 };
     try {
       const parsed = JSON.parse(res.stdout) as {
         readonly data?: {
@@ -343,15 +351,30 @@ export function getOpenBlockerNumbers(
               readonly blockedBy?: {
                 readonly nodes?: ReadonlyArray<{ readonly number: number; readonly state: string }>;
               };
+              readonly subIssuesSummary?: { readonly total?: number } | null;
             };
           };
         };
       };
-      const nodes = parsed.data?.repository?.issue?.blockedBy?.nodes ?? [];
-      return nodes.filter((n) => n.state === "OPEN").map((n) => n.number);
+      const issueNode = parsed.data?.repository?.issue;
+      const nodes = issueNode?.blockedBy?.nodes ?? [];
+      return {
+        openBlockers: nodes.filter((n) => n.state === "OPEN").map((n) => n.number),
+        subIssueCount: issueNode?.subIssuesSummary?.total ?? 0,
+      };
     } catch {
-      return [];
+      return { openBlockers: [], subIssueCount: 0 };
     }
+  });
+}
+
+export function getOpenBlockerNumbers(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
+  return Effect.gen(function* () {
+    const relations = yield* getIssueRelations(repo, number);
+    return relations.openBlockers;
   });
 }
 
@@ -608,6 +631,10 @@ export function checkPrePublishGuards(
   });
 }
 
+export function waitForChecksRegistration(ms = 20_000): T3WorkflowTypes.Effect<void> {
+  return Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+}
+
 export function pushAndCreatePr(
   policy: RepoPolicy,
   input: {
@@ -632,8 +659,6 @@ export function pushAndCreatePr(
       }
       // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
       yield* runGit(policy.projectPath, ["push", "origin", `${input.branch}:refs/heads/${remoteBranch}`]);
-      // Give GitHub Actions a brief window to register new pending check runs on the pushed SHA before `pullRequests.wait` polls.
-      yield* Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, 20_000)));
       const pr = yield* viewPr(policy.repo, input.existingPrNumber);
       return { number: pr.number, url: pr.url, headSha };
     }

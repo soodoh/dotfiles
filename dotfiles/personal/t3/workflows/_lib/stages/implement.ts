@@ -1,4 +1,4 @@
-import { getRepoPolicy, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isStrongTier, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
@@ -114,7 +114,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         editIssueLabels(policy.repo, issue.number, { add: [WORKFLOW_LABELS.agentWorking] }),
       );
 
-      const tier = issue.labels.includes(WORKFLOW_LABELS.tierStrong) ? "strong" : "standard";
+      const tier = isStrongTier(issue.labels) ? "strong" : "standard";
 
       // Serialize heavy repo implementation work per repo (`limit: 1`) so worktrees don't thrash caches/DinD.
       const implAttempt = yield* within(

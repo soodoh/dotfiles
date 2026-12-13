@@ -6,7 +6,7 @@ import {
 } from "../config.ts";
 import {
   findOpenPrForIssue,
-  getOpenBlockerNumbers,
+  getIssueRelations,
   listOpenIssues,
   listOpenPrs,
 } from "../github.ts";
@@ -90,6 +90,10 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 
+              const relations = yield* getIssueRelations(policy.repo, issue.number);
+              // Never run monolithic implement or re-split a parent spec that already has sub-issues.
+              if (relations.subIssueCount > 0) continue;
+
               if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
                 if (registry.toTickets) {
                   const prefix = `to-tickets/${policy.repo}#${issue.number}/`;
@@ -112,8 +116,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
 
               if (registry.implement) {
-                const blockers = yield* getOpenBlockerNumbers(policy.repo, issue.number);
-                if (blockers.length > 0) continue;
+                if (relations.openBlockers.length > 0) continue;
                 const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
                 if (existingPr) continue;
 

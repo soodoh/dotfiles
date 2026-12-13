@@ -12,12 +12,13 @@ import {
   extractClosingIssueNumbers,
   findOpenPrForIssue,
   getFailedChecksSummary,
-  getOpenBlockerNumbers,
+  getIssueRelations,
   inspectPrDiff,
   listOpenIssues,
   pushAndCreatePr,
   viewIssue,
   viewPr,
+  waitForChecksRegistration,
 } from "../github.ts";
 import { buildFixBrief, buildReviewBrief } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
@@ -285,6 +286,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 runId: run.id,
                 headSha: pushed.headSha,
               });
+              yield* waitForChecksRegistration();
               return pushed;
             }),
           );
@@ -370,6 +372,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 runId: run.id,
                 headSha: pushed.headSha,
               });
+              yield* waitForChecksRegistration();
               return pushed;
             }),
           );
@@ -550,6 +553,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   runId: run.id,
                   headSha: pushed.headSha,
                 });
+                yield* waitForChecksRegistration();
                 return pushed;
               }),
             );
@@ -652,6 +656,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   runId: run.id,
                   headSha: pushed.headSha,
                 });
+                yield* waitForChecksRegistration();
                 return pushed;
               }),
             );
@@ -692,8 +697,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 if (!isTrustedOperator(candidate.author, policy)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.spec)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
-                const blockers = yield* getOpenBlockerNumbers(policy.repo, candidate.number);
-                if (blockers.length > 0) continue;
+                const relations = yield* getIssueRelations(policy.repo, candidate.number);
+                if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
                 const existing = yield* findOpenPrForIssue(policy.repo, candidate.number);
                 if (existing) continue;
                 yield* start(

@@ -34,7 +34,15 @@ export const WORKFLOW_LABELS = {
   spec: "spec",
   retro: "retro",
   tierStrong: "tier:strong",
+  legacyModelOpus: "model:opus",
 } as const;
+
+export function isStrongTier(labels: ReadonlyArray<string>): boolean {
+  return (
+    labels.includes(WORKFLOW_LABELS.tierStrong) ||
+    labels.includes(WORKFLOW_LABELS.legacyModelOpus)
+  );
+}
 
 export const DEFAULT_TRUSTED_OPERATORS: ReadonlyArray<string> = [
   "soodoh",

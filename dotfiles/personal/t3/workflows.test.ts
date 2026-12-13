@@ -8,6 +8,7 @@ import {
   getRepoPolicy,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
+  isStrongTier,
   isTrustedOperator,
   MANAGED_REPOS,
   needsAutoTriage,
@@ -91,6 +92,9 @@ describe("t3 workflows config & guardrails", () => {
       needsAutoTriage({ author: "soodoh", labels: ["needs-triage", "agent-working"] }),
       false,
     );
+    assert.equal(isStrongTier(["tier:strong"]), true);
+    assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), true);
+    assert.equal(isStrongTier(["ready-for-agent"]), false);
   });
 
   it("scans added diff lines for leftover merge conflict markers and extracts closing issues", () => {

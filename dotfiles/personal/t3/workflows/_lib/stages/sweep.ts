@@ -6,7 +6,7 @@ import {
 } from "../config.ts";
 import {
   findOpenPrForIssue,
-  getOpenBlockerNumbers,
+  getIssueRelations,
   listOpenIssues,
   listOpenPrs,
 } from "../github.ts";
@@ -60,6 +60,9 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 
+              const relations = yield* getIssueRelations(policy.repo, issue.number);
+              if (relations.subIssueCount > 0) continue;
+
               const isSpec = issue.labels.includes(WORKFLOW_LABELS.spec);
               if (isSpec) {
                 if (registry.toTickets) {
@@ -76,8 +79,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
                 continue;
               }
 
-              const blockers = yield* getOpenBlockerNumbers(policy.repo, issue.number);
-              if (blockers.length > 0) continue;
+              if (relations.openBlockers.length > 0) continue;
               const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
               if (existingPr) continue;
 
