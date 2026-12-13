@@ -19,12 +19,19 @@ export function runCommandAsync(
   options: ExecOptions = {},
 ): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
+    const mergedEnv = options.env
+      ? Object.fromEntries(
+          Object.entries({ ...process.env, ...options.env }).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        )
+      : process.env;
     execFile(
       command,
       [...args],
       {
         cwd: options.cwd,
-        env: options.env ? { ...process.env, ...options.env } : process.env,
+        env: mergedEnv,
         timeout: options.timeoutMs ?? 60_000,
         maxBuffer: 16 * 1024 * 1024,
       },

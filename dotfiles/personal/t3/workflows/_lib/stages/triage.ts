@@ -106,8 +106,8 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           baseRef: `origin/${policy.defaultBranch}`,
           startFromOrigin: true,
         },
-        interactionMode: "plan",
-        runtimeMode: "auto",
+        interactionMode: "default",
+        runtimeMode: "full-access",
         title: `Triage ${policy.id}#${issue.number}: ${issue.title}`,
         timeout: "20 minutes",
       });

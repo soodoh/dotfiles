@@ -128,8 +128,8 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
             baseRef: `origin/${policy.defaultBranch}`,
             startFromOrigin: true,
           },
-          interactionMode: "plan",
-          runtimeMode: "auto",
+          interactionMode: "default",
+          runtimeMode: "full-access",
           title: `Retro ${policy.id} (${snapshot.notes.length} run notes)`,
           timeout: "30 minutes",
         });

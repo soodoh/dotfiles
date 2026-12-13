@@ -95,8 +95,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           baseRef: `origin/${policy.defaultBranch}`,
           startFromOrigin: true,
         },
-        interactionMode: "plan",
-        runtimeMode: "auto",
+        interactionMode: "default",
+        runtimeMode: "full-access",
         title: `Plan tickets for ${policy.id}#${issue.number}`,
         timeout: "30 minutes",
       });

@@ -433,8 +433,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               baseRef: `origin/${pr.baseRefName}`,
               startFromOrigin: true,
             },
-            interactionMode: "plan",
-            runtimeMode: "auto",
+            interactionMode: "default",
+            runtimeMode: "full-access",
             title: `Review ${policy.id}#${pr.number} (round ${round})`,
             timeout: "30 minutes",
           });

@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -129,6 +130,22 @@ export function chooseRoute(
   const readingA = byProvider.get(a.providerKey);
   const readingB = byProvider.get(b.providerKey);
 
+  // Prefer confirmed healthy readings over unknown probes when only one probe succeeded.
+  if (readingA?.status === "ok" && readingB?.status === "unknown") {
+    return {
+      primary: modelForRoute(a, tier),
+      fallback: modelForRoute(b, tier),
+      readings,
+    };
+  }
+  if (readingB?.status === "ok" && readingA?.status === "unknown") {
+    return {
+      primary: modelForRoute(b, tier),
+      fallback: modelForRoute(a, tier),
+      readings,
+    };
+  }
+
   // If both have fresh numeric usage and one has >= 15% more headroom, bias to the fresher pool.
   if (
     readingA?.status === "ok" &&
@@ -202,6 +219,66 @@ export function parseAgyUsageJson(raw: string): ProviderUsageReading {
   }
 }
 
+interface SnapshotUsageWindow {
+  readonly scoped?: boolean;
+  readonly usedPercent?: number | null;
+  readonly resetAt?: number | string | null;
+}
+
+interface SnapshotProviderEntry {
+  readonly id?: string;
+  readonly auth?: string;
+  readonly stale?: boolean;
+  readonly usedPercent?: number | null;
+  readonly windows?: ReadonlyArray<SnapshotUsageWindow>;
+  readonly accounts?: ReadonlyArray<{
+    readonly windows?: ReadonlyArray<SnapshotUsageWindow>;
+  }>;
+}
+
+function parseTimestampMs(value: number | string | null | undefined): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function maxWindowUsedPercent(
+  windows: ReadonlyArray<SnapshotUsageWindow> | undefined,
+  nowMs: number,
+): number | null {
+  if (!Array.isArray(windows) || windows.length === 0) return null;
+  const active = windows.filter((w) => {
+    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) return false;
+    const resetMs = parseTimestampMs(w.resetAt);
+    if (resetMs !== null && resetMs > 0 && resetMs <= nowMs) return false;
+    return true;
+  });
+  if (active.length === 0) return null;
+  const primary = active.filter((w) => w.scoped !== true);
+  const chosen = primary.length > 0 ? primary : active;
+  const maxUsed = Math.max(...chosen.map((w) => w.usedPercent as number));
+  return Math.max(0, Math.min(100, Math.round(maxUsed * 10) / 10));
+}
+
+function extractEntryUsedPercent(entry: SnapshotProviderEntry, nowMs: number): number | null {
+  if (typeof entry.usedPercent === "number" && Number.isFinite(entry.usedPercent)) {
+    return Math.max(0, Math.min(100, Math.round(entry.usedPercent * 10) / 10));
+  }
+  if (Array.isArray(entry.accounts) && entry.accounts.length > 0) {
+    const perAccount = entry.accounts
+      .map((acct) => maxWindowUsedPercent(acct.windows, nowMs))
+      .filter((v): v is number => v !== null);
+    if (perAccount.length > 0) {
+      // Across multiple accounts in a pool, effective headroom is governed by the least-used account.
+      return Math.min(...perAccount);
+    }
+  }
+  return maxWindowUsedPercent(entry.windows, nowMs);
+}
+
 export function parseAiUsageSnapshot(
   raw: string,
   nowMs: number,
@@ -210,49 +287,77 @@ export function parseAiUsageSnapshot(
   try {
     const parsed = JSON.parse(raw) as {
       readonly generatedAt?: string | number;
-      readonly providers?: ReadonlyArray<{
-        readonly id?: string;
-        readonly auth?: string;
-        readonly stale?: boolean;
-        readonly usedPercent?: number | null;
-      }>;
-      readonly hidden?: ReadonlyArray<{
-        readonly id?: string;
-        readonly auth?: string;
-        readonly stale?: boolean;
-        readonly usedPercent?: number | null;
-      }>;
+      readonly providers?: ReadonlyArray<SnapshotProviderEntry>;
+      readonly hidden?: ReadonlyArray<SnapshotProviderEntry>;
     };
-    const generatedMs =
-      typeof parsed.generatedAt === "number"
-        ? parsed.generatedAt
-        : typeof parsed.generatedAt === "string"
-          ? Date.parse(parsed.generatedAt)
-          : Number.NaN;
-    if (!Number.isFinite(generatedMs) || nowMs - generatedMs > MAX_SNAPSHOT_AGE_MS) {
+    const generatedMs = parseTimestampMs(parsed.generatedAt);
+    if (generatedMs === null || nowMs - generatedMs > MAX_SNAPSHOT_AGE_MS) {
       return null;
     }
     const all = [...(parsed.providers ?? []), ...(parsed.hidden ?? [])];
     const entry = all.find((p) => p.id === providerKey);
     if (!entry) return null;
+    const used = extractEntryUsedPercent(entry, nowMs);
     if (entry.auth === "reauth_required" || entry.auth === "signed_out") {
       return {
         providerKey,
         status: "reauth_required",
-        usedPercent: entry.usedPercent ?? null,
+        usedPercent: used,
         source: "ai-usage snapshot",
       };
     }
-    const used = typeof entry.usedPercent === "number" ? entry.usedPercent : null;
+    if (used === null) {
+      return {
+        providerKey,
+        status: "unknown",
+        usedPercent: null,
+        source: "ai-usage snapshot (no windows)",
+      };
+    }
     return {
       providerKey,
-      status: used !== null && used >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
+      status: used >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
       usedPercent: used,
       source: "ai-usage snapshot",
     };
   } catch {
     return null;
   }
+}
+
+function findT3AntigravityTokenPath(home: string): string | null {
+  const userdata = path.join(process.env.T3CODE_HOME || path.join(home, ".t3"), "userdata");
+  const providersRoot = path.join(userdata, "providers", "antigravity");
+  if (!fs.existsSync(providersRoot)) return null;
+
+  const defaultHash = crypto.createHash("sha256").update("antigravity").digest("hex");
+  const direct = path.join(providersRoot, defaultHash, "antigravity-acp", "antigravity-oauth-token");
+  if (fs.existsSync(direct)) return direct;
+
+  try {
+    for (const entry of fs.readdirSync(providersRoot)) {
+      const candidate = path.join(providersRoot, entry, "antigravity-acp", "antigravity-oauth-token");
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {
+    // Ignore unreadable provider directories.
+  }
+  return null;
+}
+
+function readCliProxyStatusKey(): string | undefined {
+  const fromEnv = process.env.CLIPROXY_USAGE_STATUS_KEY || process.env.CLIPROXYAPI_API_KEY;
+  if (fromEnv && fromEnv.trim().length > 0) return fromEnv.trim();
+  const secretFile = "/run/secrets/t3code_cli_proxy_api_key";
+  try {
+    if (fs.existsSync(secretFile)) {
+      const token = fs.readFileSync(secretFile, "utf8").trim();
+      if (token.length > 0) return token;
+    }
+  } catch {
+    // Not running inside the t3code container with Docker secrets.
+  }
+  return undefined;
 }
 
 async function readAnthropicUsageAsync(nowMs: number): Promise<ProviderUsageReading> {
@@ -270,7 +375,7 @@ async function readAnthropicUsageAsync(nowMs: number): Promise<ProviderUsageRead
 
   const statusUrl =
     process.env.CLIPROXY_USAGE_STATUS_URL || "http://cli-proxy-usage-status:8318/v1/provider-status";
-  const statusKey = process.env.CLIPROXY_USAGE_STATUS_KEY || process.env.CLIPROXYAPI_API_KEY;
+  const statusKey = readCliProxyStatusKey();
   if (statusKey) {
     try {
       const response = await fetch(statusUrl, {
@@ -311,18 +416,54 @@ async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageRe
   }
 
   // Probe direct personal Antigravity OAuth quota via `agy usage --json`.
-  // When T3 Code stores the antigravity token under ~/.t3/userdata/providers/antigravity,
-  // `agy` still reads its configured token or profile; failure degrades gracefully to `unknown`.
+  // T3 Code stores its isolated OAuth token under ~/.t3/userdata/providers/antigravity/<hash>/;
+  // stage it into a private temp HOME with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 just like ai-usage.
+  let isolatedHome: string | undefined;
   try {
+    const tokenPath = findT3AntigravityTokenPath(home);
+    const agyEnv: Record<string, string | undefined> = {
+      GEMINI_API_KEY: undefined,
+      GOOGLE_API_KEY: undefined,
+      GOOGLE_GEMINI_BASE_URL: undefined,
+      AGY_ADC_AUTH: undefined,
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    };
+    if (tokenPath) {
+      isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "aw-agy-usage-"));
+      fs.chmodSync(isolatedHome, 0o700);
+      const cliDir = path.join(isolatedHome, ".gemini", "antigravity-cli");
+      fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+      const stagedToken = path.join(cliDir, "antigravity-oauth-token");
+      fs.copyFileSync(tokenPath, stagedToken);
+      fs.chmodSync(stagedToken, 0o600);
+      agyEnv.HOME = isolatedHome;
+      agyEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+    }
+
     const res = await runCommandAsync("agy", ["usage", "--json"], {
-      timeoutMs: 15_000,
+      cwd: isolatedHome,
+      env: agyEnv,
+      timeoutMs: 20_000,
       allowFailure: true,
     });
     if (res.exitCode === 0 && res.stdout.trim().length > 0) {
       return parseAgyUsageJson(res.stdout);
     }
+    const detail = `${res.stderr}\n${res.stdout}`;
+    if (/please sign in|not logged in/i.test(detail)) {
+      return {
+        providerKey: "antigravity",
+        status: "reauth_required",
+        usedPercent: null,
+        source: "agy usage --json (sign-in required)",
+      };
+    }
   } catch {
     // agy not on PATH or offline
+  } finally {
+    if (isolatedHome) {
+      fs.rmSync(isolatedHome, { recursive: true, force: true });
+    }
   }
 
   return {

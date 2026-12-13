@@ -76,8 +76,8 @@ export function registerSmokeWorkflow() {
             baseRef: `origin/${targetPolicy.defaultBranch}`,
             startFromOrigin: true,
           },
-          interactionMode: "plan",
-          runtimeMode: "auto",
+          interactionMode: "default",
+          runtimeMode: "full-access",
           title: `Smoke ${route.id}`,
           timeout: "5 minutes",
         });

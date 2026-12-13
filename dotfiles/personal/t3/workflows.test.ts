@@ -191,6 +191,83 @@ describe("t3 workflows routing & usage caps", () => {
       providers: [{ id: "anthropic", auth: "ok", usedPercent: 42 }],
     });
     assert.equal(parseAiUsageSnapshot(staleSnap, nowMs, "anthropic"), null);
+
+    // Real cli-proxy-usage-status schema: accounts[].windows[] with scoped vs unscoped windows.
+    const cliProxySnap = JSON.stringify({
+      schema: 1,
+      generatedAt: nowMs - 10_000,
+      providers: [
+        {
+          id: "anthropic",
+          name: "Claude",
+          auth: "ok",
+          stale: false,
+          accounts: [
+            {
+              id: "acct-1",
+              windows: [
+                {
+                  id: "seven_day",
+                  kind: "weekly",
+                  scoped: false,
+                  usedPercent: 99.0,
+                  resetAt: nowMs + 86_400_000,
+                },
+                {
+                  id: "weekly_fable",
+                  kind: "weekly",
+                  scoped: true,
+                  usedPercent: 0.0,
+                  resetAt: nowMs + 86_400_000,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const cliProxyParsed = parseAiUsageSnapshot(cliProxySnap, nowMs, "anthropic")!;
+    assert.equal(cliProxyParsed.status, "exhausted");
+    assert.equal(cliProxyParsed.usedPercent, 99);
+
+    // Expired windows are ignored; empty accounts yield unknown rather than ok.
+    const expiredWindowSnap = JSON.stringify({
+      generatedAt: nowMs - 5_000,
+      providers: [
+        {
+          id: "anthropic",
+          auth: "ok",
+          accounts: [
+            {
+              id: "acct-1",
+              windows: [
+                {
+                  id: "five_hour",
+                  scoped: false,
+                  usedPercent: 100,
+                  resetAt: nowMs - 1_000,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const expiredParsed = parseAiUsageSnapshot(expiredWindowSnap, nowMs, "anthropic")!;
+    assert.equal(expiredParsed.status, "unknown");
+    assert.equal(expiredParsed.usedPercent, null);
+
+    // Prefer confirmed healthy route over an unknown probe.
+    const oneKnown = chooseRoute(
+      "standard",
+      [
+        { providerKey: "anthropic", status: "unknown", usedPercent: null, source: "test" },
+        { providerKey: "antigravity", status: "ok", usedPercent: 16, source: "test" },
+      ],
+      "seed-any",
+    )!;
+    assert.equal(oneKnown.primary.instanceId, "antigravity");
+    assert.equal(oneKnown.fallback?.instanceId, "claudeAgent");
   });
 });
 
