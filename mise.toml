@@ -65,7 +65,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:jesseduffield/lazygit" = "0.67.0"
 "aqua:starship/starship" = "1.28.0"
 "aqua:ajeetdsouza/zoxide" = "0.11.0"
-"aqua:herdrdev/herdr" = "0.9.5"
+"aqua:herdrdev/herdr" = { version = "0.9.5", os = ["macos"] }
 "aqua:sxyazi/yazi" = "26.9.1"
 "aqua:neovim/neovim" = "0.13.0"
 "github:docker/docker-language-server" = "0.20.2"
@@ -296,7 +296,6 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.config/ghostty" = "dotfiles/common/ghostty"
 "~/.config/lazygit" = "dotfiles/common/lazygit"
 "~/.config/nvim" = "dotfiles/common/nvim"
-"~/.config/herdr/config.toml" = "dotfiles/common/herdr/config.toml"
 "~/.config/starship.toml" = "dotfiles/common/starship.toml"
 "~/.config/yazi" = "dotfiles/common/yazi"
 "~/.config/aerospace" = "dotfiles/macos/aerospace"
@@ -373,9 +372,10 @@ run = "python3 dotfiles/common/mise/tailscale_macos.py"
 # Claude uses the vendor hook; the installer is idempotent. A turn that ends with
 # background work pending is not done, so Herdr's detection gets a background-shell rule.
 [tasks."configure:claude-hooks"]
-description = "Install Herdr pane-state hooks into Claude Code"
+description = "Install Herdr pane-state hooks into Claude Code on macOS"
 run = '''
 set -e
+[ "$(uname -s)" = Darwin ] || exit 0
 herdr integration install claude
 python3 dotfiles/common/herdr/agent-detection.py claude
 '''
@@ -385,9 +385,10 @@ python3 dotfiles/common/herdr/agent-detection.py claude
 # detection ignores pending background work once back at the prompt, so we write a
 # local agy manifest override.
 [tasks."configure:agy-hooks"]
-description = "Install Herdr pane-state hooks into the Antigravity CLI"
+description = "Install Herdr pane-state hooks into the Antigravity CLI on macOS"
 run = '''
 set -e
+[ "$(uname -s)" = Darwin ] || exit 0
 herdr integration install antigravity-cli
 python3 dotfiles/common/herdr/agent-detection.py agy
 '''
@@ -484,7 +485,9 @@ python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
 python3 dotfiles/common/pi/settings.test.py
 python3 dotfiles/common/antigravity/settings.test.py
-HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
+if [ "$(uname -s)" = Darwin ]; then
+  HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
+fi
 '''
 
 [tasks."validate:dotfiles:integration"]

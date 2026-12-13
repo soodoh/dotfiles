@@ -14,7 +14,7 @@ FISH = shutil.which("fish")
 
 
 class AutostartTests(unittest.TestCase):
-    def startup(self, *, interactive=True, available=True, markers=None, exit_code=0, remote_attach=False):
+    def startup(self, *, interactive=True, available=True, markers=None, exit_code=0, remote_attach=False, os_name="Darwin"):
         self.assertIsNotNone(FISH, "fish must be installed")
         with tempfile.TemporaryDirectory(prefix="fish-herdr-test-") as directory:
             home = Path(directory)
@@ -28,6 +28,9 @@ class AutostartTests(unittest.TestCase):
                     f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "$CALLS"\n'
                 )
                 executable.chmod(0o755)
+            uname = bin_dir / "uname"
+            uname.write_text(f'#!/bin/sh\nprintf "%s\\n" "{os_name}"\n')
+            uname.chmod(0o755)
             if available:
                 executable = bin_dir / "herdr"
                 executable.write_text(
@@ -101,6 +104,11 @@ class AutostartTests(unittest.TestCase):
     def test_missing_executable(self):
         self.assertFalse(
             any(c.startswith("herdr") for c in self.startup(available=False))
+        )
+
+    def test_non_macos_skips_herdr_autostart(self):
+        self.assertFalse(
+            any(c.startswith("herdr") for c in self.startup(os_name="Linux"))
         )
 
     def test_nested_and_editor_exclusions(self):

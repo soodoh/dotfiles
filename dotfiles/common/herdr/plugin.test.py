@@ -493,12 +493,12 @@ class RunActionTests(unittest.TestCase):
         for spec in plugin.PLUGINS:
             self.assertIn(f'{spec.pin_key} = "{self.new}"', self.config.read_text())
 
-    def test_bootstrap_links_darwin_only_local_plugins_only_on_darwin(self):
+    def test_bootstrap_skips_plugins_and_local_links_on_non_darwin(self):
         browser_links = (
             Path(plugin.__file__).resolve().parents[2] / "macos/herdr/browser-links"
         )
         for system_name, expected_roots in (
-            ("Linux", [root for _, root in plugin.LOCAL_PLUGINS]),
+            ("Linux", []),
             (
                 "Darwin",
                 [*(root for _, root in plugin.LOCAL_PLUGINS), browser_links],

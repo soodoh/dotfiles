@@ -45,9 +45,9 @@ if status is-interactive
         __abbr_tips_init
     end
 
-    # HERDR_ENV covers panes AND popup terminals; TMUX allows safe coexistence.
+    # Herdr is macOS-only. HERDR_ENV covers panes AND popup terminals; TMUX allows safe coexistence.
     # Command-style startup means detach returns here without a restart loop.
-    if command -q herdr; and not set -q HERDR_ENV; and not set -q HERDR_PANE_ID; and not set -q TMUX; and not set -q VSCODE_RESOLVING_ENVIRONMENT
+    if test (uname -s) = Darwin; and command -q herdr; and not set -q HERDR_ENV; and not set -q HERDR_PANE_ID; and not set -q TMUX; and not set -q VSCODE_RESOLVING_ENVIRONMENT
         if test "$TERM_PROGRAM" != vscode; and test "$TERM_PROGRAM" != zed
             # Over SSH, compress pane images and drop stale frames instead of
             # queueing every full-size frame on the slow terminal connection.

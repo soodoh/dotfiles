@@ -8,10 +8,12 @@ bun ci --cwd pi-extensions
 ```
 
 The declared Aqua registry backend is `aqua:herdrdev/herdr`; `mise.toml` owns its
-version and `mise.lock` owns release-asset checksums for Linux/macOS x64/arm64.
+macOS-only version (`os = ["macos"]`) and `mise.lock` owns release-asset checksums for
+macOS x64/arm64.
 
-Linux symlinks `~/.config/herdr/config.toml` into this checkout; both macOS
-profiles render it from the common config plus a browser overlay. Never link the
+Both macOS profiles render `~/.config/herdr/config.toml` from `dotfiles/common/herdr/config.toml`
+plus a browser overlay; `personal,personal-linux` neither installs Herdr nor links its
+config. Never link the
 whole directory: sockets, session snapshots, logs, plugins, and optional history
 are runtime data. The existing native cwd policy is `follow`. Native restoration
 and 10,000,000-byte scrollback defaults remain; optional `experimental.pane_history`
@@ -173,8 +175,8 @@ HERDR_SCROLL_COPY=0 ~/.local/share/dotfiles/dotfiles/macos/herdr/attach-over-ssh
 
 ## Notification plugin provisioning
 
-`bootstrap` (via `dotfiles/common/herdr/plugin.py`) manages both `fullerzz/herdr-plugin-sesh` (Linux/macOS)
-and `yankewei/herdr-focus-notify` (macOS only). Both macOS profiles run it after
+`bootstrap` (via `dotfiles/common/herdr/plugin.py`) manages both `fullerzz/herdr-plugin-sesh`
+and `yankewei/herdr-focus-notify` on macOS only (Linux skips Herdr plugin provisioning). Both macOS profiles run it after
 the native mise package phase supplies the declared alerter formula. Desired full SHAs are
 `vars.herdr_sesh_ref` and `vars.herdr_focus_notify_ref` in `mise.toml`.
 
@@ -185,8 +187,8 @@ the native mise package phase supplies the declared alerter formula. Desired ful
 - `mise --env personal,personal-macos run update:herdr-plugins` (or `work-macos`) remains
   a plugin-only entry point with the same reconciliation behavior. The grouped
   `update` includes it after native package updates.
-- An explicit profile is required on macOS. Linux manages only Sesh; no notifier
-  dependency checks or installation run there.
+- An explicit profile is required on macOS. On Linux, `bootstrap` and `update:herdr-plugins`
+  are no-ops; `update:herdr-plugin-pin` still refreshes pins on any OS for CI.
 - Disabled, linked/foreign, dirty, orphaned or broken installations fail even
   during update. They are never silently repaired or re-enabled.
 - Healthy manual release installs can be adopted without rebuilding: Git HEAD
@@ -232,8 +234,8 @@ when none is running. Each change is checked after 150 ms and again after 1 s,
 because Fish retitles a pane before forking and wrappers can exec later.
 It classifies the foreground process-group leader, so Pi's tool commands keep the Pi icon.
 
-`bootstrap` and `update:herdr-plugins` relink it in place on Linux and
-macOS, which refreshes Herdr's cached manifest. Disabled or differently sourced
+`bootstrap` and `update:herdr-plugins` relink it in place on macOS,
+which refreshes Herdr's cached manifest. Disabled or differently sourced
 registrations are left alone. After the first link, the watcher starts at the next
 tab focus or new pane.
 
@@ -251,7 +253,7 @@ mise install cargo:eza
 mise --env personal,personal-macos run update:herdr-plugins
 ```
 
-On Linux, `mise run update:herdr-plugins` installs only Sesh. Normal workstation
+On Linux, `mise run update:herdr-plugins` is a no-op. Normal macOS workstation
 bootstrap includes Herdr plugin reconciliation; no separate manual Herdr installation is needed.
 `eza` is pinned via Cargo because upstream does not publish macOS binaries; mise
 already owns Rust, Go, zoxide and fzf. If a stale local `cargo-binstall` shim prevents

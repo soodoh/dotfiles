@@ -53,7 +53,7 @@ SESH = Plugin(
     "herdr_sesh_ref",
     "bin/herdr-sesh",
     ("go",),
-    ("Darwin", "Linux"),
+    ("Darwin",),
 )
 PLUGINS = (SESH, NOTIFIER)
 # Repository-owned plugins linked in place; their code is reviewed with this checkout.
@@ -321,17 +321,18 @@ def refresh_pin(config, spec, *, host: Host = DEFAULT_HOST):
 
 def run_action(action, *, config=CONFIG, host: Host = DEFAULT_HOST):
     pins = tomllib.loads(config.read_text())["vars"]
-    for spec in PLUGINS:
-        if action == "refresh-pin":
+    if action == "refresh-pin":
+        for spec in PLUGINS:
             refresh_pin(config, spec, host=host)
-        else:
-            reconcile(action, pins[spec.pin_key], spec, host=host)
-    if action != "refresh-pin":
-        for plugin_id, root in LOCAL_PLUGINS:
-            link_local(plugin_id, root, host=host)
-        if host.system() == "Darwin":
-            root = Path(__file__).resolve().parents[2] / "macos/herdr/browser-links"
-            link_local("dotfiles.browser-links", root, host=host)
+        return
+    if host.system() != "Darwin":
+        return
+    for spec in PLUGINS:
+        reconcile(action, pins[spec.pin_key], spec, host=host)
+    for plugin_id, root in LOCAL_PLUGINS:
+        link_local(plugin_id, root, host=host)
+    root = Path(__file__).resolve().parents[2] / "macos/herdr/browser-links"
+    link_local("dotfiles.browser-links", root, host=host)
 
 
 def main():

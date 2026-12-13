@@ -788,7 +788,7 @@ class MiseConfigurationTests(unittest.TestCase):
                                 self.assertTrue(target.is_file())
                                 self.assertFalse(target.is_symlink())
                                 rendered = tomllib.loads(target.read_text())
-                                common = tomllib.loads((ROOT / self.base["dotfiles"][destination]).read_text())
+                                common = tomllib.loads((ROOT / "dotfiles/common/herdr/config.toml").read_text())
                                 # Both profile discovery paths must compose the same
                                 # overlay without losing the shared Herdr commands.
                                 self.assertEqual(rendered["keys"]["toggle_sidebar"], common["keys"]["toggle_sidebar"])
@@ -806,6 +806,7 @@ class MiseConfigurationTests(unittest.TestCase):
             # Strict age decryption stays enabled with no age.txt: personal-linux
             # must link zero encrypted files and resolve mise.toml + mise.personal.toml.
             self.assertFalse((home / ".config/mise/age.txt").exists())
+            self.assertFalse((home / ".config/herdr/config.toml").exists())
             for credential_file in (
                 ".config/mise/conf.d/credentials.toml",
                 ".config/mise/config.personal-macos.toml",
