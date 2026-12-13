@@ -615,18 +615,30 @@ export function pushAndCreatePr(
     readonly title: string;
     readonly body: string;
     readonly existingPrNumber?: number;
+    readonly targetBranch?: string;
   },
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string; readonly headSha: string }> {
   return Effect.gen(function* () {
     const shaRes = yield* runGit(policy.projectPath, ["rev-parse", input.branch]);
     const headSha = shaRes.stdout.trim();
 
-    yield* runGit(policy.projectPath, ["push", "-u", "origin", input.branch]);
-
     if (input.existingPrNumber) {
+      const prBefore = yield* viewPr(policy.repo, input.existingPrNumber);
+      const remoteBranch = input.targetBranch || prBefore.headRefName;
+      if (!remoteBranch || remoteBranch === policy.defaultBranch) {
+        return yield* Effect.fail(
+          new Error(`Refusing to push PR #${input.existingPrNumber} to protected branch '${remoteBranch}'`),
+        );
+      }
+      // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
+      yield* runGit(policy.projectPath, ["push", "origin", `${input.branch}:refs/heads/${remoteBranch}`]);
+      // Give GitHub Actions a brief window to register new pending check runs on the pushed SHA before `pullRequests.wait` polls.
+      yield* Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, 20_000)));
       const pr = yield* viewPr(policy.repo, input.existingPrNumber);
       return { number: pr.number, url: pr.url, headSha };
     }
+
+    yield* runGit(policy.projectPath, ["push", "-u", "origin", input.branch]);
 
     // Check if a PR already exists for this branch (idempotent on step retry).
     const existingRes = yield* runGh(

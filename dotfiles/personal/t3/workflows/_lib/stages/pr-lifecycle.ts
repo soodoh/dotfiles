@@ -279,6 +279,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 title: pr.title,
                 body: pr.body,
                 existingPrNumber: pr.number,
+                targetBranch: pr.headRefName,
               });
               yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                 runId: run.id,
@@ -363,6 +364,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 title: pr.title,
                 body: pr.body,
                 existingPrNumber: pr.number,
+                targetBranch: pr.headRefName,
               });
               yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                 runId: run.id,
@@ -542,6 +544,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   title: pr.title,
                   body: pr.body,
                   existingPrNumber: pr.number,
+                  targetBranch: pr.headRefName,
                 });
                 yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                   runId: run.id,
@@ -643,6 +646,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   title: pr.title,
                   body: pr.body,
                   existingPrNumber: pr.number,
+                  targetBranch: pr.headRefName,
                 });
                 yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                   runId: run.id,

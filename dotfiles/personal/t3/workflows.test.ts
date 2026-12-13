@@ -23,9 +23,9 @@ import {
 import { findingFingerprint, isDismissedActive, isRetroDue } from "./workflows/_lib/run-notes.ts";
 
 describe("t3 workflows config & guardrails", () => {
-  it("keeps openfit enabled as canary and dotfiles manual-merge for retro", () => {
+  it("enables openfit, openbudget, and openstudy while keeping dotfiles manual-merge for retro", () => {
     const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["openfit"]);
+    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy"]);
 
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
