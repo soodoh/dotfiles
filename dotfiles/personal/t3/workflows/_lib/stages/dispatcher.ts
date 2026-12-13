@@ -64,10 +64,11 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               for (const issue of openIssues) {
                 if (!needsAutoTriage(issue)) continue;
                 const prefix = `triage/${policy.repo}#${issue.number}/`;
-                const existing = [
-                  ...(yield* runs({ workflow: registry.triage, keyPrefix: prefix, limit: 10 })),
-                  ...(yield* runs({ workflow: "aw-triage", keyPrefix: prefix, limit: 10 })),
-                ];
+                const existing = yield* runs({
+                  workflow: registry.triage,
+                  keyPrefix: prefix,
+                  limit: 10,
+                });
                 const key = `${prefix}${issue.updatedAt}`;
                 if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
 
@@ -100,12 +101,23 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
                 if (registry.toTickets) {
                   const prefix = `to-tickets/${policy.repo}#${issue.number}/`;
-                  const existing = [
-                    ...(yield* runs({ workflow: registry.toTickets, keyPrefix: prefix, limit: 10 })),
-                    ...(yield* runs({ workflow: "aw-to-tickets", keyPrefix: prefix, limit: 10 })),
-                  ];
+                  const currentRuns = yield* runs({
+                    workflow: registry.toTickets,
+                    keyPrefix: prefix,
+                    limit: 10,
+                  });
+                  const legacyRuns = yield* runs({
+                    workflow: "aw-to-tickets",
+                    keyPrefix: prefix,
+                    limit: 10,
+                  });
                   const key = `${prefix}${issue.updatedAt}`;
-                  if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
+                  if (
+                    currentRuns.some((r) => isActiveStatus(r.status) || r.key === key) ||
+                    legacyRuns.some((r) => isActiveStatus(r.status))
+                  ) {
+                    continue;
+                  }
 
                   yield* start(
                     registry.toTickets,
@@ -119,12 +131,23 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
               if (registry.implement) {
                 const prefix = `implement/${policy.repo}#${issue.number}/`;
-                const existing = [
-                  ...(yield* runs({ workflow: registry.implement, keyPrefix: prefix, limit: 10 })),
-                  ...(yield* runs({ workflow: "aw-implement", keyPrefix: prefix, limit: 10 })),
-                ];
+                const currentRuns = yield* runs({
+                  workflow: registry.implement,
+                  keyPrefix: prefix,
+                  limit: 10,
+                });
+                const legacyRuns = yield* runs({
+                  workflow: "aw-implement",
+                  keyPrefix: prefix,
+                  limit: 10,
+                });
                 const key = `${prefix}${issue.updatedAt}`;
-                if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
+                if (
+                  currentRuns.some((r) => isActiveStatus(r.status) || r.key === key) ||
+                  legacyRuns.some((r) => isActiveStatus(r.status))
+                ) {
+                  continue;
+                }
 
                 yield* start(
                   registry.implement,
@@ -143,13 +166,28 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
                 const targetKey = `pr/${policy.repo}#${pr.number}/${pr.headRefOid}`;
                 const prPrefix = `pr/${policy.repo}#${pr.number}/`;
-                const prRuns = [
-                  ...(yield* runs({ workflow: registry.prLifecycle, keyPrefix: prPrefix, limit: 20 })),
-                  ...(yield* runs({ workflow: "aw-pr-lifecycle", keyPrefix: prPrefix, limit: 20 })),
-                ];
+                const currentPrRuns = yield* runs({
+                  workflow: registry.prLifecycle,
+                  keyPrefix: prPrefix,
+                  limit: 20,
+                });
+                const legacyPrRuns = yield* runs({
+                  workflow: "aw-pr-lifecycle",
+                  keyPrefix: prPrefix,
+                  limit: 20,
+                });
+                const prRuns = [...currentPrRuns, ...legacyPrRuns];
 
-                // Skip if a run already exists for this exact head SHA.
-                if (prRuns.some((r) => r.key === targetKey)) continue;
+                // Skip if a clean-named run already exists for this SHA, or an active/completed legacy run covers it.
+                if (
+                  currentPrRuns.some((r) => r.key === targetKey) ||
+                  legacyPrRuns.some(
+                    (r) =>
+                      r.key === targetKey && (isActiveStatus(r.status) || r.status === "completed"),
+                  )
+                ) {
+                  continue;
+                }
 
                 // Skip if an active pr-lifecycle run itself pushed this head SHA during a fix loop.
                 const activeShaOpt = yield* store
