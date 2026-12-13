@@ -11,7 +11,7 @@ import {
   viewIssue,
 } from "../github.ts";
 import { buildImplementBrief } from "../prompts.ts";
-import { isRetroDue, loadUnreviewedRunNotes, recordRunNote } from "../run-notes.ts";
+import { recordRunNote } from "../run-notes.ts";
 import {
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
@@ -340,25 +340,6 @@ export function registerImplementWorkflow(
             notes: result.runNotes || result.summary.slice(0, 400),
             fixRounds: 0,
           });
-          // Trigger per-repo retro immediately once 10 unreviewed `implement` runs accumulate.
-          if (registry.retro) {
-            const { notes, watermark } = yield* loadUnreviewedRunNotes(policy.id);
-            const nowIso = new Date().toISOString();
-            if (
-              isRetroDue(
-                notes.map((n) => n.value),
-                watermark?.lastRetroAt ?? null,
-                Date.parse(nowIso),
-              )
-            ) {
-              const latestKey = notes[notes.length - 1]?.key ?? nowIso;
-              yield* start(
-                registry.retro,
-                { scheduledAt: nowIso },
-                { key: `retro/${policy.id}/${latestKey}` },
-              );
-            }
-          }
         }),
       );
 

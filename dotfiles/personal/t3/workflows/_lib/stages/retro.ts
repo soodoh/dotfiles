@@ -16,11 +16,12 @@ import {
   retroWatermarkKey,
   RetroWatermarkSchema,
   RunNoteSchema,
+  sliceRetroBatch,
 } from "../run-notes.ts";
 import { runAgentWithFallback, type WorkflowRegistry } from "./shared.ts";
 
 export function registerRetroWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, title, tags, daily, store, start, Tick } = T3;
+  const { workflow, step, title, tags, daily, skip, store, start, Tick } = T3;
 
   const RetroFindingSchema = Schema.Struct({
     destination: Schema.Literals(["project_issue", "dotfiles_improvement"]),
@@ -40,6 +41,7 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
     lastRunNoteKey: Schema.String,
     openRetroTitles: Schema.Array(Schema.String),
     dismissedTitles: Schema.Array(Schema.String),
+    hasMoreDue: Schema.Boolean,
   });
 
   return workflow(
@@ -60,6 +62,7 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
       const retroRepos = getRetroRepos();
       const dotfilesPolicy = getDotfilesRepoPolicy();
       const processed: Array<{ readonly repo: string; readonly routed: number }> = [];
+      let needsCatchupKey: string | null = null;
 
       for (const policy of retroRepos) {
         const snapshot = yield* step(
@@ -80,8 +83,19 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
                 lastRunNoteKey: watermark?.lastRunNoteKey ?? "",
                 openRetroTitles: [],
                 dismissedTitles: [],
+                hasMoreDue: false,
               };
             }
+
+            const { batch, remaining } = sliceRetroBatch(
+              notes,
+              RETRO_THRESHOLDS.maxBatchCompletedPrs,
+            );
+            const hasMoreDue = isRetroDue(
+              remaining.map((n) => n.value),
+              new Date(nowMs).toISOString(),
+              nowMs,
+            );
 
             const openProjectRetro = yield* listOpenIssues(policy.repo, WORKFLOW_LABELS.retro, 50);
             const openDotfilesRetro = yield* listOpenIssues(
@@ -111,13 +125,14 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
 
             return {
               due: true,
-              notes: notes.map((n) => n.value),
-              lastRunNoteKey: notes[notes.length - 1]?.key ?? watermark?.lastRunNoteKey ?? "",
+              notes: batch.map((n) => n.value),
+              lastRunNoteKey: batch[batch.length - 1]?.key ?? watermark?.lastRunNoteKey ?? "",
               openRetroTitles: [
                 ...openProjectRetro.map((i) => i.title),
                 ...openDotfilesRetro.map((i) => i.title),
               ],
               dismissedTitles: activeDismissed,
+              hasMoreDue,
             };
           }),
         );
@@ -235,6 +250,31 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
         );
 
         processed.push({ repo: policy.repo, routed: routedCount });
+        if (snapshot.hasMoreDue) {
+          needsCatchupKey = `${policy.id}/${snapshot.lastRunNoteKey}`;
+        }
+      }
+
+      if (processed.length === 0) {
+        return yield* skip("no repo due for retro");
+      }
+
+      // If a high-volume burst (e.g. 30 PRs in a day) left another full >=10-PR batch
+      // after advancing the watermark, immediately chain the next sequential batch.
+      if (needsCatchupKey && registry.retro) {
+        const retroWorkflow = registry.retro;
+        const catchupKey = needsCatchupKey;
+        yield* step(
+          "chain-catchup-retro",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* start(
+              retroWorkflow,
+              { scheduledAt: new Date().toISOString() },
+              { key: `retro/catchup/${catchupKey}` },
+            );
+          }),
+        );
       }
 
       return { processed };

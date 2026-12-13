@@ -166,15 +166,22 @@ export function buildRetroBrief(
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: Retro (${policy.repo})
-Follow the \`retro\` and \`writing-for-agents\` skills to synthesize concrete workflow improvements from these snapshotted Run Notes. Do NOT modify files or create issues/PRs yourself—return structured findings.
+Follow the \`retro\` and \`writing-for-agents\` skills to synthesize concrete **environment and workflow** improvements from these snapshotted Run Notes. Do NOT modify files or create issues/PRs yourself—return structured findings.
 
+### Improvement Hierarchy (Matt Pocock \`/retro\` lens)
+1. **Deterministic guardrails first:** When an agent made a mistake or needed CI/review fix rounds, prefer a deterministic check (lint rule, typecheck, schema validation, unit/integration test, or CI script) over adding more prose rules to \`AGENTS.md\`.
+2. **Navigation & repo context:** Fix repeated wasted searches, wrong-file edits, or undocumented conventions with a concise pointer in \`AGENTS.md\` or docs.
+3. **Shared automation & skills (\`dotfiles_improvement\`):** Fix recurring T3 workflow, prompt, routing, or skill friction in \`soodoh/dotfiles\` (\`dotfiles/personal/t3/workflows/\` or \`dotfiles/personal/agents/skills/\`).
+4. **Anti-noise rule:** Prioritize **recurring friction** (patterns across 2+ runs) or clear deterministic check gaps. Ignore one-off flukes, transient network/GitHub blips, and speculative product feature ideas—returning \`0\` findings is better than low-signal noise.
+
+### Output Rules
 - Emit at most 5 findings. Every finding MUST cite concrete \`evidenceRunIds\` from the Run Notes below (findings without evidence are dropped).
 - Classify each finding as:
-  - \`project_issue\`: actionable friction, flaky/slow check, missing \`AGENTS.md\` context, or recurring bug in \`${policy.repo}\`.
-  - \`dotfiles_improvement\`: shared T3 workflow, prompt, routing, or skill improvement belonging in \`soodoh/dotfiles\` (\`dotfiles/personal/t3/workflows/\` or \`dotfiles/personal/agents/skills/\`).
+  - \`project_issue\`: deterministic check gap, flaky/slow check, missing \`AGENTS.md\` pointer, or recurring environment friction in \`${policy.repo}\`.
+  - \`dotfiles_improvement\`: shared T3 workflow, prompt, routing, or skill improvement belonging in \`soodoh/dotfiles\`.
 - Do NOT duplicate these already-open \`retro\` issues:
 ${openRetroIssueTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
-- Do NOT re-suggest these recently dismissed proposals (30-day cooldown):
+- Do NOT re-suggest these recently dismissed/closed proposals (30-day cooldown):
 ${dismissedTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
 
 ### Snapshotted Run Notes (${notes.length})

@@ -26,7 +26,12 @@ import {
   type ProviderUsageReading,
   ROUTE_CATALOG,
 } from "./workflows/_lib/routing.ts";
-import { findingFingerprint, isDismissedActive, isRetroDue } from "./workflows/_lib/run-notes.ts";
+import {
+  findingFingerprint,
+  isDismissedActive,
+  isRetroDue,
+  sliceRetroBatch,
+} from "./workflows/_lib/run-notes.ts";
 
 describe("t3 workflows config & guardrails", () => {
   it("enables openfit, openbudget, openstudy, and manual-merge dotfiles without dotfiles auto-triage or meta-retro", () => {
@@ -320,24 +325,39 @@ describe("t3 workflows routing & usage caps", () => {
 });
 
 describe("t3 workflows retro cadence & cooldowns", () => {
-  it("triggers retro at >= 10 implement runs or >= 7 days with >= 1 note", () => {
+  it("triggers retro at >= 10 completed PR lifecycles or >= 7 days with >= 1 note", () => {
     const now = Date.parse("2026-12-13T08:41:00Z");
     const makeNotes = (
       count: number,
-      stage: "triage" | "implement" | "review",
+      stage: "triage" | "implement" | "review" | "pr",
       createdAt = "2026-12-12T00:00:00Z",
     ) => Array.from({ length: count }, () => ({ stage, createdAt }));
 
     assert.equal(isRetroDue([], "2026-12-01T00:00:00Z", now), false);
-    // 10 non-implement notes within 7 days do NOT trigger early retro.
+    // 10 implement/review notes before PR lifecycle finishes do NOT trigger early retro.
+    assert.equal(isRetroDue(makeNotes(10, "implement"), "2026-12-10T00:00:00Z", now), false);
     assert.equal(isRetroDue(makeNotes(10, "review"), "2026-12-10T00:00:00Z", now), false);
-    // 10 implement runs DO trigger immediately.
-    assert.equal(isRetroDue(makeNotes(10, "implement"), "2026-12-13T00:00:00Z", now), true);
+    // 10 completed PR lifecycles DO trigger immediately.
+    assert.equal(isRetroDue(makeNotes(10, "pr"), "2026-12-13T00:00:00Z", now), true);
     // 1 note after >= 7 days since last retro triggers weekly retro.
     assert.equal(isRetroDue(makeNotes(1, "review"), "2026-12-05T00:00:00Z", now), true);
     // Fresh repo with no watermark waits 7 days from oldest note (doesn't fire on first run).
-    assert.equal(isRetroDue(makeNotes(1, "implement", "2026-12-12T00:00:00Z"), null, now), false);
-    assert.equal(isRetroDue(makeNotes(1, "implement", "2026-12-05T00:00:00Z"), null, now), true);
+    assert.equal(isRetroDue(makeNotes(1, "pr", "2026-12-12T00:00:00Z"), null, now), false);
+    assert.equal(isRetroDue(makeNotes(1, "pr", "2026-12-05T00:00:00Z"), null, now), true);
+
+    // Burst batching: 30 PR lifecycles slice into sequential batches of 12 + 12 + 6.
+    const burst = Array.from({ length: 30 }, (_, i) => ({
+      key: `run-notes/openbudget/${String(i).padStart(3, "0")}`,
+      value: { stage: "pr" as const, createdAt: "2026-12-13T08:00:00Z" },
+    }));
+    const first = sliceRetroBatch(burst, 12);
+    assert.equal(first.batch.length, 12);
+    assert.equal(first.remaining.length, 18);
+    assert.equal(isRetroDue(first.remaining.map((r) => r.value), "2026-12-13T08:41:00Z", now), true);
+    const second = sliceRetroBatch(first.remaining, 12);
+    assert.equal(second.batch.length, 12);
+    assert.equal(second.remaining.length, 6);
+    assert.equal(isRetroDue(second.remaining.map((r) => r.value), "2026-12-13T08:41:00Z", now), false);
   });
 
   it("enforces 30-day dismissal cooldown and normalizes fingerprints", () => {

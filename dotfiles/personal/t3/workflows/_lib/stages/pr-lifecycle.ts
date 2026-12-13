@@ -23,7 +23,7 @@ import {
   waitForChecksRegistration,
 } from "../github.ts";
 import { buildFixBrief, buildReviewBrief } from "../prompts.ts";
-import { recordRunNote } from "../run-notes.ts";
+import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import {
   type PrTargetPayload,
   PrTargetPayloadSchema,
@@ -110,6 +110,22 @@ export function registerPrLifecycleWorkflow(
         merge: "Approve PR merge",
         escalate: "PR needs human intervention",
       },
+      onEnd: (payload, end) =>
+        Effect.gen(function* () {
+          if (end.outcome !== "stopped") return;
+          const policy = getRepoPolicy(payload.repo);
+          if (!policy) return;
+          yield* recordRunNote(policy.id, {
+            runId: end.id,
+            repo: policy.repo,
+            stage: "pr",
+            targetRef: `PR #${payload.prNumber}`,
+            outcome: "stopped",
+            notes: end.reason || "PR lifecycle stopped before merge",
+            fixRounds: 0,
+          });
+          yield* maybeStartRetroIfDue(registry.retro, policy);
+        }),
     },
     Effect.fn(function* (payload: PrTargetPayload, run) {
       const policy = getRepoPolicy(payload.repo);
@@ -701,6 +717,17 @@ export function registerPrLifecycleWorkflow(
               });
               yield* closeIssue(policy.repo, issueNum, "completed");
             }
+
+            yield* recordRunNote(policy.id, {
+              runId: run.id,
+              repo: policy.repo,
+              stage: "pr",
+              targetRef: `PR #${pr.number}`,
+              outcome: "merged",
+              notes: `Merged PR #${pr.number} (${ciFixesUsed} CI fix, ${reviewFixesUsed} review fix, ${conflictFixesUsed} conflict fix). ${reviewSummary.slice(0, 260)}`,
+              fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
+            });
+            yield* maybeStartRetroIfDue(registry.retro, policy);
 
             if (registry.implement) {
               const implWorkflow = registry.implement;

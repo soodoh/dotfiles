@@ -77,7 +77,8 @@ export const DEFAULT_BUDGETS: AttemptBudgets = {
 };
 
 export const RETRO_THRESHOLDS = {
-  minImplementRuns: 10,
+  minCompletedPrs: 10,
+  maxBatchCompletedPrs: 12,
   maxAgeDays: 7,
   maxFindings: 5,
   dismissCooldownDays: 30,
