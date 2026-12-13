@@ -19,3 +19,5 @@ login_shell = "/opt/homebrew/bin/fish"
 "~/.config/mise/config.personal-macos.toml" = "dotfiles/personal/mise-credentials.toml"
 # Keep T3 Workflows off on sleeping laptops; the headless home-lab server runs them.
 "~/.t3/userdata/settings.json/platform" = { source = "dotfiles/personal/t3/settings.macos.json", merge = true }
+# Keep the desktop server on loopback behind Tailscale Serve rather than LAN 0.0.0.0.
+"~/.t3/userdata/desktop-settings.json/macos" = { source = "dotfiles/macos/t3/desktop-settings.json", merge = true }

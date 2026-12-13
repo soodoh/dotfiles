@@ -443,8 +443,11 @@ for installation and usage.
 - Sign in to Nextcloud and enable **Open on Login**.
 - Configure Tailscale on either macOS profile:
     - Mise installs the Homebrew CLI. On a fresh workstation, run `mise run tailscale:deploy` locally to install the root daemon outside Homebrew.
-    - Authenticate once with `tailscale up` (add `--login-server=https://headscale.example.com` when using Headscale), then enable inbound Tailscale SSH with `tailscale set --ssh`.
+    - Authenticate once with `tailscale up` (add `--login-server=https://headscale.example.com` when using Headscale), then enable inbound Tailscale SSH and non-root Tailscale Serve control with `sudo tailscale set --ssh --operator="$USER"` (`configure:tailscale-operator` also checks this during `bootstrap`/`update` and skips `sudo` once set).
     - See [Tailscale deployment](dotfiles/macos/tailscale/README.md) for details.
+- Configure T3 Code desktop access on either macOS profile:
+    - Add **T3 Code (Beta)** to **System Settings > General > Login Items** (login items are user-owned, so mise does not manage them) so the Mac stays online in the T3 Code iOS app whenever awake.
+    - Both macOS profiles merge `serverExposureMode: "local-only"` and `tailscaleServeEnabled: true` into `~/.t3/userdata/desktop-settings.json`, keeping the local server on loopback behind Tailscale Serve HTTPS. Pair each Mac's Tailscale HTTPS QR code from **Settings > Sharing & access** in the iOS app.
 - Open Amphetamine:
     - Launch Amphetamine at Login
     - Hide Amphetamine in the Dock

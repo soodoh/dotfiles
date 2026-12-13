@@ -11,7 +11,10 @@ and `/etc/tailscale/tailscaled-env.txt`; personal does not use GOST.
 Run `mise run tailscale:deploy` from a local terminal after choosing the macOS
 profile and installing its Homebrew packages. The task checks exact `sudo`
 permissions before changing the service. Authenticate a fresh node with
-`tailscale up`, and enable inbound Tailscale SSH with `tailscale set --ssh`.
+`tailscale up`, and enable inbound Tailscale SSH plus non-root Tailscale Serve
+control (used by T3 Code) with `sudo tailscale set --ssh --operator="$USER"`.
+Subsequent `mise bootstrap` / `mise run update` runs check `OperatorUser` via
+`configure:tailscale-operator` and skip `sudo` when it is already set.
 
 ## Updates and cleanup
 

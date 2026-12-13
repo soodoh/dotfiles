@@ -939,6 +939,7 @@ class MiseConfigurationTests(unittest.TestCase):
             userdata.mkdir(parents=True)
             settings = userdata / "settings.json"
             client_settings = userdata / "client-settings.json"
+            desktop_settings = userdata / "desktop-settings.json"
             # T3 Code moves inline provider secrets to ~/.t3/userdata/secrets/ and leaves
             # a redacted placeholder in settings.json; merging must preserve both that
             # nested placeholder and runtime migration/onboarding markers.
@@ -957,6 +958,10 @@ class MiseConfigurationTests(unittest.TestCase):
                 "onboardingCompletedAt": "2026-12-12T23:03:05.553Z",
                 "confirmQuit": "hold",
                 "favorites": ["local-favorite"],
+            }))
+            desktop_settings.write_text(json.dumps({
+                "mainWindowBounds": {"x": 10, "y": 37, "width": 1462, "height": 934},
+                "serverExposureMode": "network-accessible",
             }))
             common_settings = json.loads((ROOT / "dotfiles/common/t3/settings.json").read_text())
             common_client = json.loads((ROOT / "dotfiles/common/t3/client-settings.json").read_text())
@@ -1014,6 +1019,10 @@ class MiseConfigurationTests(unittest.TestCase):
                     self.assertEqual(applied_client["favorites"], ["local-favorite"])
                     self.assertEqual(applied_client["confirmQuit"], common_client["confirmQuit"])
                     if mise_env == "personal,personal-linux":
+                        self.assertNotIn(
+                            "~/.t3/userdata/desktop-settings.json/macos",
+                            self.personal_linux["dotfiles"],
+                        )
                         workflows_dir = home / ".t3/workflows"
                         # T3 Code creates an empty ~/.t3/workflows directory on boot;
                         # symlink-each must link entries inside it without failing.
@@ -1027,6 +1036,22 @@ class MiseConfigurationTests(unittest.TestCase):
                         self.assertEqual(workflows_result.returncode, 0, workflows_result.stderr)
                         self.assertTrue((workflows_dir / "agent-workflows.ts").is_symlink())
                         self.assertTrue((workflows_dir / "_lib/config.ts").is_file())
+                    else:
+                        desktop_result = subprocess.run(
+                            [mise, "--env", mise_env, "dot", "apply", "--yes", "~/.t3/userdata/desktop-settings.json"],
+                            cwd=home,
+                            env=environment | {"MISE_AGE_STRICT": "false"},
+                            capture_output=True, text=True, timeout=30, check=False,
+                        )
+                        self.assertEqual(desktop_result.returncode, 0, desktop_result.stderr)
+                        self.assertFalse(desktop_settings.is_symlink())
+                        applied_desktop = json.loads(desktop_settings.read_text())
+                        self.assertEqual(
+                            applied_desktop["mainWindowBounds"],
+                            {"x": 10, "y": 37, "width": 1462, "height": 934},
+                        )
+                        self.assertEqual(applied_desktop["serverExposureMode"], "local-only")
+                        self.assertIs(applied_desktop["tailscaleServeEnabled"], True)
                     claude_prefs = applied_client["providerModelPreferences"]["claudeAgent"]
                     self.assertEqual(
                         claude_prefs["hiddenModels"],
@@ -1040,6 +1065,65 @@ class MiseConfigurationTests(unittest.TestCase):
                         )
                     else:
                         self.assertTrue(claude_prefs["modelOrder"][0].startswith("claude-"))
+
+    def test_configure_tailscale_operator_uses_sudo_only_when_needed(self) -> None:
+        script = self.base["tasks"]["configure:tailscale-operator"]["run"]
+        jq_bin = shutil.which("jq")
+        self.assertIsNotNone(jq_bin)
+        cases = [
+            ("already-set", "Running", '"testuser"', True, False),
+            ("not-running", "NeedsLogin", "null", True, False),
+            ("missing-operator-with-sudo", "Running", "null", True, True),
+            ("missing-operator-noninteractive", "Running", "null", False, False),
+        ]
+        for label, backend_state, operator_json, sudo_noninteractive, expect_set in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                stage = Path(directory)
+                fake_bin = stage / "bin"
+                fake_bin.mkdir()
+                sudo_log = stage / "sudo.log"
+                (fake_bin / "uname").write_text("#!/bin/sh\necho Darwin\n")
+                (fake_bin / "uname").chmod(0o755)
+                (fake_bin / "jq").symlink_to(jq_bin)
+                tailscale = fake_bin / "tailscale"
+                tailscale.write_text(
+                    "#!/bin/sh\n"
+                    'case "$1" in\n'
+                    f'  status) printf \'{{"BackendState":"{backend_state}"}}\\n\' ;;\n'
+                    f'  debug) printf \'{{"OperatorUser":{operator_json}}}\\n\' ;;\n'
+                    '  *) exit 1 ;;\n'
+                    "esac\n"
+                )
+                tailscale.chmod(0o755)
+                sudo = fake_bin / "sudo"
+                sudo.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "-n" ] && [ "$2" = "true" ]; then\n'
+                    f'  exit {0 if sudo_noninteractive else 1}\n'
+                    "fi\n"
+                    f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
+                )
+                sudo.chmod(0o755)
+                result = subprocess.run(
+                    ["/bin/sh", "-c", script],
+                    env={
+                        "PATH": f"{fake_bin}:/usr/bin:/bin",
+                        "USER": "testuser",
+                    },
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                recorded = sudo_log.read_text().splitlines() if sudo_log.exists() else []
+                if expect_set:
+                    self.assertEqual(recorded, [f"{tailscale} set --operator=testuser"])
+                else:
+                    self.assertEqual(recorded, [])
+                    if label == "missing-operator-noninteractive":
+                        self.assertIn("sudo tailscale set --operator=testuser", result.stderr)
 
     def test_workstation_profiles_require_age_keys(self) -> None:
         mise = shutil.which("mise")

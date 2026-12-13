@@ -340,6 +340,7 @@ run = [
   { task = "configure:claude-hooks" },
   { task = "configure:agy-hooks" },
   { task = "configure:docker-compose-plugin" },
+  { task = "configure:tailscale-operator" },
 ]
 
 [tasks.cleanup]
@@ -372,6 +373,27 @@ fi
 description = "Install or update the root macOS Tailscale daemon outside Homebrew"
 raw = true
 run = "python3 dotfiles/common/mise/tailscale_macos.py"
+
+[tasks."configure:tailscale-operator"]
+description = "Grant the local user non-root Tailscale Serve control when Tailscale is running"
+raw = true
+run = '''
+set -eu
+[ "$(uname -s)" = Darwin ] || exit 0
+ts_bin="$(command -v tailscale 2>/dev/null || true)"
+[ -n "$ts_bin" ] || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+state="$("$ts_bin" status --json 2>/dev/null | jq -r '.BackendState // empty' || true)"
+[ "$state" = Running ] || exit 0
+user="${USER:-$(id -un)}"
+operator="$("$ts_bin" debug prefs 2>/dev/null | jq -r '.OperatorUser // empty' || true)"
+[ "$operator" = "$user" ] && exit 0
+if [ -t 0 ] || sudo -n true 2>/dev/null; then
+  sudo "$ts_bin" set --operator="$user"
+else
+  printf 'note: run "sudo tailscale set --operator=%s" locally so T3 Code can manage Tailscale Serve\n' "$user" >&2
+fi
+'''
 
 # Pi reports Herdr state through pi-extensions/packages/agent-state.
 # Claude uses the vendor hook; the installer is idempotent. A turn that ends with
@@ -559,6 +581,7 @@ fi''',
   { task = "update:herdr-plugins" },
   { task = "configure:claude-hooks" },
   { task = "configure:agy-hooks" },
+  { task = "configure:tailscale-operator" },
 ]
 
 [tasks."update:tools"]

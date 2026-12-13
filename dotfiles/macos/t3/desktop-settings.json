@@ -1,0 +1,4 @@
+{
+  "serverExposureMode": "local-only",
+  "tailscaleServeEnabled": true
+}

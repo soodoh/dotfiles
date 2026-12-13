@@ -157,6 +157,8 @@ fi
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/work/t3/settings.json", merge = true }
 "~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/work/t3/client-settings.json", merge = true }
+# Keep the desktop server on loopback behind Tailscale Serve rather than LAN 0.0.0.0.
+"~/.t3/userdata/desktop-settings.json/macos" = { source = "dotfiles/macos/t3/desktop-settings.json", merge = true }
 
 [tasks."configure:claude-workspace"]
 description = "Register one Google Workspace server with Claude's native OAuth credential store"
