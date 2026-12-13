@@ -1,5 +1,4 @@
 format = """
-[░▒▓](purple)\
 $directory\
 [](fg:purple bg:#394260)\
 $git_branch\
