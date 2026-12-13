@@ -27,6 +27,7 @@ export interface GhPrSummary {
   readonly state: string;
   readonly isDraft: boolean;
   readonly author: string;
+  readonly isCrossRepository?: boolean;
   readonly headRefName: string;
   readonly headRefOid: string;
   readonly baseRefName: string;
@@ -129,6 +130,7 @@ interface RawGhPr {
   readonly state: string;
   readonly isDraft?: boolean;
   readonly author?: { readonly login?: string } | null;
+  readonly isCrossRepository?: boolean;
   readonly headRefName: string;
   readonly headRefOid: string;
   readonly baseRefName: string;
@@ -146,6 +148,7 @@ function normalizePr(raw: RawGhPr): GhPrSummary {
     state: raw.state,
     isDraft: Boolean(raw.isDraft),
     author: raw.author?.login ?? "",
+    isCrossRepository: raw.isCrossRepository ?? true,
     headRefName: raw.headRefName,
     headRefOid: raw.headRefOid,
     baseRefName: raw.baseRefName,
@@ -230,15 +233,37 @@ export function editIssueLabels(
   },
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
-    const args = ["issue", "edit", String(number), "-R", repo];
-    for (const label of options.add ?? []) {
-      args.push("--add-label", label);
+    const toRemove = [...new Set(options.remove ?? [])].filter((l) => l.length > 0);
+    const toAdd = [...new Set(options.add ?? [])].filter((l) => l.length > 0);
+
+    // Removals are best-effort and isolated from additions so a missing removed label never blocks adds.
+    if (toRemove.length > 0) {
+      const removeArgs = ["issue", "edit", String(number), "-R", repo];
+      for (const label of toRemove) removeArgs.push("--remove-label", label);
+      yield* runGh(removeArgs, { allowFailure: true });
     }
-    for (const label of options.remove ?? []) {
-      args.push("--remove-label", label);
+
+    if (toAdd.length > 0) {
+      const addArgs = ["issue", "edit", String(number), "-R", repo];
+      for (const label of toAdd) addArgs.push("--add-label", label);
+      const first = yield* runGh(addArgs, { allowFailure: true });
+      if (first.exitCode !== 0) {
+        const detail = `${first.stderr}\n${first.stdout}`;
+        if (/not found/i.test(detail)) {
+          for (const label of toAdd) {
+            yield* runGh(
+              ["label", "create", label, "-R", repo, "--color", "5319E7", "--force"],
+              { allowFailure: true },
+            );
+          }
+          yield* runGh(addArgs);
+        } else {
+          return yield* Effect.fail(
+            new Error(`Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}: ${detail.trim()}`),
+          );
+        }
+      }
     }
-    if (args.length === 5) return;
-    yield* runGh(args, { allowFailure: true });
   });
 }
 
@@ -452,7 +477,7 @@ export function listOpenPrs(
       "--limit",
       String(limit),
       "--json",
-      "number,title,body,url,state,isDraft,author,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
     ]);
     return raw.map(normalizePr);
   });
@@ -467,7 +492,7 @@ export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhP
       "-R",
       repo,
       "--json",
-      "number,title,body,url,state,isDraft,author,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
     ]);
     return normalizePr(raw);
   });

@@ -17,7 +17,7 @@ import {
 } from "./shared.ts";
 
 export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
 
   const DraftTicketSchema = Schema.Struct({
     draftId: Schema.String,
@@ -50,7 +50,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
-      concurrency: 1,
+      concurrency: 32,
       asks: {
         tickets: "Approve ticket breakdown",
       },
@@ -81,25 +81,29 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       );
 
       // Pass 1: Draft vertical-slice tickets read-only (strong model).
-      const draftAttempt = yield* runAgentWithFallback({
-        name: "plan-tickets",
-        tier: "strong",
-        seed: `${policy.repo}#${issue.number}:to-tickets`,
-        preferredProvider: payload.preferredProvider,
-        project: policy.projectPath,
-        issue: { project: policy.projectPath, url: issue.url },
-        brief: buildToTicketsPlanBrief(policy, issue),
-        returns: TicketPlanSchema,
-        workspace: {
-          type: "worktree",
-          baseRef: `origin/${policy.defaultBranch}`,
-          startFromOrigin: true,
-        },
-        interactionMode: "default",
-        runtimeMode: "full-access",
-        title: `Plan tickets for ${policy.id}#${issue.number}`,
-        timeout: "30 minutes",
-      });
+      const draftAttempt = yield* within(
+        "agent-pool:to-tickets",
+        { limit: 1 },
+        runAgentWithFallback({
+          name: "plan-tickets",
+          tier: "strong",
+          seed: `${policy.repo}#${issue.number}:to-tickets`,
+          preferredProvider: payload.preferredProvider,
+          project: policy.projectPath,
+          issue: { project: policy.projectPath, url: issue.url },
+          brief: buildToTicketsPlanBrief(policy, issue),
+          returns: TicketPlanSchema,
+          workspace: {
+            type: "worktree",
+            baseRef: `origin/${policy.defaultBranch}`,
+            startFromOrigin: true,
+          },
+          interactionMode: "default",
+          runtimeMode: "full-access",
+          title: `Plan tickets for ${policy.id}#${issue.number}`,
+          timeout: "30 minutes",
+        }),
+      );
 
       if (draftAttempt.outcome === "failed") {
         yield* step(

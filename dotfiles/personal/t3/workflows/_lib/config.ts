@@ -86,6 +86,16 @@ export const WORKFLOW_ROLE_LABELS: ReadonlyArray<string> = [
   WORKFLOW_LABELS.wontfix,
 ];
 
+export function hasTriagedRole(labels: ReadonlyArray<string>): boolean {
+  if (labels.includes(WORKFLOW_LABELS.needsTriage)) return false;
+  return (
+    labels.includes(WORKFLOW_LABELS.readyForAgent) ||
+    labels.includes(WORKFLOW_LABELS.readyForHuman) ||
+    labels.includes(WORKFLOW_LABELS.needsInfo) ||
+    labels.includes(WORKFLOW_LABELS.wontfix)
+  );
+}
+
 /**
  * Returns true when an open issue should be picked up by `aw-triage`:
  * - Explicitly labeled `needs-triage` (and not already working/waiting), OR
@@ -223,6 +233,30 @@ export function normalizeLogin(login: string): string {
 export function isTrustedOperator(login: string, policy: RepoPolicy): boolean {
   const normalized = normalizeLogin(login);
   return policy.trustedOperators.some((op) => normalizeLogin(op) === normalized);
+}
+
+/**
+ * Trust check for PR authors:
+ * - Standard trusted operators (`soodoh`, `app/soodoh-agent`, etc.) are always trusted.
+ * - After retiring a GitHub App, GitHub's GraphQL API reports its historical PRs as
+ *   `author.login = "app/"`. Trust those ONLY when the PR head branch lives on the base
+ *   repository itself (`isCrossRepository === false`, impossible for external forks) AND
+ *   uses the historical `agent/` branch prefix.
+ */
+export function isTrustedPrAuthor(
+  pr: {
+    readonly author: string;
+    readonly isCrossRepository?: boolean;
+    readonly headRefName: string;
+  },
+  policy: RepoPolicy,
+): boolean {
+  if (isTrustedOperator(pr.author, policy)) return true;
+  return (
+    normalizeLogin(pr.author) === "app/" &&
+    pr.isCrossRepository === false &&
+    pr.headRefName.startsWith("agent/")
+  );
 }
 
 export function isRenovateBot(login: string): boolean {

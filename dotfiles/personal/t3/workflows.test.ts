@@ -6,10 +6,12 @@ import {
   getDotfilesRepoPolicy,
   getEnabledRepos,
   getRepoPolicy,
+  hasTriagedRole,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
   isStrongTier,
   isTrustedOperator,
+  isTrustedPrAuthor,
   MANAGED_REPOS,
   needsAutoTriage,
 } from "./workflows/_lib/config.ts";
@@ -48,6 +50,36 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(isRenovateBot("renovate[bot]"), true);
     assert.equal(isRenovateBot("app/renovate"), true);
     assert.equal(isRenovateBot("soodoh"), false);
+
+    // Deleted GitHub App (`app/`) is trusted ONLY for same-repo `agent/*` PRs, never forks.
+    assert.equal(
+      isTrustedPrAuthor(
+        { author: "app/", isCrossRepository: false, headRefName: "agent/195-recurring" },
+        openfit,
+      ),
+      true,
+    );
+    assert.equal(
+      isTrustedPrAuthor(
+        { author: "app/", isCrossRepository: true, headRefName: "agent/195-recurring" },
+        openfit,
+      ),
+      false,
+    );
+    assert.equal(
+      isTrustedPrAuthor(
+        { author: "app/", isCrossRepository: false, headRefName: "main-hijack" },
+        openfit,
+      ),
+      false,
+    );
+    assert.equal(
+      isTrustedPrAuthor(
+        { author: "soodoh", isCrossRepository: true, headRefName: "feature" },
+        openfit,
+      ),
+      true,
+    );
   });
 
   it("detects Protected Paths and enforces strict Renovate uses:-only exemption", () => {
@@ -95,6 +127,9 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(isStrongTier(["tier:strong"]), true);
     assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), true);
     assert.equal(isStrongTier(["ready-for-agent"]), false);
+    assert.equal(hasTriagedRole(["ready-for-agent", "spec"]), true);
+    assert.equal(hasTriagedRole(["ready-for-agent", "needs-triage"]), false);
+    assert.equal(hasTriagedRole(["bug"]), false);
   });
 
   it("scans added diff lines for leftover merge conflict markers and extracts closing issues", () => {

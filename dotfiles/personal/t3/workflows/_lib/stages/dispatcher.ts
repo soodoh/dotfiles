@@ -91,8 +91,12 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 
               const relations = yield* getIssueRelations(policy.repo, issue.number);
-              // Never run monolithic implement or re-split a parent spec that already has sub-issues.
-              if (relations.subIssueCount > 0) continue;
+              // Never run monolithic implement or re-split a parent spec that already has sub-issues,
+              // and wait until open blockers resolve before decomposing specs or implementing tasks.
+              if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
+
+              const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
+              if (existingPr) continue;
 
               if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
                 if (registry.toTickets) {
@@ -116,10 +120,6 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
 
               if (registry.implement) {
-                if (relations.openBlockers.length > 0) continue;
-                const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
-                if (existingPr) continue;
-
                 const prefix = `implement/${policy.repo}#${issue.number}/`;
                 const existing = yield* runs({
                   workflow: registry.implement,

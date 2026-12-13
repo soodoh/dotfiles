@@ -1,4 +1,4 @@
-import { getRepoPolicy, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, hasTriagedRole, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   clearWorkingLabel,
@@ -16,7 +16,7 @@ import {
 } from "./shared.ts";
 
 export function registerTriageWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
 
   const TriageResultSchema = Schema.Struct({
     nextRole: Schema.Literals(["ready-for-agent", "ready-for-human", "needs-info", "wontfix"]),
@@ -44,7 +44,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
-      concurrency: 2,
+      concurrency: 32,
       asks: {
         external: "Untrusted external issue",
       },
@@ -67,6 +67,9 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
 
       if (issue.state !== "OPEN") {
         return yield* skip(`issue #${issue.number} is ${issue.state}`);
+      }
+      if (hasTriagedRole(issue.labels)) {
+        return yield* skip(`issue #${issue.number} is already triaged (${issue.labels.join(", ")})`);
       }
 
       const authorTrusted = isTrustedOperator(issue.author, policy);
@@ -92,25 +95,29 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         editIssueLabels(policy.repo, issue.number, { add: [WORKFLOW_LABELS.agentWorking] }),
       );
 
-      const attempt = yield* runAgentWithFallback({
-        name: "triage-agent",
-        tier: "standard",
-        seed: `${policy.repo}#${issue.number}:triage`,
-        preferredProvider: payload.preferredProvider,
-        project: policy.projectPath,
-        issue: { project: policy.projectPath, url: issue.url },
-        brief: buildTriageBrief(policy, issue, authorTrusted),
-        returns: TriageResultSchema,
-        workspace: {
-          type: "worktree",
-          baseRef: `origin/${policy.defaultBranch}`,
-          startFromOrigin: true,
-        },
-        interactionMode: "default",
-        runtimeMode: "full-access",
-        title: `Triage ${policy.id}#${issue.number}: ${issue.title}`,
-        timeout: "20 minutes",
-      });
+      const attempt = yield* within(
+        "agent-pool:triage",
+        { limit: 2 },
+        runAgentWithFallback({
+          name: "triage-agent",
+          tier: "standard",
+          seed: `${policy.repo}#${issue.number}:triage`,
+          preferredProvider: payload.preferredProvider,
+          project: policy.projectPath,
+          issue: { project: policy.projectPath, url: issue.url },
+          brief: buildTriageBrief(policy, issue, authorTrusted),
+          returns: TriageResultSchema,
+          workspace: {
+            type: "worktree",
+            baseRef: `origin/${policy.defaultBranch}`,
+            startFromOrigin: true,
+          },
+          interactionMode: "default",
+          runtimeMode: "full-access",
+          title: `Triage ${policy.id}#${issue.number}: ${issue.title}`,
+          timeout: "20 minutes",
+        }),
+      );
 
       if (attempt.outcome === "failed") {
         yield* step(

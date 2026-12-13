@@ -6,7 +6,7 @@ import {
   commentOnIssue,
   editIssueLabels,
   findOpenPrForIssue,
-  getOpenBlockerNumbers,
+  getIssueRelations,
   pushAndCreatePr,
   viewIssue,
 } from "../github.ts";
@@ -59,7 +59,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
-      concurrency: 3,
+      concurrency: 32,
       asks: {
         clarify: "Agent needs clarification",
         publish: "Approve protected-path PR",
@@ -83,17 +83,28 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       if (issue.state !== "OPEN") {
         return yield* skip(`issue #${issue.number} is ${issue.state}`);
       }
+      if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
+        return yield* skip(`issue #${issue.number} is labeled spec (must go through to-tickets)`);
+      }
       if (!isTrustedOperator(issue.author, policy)) {
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);
       }
 
-      const blockers = yield* step(
-        "check-blockers",
-        { returns: Schema.Array(Schema.Number) },
-        getOpenBlockerNumbers(policy.repo, issue.number),
+      const relations = yield* step(
+        "check-relations",
+        {
+          returns: Schema.Struct({
+            openBlockers: Schema.Array(Schema.Number),
+            subIssueCount: Schema.Number,
+          }),
+        },
+        getIssueRelations(policy.repo, issue.number),
       );
-      if (blockers.length > 0) {
-        return yield* skip(`issue #${issue.number} is blocked by #${blockers.join(", #")}`);
+      if (relations.subIssueCount > 0) {
+        return yield* skip(`issue #${issue.number} already has ${relations.subIssueCount} sub-issues`);
+      }
+      if (relations.openBlockers.length > 0) {
+        return yield* skip(`issue #${issue.number} is blocked by #${relations.openBlockers.join(", #")}`);
       }
 
       const existingPr = yield* step(

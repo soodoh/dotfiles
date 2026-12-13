@@ -3,6 +3,7 @@ import {
   getRepoPolicy,
   isRenovateBot,
   isTrustedOperator,
+  isTrustedPrAuthor,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
@@ -41,6 +42,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     state: Schema.String,
     isDraft: Schema.Boolean,
     author: Schema.String,
+    isCrossRepository: Schema.optional(Schema.Boolean),
     headRefName: Schema.String,
     headRefOid: Schema.String,
     baseRefName: Schema.String,
@@ -98,7 +100,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: PrTargetPayloadSchema(),
-      concurrency: 4,
+      concurrency: 32,
       asks: {
         external: "Untrusted external PR",
         merge: "Approve PR merge",
@@ -123,7 +125,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         return yield* skip(`PR #${pr.number} is ${pr.isDraft ? "draft" : pr.state}`);
       }
 
-      const trustedAuthor = isTrustedOperator(pr.author, policy);
+      const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
 
       if (!trustedAuthor && !renovateAuthor) {
@@ -415,29 +417,33 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         let findings: ReadonlyArray<string> = [];
 
         if (!carriedPass) {
-          const reviewAttempt = yield* runAgentWithFallback({
-            name: `review-${round}`,
-            tier: "strong",
-            seed: `${policy.repo}#${pr.number}:review:${inspection.headSha}`,
-            project: policy.projectPath,
-            brief: buildReviewBrief(
-              policy,
-              pr,
-              inspection.changedFiles,
-              linkedIssueContext,
-              renovateAuthor,
-            ),
-            returns: ReviewOutcomeSchema,
-            workspace: {
-              type: "worktree",
-              baseRef: `origin/${pr.baseRefName}`,
-              startFromOrigin: true,
-            },
-            interactionMode: "default",
-            runtimeMode: "full-access",
-            title: `Review ${policy.id}#${pr.number} (round ${round})`,
-            timeout: "30 minutes",
-          });
+          const reviewAttempt = yield* within(
+            "agent-pool:review",
+            { limit: 3 },
+            runAgentWithFallback({
+              name: `review-${round}`,
+              tier: "strong",
+              seed: `${policy.repo}#${pr.number}:review:${inspection.headSha}`,
+              project: policy.projectPath,
+              brief: buildReviewBrief(
+                policy,
+                pr,
+                inspection.changedFiles,
+                linkedIssueContext,
+                renovateAuthor,
+              ),
+              returns: ReviewOutcomeSchema,
+              workspace: {
+                type: "worktree",
+                baseRef: `origin/${pr.baseRefName}`,
+                startFromOrigin: true,
+              },
+              interactionMode: "default",
+              runtimeMode: "full-access",
+              title: `Review ${policy.id}#${pr.number} (round ${round})`,
+              timeout: "30 minutes",
+            }),
+          );
 
           if (reviewAttempt.outcome === "failed") {
             return yield* stop(`review failed: ${reviewAttempt.reason}`);
