@@ -18,7 +18,13 @@ import {
   MANAGED_REPOS,
   needsAutoTriage,
 } from "./workflows/_lib/config.ts";
-import { extractClosingIssueNumbers, scanConflictMarkers } from "./workflows/_lib/github.ts";
+import {
+  extractClosingIssueNumbers,
+  findBlockedPublishArtifacts,
+  isCoreDumpPath,
+  parseGitLsTreeSizes,
+  scanConflictMarkers,
+} from "./workflows/_lib/github.ts";
 import {
   chooseRoute,
   parseAgyUsageJson,
@@ -157,6 +163,23 @@ describe("t3 workflows config & guardrails", () => {
       extractClosingIssueNumbers("Implements feature.\nCloses #12 and fixes #45; resolves #12."),
       [12, 45],
     );
+
+    assert.equal(isCoreDumpPath("apps/web/core.64454"), true);
+    assert.equal(isCoreDumpPath("core"), true);
+    assert.equal(isCoreDumpPath("src/core.ts"), false);
+    assert.equal(isCoreDumpPath("src/core/index.ts"), false);
+
+    const lsTreeSample = [
+      "100644 blob abcdef123456 320739737\tapps/web/core.64454",
+      "100644 blob abcdef123457 20971520\tassets/huge.bin",
+      "100644 blob abcdef123458     4096\tsrc/app.ts",
+    ].join("\n");
+    const parsedSizes = parseGitLsTreeSizes(lsTreeSample);
+    assert.equal(parsedSizes.length, 3);
+    assert.deepEqual(findBlockedPublishArtifacts(parsedSizes), [
+      "apps/web/core.64454 (core dump)",
+      "assets/huge.bin (20.0 MiB exceeds 10 MiB limit)",
+    ]);
   });
 });
 

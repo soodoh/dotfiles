@@ -61,6 +61,47 @@ export interface DiffInspection {
   readonly renovateExempt: boolean;
 }
 
+export const MAX_PUBLISH_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB (well under GitHub's 100 MiB hard limit)
+
+export function isCoreDumpPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  return /(?:^|\/)core(?:\.\d+)?$/.test(normalized);
+}
+
+export function findBlockedPublishArtifacts(
+  files: ReadonlyArray<{ readonly path: string; readonly bytes: number }>,
+  maxBytes: number = MAX_PUBLISH_FILE_BYTES,
+): ReadonlyArray<string> {
+  const blocked: string[] = [];
+  for (const file of files) {
+    if (isCoreDumpPath(file.path)) {
+      blocked.push(`${file.path} (core dump)`);
+    } else if (file.bytes > maxBytes) {
+      const mb = (file.bytes / (1024 * 1024)).toFixed(1);
+      blocked.push(`${file.path} (${mb} MiB exceeds ${(maxBytes / (1024 * 1024)).toFixed(0)} MiB limit)`);
+    }
+  }
+  return blocked;
+}
+
+export function parseGitLsTreeSizes(
+  stdout: string,
+): ReadonlyArray<{ readonly path: string; readonly bytes: number }> {
+  const results: Array<{ readonly path: string; readonly bytes: number }> = [];
+  for (const line of stdout.split("\n")) {
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const meta = line.slice(0, tabIdx).trim().split(/\s+/);
+    const sizeRaw = meta[3] ?? "";
+    const bytes = sizeRaw === "-" ? 0 : Number(sizeRaw);
+    const filePath = line.slice(tabIdx + 1).trim();
+    if (filePath.length > 0 && Number.isFinite(bytes)) {
+      results.push({ path: filePath, bytes });
+    }
+  }
+  return results;
+}
+
 export function scanConflictMarkers(unifiedDiff: string): boolean {
   for (const line of unifiedDiff.split("\n")) {
     if (!line.startsWith("+") || line.startsWith("+++")) continue;
@@ -667,6 +708,29 @@ export function checkPrePublishGuards(
         protectedFiles,
         hasConflictMarkers: true,
       };
+    }
+
+    if (changedFiles.length > 0) {
+      const sizesRes = yield* runGit(
+        policy.projectPath,
+        ["ls-tree", "-r", "-l", branch, "--", ...changedFiles],
+        { allowFailure: true },
+      );
+      const fileSizes =
+        sizesRes.exitCode === 0
+          ? parseGitLsTreeSizes(sizesRes.stdout)
+          : changedFiles.map((filePath) => ({ path: filePath, bytes: 0 }));
+      const blockedArtifacts = findBlockedPublishArtifacts(fileSizes);
+      if (blockedArtifacts.length > 0) {
+        return {
+          ok: false,
+          reason: `Refusing to publish blocked artifacts on '${branch}': ${blockedArtifacts.join(", ")}`,
+          commitsAhead,
+          changedFiles,
+          protectedFiles,
+          hasConflictMarkers: false,
+        };
+      }
     }
 
     return {
