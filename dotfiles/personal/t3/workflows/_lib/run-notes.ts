@@ -71,20 +71,24 @@ export function findingFingerprint(title: string): string {
 }
 
 /**
- * Pure predicate matching `agent-workflows` retro cadence:
- * due when >= 10 new Run Notes OR (>= 1 new Run Note and >= 7 days since last retro).
+ * Pure predicate matching per-repo retro cadence:
+ * due when >= 10 unreviewed `implement` runs OR (>= 1 unreviewed Run Note and
+ * >= 7 days since the last retro, or since the oldest unreviewed Run Note on a fresh repo).
  */
 export function isRetroDue(
-  unreviewedCount: number,
+  notes: ReadonlyArray<Pick<RunNoteRecord, "stage" | "createdAt">>,
   lastRetroAt: string | null,
   nowMs: number,
 ): boolean {
-  if (unreviewedCount >= RETRO_THRESHOLDS.minRunNotes) return true;
-  if (unreviewedCount === 0) return false;
-  if (!lastRetroAt) return true;
-  const lastMs = Date.parse(lastRetroAt);
-  if (!Number.isFinite(lastMs)) return true;
-  const ageDays = (nowMs - lastMs) / (24 * 60 * 60 * 1000);
+  if (notes.length === 0) return false;
+  const implementCount = notes.filter((note) => note.stage === "implement").length;
+  if (implementCount >= RETRO_THRESHOLDS.minImplementRuns) return true;
+
+  const referenceIso = lastRetroAt ?? notes[0]?.createdAt ?? null;
+  if (!referenceIso) return false;
+  const refMs = Date.parse(referenceIso);
+  if (!Number.isFinite(refMs)) return false;
+  const ageDays = (nowMs - refMs) / (24 * 60 * 60 * 1000);
   return ageDays >= RETRO_THRESHOLDS.maxAgeDays;
 }
 

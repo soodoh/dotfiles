@@ -68,7 +68,11 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
           Effect.gen(function* () {
             const { notes, watermark } = yield* loadUnreviewedRunNotes(policy.id);
             const nowMs = Date.now();
-            const due = isRetroDue(notes.length, watermark?.lastRetroAt ?? null, nowMs);
+            const due = isRetroDue(
+              notes.map((n) => n.value),
+              watermark?.lastRetroAt ?? null,
+              nowMs,
+            );
             if (!due) {
               return {
                 due: false,

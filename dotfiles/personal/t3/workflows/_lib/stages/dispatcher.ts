@@ -1,6 +1,7 @@
 import {
   getEnabledRepos,
   isTrustedOperator,
+  needsAutoTriage,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
@@ -56,15 +57,12 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
           let supersededCancelled = 0;
 
           for (const policy of enabledRepos) {
-            // 1. Issues needing triage (`needs-triage`).
+            const openIssues = yield* listOpenIssues(policy.repo, undefined, 50);
+
+            // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label).
             if (registry.triage) {
-              const triageIssues = yield* listOpenIssues(
-                policy.repo,
-                WORKFLOW_LABELS.needsTriage,
-                25,
-              );
-              for (const issue of triageIssues) {
-                if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
+              for (const issue of openIssues) {
+                if (!needsAutoTriage(issue)) continue;
                 const prefix = `triage/${policy.repo}#${issue.number}/`;
                 const existing = yield* runs({
                   workflow: registry.triage,
@@ -84,10 +82,8 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             }
 
             // 2. Issues ready for agent (`ready-for-agent`): specs -> to-tickets, tasks -> implement.
-            const readyIssues = yield* listOpenIssues(
-              policy.repo,
-              WORKFLOW_LABELS.readyForAgent,
-              25,
+            const readyIssues = openIssues.filter((issue) =>
+              issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
             );
             for (const issue of readyIssues) {
               if (!isTrustedOperator(issue.author, policy)) continue;

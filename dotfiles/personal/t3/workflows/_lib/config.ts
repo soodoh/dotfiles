@@ -62,11 +62,49 @@ export const DEFAULT_BUDGETS: AttemptBudgets = {
 };
 
 export const RETRO_THRESHOLDS = {
-  minRunNotes: 10,
+  minImplementRuns: 10,
   maxAgeDays: 7,
   maxFindings: 5,
   dismissCooldownDays: 30,
 } as const;
+
+export const WORKFLOW_ROLE_LABELS: ReadonlyArray<string> = [
+  WORKFLOW_LABELS.needsTriage,
+  WORKFLOW_LABELS.needsInfo,
+  WORKFLOW_LABELS.readyForAgent,
+  WORKFLOW_LABELS.readyForHuman,
+  WORKFLOW_LABELS.agentWorking,
+  WORKFLOW_LABELS.agentWaiting,
+  WORKFLOW_LABELS.wontfix,
+];
+
+/**
+ * Returns true when an open issue should be picked up by `aw-triage`:
+ * - Explicitly labeled `needs-triage` (and not already working/waiting), OR
+ * - Newly opened without any workflow role label or `wayfinder:*` HITL label
+ *   (excluding Renovate's Dependency Dashboard).
+ */
+export function needsAutoTriage(issue: {
+  readonly labels: ReadonlyArray<string>;
+  readonly author: string;
+}): boolean {
+  if (
+    issue.labels.includes(WORKFLOW_LABELS.agentWorking) ||
+    issue.labels.includes(WORKFLOW_LABELS.agentWaiting)
+  ) {
+    return false;
+  }
+  if (issue.labels.includes(WORKFLOW_LABELS.needsTriage)) {
+    return true;
+  }
+  if (isRenovateBot(issue.author)) {
+    return false;
+  }
+  if (issue.labels.some((label) => label.startsWith("wayfinder:"))) {
+    return false;
+  }
+  return !issue.labels.some((label) => WORKFLOW_ROLE_LABELS.includes(label));
+}
 
 function homeDir(): string {
   return process.env.HOME || os.homedir();
