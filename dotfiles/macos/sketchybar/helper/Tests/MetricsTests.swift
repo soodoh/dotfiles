@@ -140,6 +140,7 @@ final class MetricsTests {
     let palette = Palette(environment: [:])
     try controller.metric(kind: .battery, name: "battery")
     try requireEqual(fake.items["battery"]?["icon"], "")
+    try requireEqual(fake.items["battery"]?["icon.color"], palette.accent)
     try requireEqual(fake.items["battery"]?["label"], "95%")
     try requireEqual(fake.items["battery"]?["label.color"], palette.accent)
 
@@ -147,17 +148,20 @@ final class MetricsTests {
     var lowBattery = controller
     lowBattery.metrics = makeMetrics(battery: (25, false))
     try lowBattery.metric(kind: .battery, name: "battery")
+    try requireEqual(fake.items["battery"]?["icon.color"], palette.warning)
     try requireEqual(fake.items["battery"]?["label"], "25%")
     try requireEqual(fake.items["battery"]?["label.color"], palette.warning)
 
     lowBattery.metrics = makeMetrics(battery: (8, false))
     try lowBattery.metric(kind: .battery, name: "notch.battery")
+    try requireEqual(fake.items["notch.battery"]?["icon.color"], palette.error)
     try requireEqual(fake.items["notch.battery"]?["label"], "8%")
     try requireEqual(fake.items["notch.battery"]?["label.color"], palette.error)
 
     lowBattery.metrics = makeMetrics(battery: (8, true))
     try lowBattery.metric(kind: .battery, name: "notch.battery")
     try requireEqual(fake.items["notch.battery"]?["icon"], "")
+    try requireEqual(fake.items["notch.battery"]?["icon.color"], palette.accent)
     try requireEqual(fake.items["notch.battery"]?["label.color"], palette.accent)
 
     // CPU over RAM, on whichever host (regular or notch) ran the script.

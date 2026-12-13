@@ -203,9 +203,13 @@ struct MetricsController {
       guard let state = metrics.battery() else { return }
       let icon = SystemMetrics.batteryIcon(percentage: state.percentage, charging: state.charging)
       let level = SystemMetrics.batteryLevel(percentage: state.percentage, charging: state.charging)
+      let color = palette.color(level)
       c.set(
         target,
-        ["icon=\(icon)", "label=\(state.percentage)%", "label.color=\(palette.color(level))"])
+        [
+          "icon=\(icon)", "icon.color=\(color)", "label=\(state.percentage)%",
+          "label.color=\(color)",
+        ])
     case .volume:
       let resolved: Int?
       if sender == "volume_change", let info, !info.isEmpty {
