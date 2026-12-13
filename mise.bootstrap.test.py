@@ -780,6 +780,8 @@ class MiseConfigurationTests(unittest.TestCase):
                                 continue  # Skill catalogs are tested separately against an existing home.
                             if destination.startswith("~/.gemini/") and isinstance(source, dict):
                                 continue  # agy's merged settings and skill links are not single links.
+                            if destination == "~/.t3/workflows":
+                                continue  # T3 workflow symlink-each entries are tested separately against an existing home.
                             if isinstance(source, dict) and source.get("merge"):
                                 continue  # Merged settings are tested against runtime files separately.
                             target = home / destination.removeprefix("~/")
