@@ -1,4 +1,5 @@
 {
+  "workflowsEnabled": false,
   "providerInstances": {
     "claudeAgent": {
       "displayName": "Claude (CLIProxyAPI)"

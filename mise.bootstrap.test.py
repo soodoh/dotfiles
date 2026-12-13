@@ -963,8 +963,9 @@ class MiseConfigurationTests(unittest.TestCase):
             profile_settings = {
                 "work-macos": json.loads((ROOT / "dotfiles/work/t3/settings.json").read_text()),
                 "personal,personal-macos": json.loads((ROOT / "dotfiles/personal/t3/settings.json").read_text()),
+                "personal,personal-linux": json.loads((ROOT / "dotfiles/personal/t3/settings.json").read_text()),
             }
-            for mise_env in ("work-macos", "personal,personal-macos"):
+            for mise_env in ("work-macos", "personal,personal-macos", "personal,personal-linux"):
                 with self.subTest(profile=mise_env):
                     result = subprocess.run(
                         [mise, "--env", mise_env, "dot", "apply", "--yes",
@@ -979,6 +980,8 @@ class MiseConfigurationTests(unittest.TestCase):
                     applied = json.loads(settings.read_text())
                     self.assertTrue(applied["projectSettingsFolded"])
                     self.assertTrue(applied["providerDisplayNamesMigrated"])
+                    self.assertEqual(applied["addProjectBaseDirectory"], "~/Projects")
+                    self.assertIs(applied["workflowsEnabled"], mise_env == "personal,personal-linux")
                     self.assertEqual(
                         applied["providerInstances"]["codex"]["enabled"],
                         common_settings["providerInstances"]["codex"]["enabled"],

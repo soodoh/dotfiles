@@ -1,4 +1,5 @@
 {
+  "addProjectBaseDirectory": "~/Projects",
   "defaultAppearance": "dark",
   "defaultTheme": "tokyo-night",
   "enableDeviceSupport": true,
