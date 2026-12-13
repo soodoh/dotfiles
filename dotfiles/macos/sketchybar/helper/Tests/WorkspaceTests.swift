@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 struct WorkspaceTests {
@@ -286,9 +287,15 @@ struct WorkspaceTests {
       let data = try Data(contentsOf: URL(fileURLWithPath: first))
       try requireGreater(data.count, 8)
       try requireEqual(Array(data.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Expected PNG signature")
+      let rep = try unwrap(NSBitmapImageRep(data: data))
+      try requireEqual(rep.pixelsWide, 64)
+      try requireEqual(rep.pixelsHigh, 64)
 
       let second = try unwrap(nativeAppIcon(bundleID: "com.apple.finder", cacheDirectory: cacheDir))
       try requireEqual(first, second)
+      let larger = try unwrap(
+        nativeAppIcon(bundleID: "com.apple.finder", cacheDirectory: cacheDir, pixelSize: 128))
+      try requireNotEqual(first, larger)
       try requireNil(nativeAppIcon(bundleID: "com.example.nonexistent.bundle.id", cacheDirectory: cacheDir))
     }
   }

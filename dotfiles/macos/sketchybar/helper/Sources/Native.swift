@@ -46,11 +46,14 @@ func sanitizeBundleCacheName(_ bundleID: String) -> String {
     })
 }
 
-func nativeAppIcon(bundleID: String, cacheDirectory: URL, pixelSize: Int = 32) -> String? {
-  guard !bundleID.isEmpty,
+// Render at 64px (2x Retina for a ~21pt bar icon) by default: macOS IconServices
+// wraps legacy .icns apps in a gray fallback frame when queried at 32px 1x.
+func nativeAppIcon(bundleID: String, cacheDirectory: URL, pixelSize: Int = 64) -> String? {
+  guard !bundleID.isEmpty, pixelSize > 0,
     let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
   else { return nil }
-  let cacheURL = cacheDirectory.appendingPathComponent("\(sanitizeBundleCacheName(bundleID)).png")
+  let cacheURL = cacheDirectory.appendingPathComponent(
+    "\(sanitizeBundleCacheName(bundleID))-\(pixelSize).png")
   let fm = FileManager.default
   if let cachedMTime = (try? cacheURL.resourceValues(forKeys: [.contentModificationDateKey]))?
     .contentModificationDate

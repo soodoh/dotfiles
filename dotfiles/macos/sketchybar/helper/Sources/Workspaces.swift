@@ -59,8 +59,8 @@ struct WorkspaceController {
   static let groupPaddingX = 8
   static let emptyGroupWidth = 12
   static let iconPaddingX = 1
-  static let iconScale = "0.65"
-  static let iconPixelSize = 32
+  static let iconScale = "0.325"
+  static let iconPixelSize = 64
 
   var bar: BarClient
   var aerospace: AeroSpaceClient
