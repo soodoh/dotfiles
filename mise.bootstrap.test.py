@@ -1013,6 +1013,17 @@ class MiseConfigurationTests(unittest.TestCase):
                     self.assertEqual(applied_client["onboardingCompletedAt"], "2026-12-12T23:03:05.553Z")
                     self.assertEqual(applied_client["favorites"], ["local-favorite"])
                     self.assertEqual(applied_client["confirmQuit"], common_client["confirmQuit"])
+                    if mise_env == "personal,personal-linux":
+                        workflows_result = subprocess.run(
+                            [mise, "--env", mise_env, "dot", "apply", "--yes", "~/.t3/workflows"],
+                            cwd=home,
+                            env=environment | {"MISE_AGE_STRICT": "false"},
+                            capture_output=True, text=True, timeout=30, check=False,
+                        )
+                        self.assertEqual(workflows_result.returncode, 0, workflows_result.stderr)
+                        workflows_dir = home / ".t3/workflows"
+                        self.assertTrue(workflows_dir.is_symlink())
+                        self.assertTrue((workflows_dir / "agent-workflows.ts").is_file())
                     claude_prefs = applied_client["providerModelPreferences"]["claudeAgent"]
                     self.assertEqual(
                         claude_prefs["hiddenModels"],

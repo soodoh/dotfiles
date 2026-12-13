@@ -490,6 +490,7 @@ python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
 python3 dotfiles/common/pi/settings.test.py
 python3 dotfiles/common/antigravity/settings.test.py
+node --test dotfiles/personal/t3/workflows.test.ts
 if [ "$(uname -s)" = Darwin ]; then
   HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
 fi

@@ -5,3 +5,4 @@ login_shell = "/usr/bin/fish"
 "~/.config/mise/miserc.toml" = "dotfiles/personal/miserc.linux.toml"
 # Headless home-lab server runs T3 Workflows independently of sleeping laptops.
 "~/.t3/userdata/settings.json/platform" = { source = "dotfiles/personal/t3/settings.linux.json", merge = true }
+"~/.t3/workflows" = "dotfiles/personal/t3/workflows"

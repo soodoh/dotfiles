@@ -1,0 +1,357 @@
+import { getRepoPolicy, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
+import {
+  addSubIssueAndBlockers,
+  checkPrePublishGuards,
+  clearWorkingLabel,
+  commentOnIssue,
+  editIssueLabels,
+  findOpenPrForIssue,
+  getOpenBlockerNumbers,
+  pushAndCreatePr,
+  viewIssue,
+} from "../github.ts";
+import { buildImplementBrief } from "../prompts.ts";
+import { recordRunNote } from "../run-notes.ts";
+import {
+  type IssueTargetPayload,
+  IssueTargetPayloadSchema,
+  runAgentWithFallback,
+  type WorkflowRegistry,
+} from "./shared.ts";
+
+export function registerImplementWorkflow(registry: WorkflowRegistry) {
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
+
+  const ImplementOutcomeSchema = Schema.Struct({
+    outcome: Schema.Literals(["implemented", "needs_info", "self_blocked", "no_output"]),
+    branch: Schema.String,
+    headSha: Schema.String,
+    prTitle: Schema.String,
+    summary: Schema.String,
+    question: Schema.optional(Schema.String),
+    blockerIssueNumbers: Schema.optional(Schema.Array(Schema.Number)),
+    runNotes: Schema.String,
+  });
+
+  const IssueSnapshotSchema = Schema.Struct({
+    number: Schema.Number,
+    title: Schema.String,
+    body: Schema.String,
+    url: Schema.String,
+    state: Schema.String,
+    author: Schema.String,
+    labels: Schema.Array(Schema.String),
+    updatedAt: Schema.String,
+    createdAt: Schema.String,
+  });
+
+  const PrePublishSchema = Schema.Struct({
+    ok: Schema.Boolean,
+    reason: Schema.String,
+    commitsAhead: Schema.Number,
+    changedFiles: Schema.Array(Schema.String),
+    protectedFiles: Schema.Array(Schema.String),
+    hasConflictMarkers: Schema.Boolean,
+  });
+
+  return workflow(
+    "aw-implement",
+    {
+      version: 1,
+      payload: IssueTargetPayloadSchema(),
+      concurrency: 3,
+      asks: {
+        clarify: "Agent needs clarification",
+        publish: "Approve protected-path PR",
+      },
+      onEnd: (payload) => clearWorkingLabel(payload.repo, payload.issueNumber),
+    },
+    Effect.fn(function* (payload: IssueTargetPayload, run) {
+      const policy = getRepoPolicy(payload.repo);
+      if (!policy) return yield* skip(`unmanaged repo ${payload.repo}`);
+
+      yield* title(`Implement ${policy.id}#${payload.issueNumber}`);
+      yield* tags(["implement", policy.id]);
+
+      const issue = yield* step(
+        "load-issue",
+        { returns: IssueSnapshotSchema },
+        viewIssue(policy.repo, payload.issueNumber),
+      );
+      yield* subject(issue.url);
+
+      if (issue.state !== "OPEN") {
+        return yield* skip(`issue #${issue.number} is ${issue.state}`);
+      }
+      if (!isTrustedOperator(issue.author, policy)) {
+        return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);
+      }
+
+      const blockers = yield* step(
+        "check-blockers",
+        { returns: Schema.Array(Schema.Number) },
+        getOpenBlockerNumbers(policy.repo, issue.number),
+      );
+      if (blockers.length > 0) {
+        return yield* skip(`issue #${issue.number} is blocked by #${blockers.join(", #")}`);
+      }
+
+      const existingPr = yield* step(
+        "check-existing-pr",
+        { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
+        Effect.gen(function* () {
+          const found = yield* findOpenPrForIssue(policy.repo, issue.number);
+          return found ? { number: found.number, url: found.url } : null;
+        }),
+      );
+      if (existingPr) {
+        return yield* skip(`open PR #${existingPr.number} already exists for #${issue.number}`);
+      }
+
+      yield* step(
+        "mark-working",
+        { returns: Schema.Void },
+        editIssueLabels(policy.repo, issue.number, { add: [WORKFLOW_LABELS.agentWorking] }),
+      );
+
+      const tier = issue.labels.includes(WORKFLOW_LABELS.tierStrong) ? "strong" : "standard";
+
+      // Serialize heavy repo implementation work per repo (`limit: 1`) so worktrees don't thrash caches/DinD.
+      const implAttempt = yield* within(
+        `repo-work:${policy.id}`,
+        { limit: 1 },
+        runAgentWithFallback({
+          name: "implement-agent",
+          tier,
+          seed: `${policy.repo}#${issue.number}:implement`,
+          preferredProvider: payload.preferredProvider,
+          project: policy.projectPath,
+          issue: { project: policy.projectPath, url: issue.url },
+          brief: buildImplementBrief(policy, issue, payload.reason),
+          returns: ImplementOutcomeSchema,
+          workspace: {
+            type: "worktree",
+            baseRef: `origin/${policy.defaultBranch}`,
+            startFromOrigin: true,
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          title: `Implement ${policy.id}#${issue.number}: ${issue.title}`,
+          timeout: "60 minutes",
+        }),
+      );
+
+      if (implAttempt.outcome === "failed") {
+        yield* step(
+          "escalate-implement-failure",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
+            });
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `Automated implementation failed and needs human attention:\n\n> ${implAttempt.reason}`,
+            );
+          }),
+        );
+        return yield* stop(`implement failed: ${implAttempt.reason}`);
+      }
+
+      let result = implAttempt.value;
+      let thread = implAttempt.thread;
+
+      // Handle interactive NeedsInfo directly in T3's Needs You inbox, then resume the same thread!
+      if (result.outcome === "needs_info") {
+        yield* step(
+          "mark-waiting-info",
+          { returns: Schema.Void },
+          editIssueLabels(policy.repo, issue.number, {
+            add: [WORKFLOW_LABELS.agentWaiting],
+            remove: [WORKFLOW_LABELS.agentWorking],
+          }),
+        );
+
+        const answer = yield* ask("clarify-implement", {
+          kind: "clarify",
+          title: `${policy.id}#${issue.number}: ${result.question || "Agent needs clarification"}`,
+          choices: [
+            { value: "reply", description: "Provide answer and continue implementation", requireReason: true },
+            { value: "hold", description: "Stop and hand off to human" },
+          ],
+          links: [{ label: `${policy.repo}#${issue.number}`, url: issue.url }],
+          timeout: "7 days",
+        });
+
+        if (Option.isNone(answer) || answer.value.choice !== "reply" || !answer.value.reason) {
+          yield* step(
+            "handoff-needs-info",
+            { returns: Schema.Void },
+            editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.needsInfo],
+              remove: [WORKFLOW_LABELS.agentWaiting, WORKFLOW_LABELS.readyForAgent],
+            }),
+          );
+          return yield* stop("operator held issue needing clarification");
+        }
+
+        const resumed = yield* within(
+          `repo-work:${policy.id}`,
+          { limit: 1 },
+          runAgentWithFallback({
+            name: "implement-resume",
+            tier,
+            seed: `${policy.repo}#${issue.number}:implement-resume`,
+            thread,
+            brief: `Operator answered your question:\n\n> ${answer.value.reason}\n\nProceed with implementation on your current worktree branch, run verification checks, commit locally (do NOT push), and return the structured outcome.`,
+            returns: ImplementOutcomeSchema,
+            timeout: "60 minutes",
+          }),
+        );
+
+        if (resumed.outcome === "failed") {
+          return yield* stop(`resumed implement failed: ${resumed.reason}`);
+        }
+        result = resumed.value;
+        thread = resumed.thread;
+      }
+
+      if (result.outcome === "self_blocked") {
+        yield* step(
+          "wire-self-blockers",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            if ((result.blockerIssueNumbers ?? []).length > 0) {
+              yield* addSubIssueAndBlockers(
+                policy.repo,
+                0,
+                issue.number,
+                result.blockerIssueNumbers ?? [],
+              );
+            }
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `Implementation paused (blocked): ${result.summary}`,
+            );
+            yield* editIssueLabels(policy.repo, issue.number, {
+              remove: [WORKFLOW_LABELS.agentWorking],
+            });
+          }),
+        );
+        return yield* stop(`self-blocked: ${result.summary}`);
+      }
+
+      if (result.outcome !== "implemented") {
+        yield* step(
+          "handle-no-output",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `Automated implementation produced no publishable changes:\n\n${result.summary}`,
+            );
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
+            });
+          }),
+        );
+        return yield* stop(`no output: ${result.summary}`);
+      }
+
+      // Deterministic pre-publish guards before pushing anything to GitHub.
+      const guards = yield* step(
+        "pre-publish-guards",
+        { returns: PrePublishSchema },
+        checkPrePublishGuards(policy, result.branch),
+      );
+
+      if (!guards.ok) {
+        yield* step(
+          "report-guard-failure",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `Pre-publish guard blocked pushing branch \`${result.branch}\`:\n\n> ${guards.reason}`,
+            );
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
+            });
+          }),
+        );
+        return yield* stop(`pre-publish guard failed: ${guards.reason}`);
+      }
+
+      const prBody = `${result.summary}\n\nCloses #${issue.number}${result.runNotes ? `\n\n### Run notes\n${result.runNotes}` : ""}`;
+      const pr = yield* step(
+        "push-and-open-pr",
+        {
+          returns: Schema.Struct({
+            number: Schema.Number,
+            url: Schema.String,
+            headSha: Schema.String,
+          }),
+          retry: { times: 2, schedule: Schedule.exponential("3 seconds") },
+        },
+        pushAndCreatePr(policy, {
+          branch: result.branch,
+          title: result.prTitle || issue.title,
+          body: prBody,
+        }),
+      );
+
+      yield* step(
+        "record-implement-note",
+        { returns: Schema.Void },
+        Effect.gen(function* () {
+          yield* editIssueLabels(policy.repo, issue.number, {
+            remove: [WORKFLOW_LABELS.agentWorking, WORKFLOW_LABELS.agentWaiting],
+          });
+          yield* recordRunNote(policy.id, {
+            runId: run.id,
+            repo: policy.repo,
+            stage: "implement",
+            targetRef: `#${issue.number} -> PR #${pr.number}`,
+            outcome: "pr-opened",
+            notes: result.runNotes || result.summary.slice(0, 400),
+            fixRounds: 0,
+          });
+        }),
+      );
+
+      // Immediately hand off to pr-lifecycle carrying the worktree thread for zero-cold-start fixes.
+      if (registry.prLifecycle) {
+        const prWorkflow = registry.prLifecycle;
+        yield* step(
+          "start-pr-lifecycle",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* start(
+              prWorkflow,
+              {
+                repo: policy.repo,
+                prNumber: pr.number,
+                headSha: pr.headSha,
+                implementThreadId: thread.threadId,
+                reason: "implement",
+              },
+              {
+                key: `pr/${policy.repo}#${pr.number}/${pr.headSha}`,
+                subject: pr.url,
+              },
+            );
+          }),
+        );
+      }
+
+      return { issueNumber: issue.number, prNumber: pr.number, prUrl: pr.url };
+    }),
+  );
+}

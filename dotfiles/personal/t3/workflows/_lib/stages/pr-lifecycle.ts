@@ -1,0 +1,714 @@
+import {
+  DEFAULT_BUDGETS,
+  getRepoPolicy,
+  isRenovateBot,
+  isTrustedOperator,
+  WORKFLOW_LABELS,
+} from "../config.ts";
+import {
+  checkPrePublishGuards,
+  closeIssue,
+  editIssueLabels,
+  extractClosingIssueNumbers,
+  findOpenPrForIssue,
+  getFailedChecksSummary,
+  getOpenBlockerNumbers,
+  inspectPrDiff,
+  listOpenIssues,
+  pushAndCreatePr,
+  viewIssue,
+  viewPr,
+} from "../github.ts";
+import { buildFixBrief, buildReviewBrief } from "../prompts.ts";
+import { recordRunNote } from "../run-notes.ts";
+import {
+  type PrTargetPayload,
+  PrTargetPayloadSchema,
+  runAgentWithFallback,
+  type WorkflowRegistry,
+} from "./shared.ts";
+
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, store, pullRequests } =
+    T3;
+
+  const PrSnapshotSchema = Schema.Struct({
+    number: Schema.Number,
+    title: Schema.String,
+    body: Schema.String,
+    url: Schema.String,
+    state: Schema.String,
+    isDraft: Schema.Boolean,
+    author: Schema.String,
+    headRefName: Schema.String,
+    headRefOid: Schema.String,
+    baseRefName: Schema.String,
+    mergeable: Schema.String,
+    updatedAt: Schema.String,
+    labels: Schema.Array(Schema.String),
+  });
+
+  const DiffInspectionSchema = Schema.Struct({
+    headSha: Schema.String,
+    patchId: Schema.String,
+    changedFiles: Schema.Array(Schema.String),
+    protectedFiles: Schema.Array(Schema.String),
+    renovateExempt: Schema.Boolean,
+  });
+
+  const ReviewOutcomeSchema = Schema.Struct({
+    verdict: Schema.Literals(["pass", "changes", "human"]),
+    summary: Schema.String,
+    findings: Schema.Array(Schema.String),
+    runNotes: Schema.String,
+  });
+
+  const FixOutcomeSchema = Schema.Struct({
+    outcome: Schema.Literals(["fixed", "needs_info"]),
+    branch: Schema.String,
+    headSha: Schema.String,
+    summary: Schema.String,
+    question: Schema.optional(Schema.String),
+    runNotes: Schema.String,
+  });
+
+  const LastPassSchema = Schema.Struct({
+    headSha: Schema.String,
+    patchId: Schema.String,
+    passedAt: Schema.String,
+  });
+
+  const ActivePrShaSchema = Schema.Struct({
+    runId: Schema.String,
+    headSha: Schema.String,
+  });
+
+  const PrePublishSchema = Schema.Struct({
+    ok: Schema.Boolean,
+    reason: Schema.String,
+    commitsAhead: Schema.Number,
+    changedFiles: Schema.Array(Schema.String),
+    protectedFiles: Schema.Array(Schema.String),
+    hasConflictMarkers: Schema.Boolean,
+  });
+
+  return workflow(
+    "aw-pr-lifecycle",
+    {
+      version: 1,
+      payload: PrTargetPayloadSchema(),
+      concurrency: 4,
+      asks: {
+        external: "Untrusted external PR",
+        merge: "Approve PR merge",
+        escalate: "PR needs human intervention",
+      },
+    },
+    Effect.fn(function* (payload: PrTargetPayload, run) {
+      const policy = getRepoPolicy(payload.repo);
+      if (!policy) return yield* skip(`unmanaged repo ${payload.repo}`);
+
+      yield* title(`PR ${policy.id}#${payload.prNumber}`);
+      yield* tags(["pr", policy.id]);
+
+      let pr = yield* step(
+        "load-pr-initial",
+        { returns: PrSnapshotSchema, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+        viewPr(policy.repo, payload.prNumber),
+      );
+      yield* subject(pr.url);
+
+      if (pr.state !== "OPEN" || pr.isDraft) {
+        return yield* skip(`PR #${pr.number} is ${pr.isDraft ? "draft" : pr.state}`);
+      }
+
+      const trustedAuthor = isTrustedOperator(pr.author, policy);
+      const renovateAuthor = isRenovateBot(pr.author);
+
+      if (!trustedAuthor && !renovateAuthor) {
+        const externalDecision = yield* ask("approve-external-pr", {
+          kind: "external",
+          title: `External PR ${policy.id}#${pr.number} by @${pr.author}: run read-only review?`,
+          choices: [
+            { value: "review", description: "Run read-only review (will never auto-merge)" },
+            { value: "skip", description: "Skip external PR" },
+          ],
+          links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+          timeout: "7 days",
+        });
+        if (Option.isNone(externalDecision) || externalDecision.value.choice !== "review") {
+          return yield* stop(`external PR #${pr.number} skipped`);
+        }
+      }
+
+      const linkedNumbers = extractClosingIssueNumbers(pr.body);
+      const linkedIssueContext = yield* step(
+        "load-linked-issues",
+        { returns: Schema.String },
+        Effect.gen(function* () {
+          if (linkedNumbers.length === 0) return "";
+          const chunks: string[] = [];
+          for (const num of linkedNumbers.slice(0, 3)) {
+            const issue = yield* viewIssue(policy.repo, num);
+            chunks.push(`#### #${issue.number}: ${issue.title}\n${issue.body}`);
+          }
+          return chunks.join("\n\n");
+        }),
+      );
+
+      let activeThread: T3WorkflowTypes.AgentThread | undefined = payload.implementThreadId
+        ? { threadId: payload.implementThreadId }
+        : undefined;
+
+      let ciFixesUsed = 0;
+      let reviewFixesUsed = 0;
+      let conflictFixesUsed = 0;
+      const maxTotalLoops =
+        DEFAULT_BUDGETS.ciFixAttempts +
+        DEFAULT_BUDGETS.reviewRounds +
+        DEFAULT_BUDGETS.conflictAttempts +
+        1;
+
+      const prRef = { project: policy.projectPath, url: pr.url };
+      const passStoreKey = `pr-pass/${policy.id}/${pr.number}`;
+      const activeShaKey = `pr-active-sha/${policy.id}/${pr.number}`;
+
+      yield* step(
+        "claim-active-sha-initial",
+        { returns: Schema.Void },
+        store.entry(activeShaKey, ActivePrShaSchema).set({
+          runId: run.id,
+          headSha: pr.headRefOid,
+        }),
+      );
+
+      for (let round = 1; round <= maxTotalLoops; round++) {
+        if (round > 1) {
+          pr = yield* step(
+            `reload-pr-${round}`,
+            { returns: PrSnapshotSchema },
+            viewPr(policy.repo, payload.prNumber),
+          );
+          if (pr.state !== "OPEN") {
+            return yield* stop(`PR #${pr.number} is now ${pr.state}`);
+          }
+        }
+
+        // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
+        const standingOpt = yield* pullRequests.wait(`wait-checks-${round}`, prRef, {
+          until: "checks",
+          timeout: "90 minutes",
+        });
+
+        if (Option.isNone(standingOpt)) {
+          return yield* stop(`timed out waiting for CI checks on PR #${pr.number}`);
+        }
+        const standing = standingOpt.value;
+        if (standing.state !== "open") {
+          return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
+        }
+
+        // 2. Handle merge conflicts (trusted authors only; never execute untrusted PR branches).
+        if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
+          if (!trustedAuthor || conflictFixesUsed >= DEFAULT_BUDGETS.conflictAttempts) {
+            const choice = yield* ask(`escalate-conflict-${round}`, {
+              kind: "escalate",
+              title: `PR ${policy.id}#${pr.number} has merge conflicts`,
+              choices: [
+                { value: "retry", description: "I resolved conflicts; re-check PR" },
+                { value: "hold", description: "Stop workflow and handle manually" },
+              ],
+              links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+              timeout: "7 days",
+            });
+            if (Option.isNone(choice) || choice.value.choice !== "retry") {
+              return yield* stop("merge conflicts handed off to human");
+            }
+            continue;
+          }
+
+          conflictFixesUsed++;
+          const conflictFix = yield* within(
+            `repo-work:${policy.id}`,
+            { limit: 1 },
+            runAgentWithFallback({
+              name: `fix-conflict-${round}`,
+              tier: "standard",
+              seed: `${policy.repo}#${pr.number}:conflict:${round}`,
+              project: activeThread ? undefined : policy.projectPath,
+              thread: activeThread,
+              workspace: activeThread
+                ? undefined
+                : {
+                    type: "worktree",
+                    baseRef: `origin/${pr.headRefName}`,
+                    startFromOrigin: true,
+                  },
+              runtimeMode: activeThread ? undefined : "full-access",
+              interactionMode: activeThread ? undefined : "default",
+              title: `Resolve conflicts ${policy.id}#${pr.number}`,
+              brief: buildFixBrief(
+                policy,
+                pr,
+                "conflict",
+                `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.`,
+              ),
+              returns: FixOutcomeSchema,
+              timeout: "45 minutes",
+            }),
+          );
+
+          if (conflictFix.outcome !== "done" || conflictFix.value.outcome !== "fixed") {
+            return yield* stop(`conflict resolution failed on round ${round}`);
+          }
+          activeThread = conflictFix.thread;
+
+          const guard = yield* step(
+            `guard-conflict-${round}`,
+            { returns: PrePublishSchema },
+            checkPrePublishGuards(policy, conflictFix.value.branch),
+          );
+          if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+
+          yield* step(
+            `push-conflict-${round}`,
+            { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+            Effect.gen(function* () {
+              const pushed = yield* pushAndCreatePr(policy, {
+                branch: conflictFix.value.branch,
+                title: pr.title,
+                body: pr.body,
+                existingPrNumber: pr.number,
+              });
+              yield* store.entry(activeShaKey, ActivePrShaSchema).set({
+                runId: run.id,
+                headSha: pushed.headSha,
+              });
+              return pushed;
+            }),
+          );
+          continue;
+        }
+
+        // 3. Handle failing CI checks.
+        if (standing.checks === "failing") {
+          const ciDetails = yield* step(
+            `read-failed-checks-${round}`,
+            { returns: Schema.String },
+            getFailedChecksSummary(policy.repo, pr.number),
+          );
+
+          if (!trustedAuthor || ciFixesUsed >= DEFAULT_BUDGETS.ciFixAttempts) {
+            const ciDecision = yield* ask(`escalate-ci-${round}`, {
+              kind: "escalate",
+              title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${DEFAULT_BUDGETS.ciFixAttempts} auto-fixes used)`,
+              choices: [
+                { value: "retry", description: "Re-check CI after manual fix" },
+                { value: "hold", description: "Stop workflow and handle manually" },
+              ],
+              data: { failedChecks: ciDetails },
+              links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+              timeout: "7 days",
+            });
+            if (Option.isNone(ciDecision) || ciDecision.value.choice !== "retry") {
+              return yield* stop("CI failure escalated to human");
+            }
+            continue;
+          }
+
+          ciFixesUsed++;
+          const ciFix = yield* within(
+            `repo-work:${policy.id}`,
+            { limit: 1 },
+            runAgentWithFallback({
+              name: `fix-ci-${round}`,
+              tier: "standard",
+              seed: `${policy.repo}#${pr.number}:ci:${round}`,
+              project: activeThread ? undefined : policy.projectPath,
+              thread: activeThread,
+              workspace: activeThread
+                ? undefined
+                : {
+                    type: "worktree",
+                    baseRef: `origin/${pr.headRefName}`,
+                    startFromOrigin: true,
+                  },
+              runtimeMode: activeThread ? undefined : "full-access",
+              interactionMode: activeThread ? undefined : "default",
+              title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
+              brief: buildFixBrief(policy, pr, "ci", ciDetails),
+              returns: FixOutcomeSchema,
+              timeout: "45 minutes",
+            }),
+          );
+
+          if (ciFix.outcome !== "done" || ciFix.value.outcome !== "fixed") {
+            return yield* stop(`CI fix failed on round ${round}`);
+          }
+          activeThread = ciFix.thread;
+
+          const guard = yield* step(
+            `guard-ci-${round}`,
+            { returns: PrePublishSchema },
+            checkPrePublishGuards(policy, ciFix.value.branch),
+          );
+          if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+
+          yield* step(
+            `push-ci-${round}`,
+            { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+            Effect.gen(function* () {
+              const pushed = yield* pushAndCreatePr(policy, {
+                branch: ciFix.value.branch,
+                title: pr.title,
+                body: pr.body,
+                existingPrNumber: pr.number,
+              });
+              yield* store.entry(activeShaKey, ActivePrShaSchema).set({
+                runId: run.id,
+                headSha: pushed.headSha,
+              });
+              return pushed;
+            }),
+          );
+
+          yield* step(
+            `note-ci-fix-${round}`,
+            { returns: Schema.Void },
+            recordRunNote(policy.id, {
+              runId: run.id,
+              repo: policy.repo,
+              stage: "fix",
+              targetRef: `PR #${pr.number}`,
+              outcome: `ci-fix-${ciFixesUsed}`,
+              notes: ciFix.value.runNotes || ciFix.value.summary,
+              fixRounds: ciFixesUsed + reviewFixesUsed,
+            }),
+          );
+          continue;
+        }
+
+        // 4. Inspect diff: Protected Paths + Renovate uses:-only exemption + patch-id carry-review.
+        const inspection = yield* step(
+          `inspect-diff-${round}`,
+          { returns: DiffInspectionSchema },
+          inspectPrDiff(policy, pr),
+        );
+
+        const carriedPass = yield* step(
+          `check-carry-review-${round}`,
+          { returns: Schema.Boolean },
+          Effect.gen(function* () {
+            if (!inspection.patchId) return false;
+            const prev = yield* store.entry(passStoreKey, LastPassSchema).get;
+            return Option.isSome(prev) && prev.value.patchId === inspection.patchId;
+          }),
+        );
+
+        let verdict: "pass" | "changes" | "human" = "pass";
+        let reviewSummary = "Carried over prior passing review (verbatim patch-id match after base update).";
+        let findings: ReadonlyArray<string> = [];
+
+        if (!carriedPass) {
+          const reviewAttempt = yield* runAgentWithFallback({
+            name: `review-${round}`,
+            tier: "strong",
+            seed: `${policy.repo}#${pr.number}:review:${inspection.headSha}`,
+            project: policy.projectPath,
+            brief: buildReviewBrief(
+              policy,
+              pr,
+              inspection.changedFiles,
+              linkedIssueContext,
+              renovateAuthor,
+            ),
+            returns: ReviewOutcomeSchema,
+            workspace: {
+              type: "worktree",
+              baseRef: `origin/${pr.baseRefName}`,
+              startFromOrigin: true,
+            },
+            interactionMode: "plan",
+            runtimeMode: "auto",
+            title: `Review ${policy.id}#${pr.number} (round ${round})`,
+            timeout: "30 minutes",
+          });
+
+          if (reviewAttempt.outcome === "failed") {
+            return yield* stop(`review failed: ${reviewAttempt.reason}`);
+          }
+
+          verdict = reviewAttempt.value.verdict;
+          reviewSummary = reviewAttempt.value.summary;
+          findings = reviewAttempt.value.findings;
+
+          yield* step(
+            `comment-review-${round}`,
+            { returns: Schema.Void },
+            pullRequests.comment(
+              prRef,
+              `### Agent Review (${verdict})\n\n${reviewSummary}${findings.length > 0 ? `\n\n**Findings:**\n${findings.map((f) => `- ${f}`).join("\n")}` : ""}`,
+            ),
+          );
+
+          yield* step(
+            `note-review-${round}`,
+            { returns: Schema.Void },
+            recordRunNote(policy.id, {
+              runId: run.id,
+              repo: policy.repo,
+              stage: "review",
+              targetRef: `PR #${pr.number}`,
+              outcome: verdict,
+              notes: reviewAttempt.value.runNotes || reviewSummary.slice(0, 400),
+              fixRounds: ciFixesUsed + reviewFixesUsed,
+            }),
+          );
+        }
+
+        // 5. Handle requested changes via bounded fix loop (trusted authors only).
+        if (verdict === "changes") {
+          if (!trustedAuthor || reviewFixesUsed >= DEFAULT_BUDGETS.reviewRounds) {
+            const escalateReview = yield* ask(`escalate-review-${round}`, {
+              kind: "escalate",
+              title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${DEFAULT_BUDGETS.reviewRounds} fix rounds used)`,
+              choices: [
+                { value: "merge", description: "Override and squash-merge anyway" },
+                { value: "retry", description: "I pushed fixes; re-run CI & review" },
+                { value: "hold", description: "Stop workflow and leave PR open" },
+              ],
+              data: { summary: reviewSummary, findings },
+              links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+              timeout: "7 days",
+            });
+            if (Option.isNone(escalateReview) || escalateReview.value.choice === "hold") {
+              return yield* stop("review changes escalated to human");
+            }
+            if (escalateReview.value.choice === "retry") {
+              continue;
+            }
+            // Fall through to merge on explicit operator override.
+            verdict = "pass";
+          } else {
+            reviewFixesUsed++;
+            const reviewFix = yield* within(
+              `repo-work:${policy.id}`,
+              { limit: 1 },
+              runAgentWithFallback({
+                name: `fix-review-${round}`,
+                tier: "standard",
+                seed: `${policy.repo}#${pr.number}:review-fix:${round}`,
+                project: activeThread ? undefined : policy.projectPath,
+                thread: activeThread,
+                workspace: activeThread
+                  ? undefined
+                  : {
+                      type: "worktree",
+                      baseRef: `origin/${pr.headRefName}`,
+                      startFromOrigin: true,
+                    },
+                runtimeMode: activeThread ? undefined : "full-access",
+                interactionMode: activeThread ? undefined : "default",
+                title: `Fix review ${policy.id}#${pr.number} (round ${reviewFixesUsed})`,
+                brief: buildFixBrief(
+                  policy,
+                  pr,
+                  "review",
+                  `${reviewSummary}\n\n${findings.map((f) => `- ${f}`).join("\n")}`,
+                ),
+                returns: FixOutcomeSchema,
+                timeout: "45 minutes",
+              }),
+            );
+
+            if (reviewFix.outcome !== "done" || reviewFix.value.outcome !== "fixed") {
+              return yield* stop(`review fix failed on round ${round}`);
+            }
+            activeThread = reviewFix.thread;
+
+            const guard = yield* step(
+              `guard-review-fix-${round}`,
+              { returns: PrePublishSchema },
+              checkPrePublishGuards(policy, reviewFix.value.branch),
+            );
+            if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+
+            yield* step(
+              `push-review-fix-${round}`,
+              { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+              Effect.gen(function* () {
+                const pushed = yield* pushAndCreatePr(policy, {
+                  branch: reviewFix.value.branch,
+                  title: pr.title,
+                  body: pr.body,
+                  existingPrNumber: pr.number,
+                });
+                yield* store.entry(activeShaKey, ActivePrShaSchema).set({
+                  runId: run.id,
+                  headSha: pushed.headSha,
+                });
+                return pushed;
+              }),
+            );
+            continue;
+          }
+        }
+
+        // Record passing patch-id for future carry-review.
+        if (verdict === "pass" && inspection.patchId) {
+          yield* step(
+            `save-pass-patch-${round}`,
+            { returns: Schema.Void },
+            store.entry(passStoreKey, LastPassSchema).set({
+              headSha: inspection.headSha,
+              patchId: inspection.patchId,
+              passedAt: new Date().toISOString(),
+            }),
+          );
+        }
+
+        // 6. Deterministic Merge Gate: Protected Paths, manual merge policy, external PRs, or `human` verdict.
+        const touchedProtected =
+          inspection.protectedFiles.length > 0 && !inspection.renovateExempt;
+        const requiresHumanApproval =
+          verdict === "human" ||
+          touchedProtected ||
+          policy.mergePolicy === "manual" ||
+          (!trustedAuthor && !renovateAuthor);
+
+        if (requiresHumanApproval) {
+          const reasons: string[] = [];
+          if (verdict === "human") reasons.push("reviewer requested human judgment");
+          if (touchedProtected) {
+            reasons.push(`protected paths touched: ${inspection.protectedFiles.join(", ")}`);
+          }
+          if (policy.mergePolicy === "manual") reasons.push("repo merge policy is manual");
+          if (!trustedAuthor && !renovateAuthor) reasons.push(`external author @${pr.author}`);
+
+          const mergeDecision = yield* ask(`approve-merge-${round}`, {
+            kind: "merge",
+            title: `Merge ${policy.id}#${pr.number}? (${reasons.join("; ")})`,
+            choices: [
+              { value: "merge", description: "Squash-merge PR now" },
+              { value: "fix", description: "Request agent fixes with instructions", requireReason: true },
+              { value: "hold", description: "Leave open for manual handling" },
+            ],
+            data: { summary: reviewSummary, findings, protectedFiles: inspection.protectedFiles },
+            links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+            timeout: "7 days",
+          });
+
+          if (Option.isNone(mergeDecision) || mergeDecision.value.choice === "hold") {
+            return yield* stop(`merge held: ${reasons.join("; ")}`);
+          }
+
+          if (mergeDecision.value.choice === "fix" && mergeDecision.value.reason) {
+            if (!trustedAuthor) {
+              return yield* stop("cannot run unattended fix on external PR");
+            }
+            const ownerFix = yield* within(
+              `repo-work:${policy.id}`,
+              { limit: 1 },
+              runAgentWithFallback({
+                name: `fix-owner-${round}`,
+                tier: "standard",
+                seed: `${policy.repo}#${pr.number}:owner:${round}`,
+                project: activeThread ? undefined : policy.projectPath,
+                thread: activeThread,
+                workspace: activeThread
+                  ? undefined
+                  : {
+                      type: "worktree",
+                      baseRef: `origin/${pr.headRefName}`,
+                      startFromOrigin: true,
+                    },
+                runtimeMode: activeThread ? undefined : "full-access",
+                interactionMode: activeThread ? undefined : "default",
+                title: `Operator fix ${policy.id}#${pr.number}`,
+                brief: buildFixBrief(policy, pr, "owner", mergeDecision.value.reason),
+                returns: FixOutcomeSchema,
+                timeout: "45 minutes",
+              }),
+            );
+            if (ownerFix.outcome !== "done" || ownerFix.value.outcome !== "fixed") {
+              return yield* stop("operator-requested fix failed");
+            }
+            activeThread = ownerFix.thread;
+            yield* step(
+              `push-owner-fix-${round}`,
+              { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+              Effect.gen(function* () {
+                const pushed = yield* pushAndCreatePr(policy, {
+                  branch: ownerFix.value.branch,
+                  title: pr.title,
+                  body: pr.body,
+                  existingPrNumber: pr.number,
+                });
+                yield* store.entry(activeShaKey, ActivePrShaSchema).set({
+                  runId: run.id,
+                  headSha: pushed.headSha,
+                });
+                return pushed;
+              }),
+            );
+            continue;
+          }
+        }
+
+        // 7. Squash-merge PR and trigger post-merge cleanup + unblock!
+        yield* step(
+          `merge-pr-${round}`,
+          { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
+          pullRequests.act(prRef, "merge", { mergeMethod: "squash" }),
+        );
+
+        yield* step(
+          `post-merge-unblock-${round}`,
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            for (const issueNum of linkedNumbers) {
+              yield* editIssueLabels(policy.repo, issueNum, {
+                remove: [
+                  WORKFLOW_LABELS.readyForAgent,
+                  WORKFLOW_LABELS.agentWorking,
+                  WORKFLOW_LABELS.agentWaiting,
+                ],
+              });
+              yield* closeIssue(policy.repo, issueNum, "completed");
+            }
+
+            if (registry.implement) {
+              const implWorkflow = registry.implement;
+              const readyIssues = yield* listOpenIssues(
+                policy.repo,
+                WORKFLOW_LABELS.readyForAgent,
+                25,
+              );
+              for (const candidate of readyIssues) {
+                if (!isTrustedOperator(candidate.author, policy)) continue;
+                if (candidate.labels.includes(WORKFLOW_LABELS.spec)) continue;
+                if (candidate.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
+                const blockers = yield* getOpenBlockerNumbers(policy.repo, candidate.number);
+                if (blockers.length > 0) continue;
+                const existing = yield* findOpenPrForIssue(policy.repo, candidate.number);
+                if (existing) continue;
+                yield* start(
+                  implWorkflow,
+                  { repo: policy.repo, issueNumber: candidate.number, reason: `unblocked-by-pr-${pr.number}` },
+                  {
+                    key: `implement/${policy.repo}#${candidate.number}/${candidate.updatedAt}`,
+                    subject: candidate.url,
+                  },
+                );
+              }
+            }
+          }),
+        );
+
+        return { prNumber: pr.number, merged: true, fixRounds: ciFixesUsed + reviewFixesUsed };
+      }
+
+      return yield* stop(`PR #${pr.number} exceeded maximum lifecycle loops`);
+    }),
+  );
+}

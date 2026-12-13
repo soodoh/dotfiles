@@ -1,0 +1,741 @@
+import {
+  findProtectedPaths,
+  isRenovateBot,
+  isRenovateUsesOnlyDiff,
+  type RepoPolicy,
+  WORKFLOW_LABELS,
+} from "./config.ts";
+import { runGh, runGhJson, runGit } from "./exec.ts";
+
+export interface GhIssueSummary {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly url: string;
+  readonly state: string;
+  readonly author: string;
+  readonly labels: ReadonlyArray<string>;
+  readonly updatedAt: string;
+  readonly createdAt: string;
+}
+
+export interface GhPrSummary {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly url: string;
+  readonly state: string;
+  readonly isDraft: boolean;
+  readonly author: string;
+  readonly headRefName: string;
+  readonly headRefOid: string;
+  readonly baseRefName: string;
+  readonly mergeable: string;
+  readonly updatedAt: string;
+  readonly labels: ReadonlyArray<string>;
+}
+
+export interface GhComment {
+  readonly id: string;
+  readonly author: string;
+  readonly body: string;
+  readonly createdAt: string;
+  readonly url: string;
+}
+
+export interface PrePublishCheckResult {
+  readonly ok: boolean;
+  readonly reason: string;
+  readonly commitsAhead: number;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly protectedFiles: ReadonlyArray<string>;
+  readonly hasConflictMarkers: boolean;
+}
+
+export interface DiffInspection {
+  readonly headSha: string;
+  readonly patchId: string;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly protectedFiles: ReadonlyArray<string>;
+  readonly renovateExempt: boolean;
+}
+
+export function scanConflictMarkers(unifiedDiff: string): boolean {
+  for (const line of unifiedDiff.split("\n")) {
+    if (!line.startsWith("+") || line.startsWith("+++")) continue;
+    const added = line.slice(1);
+    if (
+      added.startsWith("<<<<<<< ") ||
+      added === "=======" ||
+      added.startsWith(">>>>>>> ")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractClosingIssueNumbers(text: string): ReadonlyArray<number> {
+  const found = new Set<number>();
+  const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const num = Number(match[1]);
+    if (Number.isInteger(num) && num > 0) found.add(num);
+  }
+  return [...found];
+}
+
+export function extractPatchIdHash(stdout: string): string {
+  const lines = stdout
+    .split("\n")
+    .map((l) => l.trim().split(/\s+/)[0] ?? "")
+    .filter((h) => h.length > 0)
+    .sort();
+  return lines.join(":");
+}
+
+interface RawGhIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly body?: string | null;
+  readonly url: string;
+  readonly state: string;
+  readonly author?: { readonly login?: string } | null;
+  readonly labels?: ReadonlyArray<{ readonly name: string }>;
+  readonly updatedAt: string;
+  readonly createdAt: string;
+}
+
+function normalizeIssue(raw: RawGhIssue): GhIssueSummary {
+  return {
+    number: raw.number,
+    title: raw.title,
+    body: raw.body ?? "",
+    url: raw.url,
+    state: raw.state,
+    author: raw.author?.login ?? "",
+    labels: (raw.labels ?? []).map((l) => l.name),
+    updatedAt: raw.updatedAt,
+    createdAt: raw.createdAt,
+  };
+}
+
+interface RawGhPr {
+  readonly number: number;
+  readonly title: string;
+  readonly body?: string | null;
+  readonly url: string;
+  readonly state: string;
+  readonly isDraft?: boolean;
+  readonly author?: { readonly login?: string } | null;
+  readonly headRefName: string;
+  readonly headRefOid: string;
+  readonly baseRefName: string;
+  readonly mergeable?: string;
+  readonly updatedAt: string;
+  readonly labels?: ReadonlyArray<{ readonly name: string }>;
+}
+
+function normalizePr(raw: RawGhPr): GhPrSummary {
+  return {
+    number: raw.number,
+    title: raw.title,
+    body: raw.body ?? "",
+    url: raw.url,
+    state: raw.state,
+    isDraft: Boolean(raw.isDraft),
+    author: raw.author?.login ?? "",
+    headRefName: raw.headRefName,
+    headRefOid: raw.headRefOid,
+    baseRefName: raw.baseRefName,
+    mergeable: raw.mergeable ?? "UNKNOWN",
+    updatedAt: raw.updatedAt,
+    labels: (raw.labels ?? []).map((l) => l.name),
+  };
+}
+
+export function listOpenIssues(
+  repo: string,
+  label?: string,
+  limit = 50,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhIssueSummary>> {
+  return Effect.gen(function* () {
+    const args = [
+      "issue",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "open",
+      "--limit",
+      String(limit),
+      "--json",
+      "number,title,body,url,state,author,labels,updatedAt,createdAt",
+    ];
+    if (label) args.push("--label", label);
+    const raw = yield* runGhJson<ReadonlyArray<RawGhIssue>>(args);
+    return raw.map(normalizeIssue);
+  });
+}
+
+export function viewIssue(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<GhIssueSummary> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<RawGhIssue>([
+      "issue",
+      "view",
+      String(number),
+      "-R",
+      repo,
+      "--json",
+      "number,title,body,url,state,author,labels,updatedAt,createdAt",
+    ]);
+    return normalizeIssue(raw);
+  });
+}
+
+export function listIssueComments(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhComment>> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<{
+      readonly comments?: ReadonlyArray<{
+        readonly id: string;
+        readonly author?: { readonly login?: string } | null;
+        readonly body?: string;
+        readonly createdAt: string;
+        readonly url: string;
+      }>;
+    }>(["issue", "view", String(number), "-R", repo, "--json", "comments"]);
+    return (raw.comments ?? []).map((c) => ({
+      id: c.id,
+      author: c.author?.login ?? "",
+      body: c.body ?? "",
+      createdAt: c.createdAt,
+      url: c.url,
+    }));
+  });
+}
+
+export function editIssueLabels(
+  repo: string,
+  number: number,
+  options: {
+    readonly add?: ReadonlyArray<string>;
+    readonly remove?: ReadonlyArray<string>;
+  },
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const args = ["issue", "edit", String(number), "-R", repo];
+    for (const label of options.add ?? []) {
+      args.push("--add-label", label);
+    }
+    for (const label of options.remove ?? []) {
+      args.push("--remove-label", label);
+    }
+    if (args.length === 5) return;
+    yield* runGh(args, { allowFailure: true });
+  });
+}
+
+export function commentOnIssue(
+  repo: string,
+  number: number,
+  body: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* runGh(["issue", "comment", String(number), "-R", repo, "--body", body]);
+  });
+}
+
+export function closeIssue(
+  repo: string,
+  number: number,
+  reason: "completed" | "not planned",
+  comment?: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const args = ["issue", "close", String(number), "-R", repo, "--reason", reason];
+    if (comment) args.push("--comment", comment);
+    yield* runGh(args, { allowFailure: true });
+  });
+}
+
+export function createIssue(
+  repo: string,
+  input: {
+    readonly title: string;
+    readonly body: string;
+    readonly labels?: ReadonlyArray<string>;
+  },
+): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string }> {
+  return Effect.gen(function* () {
+    const args = [
+      "issue",
+      "create",
+      "-R",
+      repo,
+      "--title",
+      input.title,
+      "--body",
+      input.body,
+    ];
+    for (const label of input.labels ?? []) {
+      args.push("--label", label);
+    }
+    const res = yield* runGh(args);
+    const url = res.stdout.trim().split("\n").pop()?.trim() ?? "";
+    const match = /\/issues\/(\d+)$/.exec(url);
+    const number = match ? Number(match[1]) : 0;
+    return { number, url };
+  });
+}
+
+/**
+ * Checks whether a GitHub issue has any open `blockedBy` dependencies via GraphQL.
+ * Fails open to `[]` if the repo/API doesn't expose issue dependencies yet.
+ */
+export function getOpenBlockerNumbers(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
+  return Effect.gen(function* () {
+    const [owner, name] = repo.split("/");
+    if (!owner || !name) return [];
+    const query = `
+      query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          issue(number: $number) {
+            blockedBy(first: 25) {
+              nodes { number state }
+            }
+          }
+        }
+      }
+    `;
+    const res = yield* runGh(
+      [
+        "api",
+        "graphql",
+        "-H",
+        "GraphQL-Features: issue_dependencies",
+        "-f",
+        `query=${query}`,
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${number}`,
+      ],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return [];
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        readonly data?: {
+          readonly repository?: {
+            readonly issue?: {
+              readonly blockedBy?: {
+                readonly nodes?: ReadonlyArray<{ readonly number: number; readonly state: string }>;
+              };
+            };
+          };
+        };
+      };
+      const nodes = parsed.data?.repository?.issue?.blockedBy?.nodes ?? [];
+      return nodes.filter((n) => n.state === "OPEN").map((n) => n.number);
+    } catch {
+      return [];
+    }
+  });
+}
+
+export function addSubIssueAndBlockers(
+  repo: string,
+  parentNumber: number,
+  childNumber: number,
+  blockedByNumbers: ReadonlyArray<number>,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const [owner, name] = repo.split("/");
+    if (!owner || !name) return;
+
+    const getId = (issueNum: number) =>
+      Effect.gen(function* () {
+        const out = yield* runGh(
+          [
+            "api",
+            `repos/${owner}/${name}/issues/${issueNum}`,
+            "--jq",
+            ".id",
+          ],
+          { allowFailure: true },
+        );
+        return out.exitCode === 0 ? Number(out.stdout.trim()) : 0;
+      });
+
+    const childId = yield* getId(childNumber);
+    if (parentNumber > 0 && childId > 0) {
+      yield* runGh(
+        [
+          "api",
+          "--method",
+          "POST",
+          `repos/${owner}/${name}/issues/${parentNumber}/sub_issues`,
+          "-F",
+          `sub_issue_id=${childId}`,
+        ],
+        { allowFailure: true },
+      );
+    }
+
+    for (const blockerNum of blockedByNumbers) {
+      if (blockerNum === childNumber) continue;
+      const blockerId = yield* getId(blockerNum);
+      if (blockerId > 0) {
+        yield* runGh(
+          [
+            "api",
+            "--method",
+            "POST",
+            `repos/${owner}/${name}/issues/${childNumber}/dependencies/blocked_by`,
+            "-F",
+            `issue_id=${blockerId}`,
+          ],
+          { allowFailure: true },
+        );
+      }
+    }
+  });
+}
+
+export function listOpenPrs(
+  repo: string,
+  limit = 40,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhPrSummary>> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<ReadonlyArray<RawGhPr>>([
+      "pr",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "open",
+      "--limit",
+      String(limit),
+      "--json",
+      "number,title,body,url,state,isDraft,author,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+    ]);
+    return raw.map(normalizePr);
+  });
+}
+
+export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<RawGhPr>([
+      "pr",
+      "view",
+      String(number),
+      "-R",
+      repo,
+      "--json",
+      "number,title,body,url,state,isDraft,author,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+    ]);
+    return normalizePr(raw);
+  });
+}
+
+export function listPrComments(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhComment>> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<{
+      readonly comments?: ReadonlyArray<{
+        readonly id: string;
+        readonly author?: { readonly login?: string } | null;
+        readonly body?: string;
+        readonly createdAt: string;
+        readonly url: string;
+      }>;
+    }>(["pr", "view", String(number), "-R", repo, "--json", "comments"]);
+    return (raw.comments ?? []).map((c) => ({
+      id: c.id,
+      author: c.author?.login ?? "",
+      body: c.body ?? "",
+      createdAt: c.createdAt,
+      url: c.url,
+    }));
+  });
+}
+
+export function findOpenPrForIssue(
+  repo: string,
+  issueNumber: number,
+): T3WorkflowTypes.Effect<GhPrSummary | null> {
+  return Effect.gen(function* () {
+    const prs = yield* listOpenPrs(repo, 50);
+    const match = prs.find(
+      (pr) =>
+        extractClosingIssueNumbers(pr.body).includes(issueNumber) ||
+        pr.headRefName.includes(`issue-${issueNumber}`) ||
+        pr.headRefName.endsWith(`/${issueNumber}`),
+    );
+    return match ?? null;
+  });
+}
+
+export function getFailedChecksSummary(
+  repo: string,
+  prNumber: number,
+): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["pr", "checks", String(prNumber), "-R", repo, "--json", "name,state,bucket,link"],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) {
+      return res.stderr.trim() || "Unable to fetch PR checks details.";
+    }
+    try {
+      const checks = JSON.parse(res.stdout) as ReadonlyArray<{
+        readonly name: string;
+        readonly state: string;
+        readonly bucket?: string;
+        readonly link?: string;
+      }>;
+      const failed = checks.filter(
+        (c) => c.bucket === "fail" || c.state === "FAILURE" || c.state === "ERROR",
+      );
+      if (failed.length === 0) return "No failing checks reported.";
+      return failed.map((c) => `- ${c.name}: ${c.state}${c.link ? ` (${c.link})` : ""}`).join("\n");
+    } catch {
+      return res.stdout.trim().slice(0, 2000);
+    }
+  });
+}
+
+export function checkPrePublishGuards(
+  policy: RepoPolicy,
+  branch: string,
+): T3WorkflowTypes.Effect<PrePublishCheckResult> {
+  return Effect.gen(function* () {
+    const baseRef = `origin/${policy.defaultBranch}`;
+    yield* runGit(policy.projectPath, ["fetch", "origin", policy.defaultBranch], {
+      allowFailure: true,
+    });
+
+    if (!branch || branch === policy.defaultBranch || branch === "main" || branch === "master") {
+      return {
+        ok: false,
+        reason: `Refusing to publish protected/default branch '${branch}'.`,
+        commitsAhead: 0,
+        changedFiles: [],
+        protectedFiles: [],
+        hasConflictMarkers: false,
+      };
+    }
+
+    const revCheck = yield* runGit(policy.projectPath, ["rev-parse", "--verify", branch], {
+      allowFailure: true,
+    });
+    if (revCheck.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `Local branch '${branch}' does not exist.`,
+        commitsAhead: 0,
+        changedFiles: [],
+        protectedFiles: [],
+        hasConflictMarkers: false,
+      };
+    }
+
+    const aheadRes = yield* runGit(policy.projectPath, [
+      "rev-list",
+      "--count",
+      `${baseRef}..${branch}`,
+    ]);
+    const commitsAhead = Number(aheadRes.stdout.trim()) || 0;
+    if (commitsAhead === 0) {
+      return {
+        ok: false,
+        reason: `Branch '${branch}' has 0 commits ahead of ${baseRef}.`,
+        commitsAhead: 0,
+        changedFiles: [],
+        protectedFiles: [],
+        hasConflictMarkers: false,
+      };
+    }
+
+    const filesRes = yield* runGit(policy.projectPath, [
+      "diff",
+      "--name-only",
+      `${baseRef}...${branch}`,
+    ]);
+    const changedFiles = filesRes.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const diffRes = yield* runGit(policy.projectPath, ["diff", `${baseRef}...${branch}`]);
+    const hasConflictMarkers = scanConflictMarkers(diffRes.stdout);
+    const protectedFiles = findProtectedPaths(changedFiles, policy);
+
+    if (hasConflictMarkers) {
+      return {
+        ok: false,
+        reason: `Leftover merge conflict markers detected in diff for '${branch}'.`,
+        commitsAhead,
+        changedFiles,
+        protectedFiles,
+        hasConflictMarkers: true,
+      };
+    }
+
+    return {
+      ok: true,
+      reason: "ok",
+      commitsAhead,
+      changedFiles,
+      protectedFiles,
+      hasConflictMarkers: false,
+    };
+  });
+}
+
+export function pushAndCreatePr(
+  policy: RepoPolicy,
+  input: {
+    readonly branch: string;
+    readonly title: string;
+    readonly body: string;
+    readonly existingPrNumber?: number;
+  },
+): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string; readonly headSha: string }> {
+  return Effect.gen(function* () {
+    const shaRes = yield* runGit(policy.projectPath, ["rev-parse", input.branch]);
+    const headSha = shaRes.stdout.trim();
+
+    yield* runGit(policy.projectPath, ["push", "-u", "origin", input.branch]);
+
+    if (input.existingPrNumber) {
+      const pr = yield* viewPr(policy.repo, input.existingPrNumber);
+      return { number: pr.number, url: pr.url, headSha };
+    }
+
+    // Check if a PR already exists for this branch (idempotent on step retry).
+    const existingRes = yield* runGh(
+      [
+        "pr",
+        "list",
+        "-R",
+        policy.repo,
+        "--head",
+        input.branch,
+        "--state",
+        "open",
+        "--json",
+        "number,url",
+      ],
+      { allowFailure: true },
+    );
+    if (existingRes.exitCode === 0 && existingRes.stdout.trim()) {
+      const list = JSON.parse(existingRes.stdout) as ReadonlyArray<{
+        readonly number: number;
+        readonly url: string;
+      }>;
+      if (list[0]) {
+        return { number: list[0].number, url: list[0].url, headSha };
+      }
+    }
+
+    const createRes = yield* runGh([
+      "pr",
+      "create",
+      "-R",
+      policy.repo,
+      "--base",
+      policy.defaultBranch,
+      "--head",
+      input.branch,
+      "--title",
+      input.title,
+      "--body",
+      input.body,
+    ]);
+    const url = createRes.stdout.trim().split("\n").pop()?.trim() ?? "";
+    const match = /\/pull\/(\d+)$/.exec(url);
+    const number = match ? Number(match[1]) : 0;
+    return { number, url, headSha };
+  });
+}
+
+export function inspectPrDiff(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+): T3WorkflowTypes.Effect<DiffInspection> {
+  return Effect.gen(function* () {
+    const baseRef = `origin/${pr.baseRefName || policy.defaultBranch}`;
+    const prRef = `refs/remotes/origin/pr-${pr.number}`;
+
+    yield* runGit(policy.projectPath, [
+      "fetch",
+      "origin",
+      pr.baseRefName || policy.defaultBranch,
+      `+refs/pull/${pr.number}/head:${prRef}`,
+    ]);
+
+    const filesRes = yield* runGit(policy.projectPath, [
+      "diff",
+      "--name-only",
+      `${baseRef}...${prRef}`,
+    ]);
+    const changedFiles = filesRes.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const diffRes = yield* runGit(policy.projectPath, ["diff", `${baseRef}...${prRef}`]);
+    const protectedFiles = findProtectedPaths(changedFiles, policy);
+
+    const renovateExempt =
+      protectedFiles.length > 0 &&
+      policy.renovateUsesExemption &&
+      isRenovateBot(pr.author) &&
+      isRenovateUsesOnlyDiff(changedFiles, diffRes.stdout);
+
+    // Compute a stable verbatim patch-id for carry-review across pure base merges/rebases.
+    const patchRes = yield* runGit(
+      policy.projectPath,
+      ["diff", "--no-color", "--binary", `${baseRef}...${prRef}`],
+      { allowFailure: true },
+    );
+    let patchId = "";
+    if (patchRes.exitCode === 0 && patchRes.stdout.length > 0) {
+      const { createHash } = yield* Effect.tryPromise(() => import("node:crypto"));
+      // Normalize hunk line numbers (`@@ -a,b +c,d @@`) so pure base-branch shifts produce identical digests.
+      const normalizedPatch = patchRes.stdout
+        .split("\n")
+        .filter((line) => !line.startsWith("index ") && !line.startsWith("@@ "))
+        .join("\n");
+      patchId = createHash("sha256").update(normalizedPatch).digest("hex");
+    }
+
+    return {
+      headSha: pr.headRefOid,
+      patchId,
+      changedFiles,
+      protectedFiles,
+      renovateExempt,
+    };
+  });
+}
+
+export function clearWorkingLabel(repo: string, issueNumber: number): T3WorkflowTypes.Effect<void> {
+  return editIssueLabels(repo, issueNumber, { remove: [WORKFLOW_LABELS.agentWorking] });
+}
