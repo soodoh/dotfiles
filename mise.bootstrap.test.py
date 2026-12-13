@@ -992,6 +992,11 @@ class MiseConfigurationTests(unittest.TestCase):
                     antigravity = applied["providerInstances"]["antigravity"]["config"]
                     self.assertEqual(antigravity["authMethod"], expected_antigravity)
                     self.assertEqual(antigravity["apiKey"], "\u2022\u2022\u2022\u2022\u2022\u2022")
+                    # T3 Code blocks Gemini Enterprise (oauth-business) setup unless both
+                    # gcpProject and gcpLocation are configured.
+                    if antigravity["authMethod"] == "oauth-business":
+                        self.assertTrue(antigravity.get("gcpProject"))
+                        self.assertTrue(antigravity.get("gcpLocation"))
                     self.assertEqual(
                         applied["providerInstances"]["antigravity"]["environment"],
                         common_settings["providerInstances"]["antigravity"]["environment"],

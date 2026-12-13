@@ -17,7 +17,9 @@
     "antigravity": {
       "displayName": "Antigravity (Work)",
       "config": {
-        "authMethod": "oauth-business"
+        "authMethod": "oauth-business",
+        "gcpProject": "gemini-enterprise-poc-478221",
+        "gcpLocation": "global"
       }
     },
     "antigravity-personal": {
