@@ -13,10 +13,12 @@ import {
   isRenovateBot,
   isRenovateUsesOnlyDiff,
   isStrongTier,
+  isTrustedIssueAuthor,
   isTrustedOperator,
   isTrustedPrAuthor,
   MANAGED_REPOS,
   needsAutoTriage,
+  parsePrNumberFromRunKey,
 } from "./workflows/_lib/config.ts";
 import {
   extractClosingIssueNumbers,
@@ -104,6 +106,35 @@ describe("t3 workflows config & guardrails", () => {
       ),
       true,
     );
+
+    // Retired GitHub App (`app/`) issues are trusted ONLY when carrying repo-write-gated `ready-for-agent`.
+    assert.equal(
+      isTrustedIssueAuthor({ author: "app/", labels: ["ready-for-agent", "model:opus"] }, openfit),
+      true,
+    );
+    assert.equal(
+      isTrustedIssueAuthor({ author: "app/", labels: ["ready-for-human"] }, openfit),
+      false,
+    );
+    assert.equal(isTrustedIssueAuthor({ author: "app/", labels: [] }, openfit), false);
+    assert.equal(
+      isTrustedIssueAuthor({ author: "random-user", labels: ["ready-for-agent"] }, openfit),
+      false,
+    );
+    assert.equal(
+      isTrustedIssueAuthor({ author: "soodoh", labels: [] }, openfit),
+      true,
+    );
+
+    assert.equal(
+      parsePrNumberFromRunKey("pr/soodoh/openbudget#322/8edd1460780bb295", "soodoh/openbudget"),
+      322,
+    );
+    assert.equal(
+      parsePrNumberFromRunKey("pr/soodoh/openfit#174/417b5910", "soodoh/openbudget"),
+      null,
+    );
+    assert.equal(parsePrNumberFromRunKey("pr/soodoh/openbudget#abc/sha", "soodoh/openbudget"), null);
   });
 
   it("detects Protected Paths and enforces strict Renovate uses:-only exemption", () => {

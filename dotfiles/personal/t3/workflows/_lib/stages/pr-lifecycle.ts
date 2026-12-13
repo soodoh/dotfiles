@@ -3,7 +3,7 @@ import {
   DEFAULT_BUDGETS,
   getRepoPolicy,
   isRenovateBot,
-  isTrustedOperator,
+  isTrustedIssueAuthor,
   isTrustedPrAuthor,
   WORKFLOW_LABELS,
 } from "../config.ts";
@@ -15,6 +15,7 @@ import {
   findOpenPrForIssue,
   getFailedChecksSummary,
   getIssueRelations,
+  getPrState,
   inspectPrDiff,
   listOpenIssues,
   pushAndCreatePr,
@@ -613,6 +614,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           (!trustedAuthor && !renovateAuthor);
 
         if (requiresHumanApproval) {
+          const stateBeforeApproval = yield* step(
+            `verify-open-before-approval-${round}`,
+            { returns: Schema.String },
+            getPrState(policy.repo, payload.prNumber),
+          );
+          if (stateBeforeApproval && stateBeforeApproval !== "OPEN") {
+            return yield* stop(`PR #${pr.number} is already ${stateBeforeApproval}`);
+          }
+
           const reasons: string[] = [];
           if (verdict === "human") reasons.push("reviewer requested human judgment");
           if (touchedProtected) {
@@ -694,11 +704,43 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         // 7. Squash-merge PR and trigger post-merge cleanup + unblock!
-        yield* step(
-          `merge-pr-${round}`,
-          { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-          pullRequests.act(prRef, "merge", { mergeMethod: "squash" }),
+        const stateBeforeMerge = yield* step(
+          `verify-open-before-merge-${round}`,
+          { returns: Schema.String },
+          getPrState(policy.repo, payload.prNumber),
         );
+        if (stateBeforeMerge === "CLOSED") {
+          return yield* stop(`PR #${pr.number} was closed externally`);
+        }
+
+        if (stateBeforeMerge !== "MERGED") {
+          const mergeAttempt = yield* step.try(
+            `merge-pr-${round}`,
+            { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
+            pullRequests.act(prRef, "merge", { mergeMethod: "squash" }),
+          );
+
+          if (mergeAttempt.outcome === "failed") {
+            const afterMergeErr = yield* step(
+              `verify-after-merge-error-${round}`,
+              { returns: PrSnapshotSchema },
+              viewPr(policy.repo, payload.prNumber),
+            );
+            if (afterMergeErr.state === "CLOSED") {
+              return yield* stop(`PR #${pr.number} was closed externally`);
+            }
+            if (afterMergeErr.state !== "MERGED") {
+              if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
+                continue;
+              }
+              yield* step(
+                `merge-pr-failed-${round}`,
+                { returns: Schema.Void },
+                Effect.fail(new Error(mergeAttempt.reason)),
+              );
+            }
+          }
+        }
 
         yield* step(
           `post-merge-unblock-${round}`,
@@ -734,7 +776,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 25,
               );
               for (const candidate of readyIssues) {
-                if (!isTrustedOperator(candidate.author, policy)) continue;
+                if (!isTrustedIssueAuthor(candidate, policy)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.spec)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
                 const relations = yield* getIssueRelations(policy.repo, candidate.number);

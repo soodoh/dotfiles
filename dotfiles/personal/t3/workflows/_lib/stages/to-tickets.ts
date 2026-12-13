@@ -1,4 +1,4 @@
-import { getRepoPolicy, isTrustedOperator, MAX_AUTO_TICKETS, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isTrustedIssueAuthor, MAX_AUTO_TICKETS, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   clearWorkingLabel,
@@ -70,7 +70,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       );
       yield* subject(issue.url);
 
-      if (issue.state !== "OPEN" || !isTrustedOperator(issue.author, policy)) {
+      if (issue.state !== "OPEN" || !isTrustedIssueAuthor(issue, policy)) {
         return yield* skip(`spec #${issue.number} not open or not authored by trusted operator`);
       }
 

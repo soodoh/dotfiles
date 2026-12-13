@@ -1,7 +1,7 @@
 import {
   getEnabledRepos,
   isRenovateBot,
-  isTrustedOperator,
+  isTrustedIssueAuthor,
   isTrustedPrAuthor,
   WORKFLOW_LABELS,
 } from "../config.ts";
@@ -57,7 +57,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               30,
             );
             for (const issue of readyIssues) {
-              if (!isTrustedOperator(issue.author, policy)) continue;
+              if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 

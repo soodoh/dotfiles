@@ -563,6 +563,19 @@ export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhP
   });
 }
 
+/**
+ * Best-effort PR state check (`"OPEN"`, `"MERGED"`, `"CLOSED"`, or `""` on transient failure).
+ */
+export function getPrState(repo: string, number: number): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["pr", "view", String(number), "-R", repo, "--json", "state", "--jq", ".state"],
+      { allowFailure: true },
+    );
+    return res.exitCode === 0 ? res.stdout.trim().toUpperCase() : "";
+  });
+}
+
 export function listPrComments(
   repo: string,
   number: number,

@@ -1,4 +1,4 @@
-import { getRepoPolicy, isStrongTier, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
@@ -89,7 +89,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
         return yield* skip(`issue #${issue.number} already has agent-working label`);
       }
-      if (!isTrustedOperator(issue.author, policy)) {
+      if (!isTrustedIssueAuthor(issue, policy)) {
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);
       }
 

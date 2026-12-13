@@ -256,6 +256,41 @@ export function isTrustedOperator(login: string, policy: RepoPolicy): boolean {
 }
 
 /**
+ * Trust check for issues eligible for unattended execution (`to-tickets` / `implement`):
+ * - Standard trusted operators (`soodoh`, `app/soodoh-agent`, etc.) are always trusted.
+ * - After retiring a GitHub App, GitHub's GraphQL API reports its historical issues as
+ *   `author.login = "app/"`. Trust those ONLY when the issue already carries the
+ *   repo-write-gated `ready-for-agent` label (external users cannot apply labels).
+ */
+export function isTrustedIssueAuthor(
+  issue: {
+    readonly author: string;
+    readonly labels: ReadonlyArray<string>;
+  },
+  policy: RepoPolicy,
+): boolean {
+  if (isTrustedOperator(issue.author, policy)) return true;
+  return (
+    normalizeLogin(issue.author) === "app/" &&
+    issue.labels.includes(WORKFLOW_LABELS.readyForAgent)
+  );
+}
+
+/**
+ * Extracts the PR number from a `pr-lifecycle` idempotency key (`pr/<owner>/<repo>#<num>/<sha>`).
+ */
+export function parsePrNumberFromRunKey(key: string, repo: string): number | null {
+  const prefix = `pr/${repo}#`;
+  if (!key.startsWith(prefix)) return null;
+  const rest = key.slice(prefix.length);
+  const slashIdx = rest.indexOf("/");
+  const numStr = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  if (!/^\d+$/.test(numStr)) return null;
+  const num = Number(numStr);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+/**
  * Trust check for PR authors:
  * - Standard trusted operators (`soodoh`, `app/soodoh-agent`, etc.) are always trusted.
  * - After retiring a GitHub App, GitHub's GraphQL API reports its historical PRs as

@@ -1,12 +1,14 @@
 import {
   getEnabledRepos,
-  isTrustedOperator,
+  isTrustedIssueAuthor,
   needsAutoTriage,
+  parsePrNumberFromRunKey,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
   findOpenPrForIssue,
   getIssueRelations,
+  getPrState,
   listOpenIssues,
   listOpenPrs,
 } from "../github.ts";
@@ -38,7 +40,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
         return yield* skip("no enabled repos configured");
       }
 
-      const dispatched = yield* step(
+      const dispatchAttempt = yield* step.try(
         "poll-and-dispatch",
         {
           returns: Schema.Struct({
@@ -47,7 +49,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             implementStarted: Schema.Number,
             prStarted: Schema.Number,
             supersededCancelled: Schema.Number,
+            stalePrCancelled: Schema.Number,
           }),
+          retry: { times: 2, schedule: Schedule.exponential("5 seconds") },
         },
         Effect.gen(function* () {
           let triageStarted = 0;
@@ -55,6 +59,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
           let implementStarted = 0;
           let prStarted = 0;
           let supersededCancelled = 0;
+          let stalePrCancelled = 0;
 
           for (const policy of enabledRepos) {
             const openIssues = yield* listOpenIssues(policy.repo, undefined, 50);
@@ -86,7 +91,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
             );
             for (const issue of readyIssues) {
-              if (!isTrustedOperator(issue.author, policy)) continue;
+              if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 
@@ -138,9 +143,11 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
             }
 
-            // 3. Open PRs: start per-head-SHA lifecycle and cancel superseded runs (respecting self-pushes!).
+            // 3. Open PRs: start per-head-SHA lifecycle, cancel superseded runs (respecting self-pushes!),
+            //    and cancel stale active/paused runs whose PR was externally merged or closed.
             if (registry.prLifecycle) {
-              const openPrs = yield* listOpenPrs(policy.repo, 30);
+              const openPrs = yield* listOpenPrs(policy.repo, 50);
+              const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
               for (const pr of openPrs) {
                 if (pr.isDraft) continue;
 
@@ -188,6 +195,29 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 );
                 prStarted++;
               }
+
+              // Reconcile active/paused pr-lifecycle runs whose PR is no longer open (e.g. manually merged/closed).
+              const repoPrRuns = yield* runs({
+                workflow: registry.prLifecycle,
+                keyPrefix: `pr/${policy.repo}#`,
+                limit: 50,
+              });
+              const prStateCache = new Map<number, string>();
+              for (const activeRun of repoPrRuns) {
+                if (!isActiveStatus(activeRun.status)) continue;
+                const prNum = parsePrNumberFromRunKey(activeRun.key, policy.repo);
+                if (!prNum || openPrNumbers.has(prNum)) continue;
+
+                let state = prStateCache.get(prNum);
+                if (state === undefined) {
+                  state = yield* getPrState(policy.repo, prNum);
+                  prStateCache.set(prNum, state);
+                }
+                if (state && state !== "OPEN") {
+                  yield* cancel(activeRun.id, `PR #${prNum} is ${state}`);
+                  stalePrCancelled++;
+                }
+              }
             }
           }
 
@@ -197,16 +227,23 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             implementStarted,
             prStarted,
             supersededCancelled,
+            stalePrCancelled,
           };
         }),
       );
+
+      if (dispatchAttempt.outcome === "failed") {
+        return yield* skip(`transient poll error: ${dispatchAttempt.reason}`);
+      }
+      const dispatched = dispatchAttempt.value;
 
       // Keep quiet idle polls out of the main Runs list (`skip` hides them cleanly).
       const total =
         dispatched.triageStarted +
         dispatched.toTicketsStarted +
         dispatched.implementStarted +
-        dispatched.prStarted;
+        dispatched.prStarted +
+        dispatched.stalePrCancelled;
       if (total === 0) {
         return yield* skip("no new work detected");
       }
