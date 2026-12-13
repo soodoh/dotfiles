@@ -16,11 +16,8 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerToTicketsWorkflow(
-  registry: WorkflowRegistry,
-  workflowName = "to-tickets",
-) {
-  const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
+export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs } = T3;
 
   const DraftTicketSchema = Schema.Struct({
     draftId: Schema.String,
@@ -49,7 +46,7 @@ export function registerToTicketsWorkflow(
   });
 
   return workflow(
-    workflowName,
+    "to-tickets",
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
@@ -273,6 +270,18 @@ export function registerToTicketsWorkflow(
           Effect.gen(function* () {
             for (const ticket of created) {
               if (!ticket.unblocked) continue;
+              const activeImpl = yield* runs({
+                workflow: implWorkflow,
+                keyPrefix: `implement/${policy.repo}#${ticket.number}/`,
+                limit: 10,
+              });
+              if (
+                activeImpl.some(
+                  (r) => r.status === "running" || r.status === "waiting" || r.status === "paused",
+                )
+              ) {
+                continue;
+              }
               yield* start(
                 implWorkflow,
                 { repo: policy.repo, issueNumber: ticket.number, reason: "to-tickets" },

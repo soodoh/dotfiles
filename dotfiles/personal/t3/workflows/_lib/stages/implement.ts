@@ -19,10 +19,7 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerImplementWorkflow(
-  registry: WorkflowRegistry,
-  workflowName = "implement",
-) {
+export function registerImplementWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
@@ -58,7 +55,7 @@ export function registerImplementWorkflow(
   });
 
   return workflow(
-    workflowName,
+    "implement",
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),

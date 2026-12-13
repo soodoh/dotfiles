@@ -31,11 +31,8 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerPrLifecycleWorkflow(
-  registry: WorkflowRegistry,
-  workflowName = "pr-lifecycle",
-) {
-  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, store, pullRequests } =
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store, pullRequests } =
     T3;
 
   const PrSnapshotSchema = Schema.Struct({
@@ -100,7 +97,7 @@ export function registerPrLifecycleWorkflow(
   });
 
   return workflow(
-    workflowName,
+    "pr-lifecycle",
     {
       version: 1,
       payload: PrTargetPayloadSchema(),
@@ -744,6 +741,18 @@ export function registerPrLifecycleWorkflow(
                 if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
                 const existing = yield* findOpenPrForIssue(policy.repo, candidate.number);
                 if (existing) continue;
+                const activeImpl = yield* runs({
+                  workflow: implWorkflow,
+                  keyPrefix: `implement/${policy.repo}#${candidate.number}/`,
+                  limit: 10,
+                });
+                if (
+                  activeImpl.some(
+                    (r) => r.status === "running" || r.status === "waiting" || r.status === "paused",
+                  )
+                ) {
+                  continue;
+                }
                 yield* start(
                   implWorkflow,
                   { repo: policy.repo, issueNumber: candidate.number, reason: `unblocked-by-pr-${pr.number}` },

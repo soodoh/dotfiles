@@ -15,7 +15,7 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerTriageWorkflow(registry: WorkflowRegistry, workflowName = "triage") {
+export function registerTriageWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
 
   const TriageResultSchema = Schema.Struct({
@@ -40,7 +40,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry, workflowName 
   });
 
   return workflow(
-    workflowName,
+    "triage",
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),

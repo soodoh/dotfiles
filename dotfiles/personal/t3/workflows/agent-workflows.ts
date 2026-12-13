@@ -27,14 +27,6 @@ registry.retro = registerRetroWorkflow(registry);
 registry.dispatcher = registerDispatcherWorkflow(registry);
 registry.smoke = registerSmokeWorkflow();
 
-// Passive trigger-less aliases so in-flight `aw-*` runs finish cleanly after the rename.
-// Safe to delete once all `aw-*` runs reach a terminal state.
-const legacyAliases = [
-  registerToTicketsWorkflow(registry, "aw-to-tickets"),
-  registerImplementWorkflow(registry, "aw-implement"),
-  registerPrLifecycleWorkflow(registry, "aw-pr-lifecycle"),
-];
-
 export default [
   registry.triage,
   registry.toTickets,
@@ -44,5 +36,4 @@ export default [
   registry.retro,
   registry.dispatcher,
   registry.smoke,
-  ...legacyAliases,
 ];
