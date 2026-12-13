@@ -182,7 +182,8 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 	expect(
 		stripVTControlCharacters(run(model("claude-opus-5-5[1m]"), proxy)),
 	).toBe(`\uEC82 Opus 5.5 (27% 61%)${SEP}${CTX} ?`);
-	// Picker labels carry no provider; a provider suffix the icon repeats goes.
+	// Picker labels carry no provider; a provider suffix the icon repeats goes,
+	// even before a trailing context suffix or while Copilot is disabled in /v1/models.
 	expect(
 		stripVTControlCharacters(
 			run(
@@ -197,6 +198,20 @@ test("shows the billing provider's usage from the shared snapshot", async () => 
 			),
 		),
 	).toBe(`\uF09B GPT-6.2 Sol (31%)${SEP}${CTX} ?`);
+	expect(
+		stripVTControlCharacters(
+			run(
+				JSON.stringify({
+					model: {
+						id: "copilot/claude-sonnet-5.5",
+						display_name: "Sonnet 5.5 (Copilot) (1M context)",
+					},
+					context_window: null,
+				}),
+				proxy,
+			),
+		),
+	).toBe(`\uF09B Sonnet 5.5 (1M context) (31%)${SEP}${CTX} ?`);
 	// A model the proxy catalog doesn't list is never guessed.
 	expect(stripVTControlCharacters(run(model("unknown"), proxy))).toBe(
 		`\uEC19 Opus 5.5${SEP}${CTX} ?`,

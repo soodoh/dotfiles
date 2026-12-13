@@ -324,8 +324,16 @@ export class UsageService {
 		const now = this.now();
 		const age = now - (state.routes?.fetchedAt ?? 0);
 		if (!force && age < this.config.refreshMinutes * 60_000) return;
+		const managementBlocked = PROVIDER_IDS.some(
+			(id) =>
+				PROVIDERS[id].source === "cliproxyapi" &&
+				state.providers[id]?.auth !== undefined,
+		);
 		try {
-			state.routes = { fetchedAt: now, models: await cliproxy.models() };
+			state.routes = {
+				fetchedAt: now,
+				models: await cliproxy.models({ allowManagement: !managementBlocked }),
+			};
 		} catch {
 			// Keep the last catalog; attribution is best effort.
 		}

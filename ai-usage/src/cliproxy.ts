@@ -255,7 +255,9 @@ export class Cliproxy {
 	 * `claude-…` ids it decodes on request, and Claude Code reports those as the
 	 * session model. Both catalogs map to the same owners.
 	 */
-	async models(): Promise<Record<string, ProviderId>> {
+	async models(
+		options: { allowManagement?: boolean } = {},
+	): Promise<Record<string, ProviderId>> {
 		if (!this.apiKey) return {};
 		const catalogs = await Promise.all([
 			this.catalog({}),
@@ -264,12 +266,74 @@ export class Cliproxy {
 				"User-Agent": "claude-cli/2.1.332 (external, cli)",
 			}),
 		]);
-		return Object.assign({}, ...catalogs);
+		const models: Record<string, ProviderId> = {};
+		const seen = new Set<string>();
+		for (const catalog of catalogs) {
+			Object.assign(models, catalog.models);
+			for (const id of catalog.ids) seen.add(id);
+		}
+		const unmapped = new Set([...seen].filter((id) => !(id in models)));
+		if (unmapped.size > 0 && options.allowManagement !== false) {
+			Object.assign(models, await this.resolveUnmappedModels(unmapped));
+		}
+		return models;
+	}
+
+	/**
+	 * CLIProxyAPI's `/v1/models` can keep a stale `owned_by` (e.g. `antigravity`
+	 * for `claude-opus-5-5` even after Antigravity is removed). Check active
+	 * credentials' own model lists to attribute any model `/v1/models` left
+	 * without a recognized owner.
+	 */
+	private async resolveUnmappedModels(
+		unmapped: Set<string>,
+	): Promise<Record<string, ProviderId>> {
+		const resolved: Record<string, ProviderId> = {};
+		try {
+			const credentials = await this.credentials();
+			const representative = new Map<ProviderId, CliproxyCredential>();
+			for (const credential of credentials) {
+				if (credential.disabled || credential.signIn) continue;
+				const owner = OWNERS[credential.provider];
+				if (owner && !representative.has(owner))
+					representative.set(owner, credential);
+			}
+			const lists = await Promise.all(
+				[...representative.entries()].map(async ([owner, credential]) => {
+					try {
+						const body = await expectJson(
+							await this.management(
+								`/v0/management/auth-files/models?name=${encodeURIComponent(credential.name)}`,
+								{},
+								{ retry: false },
+							),
+						);
+						const ids = (
+							isRecord(body) && Array.isArray(body.models) ? body.models : []
+						).flatMap((item) => {
+							const id = isRecord(item) ? nonEmptyString(item.id) : undefined;
+							return id ? [id] : [];
+						});
+						return { owner, ids };
+					} catch {
+						return { owner, ids: [] as string[] };
+					}
+				}),
+			);
+			for (const { owner, ids } of lists) {
+				for (const id of ids) {
+					if (unmapped.has(id) && !(id in resolved)) resolved[id] = owner;
+				}
+			}
+		} catch {
+			// Best effort: never drop `/v1/models` routes on a management error.
+		}
+		return resolved;
 	}
 
 	private async catalog(
 		headers: Record<string, string>,
-	): Promise<Record<string, ProviderId>> {
+	): Promise<{ models: Record<string, ProviderId>; ids: string[] }> {
 		const body = await expectJson(
 			await send(this.fetchImpl, `${this.root}/v1/models`, {
 				headers: {
@@ -281,14 +345,17 @@ export class Cliproxy {
 			{ authStatuses: [401, 403], authReason: "CLIProxyAPI API key rejected" },
 		);
 		const models: Record<string, ProviderId> = {};
+		const ids: string[] = [];
 		for (const model of isRecord(body) && Array.isArray(body.data)
 			? body.data
 			: []) {
 			if (!isRecord(model)) continue;
 			const id = nonEmptyString(model.id);
+			if (!id) continue;
+			ids.push(id);
 			const owner = OWNERS[nonEmptyString(model.owned_by)?.toLowerCase() ?? ""];
-			if (id && owner) models[id] = owner;
+			if (owner) models[id] = owner;
 		}
-		return models;
+		return { models, ids };
 	}
 }

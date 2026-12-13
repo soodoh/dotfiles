@@ -71,12 +71,18 @@ describe("refresh through CLIProxyAPI", () => {
 				models: [
 					{ id: "gpt-6.2-sol", owned_by: "openai" },
 					{ id: "copilot/gpt-6.2-sol", owned_by: "copilot" },
-					{ id: "claude-opus-5-5", owned_by: "anthropic" },
+					// CLIProxyAPI can report a stale owner for Claude models; active credential models recover it.
+					{ id: "claude-opus-5-5", owned_by: "antigravity" },
 					{ id: "mystery", owned_by: "someone" },
 				],
+				credentialModels: {
+					"claude-ccc.json": [
+						{ id: "claude-opus-5-5", owned_by: "anthropic", type: "claude" },
+					],
+				},
 				// Claude Code reports the disguised id as its session model.
 				claudeModels: [
-					{ id: "claude-opus-5-5", owned_by: "anthropic" },
+					{ id: "claude-opus-5-5", owned_by: "antigravity" },
 					{ id: "claude-x-dd-5.5-supo-edualc/tolipoc", owned_by: "copilot" },
 				],
 			}),

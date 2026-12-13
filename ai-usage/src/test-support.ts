@@ -72,6 +72,7 @@ export function cliproxyRoutes(options: {
 	upstream?: Record<string, Upstream>;
 	compatibility?: unknown;
 	files?: Record<string, unknown>;
+	credentialModels?: Record<string, unknown[]>;
 	models?: unknown[];
 	/** The catalog CLIProxyAPI serves Claude Code, with disguised ids. */
 	claudeModels?: unknown[];
@@ -133,6 +134,11 @@ export function cliproxyRoutes(options: {
 		routes[
 			`GET ${CPA}/v8/management/credentials/download?name=${encodeURIComponent(name)}`
 		] = management(() => json(file));
+	}
+	for (const [name, models] of Object.entries(options.credentialModels ?? {})) {
+		routes[
+			`GET ${CPA}/v0/management/auth-files/models?name=${encodeURIComponent(name)}`
+		] = management(() => json({ models }));
 	}
 	return routes;
 }

@@ -229,6 +229,16 @@ function host(url: string | undefined): string | undefined {
 }
 
 /**
+ * Explicit provider prefixes CLIProxyAPI routes by namespace, used when an
+ * upstream is disabled or temporarily absent from `/v1/models`.
+ */
+const PROXY_PREFIXES: Record<string, string> = {
+	copilot: "copilot",
+	"github-copilot": "copilot",
+	openrouter: "openrouter",
+};
+
+/**
  * A harness pointed at the proxy is billed by the upstream that serves its
  * model id (e.g. `copilot/claude-opus-5.5` → Copilot, `claude-opus-5-5` →
  * the Claude subscription). Undefined when the endpoint is not the proxy;
@@ -249,7 +259,14 @@ function routedProvider(
 		return undefined;
 	// Claude Code marks extended context as `model[1m]`.
 	const id = modelId?.trim().replace(/\[[^\]]*\]$/, "");
-	return (id && routes.models[id]) || null;
+	if (!id) return null;
+	if (routes.models[id]) return routes.models[id];
+	const slash = id.indexOf("/");
+	if (slash > 0) {
+		const prefix = PROXY_PREFIXES[id.slice(0, slash).toLowerCase()];
+		if (prefix) return prefix;
+	}
+	return null;
 }
 
 /** The provider whose endpoint a harness points at (LLM Hub, OpenRouter). */
@@ -361,9 +378,13 @@ function usageThroughEndpoint(
  */
 export function modelLabel(name: string, view: UsageView | undefined): string {
 	const label = name.replace(/^Claude /, "");
-	const suffix = view?.name && ` (${view.name})`;
-	return suffix && label.endsWith(suffix)
-		? label.slice(0, -suffix.length)
+	if (!view?.name) return label;
+	const tag = ` (${view.name})`;
+	if (label.endsWith(tag)) return label.slice(0, -tag.length);
+	// Claude Code can append another parenthetical (e.g. `(1M context)`) after a picker label.
+	const index = label.indexOf(`${tag} (`);
+	return index >= 0
+		? label.slice(0, index) + label.slice(index + tag.length)
 		: label;
 }
 
