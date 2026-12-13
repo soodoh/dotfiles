@@ -16,7 +16,10 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
+export function registerToTicketsWorkflow(
+  registry: WorkflowRegistry,
+  workflowName = "to-tickets",
+) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
 
   const DraftTicketSchema = Schema.Struct({
@@ -46,7 +49,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
   });
 
   return workflow(
-    "aw-to-tickets",
+    workflowName,
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),

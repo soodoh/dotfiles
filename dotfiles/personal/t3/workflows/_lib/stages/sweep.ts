@@ -2,6 +2,7 @@ import {
   getEnabledRepos,
   isRenovateBot,
   isTrustedOperator,
+  isTrustedPrAuthor,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
@@ -16,7 +17,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, start, Tick } = T3;
 
   return workflow(
-    "aw-sweep",
+    "sweep",
     {
       version: 1,
       payload: Tick,
@@ -61,7 +62,9 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 
               const relations = yield* getIssueRelations(policy.repo, issue.number);
-              if (relations.subIssueCount > 0) continue;
+              if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
+              const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
+              if (existingPr) continue;
 
               const isSpec = issue.labels.includes(WORKFLOW_LABELS.spec);
               if (isSpec) {
@@ -78,10 +81,6 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
                 }
                 continue;
               }
-
-              if (relations.openBlockers.length > 0) continue;
-              const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
-              if (existingPr) continue;
 
               if (registry.implement) {
                 yield* start(
@@ -101,7 +100,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               const openPrs = yield* listOpenPrs(policy.repo, 30);
               for (const pr of openPrs) {
                 if (pr.isDraft) continue;
-                if (!isTrustedOperator(pr.author, policy) && !isRenovateBot(pr.author)) continue;
+                if (!isTrustedPrAuthor(pr, policy) && !isRenovateBot(pr.author)) continue;
                 yield* start(
                   registry.prLifecycle,
                   {

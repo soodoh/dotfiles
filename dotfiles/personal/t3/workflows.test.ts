@@ -411,27 +411,34 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 8);
-      assert.equal(mod.default.length, 8);
+      assert.equal(registered.length, 12);
+      assert.equal(mod.default.length, 12);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
-        "aw-dispatcher",
         "aw-implement",
         "aw-pr-lifecycle",
-        "aw-retro",
-        "aw-smoke",
-        "aw-sweep",
         "aw-to-tickets",
         "aw-triage",
+        "dispatcher",
+        "implement",
+        "pr-lifecycle",
+        "retro",
+        "smoke",
+        "sweep",
+        "to-tickets",
+        "triage",
       ]);
 
-      // Verify unique (name, version) pairs and expected triggers.
+      // Verify unique (name, version) pairs and expected triggers on primary workflows only.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 8);
-      assert.equal(registered.find((w) => w.name === "aw-dispatcher")?.triggers.length, 1);
-      assert.equal(registered.find((w) => w.name === "aw-sweep")?.triggers.length, 1);
-      assert.equal(registered.find((w) => w.name === "aw-retro")?.triggers.length, 1);
+      assert.equal(keys.size, 12);
+      assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
+      assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
+      assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
+      for (const legacy of ["aw-implement", "aw-pr-lifecycle", "aw-to-tickets", "aw-triage"]) {
+        assert.equal(registered.find((w) => w.name === legacy)?.triggers.length, 0);
+      }
     } finally {
       Object.assign(g, previous);
     }

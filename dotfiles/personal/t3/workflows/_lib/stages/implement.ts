@@ -19,7 +19,10 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerImplementWorkflow(registry: WorkflowRegistry) {
+export function registerImplementWorkflow(
+  registry: WorkflowRegistry,
+  workflowName = "implement",
+) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
@@ -55,7 +58,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
   });
 
   return workflow(
-    "aw-implement",
+    workflowName,
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
@@ -85,6 +88,9 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       }
       if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
         return yield* skip(`issue #${issue.number} is labeled spec (must go through to-tickets)`);
+      }
+      if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
+        return yield* skip(`issue #${issue.number} already has agent-working label`);
       }
       if (!isTrustedOperator(issue.author, policy)) {
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);

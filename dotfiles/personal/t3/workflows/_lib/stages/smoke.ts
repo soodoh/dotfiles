@@ -22,7 +22,7 @@ export function registerSmokeWorkflow() {
   });
 
   return workflow(
-    "aw-smoke",
+    "smoke",
     {
       version: 1,
       payload: SmokePayloadSchema,

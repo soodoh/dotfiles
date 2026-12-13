@@ -43,7 +43,7 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
   });
 
   return workflow(
-    "aw-retro",
+    "retro",
     {
       version: 1,
       payload: Tick,

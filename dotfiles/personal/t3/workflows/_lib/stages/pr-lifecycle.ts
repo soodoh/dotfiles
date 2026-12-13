@@ -30,7 +30,10 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
+export function registerPrLifecycleWorkflow(
+  registry: WorkflowRegistry,
+  workflowName = "pr-lifecycle",
+) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start, store, pullRequests } =
     T3;
 
@@ -96,7 +99,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
   });
 
   return workflow(
-    "aw-pr-lifecycle",
+    workflowName,
     {
       version: 1,
       payload: PrTargetPayloadSchema(),
