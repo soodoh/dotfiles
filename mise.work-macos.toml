@@ -139,6 +139,7 @@ fi
 "~/.pi/agent/AGENTS.md" = "dotfiles/work/pi/agent/AGENTS.md"
 "~/.agents" = "dotfiles/work/agents"
 "~/.config/claude-code/profile" = "dotfiles/work/claude"
+"~/.local/bin/ccl" = "dotfiles/work/claude/ccl"
 # Claude Code rewrites settings.json (and replaces any link) at runtime, so mise
 # merges only the keys it owns; runtime preferences are seeded once.
 "~/.claude/settings.json/shared" = { source = "dotfiles/work/claude/settings.json", merge = true }

@@ -960,6 +960,10 @@ class MiseConfigurationTests(unittest.TestCase):
             }))
             common_settings = json.loads((ROOT / "dotfiles/common/t3/settings.json").read_text())
             common_client = json.loads((ROOT / "dotfiles/common/t3/client-settings.json").read_text())
+            profile_settings = {
+                "work-macos": json.loads((ROOT / "dotfiles/work/t3/settings.json").read_text()),
+                "personal,personal-macos": json.loads((ROOT / "dotfiles/personal/t3/settings.json").read_text()),
+            }
             for mise_env in ("work-macos", "personal,personal-macos"):
                 with self.subTest(profile=mise_env):
                     result = subprocess.run(
@@ -979,16 +983,41 @@ class MiseConfigurationTests(unittest.TestCase):
                         applied["providerInstances"]["codex"]["enabled"],
                         common_settings["providerInstances"]["codex"]["enabled"],
                     )
-                    antigravity = applied["providerInstances"]["antigravity"]["config"]
-                    self.assertEqual(
-                        antigravity["authMethod"],
-                        common_settings["providerInstances"]["antigravity"]["config"]["authMethod"],
+                    expected_antigravity = (
+                        profile_settings[mise_env]["providerInstances"]["antigravity"]["config"]["authMethod"]
                     )
+                    antigravity = applied["providerInstances"]["antigravity"]["config"]
+                    self.assertEqual(antigravity["authMethod"], expected_antigravity)
                     self.assertEqual(antigravity["apiKey"], "\u2022\u2022\u2022\u2022\u2022\u2022")
+                    self.assertEqual(
+                        applied["providerInstances"]["antigravity"]["environment"],
+                        common_settings["providerInstances"]["antigravity"]["environment"],
+                    )
+                    if mise_env == "work-macos":
+                        self.assertEqual(
+                            applied["providerInstances"]["antigravity-personal"]["config"]["authMethod"],
+                            "oauth-personal",
+                        )
+                        llm_hub = applied["providerInstances"]["claudeAgent-llm-hub"]["config"]
+                        self.assertEqual(llm_hub["binaryPath"], "ccl")
+                        self.assertIn("ccl.settings.json", llm_hub["launchArgs"])
                     applied_client = json.loads(client_settings.read_text())
                     self.assertEqual(applied_client["onboardingCompletedAt"], "2026-12-12T23:03:05.553Z")
                     self.assertEqual(applied_client["favorites"], ["local-favorite"])
                     self.assertEqual(applied_client["confirmQuit"], common_client["confirmQuit"])
+                    claude_prefs = applied_client["providerModelPreferences"]["claudeAgent"]
+                    self.assertEqual(
+                        claude_prefs["hiddenModels"],
+                        common_client["providerModelPreferences"]["claudeAgent"]["hiddenModels"],
+                    )
+                    if mise_env == "work-macos":
+                        self.assertTrue(claude_prefs["modelOrder"][0].startswith("copilot/"))
+                        self.assertIn(
+                            "claude-fable-5-2",
+                            applied_client["providerModelPreferences"]["claudeAgent-llm-hub"]["hiddenModels"],
+                        )
+                    else:
+                        self.assertTrue(claude_prefs["modelOrder"][0].startswith("claude-"))
 
     def test_workstation_profiles_require_age_keys(self) -> None:
         mise = shutil.which("mise")

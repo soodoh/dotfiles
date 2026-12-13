@@ -1,10 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	claudePlan,
 	parseAnthropicGrants,
 	parseAnthropicUsage,
 } from "./providers/anthropic";
-import { budgetWeek, parseAntigravityQuota } from "./providers/antigravity";
+import {
+	budgetWeek,
+	normalizeAntigravityModel,
+	parseAntigravityQuota,
+	scanTranscriptSpend,
+} from "./providers/antigravity";
 import { parseCopilotUsage } from "./providers/copilot";
 import {
 	parseLiteLlmBudgetExceeded,
@@ -472,6 +480,118 @@ describe("Antigravity quota", () => {
 			["Claude/GPT 5-hour", "session", true],
 			["Claude/GPT Weekly", "weekly", true],
 		]);
+	});
+
+	test("parses `agy usage --json` output and omits Unix-epoch untouched reset times", () => {
+		const windows = parseAntigravityQuota({
+			status: "SUCCESS",
+			command: {
+				name: "usage",
+				data: {
+					groups: [
+						{
+							name: "Gemini Models",
+							buckets: [
+								{
+									id: "g-5h",
+									name: "5-hour",
+									window: "5h",
+									remaining_fraction: 0.65,
+									reset_time: new Date(NOW + 2 * hour).toISOString(),
+								},
+								{
+									id: "g-wk",
+									name: "Weekly",
+									window: "weekly",
+									remaining_fraction: 1,
+									reset_time: "1970-01-01T00:00:00Z",
+								},
+							],
+						},
+					],
+				},
+			},
+		});
+		expect(windows).toEqual([
+			{
+				id: "g-5h",
+				label: "5-hour",
+				kind: "session",
+				usedPercent: expect.closeTo(35, 6),
+				resetAt: NOW + 2 * hour,
+			},
+			{
+				id: "g-wk",
+				label: "Weekly",
+				kind: "weekly",
+				usedPercent: 0,
+				resetAt: undefined,
+			},
+		]);
+	});
+});
+
+describe("Antigravity local transcript spend", () => {
+	test("normalizes effort and orchestrator variants to base priced ids", () => {
+		expect(normalizeAntigravityModel("gemini-4-neon-high")).toBe(
+			"gemini-4-neon",
+		);
+		expect(normalizeAntigravityModel("gemini-4-hydrogen-xhigh")).toBe(
+			"gemini-4-hydrogen",
+		);
+		expect(normalizeAntigravityModel("claude-opus-5.5-max")).toBe(
+			"claude-opus-5-5",
+		);
+		expect(normalizeAntigravityModel("gemini-pro-orchestrator")).toBe(
+			"gemini-4-carbon",
+		);
+	});
+
+	test("prices uncached, cached, and output tokens within the budget week only", () => {
+		const root = mkdtempSync(join(tmpdir(), "agy-spend-"));
+		try {
+			const logs = join(root, "conv-1", ".system_generated", "logs");
+			mkdirSync(logs, { recursive: true });
+			const start = Date.parse("2026-12-01T08:00:00Z");
+			const end = Date.parse("2026-12-08T08:00:00Z");
+			writeFileSync(
+				join(logs, "transcript.jsonl"),
+				[
+					// Before budget week: ignored.
+					JSON.stringify({
+						created_at: "2026-12-01T07:59:59Z",
+						model: "gemini-4-neon-high",
+						input_tokens: 1_000_000,
+						output_tokens: 1_000_000,
+						cache_read_tokens: 0,
+					}),
+					// Inside week: 1M input ($3) + 2M cache read ($0.30) + 0.5M output ($7.50) = $10.80.
+					JSON.stringify({
+						created_at: "2026-12-02T12:00:00Z",
+						model: "gemini-4-neon-high",
+						input_tokens: 1_000_000,
+						output_tokens: 500_000,
+						cache_read_tokens: 2_000_000,
+					}),
+					// Unknown model: counted as unpriced, not zeroed silently.
+					JSON.stringify({
+						created_at: "2026-12-03T12:00:00Z",
+						model: "mystery-model-high",
+						input_tokens: 1000,
+						output_tokens: 100,
+						cache_read_tokens: 0,
+					}),
+					// Malformed trailing line: skipped.
+					"{partial",
+				].join("\n"),
+			);
+			const spend = scanTranscriptSpend([root], start, end);
+			expect(spend.requests).toBe(2);
+			expect(spend.unpricedRequests).toBe(1);
+			expect(spend.usd).toBeCloseTo(10.8, 6);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

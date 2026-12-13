@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { tryLock } from "./lock";
 import {
 	CPA,
@@ -423,14 +424,6 @@ describe("refresh through CLIProxyAPI", () => {
 });
 
 describe("Antigravity", () => {
-	const LICENSES =
-		"GET https://businessaicode.googleapis.com/v1beta:fetchLicenses";
-	const SUMMARY = (host: string) =>
-		`POST https://${host}/v1internal:retrieveUserQuotaSummary`;
-	const TIER =
-		"POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-	// NOW is Sunday, Dec 6: Docusign's week began Tuesday, Dec 1, at midnight Pacific.
-	const WEEK = "2026-12-01T08:00:00.000Z";
 	const budget = {
 		antigravity: {
 			weeklyBudget: {
@@ -440,234 +433,265 @@ describe("Antigravity", () => {
 			},
 		},
 	};
-	const enterprise = credential("antigravity", "work", {
-		auth_mode: "business_licensed_enterprise",
-		project_id: "work-proj",
-	});
-	const licenses = () =>
-		json({
-			licenses: [
-				// Another project's license is listed first.
-				{ projectId: "other-proj", tierDisplayName: "Other" },
-				{
-					projectId: "work-proj",
-					tierDisplayName: "Gemini Enterprise Standard",
-				},
-			],
-		});
-	const weekly = (id: string, remaining: number) => ({
-		bucketId: id,
-		displayName: "Weekly",
-		window: "weekly",
-		resetTime: new Date(NOW + 3 * 86400_000).toISOString(),
-		remainingFraction: remaining,
-	});
 
-	test("each account reads the usage its sign-in mode defines", async () => {
-		const calls: string[] = [];
-		const log =
-			(name: string, respond: (call: UpstreamCall) => Response) =>
-			(call: UpstreamCall) => {
-				calls.push(`${call.authIndex} ${name}`);
-				return respond(call);
-			};
-		const h = setup({
-			providers: ["antigravity"],
-			settings: budget,
-			routes: cliproxyRoutes({
-				credentials: () => [
-					enterprise,
-					credential("antigravity", "home", {
-						auth_mode: "personal_consumer",
-						project_id: "home-proj",
-					}),
-					credential("antigravity", "odd", { auth_mode: "something_new" }),
-				],
-				// Spend since the week began, from CLIProxyAPI's ledger.
-				spend: {
-					[WEEK]: [
-						{ key: "work", cost_usd: 42.5, requests: 7 },
-						{ key: "home", cost_usd: 9 },
-					],
-				},
-				upstream: {
-					[LICENSES]: log("licenses", licenses),
-					// One host returns part of the account's pools; together they are complete.
-					[SUMMARY("daily-cloudcode-pa.googleapis.com")]: log(
-						"summary",
-						(call) =>
-							JSON.parse(call.data ?? "{}").project === "home-proj"
-								? json({
-										groups: [
-											{
-												displayName: "Claude",
-												buckets: [weekly("claude-weekly", 0.9)],
-											},
-										],
-									})
-								: json({}, 400),
-					),
-					[SUMMARY("daily-cloudcode-pa.sandbox.googleapis.com")]: () =>
-						json({ error: { message: "not here" } }, 404),
-					[SUMMARY("cloudcode-pa.googleapis.com")]: () =>
-						json({
-							groups: [
+	const agyUsageJson = (remaining5h: number, remainingWeekly: number) =>
+		JSON.stringify({
+			status: "SUCCESS",
+			command: {
+				name: "usage",
+				data: {
+					groups: [
+						{
+							name: "Gemini Models",
+							buckets: [
 								{
-									displayName: "Gemini",
-									buckets: [
-										{
-											bucketId: "gemini-5h",
-											displayName: "5-hour",
-											window: "5h",
-											remainingFraction: 0.4,
-										},
-										weekly("gemini-weekly", 0.8),
-									],
+									id: "gemini-5h",
+									name: "5-hour",
+									window: "5h",
+									remaining_fraction: remaining5h,
+									reset_time: new Date(NOW + 2 * 3_600_000).toISOString(),
 								},
 								{
-									displayName: "Claude",
-									buckets: [weekly("claude-weekly", 0.1)],
+									id: "gemini-weekly",
+									name: "Weekly",
+									window: "weekly",
+									remaining_fraction: remainingWeekly,
+									reset_time: new Date(NOW + 3 * 86_400_000).toISOString(),
 								},
 							],
-						}),
-					[TIER]: () => json({ paidTier: { name: "Google AI Pro" } }),
-				},
-			}),
-		});
-		const view = (await h.service.refresh()).providers[0];
-		// An unrecognized sign-in mode is never read as either kind.
-		expect(calls.filter((call) => call.startsWith("odd"))).toEqual([]);
-		// Personal accounts keep Google's own quota, never a dollar budget.
-		expect(calls.filter((call) => call.startsWith("home"))).toContain(
-			"home summary",
-		);
-		expect(view?.accounts.find((a) => a.id === "work")?.popup).toContainEqual({
-			kind: "subtitle",
-			title: "Gemini Enterprise Standard",
-		});
-		expect(view?.accounts.find((a) => a.id === "home")?.popup).toContainEqual({
-			kind: "subtitle",
-			title: "Google AI Pro",
-		});
-		expect(view?.accounts.find((a) => a.id === "odd")?.popup).toContainEqual(
-			expect.objectContaining({
-				kind: "note",
-				value: expect.stringContaining(
-					"Lookup failed: Unsupported Antigravity sign-in: something_new",
-				),
-			}),
-		);
-		// Personal: the Gemini pool is nearest its limit, so it leads; the first
-		// host's Claude numbers win over a later host's; the unsupported account has
-		// none. Work: $42.50 of the $100 weekly budget.
-		expect(view?.brief).toBe("60% 20%, ?, 43%");
-	});
-
-	test("licensed spend counts against the weekly budget and can pass it", async () => {
-		let licenseStatus = 200;
-		const h = setup({
-			providers: ["antigravity"],
-			settings: budget,
-			routes: cliproxyRoutes({
-				credentials: () => [enterprise],
-				spend: {
-					[WEEK]: [
-						{
-							key: "work",
-							cost_usd: 112.5,
-							requests: 1250,
-							unpriced_requests: 3,
 						},
 					],
 				},
-				upstream: {
-					[LICENSES]: () =>
-						licenseStatus === 200
-							? licenses()
-							: json(
-									{
-										error: {
-											code: licenseStatus,
-											status: "PERMISSION_DENIED",
-											message:
-												"Permission 'businessaicode.locations.queryConfiguration' denied on resource '//businessaicode.googleapis.com/projects/work-proj' due to an IAM deny policy",
-										},
-									},
-									licenseStatus,
-								),
-				},
-			}),
+			},
 		});
-		let view = (await h.service.refresh()).providers[0];
+
+	const profileDir = (root: string, instanceId: string) => {
+		const hash = new Bun.CryptoHasher("sha256")
+			.update(instanceId)
+			.digest("hex");
+		return join(
+			root,
+			".t3",
+			"userdata",
+			"providers",
+			"antigravity",
+			hash,
+			"antigravity-acp",
+		);
+	};
+
+	function writeT3Settings(root: string, instances: Record<string, unknown>) {
+		const userdata = join(root, ".t3", "userdata");
+		mkdirSync(userdata, { recursive: true });
+		writeFileSync(
+			join(userdata, "settings.json"),
+			JSON.stringify({ providerInstances: instances }),
+		);
+	}
+
+	function writeToken(dir: string, email: string) {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, "antigravity-oauth-token"),
+			JSON.stringify({ id_token_email: email, access_token: "secret-tok" }),
+		);
+	}
+
+	function writeTranscript(
+		dir: string,
+		conversationId: string,
+		lines: Record<string, unknown>[],
+	) {
+		const logs = join(
+			dir,
+			"brain",
+			conversationId,
+			".system_generated",
+			"logs",
+		);
+		mkdirSync(logs, { recursive: true });
+		writeFileSync(
+			join(logs, "transcript.jsonl"),
+			lines.map((line) => JSON.stringify(line)).join("\n"),
+		);
+	}
+
+	test("work profile reads both T3 Enterprise weekly transcript spend and Personal `agy usage` without CLIProxyAPI", async () => {
+		const invoked: {
+			cmd: string[];
+			env: Record<string, string | undefined>;
+			tokenPresent: boolean;
+		}[] = [];
+		const h = setup({
+			providers: ["antigravity"],
+			env: {
+				GEMINI_API_KEY: "should-strip",
+				GOOGLE_GEMINI_BASE_URL: "https://strip.example",
+			},
+			settings: budget,
+			routes: {},
+			runCommand: async (cmd, options) => {
+				const stagedToken = options.env.HOME
+					? join(
+							options.env.HOME,
+							".gemini",
+							"antigravity-cli",
+							"antigravity-oauth-token",
+						)
+					: "";
+				let tokenPresent = false;
+				try {
+					tokenPresent = readFileSync(stagedToken, "utf8").includes(
+						"secret-tok",
+					);
+				} catch {
+					tokenPresent = false;
+				}
+				invoked.push({ cmd, env: options.env, tokenPresent });
+				return { exitCode: 0, stdout: agyUsageJson(0.4, 0.8), stderr: "" };
+			},
+		});
+		writeT3Settings(h.root, {
+			antigravity: {
+				driver: "antigravity",
+				displayName: "Antigravity (Work)",
+				enabled: true,
+				config: { authMethod: "oauth-business" },
+			},
+			"antigravity-personal": {
+				driver: "antigravity",
+				displayName: "Antigravity (Personal)",
+				enabled: true,
+				config: { authMethod: "oauth-personal" },
+			},
+		});
+		const workDir = profileDir(h.root, "antigravity");
+		const personalDir = profileDir(h.root, "antigravity-personal");
+		writeToken(workDir, "work@docusign.example");
+		writeToken(personalDir, "me@gmail.example");
+		// NOW is Sunday, Dec 6: week began Tuesday Dec 1 08:00Z.
+		// 10M input ($30) + 0.5M output ($7.50) + 10M cache read ($1.50) = $39.00 on gemini-4-neon.
+		writeTranscript(workDir, "c1", [
+			{
+				created_at: "2026-12-03T18:00:00Z",
+				model: "gemini-4-neon-high",
+				input_tokens: 10_000_000,
+				output_tokens: 500_000,
+				cache_read_tokens: 10_000_000,
+			},
+		]);
+		// Personal transcript must never count toward the enterprise budget.
+		writeTranscript(personalDir, "c2", [
+			{
+				created_at: "2026-12-04T18:00:00Z",
+				model: "gemini-4-carbon-high",
+				input_tokens: 20_000_000,
+				output_tokens: 1_000_000,
+				cache_read_tokens: 0,
+			},
+		]);
+
+		const view = (await h.service.refresh()).providers[0];
+		expect(h.calls).toHaveLength(0);
+		expect(invoked).toHaveLength(1);
+		expect(invoked[0]?.cmd).toEqual(["agy", "usage", "--json"]);
+		expect(invoked[0]?.tokenPresent).toBe(true);
+		expect(invoked[0]?.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
+		expect(invoked[0]?.env.GEMINI_API_KEY).toBeUndefined();
+		expect(invoked[0]?.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+
+		const workAccount = view?.accounts.find((a) => a.id === "antigravity");
+		const personalAccount = view?.accounts.find(
+			(a) => a.id === "antigravity-personal",
+		);
+		expect(workAccount?.compact).toEqual({
+			kind: "text",
+			text: "39% (1d20h)",
+			level: "ok",
+		});
+		expect(workAccount?.popup).toContainEqual({
+			kind: "detail",
+			title: "Spent",
+			value: "$39.00 of $100.00",
+		});
+		expect(personalAccount?.compact).toEqual({
+			kind: "fraction",
+			top: "60% (2h)",
+			topLevel: "ok",
+			bottom: "20% (3d)",
+			bottomLevel: "ok",
+			suffix: "",
+		});
+		expect(view?.brief).toBe("39%, 60% 20%");
+		expect(readFileSync(h.paths.snapshot, "utf8")).not.toContain("secret-tok");
+	});
+
+	test("enterprise weekly spend can pass the cap and reports unpriced requests or missing budget", async () => {
+		const h = setup({
+			providers: ["antigravity"],
+			env: {},
+			settings: budget,
+			routes: {},
+		});
+		writeT3Settings(h.root, {
+			antigravity: {
+				driver: "antigravity",
+				enabled: true,
+				config: { authMethod: "oauth-business" },
+			},
+		});
+		const workDir = profileDir(h.root, "antigravity");
+		writeToken(workDir, "work@docusign.example");
+		// 5M output on gemini-4-carbon ($20/M) + 2M input ($8) + 1M output ($20) = $128.00 + 1 unpriced.
+		writeTranscript(workDir, "c1", [
+			{
+				created_at: "2026-12-03T18:00:00Z",
+				model: "gemini-4-carbon-high",
+				input_tokens: 2_000_000,
+				output_tokens: 6_000_000,
+				cache_read_tokens: 0,
+			},
+			{
+				created_at: "2026-12-04T18:00:00Z",
+				model: "future-unpriced-model",
+				input_tokens: 1000,
+				output_tokens: 500,
+				cache_read_tokens: 0,
+			},
+		]);
+		const view = (await h.service.refresh()).providers[0];
 		expect(view?.compact).toEqual({
 			kind: "text",
-			text: "113% (1d20h)",
+			text: "128% (1d20h)",
 			level: "error",
 		});
-		expect(view?.usedPercent).toBe(112.5);
+		expect(view?.usedPercent).toBeCloseTo(128, 6);
 		for (const row of [
-			{ kind: "detail", title: "Weekly budget", value: "113% used" },
-			{ kind: "detail", title: "Spent", value: "$112.50 of $100.00" },
+			{ kind: "detail", title: "Weekly budget", value: "128% used" },
+			{ kind: "detail", title: "Spent", value: "$128.00 of $100.00" },
 			{ kind: "detail", title: "Left", value: "$0.00" },
-			{ kind: "detail", title: "Requests", value: "1,250" },
-			{ kind: "detail", title: "Not priced", value: "3 requests" },
+			{ kind: "detail", title: "Requests", value: "2" },
+			{ kind: "detail", title: "Not priced", value: "1 requests" },
 		] as const) {
 			expect(view?.popup).toContainEqual(row);
 		}
-		// An organization's denial is shown beside the spend, not as a sign-in.
-		licenseStatus = 403;
-		h.advance(5 * 60_000);
-		view = (await h.service.refresh({ force: true })).providers[0];
-		expect(view?.brief).toBe("113%");
-		expect(view?.popup).toContainEqual({
-			kind: "detail",
-			title: "Google",
-			value:
-				"Permission 'businessaicode.locations.queryConfiguration' denied on resource … due to an IAM deny policy",
-		});
-		licenseStatus = 401;
-		h.advance(5 * 60_000);
-		view = (await h.service.refresh({ force: true })).providers[0];
-		expect(view?.popup).toContainEqual(
-			expect.objectContaining({
-				kind: "note",
-				value: expect.stringContaining("Sign in again in CLIProxyAPI"),
-			}),
-		);
-	});
 
-	test("licensed spend needs the cost ledger and a budget; neither is guessed", async () => {
-		const missingPlugin = setup({
-			providers: ["antigravity"],
-			settings: budget,
-			routes: {
-				...cliproxyRoutes({
-					credentials: () => [enterprise],
-					upstream: { [LICENSES]: licenses },
-				}),
-				// CLIProxyAPI answers a route no plugin registered with a bare 404.
-				[`GET ${CPA}/v0/management/cliproxy-costs/v1/summary?group=credential&since=${encodeURIComponent(WEEK)}`]:
-					() => new Response("", { status: 404 }),
-			},
-		});
-		expect(
-			(await missingPlugin.service.refresh()).providers[0]?.popup,
-		).toContainEqual(
-			expect.objectContaining({
-				kind: "note",
-				value: expect.stringContaining(
-					"Install CLIProxyAPI's cliproxy-costs plugin to track spend",
-				),
-			}),
-		);
 		const noBudget = setup({
 			providers: ["antigravity"],
-			routes: cliproxyRoutes({
-				credentials: () => [enterprise],
-				spend: { [WEEK]: [] },
-				upstream: { [LICENSES]: licenses },
-			}),
+			env: {},
+			routes: {},
 		});
+		writeT3Settings(noBudget.root, {
+			antigravity: {
+				driver: "antigravity",
+				enabled: true,
+				config: { authMethod: "oauth-business" },
+			},
+		});
+		writeToken(
+			profileDir(noBudget.root, "antigravity"),
+			"work@docusign.example",
+		);
 		expect(
 			(await noBudget.service.refresh()).providers[0]?.popup,
 		).toContainEqual(
@@ -678,17 +702,52 @@ describe("Antigravity", () => {
 		);
 	});
 
-	test("Antigravity model ids are billed to the Antigravity provider", async () => {
+	test("personal profile falls back to default-home `agy usage` and reports local sign-in prompts", async () => {
+		let signedIn = false;
+		const seenEnvs: Record<string, string | undefined>[] = [];
 		const h = setup({
 			providers: ["antigravity"],
-			routes: cliproxyRoutes({
-				models: [{ id: "docusign/gemini-4-neon", owned_by: "antigravity" }],
+			env: {},
+			routes: {},
+			runCommand: async (_cmd, options) => {
+				seenEnvs.push(options.env);
+				if (!signedIn) {
+					return {
+						exitCode: 1,
+						stdout: "",
+						stderr:
+							"Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.",
+					};
+				}
+				return { exitCode: 0, stdout: agyUsageJson(0.75, 0.9), stderr: "" };
+			},
+		});
+		const signedOut = (await h.service.refresh()).providers[0];
+		expect(seenEnvs[0]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
+		expect(signedOut?.auth).toBe("reauth_required");
+		expect(signedOut?.accounts[0]?.popup).toContainEqual(
+			expect.objectContaining({
+				kind: "note",
+				value: expect.stringContaining(
+					"Sign in again in T3 Code or with 'agy login'",
+				),
 			}),
-		});
-		const snapshot = await h.service.refresh();
-		expect(snapshot.routes?.models).toEqual({
-			"docusign/gemini-4-neon": "antigravity",
-		});
+		);
+		expect(signedOut?.accounts[0]?.popup).toContainEqual(
+			expect.objectContaining({
+				kind: "action",
+				action: { type: "retry", provider: "antigravity" },
+			}),
+		);
+		expect(() => h.service.signIn("antigravity")).toThrow(
+			"Sign in to Antigravity in T3 Code or with 'agy login'",
+		);
+
+		signedIn = true;
+		h.advance(5 * 60_000);
+		const recovered = (await h.service.refresh({ force: true })).providers[0];
+		expect(recovered?.auth).toBe("ok");
+		expect(recovered?.brief).toBe("25% 10%");
 	});
 });
 

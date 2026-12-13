@@ -12,9 +12,11 @@ import type { Paths } from "./paths";
 import { PROVIDERS } from "./providers";
 import type {
 	Availability,
+	CommandResult,
 	Env,
 	ProviderContext,
 	ResetOutcome,
+	RunCommand,
 } from "./providers/types";
 import { buildSnapshot, type Snapshot } from "./snapshot";
 import { isRecord, readJson, writeJsonAtomic } from "./store";
@@ -36,10 +38,51 @@ export type ServiceOptions = {
 	config: UsageConfig;
 	env?: Env;
 	fetch?: FetchLike;
+	runCommand?: RunCommand;
 	effects?: Effects;
 	now?: () => number;
 	timeZone?: string;
 };
+
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+async function defaultRunCommand(
+	cmd: string[],
+	options: { env: Env; cwd?: string; timeoutMs?: number },
+): Promise<CommandResult> {
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(options.env)) {
+		if (value !== undefined) env[key] = value;
+	}
+	const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+	const proc = Bun.spawn(cmd, {
+		env,
+		cwd: options.cwd,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		try {
+			proc.kill();
+		} catch {
+			// Already exited.
+		}
+	}, timeoutMs);
+	try {
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (timedOut) throw new Error(`${cmd[0]} timed out`);
+		return { exitCode, stdout, stderr };
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 function backoff(failures: number): number {
 	return Math.min(MAX_BACKOFF_MS, 60_000 * 2 ** Math.max(0, failures - 1));
@@ -59,6 +102,7 @@ export class UsageService {
 	readonly config: UsageConfig;
 	readonly env: Env;
 	readonly fetch: FetchLike;
+	readonly runCommand: RunCommand;
 	readonly effects: Effects;
 	readonly now: () => number;
 	readonly timeZone?: string;
@@ -68,6 +112,7 @@ export class UsageService {
 		this.config = options.config;
 		this.env = options.env ?? process.env;
 		this.fetch = options.fetch ?? ((input, init) => fetch(input, init));
+		this.runCommand = options.runCommand ?? defaultRunCommand;
 		this.effects = options.effects ?? desktopEffects;
 		this.now = options.now ?? Date.now;
 		this.timeZone = options.timeZone;
@@ -107,7 +152,9 @@ export class UsageService {
 			now: this.now(),
 			env: this.env,
 			settings: this.config.settings[id] ?? {},
+			configured: this.shown(id) || id in this.config.settings,
 			fetch: this.fetch,
+			runCommand: this.runCommand,
 			cliproxy,
 			previous: state.providers[id],
 			force,
@@ -162,17 +209,20 @@ export class UsageService {
 			id,
 			provider.source === "api-key"
 				? `The API key was rejected. Update ${key ?? "it"} in mise secrets.`
-				: `${state.auth.reason}. Update CLIPROXYAPI_MANAGEMENT_KEY in mise secrets.`,
+				: provider.source === "local"
+					? `${state.auth.reason}.`
+					: `${state.auth.reason}. Update CLIPROXYAPI_MANAGEMENT_KEY in mise secrets.`,
 		);
 	}
 
-	/** Once per enabled account, when CLIProxyAPI first reports it signed out. */
+	/** Once per enabled account, when a provider first reports it signed out. */
 	private reportSignIns(
 		id: ProviderId,
 		before: ProviderState["data"],
 		after: ProviderState["data"],
 	): void {
 		if (!this.shown(id)) return;
+		const provider = PROVIDERS[id];
 		const was = new Set(
 			(before?.accounts ?? [])
 				.filter((a) => a.signIn && !a.disabled)
@@ -182,7 +232,9 @@ export class UsageService {
 			if (account.signIn && !account.disabled && !was.has(account.id)) {
 				this.notify(
 					id,
-					`Sign ${account.account ?? "an account"} in again in CLIProxyAPI.`,
+					provider.source === "local"
+						? `Sign ${account.account ?? "your account"} in again in T3 Code or with 'agy login'.`
+						: `Sign ${account.account ?? "an account"} in again in CLIProxyAPI.`,
 				);
 			}
 		}
@@ -325,6 +377,11 @@ export class UsageService {
 	/** Accounts are signed in at CLIProxyAPI's dashboard, not here. */
 	signIn(id: ProviderId): void {
 		const provider = PROVIDERS[id];
+		if (provider.source === "local") {
+			throw new Error(
+				`Sign in to ${provider.name} in T3 Code or with 'agy login'`,
+			);
+		}
 		if (provider.source !== "cliproxyapi") {
 			throw new Error(
 				`${provider.name} uses ${this.config.settings[id]?.apiKeyEnv ?? "an API key"} from mise secrets; no sign-in needed`,

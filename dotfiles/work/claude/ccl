@@ -1,0 +1,86 @@
+#!/bin/bash
+# Runs Claude Code against Docusign's LLM Hub instead of CLIProxyAPI:
+# - injects LLM_HUB_BASE_URL into ccl.settings.json (and merges any caller
+#   --settings, since Claude Code honors only the last --settings flag),
+# - exports LLM_HUB_API_KEY as ANTHROPIC_AUTH_TOKEN (outranking apiKeyHelper),
+# - removes inherited model/key variables that belong to CLIProxyAPI.
+set -euo pipefail
+
+# Let T3 Code's version/help probes succeed without loading credentials.
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    --version|-v|--help|-h) exec claude "$@" ;;
+  esac
+fi
+
+resolve_env() {
+  local name="$1"
+  local value="${!name:-}"
+  if [ -z "$value" ] && [ -x "$HOME/.local/bin/mise" ]; then
+    value="$("$HOME/.local/bin/mise" -C "$HOME" exec -- printenv "$name" 2>/dev/null || true)"
+  fi
+  if [ -z "$value" ]; then
+    printf 'ccl: %s is not set; load the mise credentials\n' "$name" >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
+
+LLM_HUB_BASE_URL="$(resolve_env LLM_HUB_BASE_URL)"
+LLM_HUB_API_KEY="$(resolve_env LLM_HUB_API_KEY)"
+
+profile_settings="$HOME/.config/claude-code/profile/ccl.settings.json"
+settings_json="$(cat "$profile_settings")"
+
+merge_settings() {
+  local extra="$1"
+  local extra_json=""
+  # Intentionally match a literal ~/ prefix.
+  # shellcheck disable=SC2088
+  case "$extra" in
+    '~/'*) extra="$HOME/${extra#\~/}" ;;
+  esac
+  if [ "$extra" = "$profile_settings" ]; then
+    return 0
+  fi
+  if [ -f "$extra" ]; then
+    extra_json="$(cat "$extra")"
+  elif [[ "$extra" == \{* ]]; then
+    extra_json="$extra"
+  else
+    printf 'ccl: unreadable --settings %s\n' "$extra" >&2
+    return 1
+  fi
+  settings_json="$(jq -cn --argjson base "$settings_json" --argjson over "$extra_json" '$base * $over')"
+}
+
+forwarded=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --settings)
+      if [ "$#" -lt 2 ]; then
+        printf 'ccl: --settings requires a value\n' >&2
+        exit 2
+      fi
+      merge_settings "$2"
+      shift 2
+      ;;
+    --settings=*)
+      merge_settings "${1#--settings=}"
+      shift
+      ;;
+    *)
+      forwarded+=("$1")
+      shift
+      ;;
+  esac
+done
+
+settings_json="$(jq -cn --argjson s "$settings_json" --arg url "$LLM_HUB_BASE_URL" \
+  '$s | .env = ((.env // {}) + {ANTHROPIC_BASE_URL: $url})')"
+
+# Exported locally so the key never appears in a process argument list.
+export ANTHROPIC_AUTH_TOKEN="$LLM_HUB_API_KEY"
+exec env -u ANTHROPIC_API_KEY -u ANTHROPIC_MODEL -u ANTHROPIC_SMALL_FAST_MODEL \
+  -u ANTHROPIC_DEFAULT_FABLE_MODEL -u CLAUDE_CODE_SUBAGENT_MODEL \
+  claude --settings "$settings_json" ${forwarded[@]+"${forwarded[@]}"}

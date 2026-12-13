@@ -1,1 +1,18 @@
-{}
+{
+  "providerModelPreferences": {
+    "claudeAgent": {
+      "modelOrder": [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "copilot/claude-opus-5.5",
+        "copilot/claude-sonnet-5.5",
+        "copilot/claude-haiku-5.5",
+        "copilot/gpt-6.2-sol",
+        "copilot/gpt-6.2-astra",
+        "copilot/gemini-4-neon"
+      ]
+    }
+  }
+}

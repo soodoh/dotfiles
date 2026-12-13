@@ -2,14 +2,12 @@
 """Invariants across agy's merged settings and MCP servers that agy itself does not check."""
 import json
 import re
-import tomllib
 import unittest
 from pathlib import Path
 
 COMMON = Path(__file__).resolve().parent
 ROOT = COMMON.parents[2]
 PROFILES = ("personal", "work")
-MODEL_URL = "gemini-api://"
 
 
 def load(path):
@@ -30,42 +28,13 @@ def servers(profile):
             **load(profile_file(profile, "mcp_config.json"))["mcpServers"]}
 
 
-def catalog(profile):
-    """Custom models: accounts CLIProxyAPI serves under a prefix agy doesn't know."""
-    return settings(profile).get("customModelsConfig", {}).get("customModels", {}).values()
-
-
 class AgySettingsTests(unittest.TestCase):
-    def test_default_model_is_one_agy_and_the_statusline_can_resolve(self):
-        # agy selects and saves models by label, and the statusline maps the label
-        # back to the requested id: a custom model's from its URL, a built-in
-        # one's from its "<Name> (<Effort>)" form. Anything else bills unseen.
+    def test_default_model_uses_agy_label_format(self):
+        # agy selects and saves models by their "<Name> (<Effort>)" label.
         for profile in PROFILES:
-            labels = [entry["label"] for entry in catalog(profile)]
             default = settings(profile)["model"]
             with self.subTest(profile=profile):
-                self.assertEqual(len(labels), len(set(labels)))
-                if default not in labels:
-                    self.assertRegex(default, r"^Gemini [^()]+ \((Low|Medium|High|XHigh|Max)\)$")
-
-    def test_model_urls_carry_only_the_requested_id(self):
-        # agy sends everything after the scheme as the model id to
-        # GOOGLE_GEMINI_BASE_URL, so an endpoint here becomes part of the id.
-        for profile in PROFILES:
-            for entry in catalog(profile):
-                with self.subTest(profile=profile, label=entry["label"]):
-                    self.assertTrue(entry["modelName"].startswith(MODEL_URL))
-                    model = entry["modelName"].removeprefix(MODEL_URL)
-                    self.assertRegex(model, r"^[a-z0-9-]+/[a-z0-9.-]+$")
-
-    def test_gemini_key_only_travels_with_the_cliproxyapi_endpoint(self):
-        # The CLIProxyAPI key is exported as GEMINI_API_KEY to every process;
-        # pairing it with the proxy's base URL keeps it from reaching Google.
-        env = tomllib.loads((ROOT / "mise.toml").read_text())["env"]
-        credentials = tomllib.loads(
-            (ROOT / "dotfiles/common/mise/credentials.toml").read_text())["env"]
-        self.assertIn("env.CLIPROXYAPI_BASE_URL", env["GOOGLE_GEMINI_BASE_URL"])
-        self.assertIn("env.CLIPROXYAPI_API_KEY", credentials["GEMINI_API_KEY"])
+                self.assertRegex(default, r"^Gemini [^()]+ \((Low|Medium|High|XHigh|Max)\)$")
 
 
 class AgyMcpTests(unittest.TestCase):

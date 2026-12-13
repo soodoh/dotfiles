@@ -1,11 +1,13 @@
 # Providers Sketchybar shows, in display order. Statuslines show usage for any
 # configured provider, listed or not.
-# CLIProxyAPI holds the Copilot, Claude, and Antigravity sign-ins.
+# CLIProxyAPI holds the Copilot and Claude sign-ins. Antigravity is read locally
+# from T3 Code's isolated Work (Enterprise) and Personal OAuth instances.
 providers = ["copilot", "anthropic", "antigravity"]
 
 # Docusign caps licensed Antigravity use per person: $100 a week, reset at
-# midnight Pacific between Monday and Tuesday. Spend comes from CLIProxyAPI's
-# cliproxy-costs plugin; personal Antigravity accounts keep Google's quota.
+# midnight Pacific between Monday and Tuesday. Spend is computed locally from
+# T3 Code's Enterprise instance transcripts; the Personal instance keeps
+# Google's quota from `agy usage`.
 [antigravity.weekly_budget]
 usd_per_week = 100
 week_starts = "tuesday"

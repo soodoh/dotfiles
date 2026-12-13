@@ -639,7 +639,10 @@ function accountRows(
 	if (account.signIn) {
 		rows.push({
 			kind: "note",
-			value: `Sign in again in CLIProxyAPI${last}`,
+			value:
+				PROVIDERS[id].source === "local"
+					? `Sign in again in T3 Code or with 'agy login'${last}`
+					: `Sign in again in CLIProxyAPI${last}`,
 		});
 	} else if (account.problem) {
 		rows.push({
@@ -661,6 +664,7 @@ function accountRows(
 }
 
 function statusFor(
+	source: (typeof PROVIDERS)[ProviderId]["source"],
 	availability: Availability,
 	state: ProviderState | undefined,
 	stale: boolean,
@@ -672,9 +676,14 @@ function statusFor(
 	const accounts = state?.data?.accounts;
 	if (!accounts)
 		return state?.lastError ? "Lookup failed" : "Waiting for first update";
-	if (accounts.length === 0) return "No account in CLIProxyAPI";
+	if (accounts.length === 0)
+		return source === "local"
+			? "No local sign-in"
+			: "No account in CLIProxyAPI";
 	if (liveAccounts(state.data).length === 0)
-		return "Sign-in needed in CLIProxyAPI";
+		return source === "local"
+			? "Sign-in needed"
+			: "Sign-in needed in CLIProxyAPI";
 	if (accounts.every((account) => account.disabled))
 		return stale
 			? "Disabled in CLIProxyAPI · Stale data"
@@ -691,7 +700,7 @@ function statusFor(
 const NO_ACCOUNT: Partial<Record<ProviderId, string>> = {
 	openrouter:
 		"Add an OpenRouter key to CLIProxyAPI's openai-compatibility keys",
-	antigravity: "Sign an Antigravity account in to CLIProxyAPI",
+	antigravity: "Sign in to Antigravity in T3 Code or with 'agy login'",
 };
 
 function headerRows(
@@ -758,7 +767,7 @@ function accountPopupFor(
 	);
 	if (provider.source === "cliproxyapi" && account.signIn) {
 		rows.push({ kind: "spacer" }, openDashboard);
-	} else if (account.problem) {
+	} else if (account.signIn || account.problem) {
 		rows.push({ kind: "spacer" }, retry);
 	} else if (provider.source === "cliproxyapi" && account.disabled) {
 		rows.push({ kind: "spacer" }, openDashboard);
@@ -794,7 +803,10 @@ export function popupFor(
 	const accounts = state?.data?.accounts;
 	const rows: Row[] = [
 		...headerRows(provider.name, undefined, state?.fetchedAt, f),
-		{ kind: "status", title: statusFor(availability, state, stale, f) },
+		{
+			kind: "status",
+			title: statusFor(provider.source, availability, state, stale, f),
+		},
 		{ kind: "divider" },
 	];
 	const retry: Row = {
@@ -818,7 +830,9 @@ export function popupFor(
 				value:
 					provider.source === "cliproxyapi"
 						? "Update CLIPROXYAPI_MANAGEMENT_KEY in mise secrets; it retries automatically."
-						: "Update the API key in mise secrets; it retries automatically.",
+						: provider.source === "local"
+							? "Sign in to Antigravity in T3 Code or with 'agy login'."
+							: "Update the API key in mise secrets; it retries automatically.",
 			},
 			retry,
 		);
@@ -829,15 +843,13 @@ export function popupFor(
 			});
 		}
 	} else if (accounts?.length === 0) {
-		rows.push(
-			{
-				kind: "note",
-				value:
-					NO_ACCOUNT[id] ?? `Sign a ${provider.name} account in to CLIProxyAPI`,
-			},
-			openDashboard,
-			retry,
-		);
+		rows.push({
+			kind: "note",
+			value:
+				NO_ACCOUNT[id] ?? `Sign a ${provider.name} account in to CLIProxyAPI`,
+		});
+		if (provider.source === "cliproxyapi") rows.push(openDashboard);
+		rows.push(retry);
 	}
 	if (state?.lastError && state.lastAttemptAt !== undefined && !state.auth) {
 		rows.push({

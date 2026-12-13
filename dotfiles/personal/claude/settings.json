@@ -76,32 +76,32 @@
       },
       {
         "model": "copilot/claude-opus-5.5",
-        "label": "Opus 5.5",
+        "label": "Opus 5.5 (Copilot)",
         "description": "GitHub Copilot"
       },
       {
         "model": "copilot/claude-sonnet-5.5",
-        "label": "Sonnet 5.5",
+        "label": "Sonnet 5.5 (Copilot)",
         "description": "GitHub Copilot"
       },
       {
         "model": "copilot/claude-haiku-5.5",
-        "label": "Haiku 5.5",
+        "label": "Haiku 5.5 (Copilot)",
         "description": "GitHub Copilot"
       },
       {
         "model": "copilot/gpt-6.2-sol",
-        "label": "GPT-6.2 Sol",
+        "label": "GPT-6.2 Sol (Copilot)",
         "description": "GitHub Copilot"
       },
       {
         "model": "copilot/gpt-6.2-astra",
-        "label": "GPT-6.2 Astra",
+        "label": "GPT-6.2 Astra (Copilot)",
         "description": "GitHub Copilot"
       },
       {
         "model": "copilot/gemini-4-neon",
-        "label": "Gemini 4 Neon",
+        "label": "Gemini 4 Neon (Copilot)",
         "description": "GitHub Copilot"
       }
     ]

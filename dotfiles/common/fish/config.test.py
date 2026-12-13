@@ -200,7 +200,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         profile = self.home / f"{name} checkout"
         profile.mkdir()
         source = PROFILES / name / "claude"
-        for file in [source / "launchers.fish", *source.glob("*.settings.json")]:
+        for file in [source / "launchers.fish", source / "ccl", *source.glob("*.settings.json")]:
             if file.exists():
                 (profile / file.name).symlink_to(file)
         link = self.config / "profile"
@@ -278,6 +278,32 @@ class ClaudeLauncherTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("--env", result.stdout)  # Claude never started.
                 self.assertIn(missing, result.stderr)
+
+    def test_ccl_merges_caller_settings_and_passes_version_probes_through(self):
+        self.install_profile("work")
+        # T3 Code probes `ccl --version` without credentials loaded.
+        probe = self.run_fish("ccl --version", {**self.STALE})
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.splitlines()[0], "--version")
+
+        # T3 Code passes ccl.settings.json via launchArgs plus its own runtime
+        # --settings; ccl must merge both and keep LLM Hub's ANTHROPIC_BASE_URL.
+        result = self.run_fish(
+            'ccl --settings ~/.config/claude-code/profile/ccl.settings.json '
+            '--settings \'{"hooks":{"Stop":[]},"env":{"EXTRA":"1"}}\' --print hi',
+            {**self.STALE, **self.HUB},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.splitlines()
+        split = output.index("--env")
+        args = output[:split]
+        self.assertEqual(args.count("--settings"), 1)
+        self.assertEqual(args[-2:], ["--print", "hi"])
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertEqual(settings["hooks"], {"Stop": []})
+        self.assertEqual(settings["env"]["EXTRA"], "1")
+        self.assertEqual(settings["env"]["ANTHROPIC_BASE_URL"], "https://hub.example")
+        self.assertEqual(settings["env"][self.DISCOVERY], "1")
 
 
 if __name__ == "__main__":

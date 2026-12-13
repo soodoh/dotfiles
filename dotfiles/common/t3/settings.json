@@ -14,11 +14,15 @@
     },
     "antigravity": {
       "driver": "antigravity",
-      "displayName": "Antigravity",
       "enabled": true,
-      "config": {
-        "authMethod": "gemini-api-key"
-      }
+      "usageAccess": "allowed",
+      "environment": [
+        {
+          "name": "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+          "value": "1",
+          "sensitive": false
+        }
+      ]
     }
   }
 }

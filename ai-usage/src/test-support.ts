@@ -5,6 +5,7 @@ import type { UsageConfig } from "./config";
 import type { Effects } from "./effects";
 import type { FetchLike } from "./http";
 import { resolvePaths } from "./paths";
+import type { RunCommand } from "./providers/types";
 import { UsageService } from "./service";
 
 export const NOW = Date.UTC(2026, 11, 6, 12, 0, 0);
@@ -75,16 +76,6 @@ export function cliproxyRoutes(options: {
 	/** The catalog CLIProxyAPI serves Claude Code, with disguised ids. */
 	claudeModels?: unknown[];
 	cooldownResets?: string[];
-	/** cliproxy-costs per-credential summaries, by `since` (ISO); none = not installed. */
-	spend?: Record<
-		string,
-		{
-			key: string;
-			cost_usd: number | null;
-			requests?: number;
-			unpriced_requests?: number;
-		}[]
-	>;
 }): Record<string, Route> {
 	const management =
 		(route: Route): Route =>
@@ -138,11 +129,6 @@ export function cliproxyRoutes(options: {
 					: (options.models ?? []),
 			}),
 	};
-	for (const [since, groups] of Object.entries(options.spend ?? {})) {
-		const query = new URLSearchParams({ group: "credential", since });
-		routes[`GET ${CPA}/v0/management/cliproxy-costs/v1/summary?${query}`] =
-			management(() => json({ schema: 1, group: "credential", groups }));
-	}
 	for (const [name, file] of Object.entries(options.files ?? {})) {
 		routes[
 			`GET ${CPA}/v8/management/credentials/download?name=${encodeURIComponent(name)}`
@@ -172,6 +158,7 @@ export function tempService(options: {
 	routes: Record<string, Route>;
 	env?: Record<string, string>;
 	settings?: UsageConfig["settings"];
+	runCommand?: RunCommand;
 	now?: () => number;
 }) {
 	const root = mkdtempSync(join(tmpdir(), "ai-usage-test-"));
@@ -184,6 +171,8 @@ export function tempService(options: {
 	const { fetch, calls } = fakeFetch(options.routes);
 	const { effects, notifications, opened } = recordingEffects();
 	let clock = NOW;
+	const env: Record<string, string> = options.env ?? { ...CPA_ENV };
+	if (!("HOME" in env)) env.HOME = root;
 	const service = new UsageService({
 		paths,
 		config: {
@@ -192,13 +181,17 @@ export function tempService(options: {
 			settings: options.settings ?? {},
 			warnings: [],
 		},
-		env: options.env ?? CPA_ENV,
+		env,
 		fetch,
+		runCommand:
+			options.runCommand ??
+			(async () => ({ exitCode: 1, stdout: "", stderr: "no command mocked" })),
 		effects,
 		now: options.now ?? (() => clock),
 		timeZone: "UTC",
 	});
 	return {
+		root,
 		service,
 		paths,
 		calls,

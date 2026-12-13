@@ -240,14 +240,19 @@ Bypass-permissions mode is each profile's default.
   (`claude-haiku-5-5`) shared by the Copilot and subscription rows. So the Haiku
   and Sonnet caps also apply to the subscription's Haiku and Sonnet. Check a
   session's window with `/autocompact`.
-- **`ccl`** (`dotfiles/work/claude/launchers.fish`) passes `ccl.settings.json`
-  with `--settings`, which outranks the user file and a model saved by `/model`: it
-  replaces the endpoint, default model, and aliases with LLM Hub's, and its own
-  empty `modelPicker` (the highest file that sets one supplies the whole lineup)
-  restores the built-in rows. Gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`)
-  then lists every model LLM Hub serves after them, named by their LLM Hub ids.
-  The built-in Fable row is not served by LLM Hub. Its key travels in
-  `ANTHROPIC_AUTH_TOKEN`, which outranks the `apiKeyHelper`.
+- **`ccl`** (`dotfiles/work/claude/ccl`, linked at `~/.local/bin/ccl` and
+  wrapped by `dotfiles/work/claude/launchers.fish` for Fish completions) passes
+  `ccl.settings.json` with `--settings` (merging any caller `--settings`), which
+  outranks the user file and a model saved by `/model`: it replaces the endpoint,
+  default model, and aliases with LLM Hub's, and its own empty `modelPicker` (the
+  highest file that sets one supplies the whole lineup) restores the built-in
+  rows. Gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`) then
+  lists every model LLM Hub serves after them, named by their LLM Hub ids. The
+  built-in Fable row is not served by LLM Hub. Its key travels in
+  `ANTHROPIC_AUTH_TOKEN`, which outranks the `apiKeyHelper`. T3 Code's work
+  profile exposes it as a second `claudeAgent` instance (`Claude (LLM Hub)`)
+  sharing `~/.claude`, so both CLIProxyAPI and LLM Hub are available in T3 Code
+  without duplicating secrets or plugins.
 
 A `/model` choice in a plain session lasts until the next apply resets the profile's
 default; in `ccl` it lasts for the session.
@@ -377,29 +382,22 @@ mise --env personal,personal-macos dot apply '~/.gemini/antigravity-cli/settings
 mise --env personal,personal-macos run configure:agy-hooks
 ```
 
-No sign-in is needed: agy runs in Gemini API key mode against CLIProxyAPI.
-`modelProvider: "gemini"` (common settings) plus mise's `GEMINI_API_KEY` (the
-CLIProxyAPI key) and `GOOGLE_GEMINI_BASE_URL` (the CLIProxyAPI endpoint) route every
-request there; both variables are global so Herdr panes, scripts, and `agy -p`
-behave the same.
+Antigravity uses native Google OAuth directly (no CLIProxyAPI):
 
-- **Models.** CLIProxyAPI serves the Docusign Antigravity account under bare
-  Gemini ids, so agy's own `/model` catalog works as is, including effort variants,
-  context windows, and the `pro`/`flash` subagent tiers. `/model` and the saved
-  `model` use the label (`Gemini 4 Neon (High)`); `--model` takes the slug
-  `agy models` prints (`gemini-4-neon-high`). Each profile's
+- **Sign-in & T3 Code.** On personal machines (and self-hosted T3 Code), sign in
+  with your personal Google account (`agy login` for terminal use and/or T3
+  Code's `antigravity` instance with `authMethod: "oauth-personal"`). On work,
+  Antigravity is used through T3 Code with two isolated instances—`antigravity`
+  (`oauth-business`, Docusign Enterprise) and `antigravity-personal`
+  (`oauth-personal`)—both setting `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so their
+  OAuth tokens stay in separate files under `~/.t3/userdata/providers/antigravity/`
+  rather than colliding in the macOS Keychain.
+- **Models.** Native OAuth exposes your account's full model catalog (Gemini 4,
+  Claude 5.5, Orchestrator, effort levels, and real context windows). `/model`
+  and the saved `model` use the label (`Gemini 4 Neon (High)`); `--model` takes
+  the slug `agy models` prints (`gemini-4-neon-high`). Each profile's
   `dotfiles/{personal,work}/antigravity/settings.json` owns `model`, so every
   bootstrap resets agy to the profile's default.
-- **Another account** needs its own model prefix in
-  CLIProxyAPI, since bare ids already belong to Docusign. List its models in that
-  profile's `customModelsConfig.customModels`: an object keyed by CLIProxyAPI id
-  (a list is rejected, and agy then silently ignores all of its settings), each
-  with a `label` naming the account (`Gemini 4 Neon (Personal)`) and a `modelName`
-  of `gemini-api://<prefix>/<model>` with no host (agy requests everything after
-  the scheme from `GOOGLE_GEMINI_BASE_URL`). Then point `model` at one of those
-  labels. Custom models report no context window, and the `pro`/`flash` subagent
-  tiers keep using the bare ids. Merging never removes keys, so delete a retired
-  entry from `~/.gemini/antigravity-cli/settings.json` by hand.
 - **Permissions.** `toolPermission: "always-proceed"` matches Claude's bypass mode;
   `ask` and `deny` rules still apply in the TUI (not in `agy -p`). agy matches MCP
   rules by exact tool name only (`create_*` matches nothing), so personal's YNAB
@@ -407,7 +405,8 @@ behave the same.
   when YNAB updates. Work limits Mixpanel to its read tools with `enabledTools`.
 - **MCP servers** merge from `dotfiles/common/antigravity/mcp_config.json`
   (Context7, through its stdio server so the key comes from the environment) and
-  the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`. agy
+  the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`, which
+  T3 Code also symlinks into each Antigravity instance. agy
   does not expand `${VAR}`; stdio servers inherit agy's environment, and a value
   that needs one goes through `sh -c` (Azure, Grafana, Azure DevOps). Glean and
   Slack authorize from `/mcp` (agy's OAuth redirect is fixed to
@@ -416,18 +415,16 @@ behave the same.
   OAuth client allows only the localhost callback Claude and Pi use.
 - **Skills and rules** are Claude's: the profile catalog is linked into
   `~/.gemini/antigravity-cli/skills`, and `~/.gemini/GEMINI.md` is the profile's
-  Claude rule. Harness-specific skills (`review-and-fix`, `heimdall-loop`) and
-  ACM's 1DS skills have no agy copy.
+  Claude rule (both symlinked by T3 Code as well). Harness-specific skills
+  (`review-and-fix`, `heimdall-loop`) and ACM's 1DS skills have no agy copy.
 - **Hooks and statusline.** `configure:agy-hooks` (bootstrap and update) installs
-  Herdr and Moshi entries into `~/.gemini/config/hooks.json` beside aidev-track's,
+  Herdr entries into `~/.gemini/config/hooks.json` beside aidev-track's,
   and writes a local Herdr `agy.toml` detection override so pending background tasks
-  and subagents keep the pane marked working (Moshi's `antigravity-hook Stop`
-  already respects `agy`'s `fullyIdle` flag natively).
+  and subagents keep the pane marked working.
   The statusline (`pi-extensions/packages/statusline/src/agy-statusline.ts`)
-  resolves the session's label to the id agy requests (a custom model's URL, or a
-  built-in label's name without its effort) and shows the account CLIProxyAPI
-  routes it to, with usage, effort, Git, and context. Custom models report no
-  window, so their context is measured against Gemini's 1M input window.
+  reads `antigravity` usage from the `ai-usage` snapshot, strips the redundant
+  effort suffix from the model name when `model.effort` is shown, and renders
+  effort, Git, and context.
 
 ### Browser automation (terminal-browser)
 

@@ -1,1 +1,38 @@
-{}
+{
+  "providerModelPreferences": {
+    "claudeAgent": {
+      "modelOrder": [
+        "copilot/claude-opus-5.5",
+        "copilot/claude-sonnet-5.5",
+        "copilot/claude-haiku-5.5",
+        "copilot/gpt-6.2-sol",
+        "copilot/gpt-6.2-astra",
+        "copilot/gemini-4-neon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2"
+      ]
+    },
+    "claudeAgent-llm-hub": {
+      "hiddenModels": [
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5"
+      ],
+      "modelOrder": [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5"
+      ]
+    }
+  }
+}

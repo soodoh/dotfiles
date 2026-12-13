@@ -1,88 +1,26 @@
-import type { CliproxyCredential } from "../cliproxy";
-import type { WeeklyBudget } from "../config";
 import {
-	AuthError,
-	describeError,
-	HttpError,
-	RateLimitError,
-	retryAfterMs,
-} from "../http";
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import type { WeeklyBudget } from "../config";
+import { AuthError, HttpError } from "../http";
 import { finite, isRecord, nonEmptyString, timestamp } from "../store";
 import type { ProviderData, UsageWindow, WindowKind } from "../types";
 import {
-	cliproxy,
-	cliproxyAvailability,
-	credentialsOf,
+	type Env,
 	type Provider,
 	type ProviderContext,
 	readAccounts,
 } from "./types";
-
-/**
- * CLIProxyAPI records how each Antigravity account signed in. The mode decides
- * which Google API holds its quota; an unrecognized mode is reported, never
- * guessed.
- */
-const CONSUMER_MODES = new Set(["", "personal_consumer"]);
-const ENTERPRISE_MODE = "business_licensed_enterprise";
-/** Billed to the Cloud project as used; Google keeps no quota for it. */
-const PAYGO_MODE = "business_agent_platform_paygo";
-
-const BUSINESS = "https://businessaicode.googleapis.com";
-/** Consumer quota hosts, in the order CLIProxyAPI's dashboard reads them. */
-const CONSUMER_QUOTA_URLS = [
-	"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-	"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
-	"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-];
-const CONSUMER_TIER_URL =
-	"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-const USER_AGENT = "antigravity/hub/2.23.0 darwin/arm64";
-
-function headers(project?: string): Record<string, string> {
-	return {
-		Authorization: "Bearer $TOKEN$",
-		Accept: "application/json",
-		"Content-Type": "application/json",
-		"User-Agent": USER_AGENT,
-		...(project ? { "X-Goog-User-Project": project } : {}),
-	};
-}
-
-/**
- * Google explains refusals in `error.message` (an organization's deny policy,
- * a missing license), which is more useful than a bare status. Only 401 means
- * the sign-in itself is no longer valid.
- */
-async function googleJson(response: Response): Promise<unknown> {
-	if (response.ok) {
-		try {
-			return await response.json();
-		} catch {
-			throw new HttpError(response.status, "Invalid JSON response");
-		}
-	}
-	if (response.status === 401) {
-		await response.body?.cancel().catch(() => undefined);
-		throw new AuthError("Sign-in expired");
-	}
-	if (response.status === 429) {
-		await response.body?.cancel().catch(() => undefined);
-		throw new RateLimitError(retryAfterMs(response));
-	}
-	let reason: string | undefined;
-	try {
-		const body: unknown = await response.json();
-		const error = isRecord(body) && isRecord(body.error) ? body.error : {};
-		reason = nonEmptyString(error.message) ?? nonEmptyString(error.status);
-	} catch {
-		// A non-JSON refusal leaves only the status.
-	}
-	throw new HttpError(
-		response.status,
-		reason ? bounded(reason) : `HTTP ${response.status}`,
-	);
-}
 
 /** Single-line, URL-free, and short enough for a popover row. */
 function bounded(text: string): string {
@@ -196,42 +134,52 @@ const KIND_ORDER: Record<WindowKind, number> = {
 };
 
 /**
- * Quota groups from either Antigravity API. Both report
- * `groups[].buckets[]` with a remaining fraction and a stated window. Buckets
- * that report only an amount have no denominator and are left out.
- *
- * Each group is a separate pool (for example, one per model family). The
- * pool nearest its limit is primary, since it is the one that will stop
- * requests first; the others appear only in the popover.
+ * Quota groups from `agy usage --json` (or a bare `{ groups }` payload).
+ * Each group is a separate pool (for example, Gemini vs Claude/GPT). The pool
+ * nearest its limit is primary, since it will stop requests first; the others
+ * appear in the popover.
  */
 export function parseAntigravityQuota(body: unknown): UsageWindow[] {
+	const data =
+		isRecord(body) &&
+		isRecord(body.command) &&
+		isRecord(body.command.data) &&
+		body.command.name === "usage"
+			? body.command.data
+			: body;
 	const groups =
-		isRecord(body) && Array.isArray(body.groups) ? body.groups : [];
+		isRecord(data) && Array.isArray(data.groups) ? data.groups : [];
 	const pools = groups.flatMap((group, groupIndex) => {
 		if (!isRecord(group) || !Array.isArray(group.buckets)) return [];
-		const name = nonEmptyString(group.displayName ?? group.display_name);
+		const name = nonEmptyString(
+			group.name ?? group.displayName ?? group.display_name,
+		);
 		const windows = group.buckets.flatMap(
 			(bucket, bucketIndex): UsageWindow[] => {
 				if (!isRecord(bucket) || bucket.disabled === true) return [];
 				const remaining = finite(
-					bucket.remainingFraction ?? bucket.remaining_fraction,
+					bucket.remaining_fraction ?? bucket.remainingFraction,
 				);
 				if (remaining === undefined) return [];
 				const window = nonEmptyString(bucket.window);
 				const id =
-					nonEmptyString(bucket.bucketId ?? bucket.bucket_id) ??
+					nonEmptyString(bucket.id ?? bucket.bucketId ?? bucket.bucket_id) ??
 					`group-${groupIndex}-bucket-${bucketIndex}`;
 				const displayName = nonEmptyString(
-					bucket.displayName ?? bucket.display_name,
+					bucket.name ?? bucket.displayName ?? bucket.display_name,
 				);
 				const { kind, seconds } = classifyWindow(window, displayName, id);
+				const rawReset = timestamp(bucket.reset_time ?? bucket.resetTime);
+				// An untouched bucket reports the Unix epoch: its window has not started.
+				const resetAt =
+					rawReset !== undefined && rawReset > 0 ? rawReset : undefined;
 				return [
 					{
 						id,
 						label: shortWindowLabel(kind, seconds, displayName, window),
 						kind,
 						usedPercent: Math.max(0, Math.min(100, (1 - remaining) * 100)),
-						resetAt: timestamp(bucket.resetTime ?? bucket.reset_time),
+						resetAt,
 					},
 				];
 			},
@@ -250,58 +198,6 @@ export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 			...(index > 0 ? { scoped: true } : {}),
 		}));
 	});
-}
-
-/** Merge consumer summaries: hosts can each return part of the account's groups. */
-function mergeGroups(bodies: unknown[]): { groups: unknown[] } {
-	const groups = new Map<
-		string,
-		{ displayName?: string; buckets: unknown[] }
-	>();
-	const seen = new Set<string>();
-	for (const body of bodies) {
-		if (!isRecord(body) || !Array.isArray(body.groups)) continue;
-		for (const [index, group] of body.groups.entries()) {
-			if (!isRecord(group) || !Array.isArray(group.buckets)) continue;
-			const name = nonEmptyString(group.displayName ?? group.display_name);
-			const key = name ?? `#${index}`;
-			const merged = groups.get(key) ?? { displayName: name, buckets: [] };
-			groups.set(key, merged);
-			for (const bucket of group.buckets) {
-				const id = isRecord(bucket)
-					? nonEmptyString(bucket.bucketId ?? bucket.bucket_id)
-					: undefined;
-				if (id && seen.has(id)) continue;
-				if (id) seen.add(id);
-				merged.buckets.push(bucket);
-			}
-		}
-	}
-	return { groups: [...groups.values()] };
-}
-
-/** The display name of the license this account's own project holds. */
-async function licenseName(
-	ctx: ProviderContext,
-	credential: CliproxyCredential,
-	project: string,
-): Promise<string | undefined> {
-	const body = await googleJson(
-		await cliproxy(ctx).call(credential.authIndex, {
-			method: "GET",
-			url: `${BUSINESS}/v1beta:fetchLicenses`,
-			header: headers(project),
-		}),
-	);
-	const licenses =
-		isRecord(body) && Array.isArray(body.licenses) ? body.licenses : [];
-	for (const item of licenses) {
-		if (!isRecord(item)) continue;
-		if (nonEmptyString(item.projectId ?? item.project_id) !== project) continue;
-		const name = nonEmptyString(item.tierDisplayName ?? item.tier_display_name);
-		if (name) return name;
-	}
-	return undefined;
 }
 
 const DAY_MS = 86_400_000;
@@ -363,15 +259,295 @@ export function budgetWeek(
 	};
 }
 
+/** USD per 1M tokens for models available in Gemini Enterprise. */
+export type ModelRate = {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite?: number;
+};
+
+const MODEL_RATES: Record<string, ModelRate> = {
+	"gemini-4-neon": { input: 3.0, output: 15.0, cacheRead: 0.15 },
+	"gemini-4-carbon": { input: 4.0, output: 20.0, cacheRead: 0.2 },
+	"gemini-4-argon": { input: 4.0, output: 20.0, cacheRead: 0.2 },
+	"gemini-4-hydrogen": { input: 1.5, output: 7.5, cacheRead: 0.075 },
+	"gemini-3.8-flash": { input: 0.825, output: 4.125, cacheRead: 0.0825 },
+	"gemini-3.7-flash": { input: 0.75, output: 3.75, cacheRead: 0.075 },
+	"gemini-3.6-flash": { input: 0.75, output: 3.75, cacheRead: 0.075 },
+	"gemini-3.5-flash": { input: 0.75, output: 3.75, cacheRead: 0.075 },
+	"gemini-3.1-pro": { input: 2.0, output: 12.0, cacheRead: 0.2 },
+	"gemini-3.1-pro-preview": { input: 2.0, output: 12.0, cacheRead: 0.2 },
+	"gemini-3.1-flash-lite": { input: 0.25, output: 1.5, cacheRead: 0.025 },
+	"claude-opus-5-5": {
+		input: 4.0,
+		output: 20.0,
+		cacheRead: 0.2,
+		cacheWrite: 5.0,
+	},
+	"claude-sonnet-5-5": {
+		input: 2.0,
+		output: 10.0,
+		cacheRead: 0.1,
+		cacheWrite: 2.5,
+	},
+	"claude-haiku-5-5": {
+		input: 1.0,
+		output: 5.0,
+		cacheRead: 0.1,
+		cacheWrite: 1.25,
+	},
+};
+
+/** Normalize effort/routing suffixes to the priced base model id. */
+export function normalizeAntigravityModel(model: string): string {
+	let normalized = model
+		.trim()
+		.toLowerCase()
+		.replace(/\s*\(([^)]*)\)\s*$/, "-$1")
+		.replace(/\s+/g, "-");
+	if (normalized.startsWith("claude-")) {
+		normalized = normalized.replaceAll(".", "-");
+	}
+	if (normalized === "gemini-pro-orchestrator-neon") return "gemini-4-neon";
+	if (normalized === "gemini-pro-orchestrator-argon") return "gemini-4-argon";
+	if (normalized === "gemini-pro-orchestrator") return "gemini-4-carbon";
+	return normalized.replace(
+		/-(?:extra-low|xhigh|low|medium|high|max|tiered|thinking|orchestrator)$/,
+		"",
+	);
+}
+
+export type LocalSpend = {
+	usd: number;
+	requests: number;
+	unpricedRequests: number;
+};
+
+function nonNegInt(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? value
+		: 0;
+}
+
 /**
- * A licensed enterprise account is capped by its organization in dollars per
- * week, which Google does not report. Spend comes from CLIProxyAPI's
- * server-side cost ledger, so every machine sees the same total; requests
- * made outside CLIProxyAPI are not in it.
+ * Sum local spend from Antigravity `transcript.jsonl` files inside each brain
+ * directory for model steps within `[sinceMs, untilMs)`.
+ *
+ * Each `PLANNER_RESPONSE` line logs `input_tokens` (uncached), `cache_read_tokens`,
+ * `output_tokens`, and `created_at`. Conversations whose transcript has not
+ * changed since `sinceMs` are skipped without reading.
  */
+export function scanTranscriptSpend(
+	brainDirs: string[],
+	sinceMs: number,
+	untilMs: number,
+): LocalSpend {
+	let usd = 0;
+	let requests = 0;
+	let unpricedRequests = 0;
+	for (const brainDir of brainDirs) {
+		if (!existsSync(brainDir)) continue;
+		let entries: string[];
+		try {
+			entries = readdirSync(brainDir);
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			const transcript = join(
+				brainDir,
+				entry,
+				".system_generated",
+				"logs",
+				"transcript.jsonl",
+			);
+			let mtimeMs: number;
+			try {
+				mtimeMs = statSync(transcript).mtimeMs;
+			} catch {
+				continue;
+			}
+			if (mtimeMs < sinceMs) continue;
+			let content: string;
+			try {
+				content = readFileSync(transcript, "utf8");
+			} catch {
+				continue;
+			}
+			for (const line of content.split("\n")) {
+				if (!line.trim()) continue;
+				let record: unknown;
+				try {
+					record = JSON.parse(line);
+				} catch {
+					continue;
+				}
+				if (!isRecord(record)) continue;
+				const model = nonEmptyString(record.model);
+				if (!model) continue;
+				const createdAt = timestamp(record.created_at);
+				if (
+					createdAt === undefined ||
+					createdAt < sinceMs ||
+					createdAt >= untilMs
+				)
+					continue;
+				const input = nonNegInt(record.input_tokens);
+				const output = nonNegInt(record.output_tokens);
+				const cacheRead = nonNegInt(record.cache_read_tokens);
+				const cacheWrite = nonNegInt(record.cache_creation_tokens);
+				if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0)
+					continue;
+				requests += 1;
+				const rate = MODEL_RATES[normalizeAntigravityModel(model)];
+				if (!rate) {
+					unpricedRequests += 1;
+					continue;
+				}
+				usd +=
+					(input * rate.input +
+						output * rate.output +
+						cacheRead * rate.cacheRead +
+						cacheWrite * (rate.cacheWrite ?? rate.input)) /
+					1_000_000;
+			}
+		}
+	}
+	return { usd, requests, unpricedRequests };
+}
+
+type LocalAntigravityAccount = {
+	id: string;
+	kind: "enterprise" | "personal";
+	label?: string;
+	acpDir?: string;
+	tokenPath?: string;
+	hasToken: boolean;
+	/** Fall back to default `$HOME` (macOS Keychain) when no T3 token file exists. */
+	fallbackDefaultHome: boolean;
+};
+
+function readJsonFile(path: string): unknown {
+	try {
+		return JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function tokenEmail(tokenPath: string): string | undefined {
+	const raw = readJsonFile(tokenPath);
+	return isRecord(raw) ? nonEmptyString(raw.id_token_email) : undefined;
+}
+
+function t3UserDataDir(env: Env): string {
+	const home = env.HOME || homedir();
+	return join(env.T3CODE_HOME || join(home, ".t3"), "userdata");
+}
+
+function profileHash(instanceId: string): string {
+	return new Bun.CryptoHasher("sha256").update(instanceId).digest("hex");
+}
+
+/**
+ * Discover local Antigravity accounts from T3 Code's `settings.json` provider
+ * instances, falling back to a single default-home `agy` sign-in when T3 Code
+ * has no configured Antigravity instances.
+ */
+export function discoverAntigravityAccounts(
+	env: Env,
+): LocalAntigravityAccount[] {
+	const userdata = t3UserDataDir(env);
+	const settings = readJsonFile(join(userdata, "settings.json"));
+	const instances =
+		isRecord(settings) && isRecord(settings.providerInstances)
+			? settings.providerInstances
+			: undefined;
+	const accounts: LocalAntigravityAccount[] = [];
+	if (instances) {
+		for (const [id, value] of Object.entries(instances)) {
+			if (!isRecord(value) || value.driver !== "antigravity") continue;
+			if (value.enabled === false) continue;
+			const acpDir = join(
+				userdata,
+				"providers",
+				"antigravity",
+				profileHash(id),
+				"antigravity-acp",
+			);
+			const config = isRecord(value.config) ? value.config : {};
+			const profileSettings = readJsonFile(join(acpDir, "settings.json"));
+			const profileAuth =
+				isRecord(profileSettings) && isRecord(profileSettings.auth)
+					? nonEmptyString(profileSettings.auth.type)
+					: undefined;
+			const authMethod =
+				nonEmptyString(config.authMethod) ?? profileAuth ?? "oauth-personal";
+			if (authMethod !== "oauth-personal" && authMethod !== "oauth-business")
+				continue;
+			const tokenPath = join(acpDir, "antigravity-oauth-token");
+			const hasToken = existsSync(tokenPath);
+			const label =
+				(hasToken ? tokenEmail(tokenPath) : undefined) ??
+				nonEmptyString(value.displayName) ??
+				id;
+			accounts.push({
+				id,
+				kind: authMethod === "oauth-business" ? "enterprise" : "personal",
+				label,
+				acpDir,
+				tokenPath,
+				hasToken,
+				fallbackDefaultHome: false,
+			});
+		}
+	}
+	if (accounts.length === 0) {
+		return [
+			{
+				id: "personal",
+				kind: "personal",
+				hasToken: false,
+				fallbackDefaultHome: true,
+			},
+		];
+	}
+	// On a single-account personal workstation, fall back to the default `agy`
+	// sign-in (macOS Keychain) until T3 Code has its own isolated token file.
+	if (
+		accounts.length === 1 &&
+		accounts[0]?.kind === "personal" &&
+		!accounts[0].hasToken
+	) {
+		accounts[0].fallbackDefaultHome = true;
+	}
+	return accounts;
+}
+
+const STRIPPED_AGY_ENV = new Set([
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"GOOGLE_GEMINI_BASE_URL",
+	"AGY_ADC_AUTH",
+]);
+
+function agyUsageEnv(baseEnv: Env, isolatedHome?: string): Env {
+	const env: Env = {};
+	for (const [key, value] of Object.entries(baseEnv)) {
+		if (!STRIPPED_AGY_ENV.has(key.toUpperCase())) env[key] = value;
+	}
+	env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+	if (isolatedHome) {
+		env.HOME = isolatedHome;
+		env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+	}
+	return env;
+}
+
 async function readEnterprise(
 	ctx: ProviderContext,
-	credential: CliproxyCredential,
+	account: LocalAntigravityAccount,
 ): Promise<ProviderData> {
 	const budget = ctx.settings.weeklyBudget;
 	if (!budget)
@@ -379,39 +555,26 @@ async function readEnterprise(
 			422,
 			"Set [antigravity.weekly_budget] to track licensed spend",
 		);
-	const project = credential.projectId;
 	const week = budgetWeek(ctx.now, budget);
-	const [spend, plan] = await Promise.all([
-		cliproxy(ctx).spend(week.start),
-		// The plan is a label, but Google's refusal (a deny policy) is worth showing.
-		project
-			? licenseName(ctx, credential, project).then(
-					(name) => ({ name }),
-					(error: unknown) => {
-						if (error instanceof AuthError) throw error;
-						return { error: describeError(error) };
-					},
-				)
-			: { name: undefined },
-	]);
-	const used = spend.get(credential.authIndex) ?? {
-		usd: 0,
-		requests: 0,
-		unpricedRequests: 0,
-	};
-	if (used.usd === undefined)
+	const brainDirs = account.acpDir ? [join(account.acpDir, "brain")] : [];
+	const used = scanTranscriptSpend(brainDirs, week.start, week.end);
+	if (!account.hasToken && used.requests === 0) {
+		throw new AuthError("Sign in to Antigravity in T3 Code");
+	}
+	if (used.requests > 0 && used.unpricedRequests === used.requests) {
 		throw new HttpError(422, "None of this week's requests could be priced");
+	}
 	const details: ProviderData["details"] = [
 		{ title: "Requests", value: used.requests.toLocaleString("en-US") },
 	];
-	if (used.unpricedRequests > 0)
+	if (used.unpricedRequests > 0) {
 		details.push({
 			title: "Not priced",
 			value: `${used.unpricedRequests.toLocaleString("en-US")} requests`,
 		});
-	if ("error" in plan) details.push({ title: "Google", value: plan.error });
+	}
 	return {
-		plan: "name" in plan ? plan.name : undefined,
+		plan: "Gemini Enterprise",
 		windows: [
 			{
 				id: "weekly-budget",
@@ -433,102 +596,87 @@ async function readEnterprise(
 	};
 }
 
-/** A field CLIProxyAPI keeps only in the credential file; read in memory. */
-async function storedField(
+async function readPersonal(
 	ctx: ProviderContext,
-	credential: CliproxyCredential,
-	field: string,
-): Promise<string | undefined> {
-	const file = await cliproxy(ctx).download(credential.name);
-	return isRecord(file) ? nonEmptyString(file[field]) : undefined;
-}
-
-async function consumerPlan(
-	ctx: ProviderContext,
-	credential: CliproxyCredential,
-): Promise<string | undefined> {
-	try {
-		const body = await googleJson(
-			await cliproxy(ctx).call(credential.authIndex, {
-				method: "POST",
-				url: CONSUMER_TIER_URL,
-				header: headers(),
-				data: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
-			}),
-		);
-		if (!isRecord(body)) return undefined;
-		const tierName = (tier: unknown) =>
-			isRecord(tier) ? nonEmptyString(tier.name) : undefined;
-		return (
-			tierName(body.paidTier ?? body.paid_tier) ??
-			tierName(body.currentTier ?? body.current_tier)
-		);
-	} catch {
-		// The plan is a label; usage stands without it.
-		return undefined;
-	}
-}
-
-async function readConsumer(
-	ctx: ProviderContext,
-	credential: CliproxyCredential,
+	account: LocalAntigravityAccount,
 ): Promise<ProviderData> {
-	const project =
-		credential.projectId ?? (await storedField(ctx, credential, "project_id"));
-	if (!project) throw new HttpError(422, "CLIProxyAPI reports no project");
-	const data = JSON.stringify({ project });
-	const [plan, ...results] = await Promise.all([
-		consumerPlan(ctx, credential),
-		...CONSUMER_QUOTA_URLS.map((url) =>
-			cliproxy(ctx)
-				.call(credential.authIndex, {
-					method: "POST",
-					url,
-					header: headers(),
-					data,
-				})
-				.then(googleJson)
-				.then(
-					(body) => ({ ok: true as const, body }),
-					(error: unknown) => ({ ok: false as const, error }),
-				),
-		),
-	]);
-	const bodies = results.flatMap((result) => (result.ok ? [result.body] : []));
-	if (bodies.length === 0) {
-		const errors = results.flatMap((result) =>
-			result.ok ? [] : [result.error],
-		);
-		// An expired sign-in fails everywhere; otherwise the production host speaks last.
-		throw errors.find((error) => error instanceof AuthError) ?? errors.at(-1);
+	if (!account.hasToken && !account.fallbackDefaultHome) {
+		throw new AuthError("Sign in to Antigravity in T3 Code");
 	}
-	return { plan, windows: parseAntigravityQuota(mergeGroups(bodies)) };
+	let isolatedHome: string | undefined;
+	try {
+		if (account.hasToken && account.tokenPath) {
+			isolatedHome = mkdtempSync(join(tmpdir(), "ai-usage-agy-"));
+			chmodSync(isolatedHome, 0o700);
+			const cliDir = join(isolatedHome, ".gemini", "antigravity-cli");
+			mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+			const stagedToken = join(cliDir, "antigravity-oauth-token");
+			copyFileSync(account.tokenPath, stagedToken);
+			chmodSync(stagedToken, 0o600);
+		}
+		const result = await ctx.runCommand(["agy", "usage", "--json"], {
+			env: agyUsageEnv(ctx.env, isolatedHome),
+			cwd: isolatedHome,
+			timeoutMs: 30_000,
+		});
+		if (result.exitCode !== 0) {
+			const detail = result.stderr || result.stdout;
+			if (/please sign in|not logged in/i.test(detail)) {
+				throw new AuthError("Sign-in required");
+			}
+			throw new HttpError(
+				500,
+				bounded(detail || `agy usage exited with code ${result.exitCode}`),
+			);
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(result.stdout.trim());
+		} catch {
+			throw new HttpError(500, "Invalid JSON from agy usage");
+		}
+		if (
+			isRecord(parsed) &&
+			typeof parsed.status === "string" &&
+			parsed.status !== "SUCCESS"
+		) {
+			throw new HttpError(500, `agy usage returned ${bounded(parsed.status)}`);
+		}
+		return { windows: parseAntigravityQuota(parsed) };
+	} finally {
+		if (isolatedHome) {
+			rmSync(isolatedHome, { recursive: true, force: true });
+		}
+	}
 }
 
 export const antigravity: Provider = {
 	id: "antigravity",
 	name: "Antigravity",
 	icon: "",
-	source: "cliproxyapi",
-	availability: cliproxyAvailability,
+	source: "local",
+	availability(ctx) {
+		if (ctx.configured) return { ready: true };
+		const home = ctx.env.HOME || homedir();
+		const t3Settings = join(t3UserDataDir(ctx.env), "settings.json");
+		if (
+			existsSync(t3Settings) ||
+			existsSync(join(home, ".gemini", "antigravity-cli"))
+		) {
+			return { ready: true };
+		}
+		return {
+			ready: false,
+			reason: "Antigravity not configured",
+			fix: "Sign in to Antigravity in T3 Code or with 'agy login'",
+		};
+	},
 	async fetch(ctx) {
-		const credentials = await credentialsOf(ctx, ["antigravity"]);
-		return readAccounts(
-			ctx,
-			credentials.map((credential) => ({
-				...credential,
-				id: credential.authIndex,
-			})),
-			async (credential) => {
-				const mode = credential.authMode ?? "";
-				if (mode === ENTERPRISE_MODE) return readEnterprise(ctx, credential);
-				if (CONSUMER_MODES.has(mode)) return readConsumer(ctx, credential);
-				if (mode === PAYGO_MODE) return { plan: "Pay as you go", windows: [] };
-				throw new HttpError(
-					422,
-					`Unsupported Antigravity sign-in: ${bounded(mode)}`,
-				);
-			},
+		const accounts = discoverAntigravityAccounts(ctx.env);
+		return readAccounts(ctx, accounts, (account) =>
+			account.kind === "enterprise"
+				? readEnterprise(ctx, account)
+				: readPersonal(ctx, account),
 		);
 	},
 };

@@ -18,14 +18,14 @@ credential, substituting its token server-side, so no provider token is stored
 on this Mac. Every CLIProxyAPI account of a provider appears, including
 disabled ones (shown dimmed and annotated in their popover).
 
-| Provider      | Accounts                                                | Shows                                                                                                   | Resets         |
-| ------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------- |
-| `copilot`     | CLIProxyAPI `copilot` credentials                       | Premium quota % used, days to monthly reset                                                             | —              |
-| `openai`      | CLIProxyAPI `codex` credentials                         | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                | List and spend |
-| `anthropic`   | CLIProxyAPI `claude` credentials                        | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                 | List and spend |
-| `openrouter`  | OpenRouter keys in CLIProxyAPI's `openai-compatibility` | Credits left                                                                                            | —              |
-| `llm-hub`     | `LLM_HUB_API_KEY` from mise secrets + `base_url`        | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies | —              |
-| `antigravity` | CLIProxyAPI `antigravity` credentials                   | Licensed: % of a weekly dollar budget (from CLIProxyAPI's cost ledger); personal: Google's quota pools  | —              |
+| Provider      | Accounts                                                             | Shows                                                                                                                            | Resets         |
+| ------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `copilot`     | CLIProxyAPI `copilot` credentials                                    | Premium quota % used, days to monthly reset                                                                                      | —              |
+| `openai`      | CLIProxyAPI `codex` credentials                                      | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                                         | List and spend |
+| `anthropic`   | CLIProxyAPI `claude` credentials                                     | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                                          | List and spend |
+| `openrouter`  | OpenRouter keys in CLIProxyAPI's `openai-compatibility`              | Credits left                                                                                                                     | —              |
+| `llm-hub`     | `LLM_HUB_API_KEY` from mise secrets + `base_url`                     | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies                          | —              |
+| `antigravity` | Local T3 Code Antigravity instances (or default `agy` OAuth sign-in) | Enterprise: % of a weekly dollar budget (from local T3 Code transcripts); personal: Google's quota pools from `agy usage --json` | —              |
 
 Copilot is the exception to server-side substitution: CLIProxyAPI's `$TOKEN$`
 for Copilot is the short-lived Copilot API token, which GitHub's quota endpoint
@@ -38,26 +38,24 @@ never stored.
 Usage and reset endpoints for ChatGPT and Claude are unofficial (as used by the
 Codex desktop app and Claude Code).
 
-Antigravity accounts are read according to the `auth_mode` CLIProxyAPI recorded
-at sign-in, the same field it routes requests by; any mode other than those
-below is reported rather than guessed.
+Antigravity accounts are read locally without CLIProxyAPI, using the enabled
+`driver: "antigravity"` instances in T3 Code's `~/.t3/userdata/settings.json`
+(with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` isolating each instance's token file
+from the macOS Keychain):
 
-- **Licensed enterprise** (`business_licensed_enterprise`): the organization
-  caps each person in dollars per week, which Google does not report (its
-  quota is the project's shared pool). Spend comes from the
-  [cliproxy-costs](https://github.com/MelonSmasher/cliproxy-costs) plugin's
-  ledger on the CLIProxyAPI server, priced from its public rate feed, so every
-  machine sees the same total: `summary?group=credential&since=<week start>`.
-  `[antigravity.weekly_budget]` sets the cap and when the week starts; the bar
-  shows % of it, uncapped (spend can pass the limit before it is enforced),
-  and the popover adds spent, left, request count, and unpriced requests. The
-  plan comes from `fetchLicenses` for the account's own `project_id`; if Google
-  refuses that (an organization's deny policy), its reason is shown beside the
-  spend. Requests made outside CLIProxyAPI are not counted.
-- **Personal** (`personal_consumer`): the Cloud Code quota summary, merging the
-  hosts CLIProxyAPI's dashboard reads. Each quota group is a separate pool: the
-  one nearest its limit is shown in the bar, the rest in the popover.
-- **Pay-as-you-go**: no quota to show.
+- **Licensed enterprise** (`oauth-business`): the organization caps each person
+  in dollars per week, which Google does not report (its quota is the project's
+  shared pool). Spend is computed locally from the instance's
+  `antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` files within
+  `[antigravity.weekly_budget]`, pricing each turn's uncached input, cached
+  input, and output tokens. The bar shows % of the weekly cap (uncapped, since
+  spend can pass the limit before it is enforced), and the popover adds spent,
+  left, request count, and unpriced requests.
+- **Personal** (`oauth-personal`): stages a private copy of the instance's
+  `antigravity-oauth-token` (or falls back to the default `agy` Keychain login
+  when no T3 Code token exists on a single-account personal workstation) and
+  runs `agy usage --json`. Each quota group is a separate pool: the one nearest
+  its limit is shown in the bar, the rest in the popover.
 
 ## Configuration
 

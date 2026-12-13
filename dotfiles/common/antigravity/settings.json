@@ -1,5 +1,4 @@
 {
-  "modelProvider": "gemini",
   "toolPermission": "always-proceed",
   "statusLine": {
     "type": "command",

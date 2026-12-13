@@ -17,14 +17,6 @@ const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
 const readJson = async (path: string) =>
 	JSON.parse(await readFile(join(checkout, path), "utf8"));
 const common = await readJson("dotfiles/common/antigravity/settings.json");
-const profiles = Object.fromEntries(
-	await Promise.all(
-		["personal", "work"].map(async (profile) => [
-			profile,
-			await readJson(`dotfiles/${profile}/antigravity/settings.json`),
-		]),
-	),
-);
 const command: string = common.statusLine.command;
 let home: string;
 
@@ -32,27 +24,15 @@ beforeEach(async () => {
 	home = await mkdtemp(join(tmpdir(), "agy-statusline-"));
 	await mkdir(join(home, ".local/share"), { recursive: true });
 	await symlink(checkout, join(home, ".local/share/dotfiles"));
-	await useProfile("work");
 });
 
 afterEach(async () => {
 	await rm(home, { recursive: true, force: true });
 });
 
-/** agy's settings as mise applies them: the profile's keys over the common ones. */
-async function useProfile(profile: string) {
-	await mkdir(join(home, ".gemini/antigravity-cli"), { recursive: true });
-	await writeFile(
-		join(home, ".gemini/antigravity-cli/settings.json"),
-		JSON.stringify({ ...common, ...profiles[profile] }),
-	);
-}
-
 const SEP = "  ";
 const CTX = "";
 const ANTIGRAVITY = "\u{F02AD}";
-const PROXY = "https://proxy.example";
-const API_KEY = { GOOGLE_GEMINI_BASE_URL: PROXY, GEMINI_API_KEY: "key" };
 
 function run(input: unknown, extra: Record<string, string> = {}): string {
 	const env: Record<string, string | undefined> = {
@@ -62,13 +42,7 @@ function run(input: unknown, extra: Record<string, string> = {}): string {
 		GIT_CONFIG_NOSYSTEM: "1",
 		...extra,
 	};
-	for (const key of [
-		"AI_USAGE_SNAPSHOT",
-		"GOOGLE_GEMINI_BASE_URL",
-		"GEMINI_API_KEY",
-	]) {
-		if (!(key in extra)) delete env[key];
-	}
+	if (!("AI_USAGE_SNAPSHOT" in extra)) delete env.AI_USAGE_SNAPSHOT;
 	return stripVTControlCharacters(
 		execFileSync("sh", ["-c", command], {
 			cwd: home,
@@ -80,8 +54,6 @@ function run(input: unknown, extra: Record<string, string> = {}): string {
 	);
 }
 
-const OTHER = "\uF0AC";
-
 async function writeSnapshot() {
 	await mkdir(join(home, ".cache/ai-usage"), { recursive: true });
 	await writeFile(
@@ -91,61 +63,31 @@ async function writeSnapshot() {
 			generatedAt: Date.now(),
 			providers: [
 				{ id: "antigravity", icon: ANTIGRAVITY, auth: "ok", brief: "12%" },
-				{ id: "other", icon: OTHER, auth: "ok", brief: "34%" },
 			],
-			routes: {
-				baseUrls: [PROXY],
-				models: {
-					"gemini-4-neon": "antigravity",
-					"second/gemini-4-neon": "other",
-				},
-			},
 		}),
 	);
 }
 
-const model = (label: string, context: unknown = null) => ({
+const model = (
+	label: string,
+	context: unknown = null,
+	effort: string | null = "high",
+) => ({
 	workspace: { current_dir: "/" },
-	model: { id: label, display_name: label, effort: "high" },
+	model: { id: label, display_name: label, ...(effort ? { effort } : {}) },
 	context_window: context,
 });
 const neon = (context?: unknown) => model("Gemini 4 Neon (High)", context);
 
-test.each(Object.keys(profiles))(
-	"the %s profile's default model bills the account CLIProxyAPI routes it to",
-	async (profile) => {
-		await useProfile(profile);
-		await writeSnapshot();
-		// agy names its own models by label and effort; the request is the bare id.
-		expect(run(model(profiles[profile].model), API_KEY)).toContain(
-			`${ANTIGRAVITY} ${profiles[profile].model} (12%)`,
-		);
-	},
-);
-
-test("a custom model bills the account its URL names; unknown labels are never guessed", async () => {
+test("renders native Antigravity usage and strips redundant effort suffix from model name", async () => {
 	await writeSnapshot();
-	await writeFile(
-		join(home, ".gemini/antigravity-cli/settings.json"),
-		JSON.stringify({
-			...common,
-			customModelsConfig: {
-				customModels: {
-					"second/gemini-4-neon": {
-						modelName: "gemini-api://second/gemini-4-neon",
-						label: "Gemini 4 Neon (Second)",
-					},
-				},
-			},
-		}),
+	expect(run(neon())).toBe(
+		`${ANTIGRAVITY} Gemini 4 Neon (12%)${SEP}\uF0EB high${SEP}${CTX} ?/1.0M`,
 	);
-	expect(run(model("Gemini 4 Neon (Second)"), API_KEY)).toBe(
-		`${OTHER} Gemini 4 Neon (Second) (34%)${SEP}\uF0EB high${SEP}${CTX} ?/1.0M`,
+	// Without a separate effort indicator, keep the full display name intact.
+	expect(run(model("Gemini 4 Neon (High)", null, null))).toBe(
+		`${ANTIGRAVITY} Gemini 4 Neon (High) (12%)${SEP}${CTX} ?/1.0M`,
 	);
-	const unknown = model("Gemini 9 (Elsewhere)");
-	expect(run(unknown, API_KEY)).not.toMatch(/\d%\)/);
-	// Signed in with Google (no key), agy bills that Antigravity account itself.
-	expect(run(unknown)).toContain(`${ANTIGRAVITY} Gemini 9 (Elsewhere) (12%)`);
 });
 
 test("context uses agy's window, else counts the current prompt against Gemini's", () => {

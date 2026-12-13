@@ -1,1 +1,10 @@
-{}
+{
+  "providerInstances": {
+    "antigravity": {
+      "displayName": "Antigravity",
+      "config": {
+        "authMethod": "oauth-personal"
+      }
+    }
+  }
+}

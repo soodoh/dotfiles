@@ -1,1 +1,39 @@
-{}
+{
+  "providerInstances": {
+    "claudeAgent": {
+      "displayName": "Claude (CLIProxyAPI)"
+    },
+    "claudeAgent-llm-hub": {
+      "driver": "claudeAgent",
+      "displayName": "Claude (LLM Hub)",
+      "enabled": true,
+      "usageAccess": "allowed",
+      "config": {
+        "binaryPath": "ccl",
+        "launchArgs": "--settings ~/.config/claude-code/profile/ccl.settings.json"
+      }
+    },
+    "antigravity": {
+      "displayName": "Antigravity (Work)",
+      "config": {
+        "authMethod": "oauth-business"
+      }
+    },
+    "antigravity-personal": {
+      "driver": "antigravity",
+      "displayName": "Antigravity (Personal)",
+      "enabled": true,
+      "usageAccess": "allowed",
+      "environment": [
+        {
+          "name": "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+          "value": "1",
+          "sensitive": false
+        }
+      ],
+      "config": {
+        "authMethod": "oauth-personal"
+      }
+    }
+  }
+}

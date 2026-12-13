@@ -12,11 +12,25 @@ import type {
 
 export type Env = Record<string, string | undefined>;
 
+export type CommandResult = {
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+};
+
+export type RunCommand = (
+	cmd: string[],
+	options: { env: Env; cwd?: string; timeoutMs?: number },
+) => Promise<CommandResult>;
+
 export type ProviderContext = {
 	now: number;
 	env: Env;
 	settings: ProviderSettings;
+	/** True when the provider is listed in `providers` or configured explicitly. */
+	configured: boolean;
 	fetch: FetchLike;
+	runCommand: RunCommand;
 	/** Shared by every provider in one refresh; undefined when not configured. */
 	cliproxy?: Cliproxy;
 	previous?: ProviderState;
@@ -34,7 +48,7 @@ export type Provider = {
 	name: string;
 	icon: string;
 	/** Where its accounts and their sign-ins live. */
-	source: "cliproxyapi" | "api-key";
+	source: "cliproxyapi" | "api-key" | "local";
 	availability(ctx: ProviderContext): Availability;
 	fetch(ctx: ProviderContext): Promise<ProviderResult>;
 	reset?(
