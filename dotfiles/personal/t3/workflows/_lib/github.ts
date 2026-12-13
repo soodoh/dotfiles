@@ -182,6 +182,30 @@ export function listOpenIssues(
   });
 }
 
+export function listRecentClosedIssues(
+  repo: string,
+  label?: string,
+  limit = 50,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhIssueSummary>> {
+  return Effect.gen(function* () {
+    const args = [
+      "issue",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "closed",
+      "--limit",
+      String(limit),
+      "--json",
+      "number,title,body,url,state,author,labels,updatedAt,createdAt",
+    ];
+    if (label) args.push("--label", label);
+    const raw = yield* runGhJson<ReadonlyArray<RawGhIssue>>(args);
+    return raw.map(normalizeIssue);
+  });
+}
+
 export function viewIssue(
   repo: string,
   number: number,

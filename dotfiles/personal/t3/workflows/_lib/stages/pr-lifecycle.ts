@@ -1,4 +1,5 @@
 import {
+  canAutoFixRenovatePr,
   DEFAULT_BUDGETS,
   getRepoPolicy,
   isRenovateBot,
@@ -130,6 +131,12 @@ export function registerPrLifecycleWorkflow(
 
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
+      const canAutoFixCi = trustedAuthor || canAutoFixRenovatePr(pr);
+      const maxCiFixes = trustedAuthor
+        ? DEFAULT_BUDGETS.ciFixAttempts
+        : canAutoFixRenovatePr(pr)
+          ? DEFAULT_BUDGETS.renovateCiFixAttempts
+          : 0;
 
       if (!trustedAuthor && !renovateAuthor) {
         const externalDecision = yield* ask("approve-external-pr", {
@@ -306,10 +313,10 @@ export function registerPrLifecycleWorkflow(
             getFailedChecksSummary(policy.repo, pr.number),
           );
 
-          if (!trustedAuthor || ciFixesUsed >= DEFAULT_BUDGETS.ciFixAttempts) {
+          if (!canAutoFixCi || ciFixesUsed >= maxCiFixes) {
             const ciDecision = yield* ask(`escalate-ci-${round}`, {
               kind: "escalate",
-              title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${DEFAULT_BUDGETS.ciFixAttempts} auto-fixes used)`,
+              title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`,
               choices: [
                 { value: "retry", description: "Re-check CI after manual fix" },
                 { value: "hold", description: "Stop workflow and handle manually" },
@@ -619,7 +626,7 @@ export function registerPrLifecycleWorkflow(
           }
 
           if (mergeDecision.value.choice === "fix" && mergeDecision.value.reason) {
-            if (!trustedAuthor) {
+            if (!canAutoFixCi) {
               return yield* stop("cannot run unattended fix on external PR");
             }
             const ownerFix = yield* within(

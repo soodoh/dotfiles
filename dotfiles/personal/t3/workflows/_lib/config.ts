@@ -10,6 +10,8 @@ export interface RepoPolicy {
   readonly projectPath: string;
   readonly defaultBranch: string;
   readonly enabled: boolean;
+  readonly autoTriage: boolean;
+  readonly retroEnabled: boolean;
   readonly mergePolicy: MergePolicy;
   readonly renovateUsesExemption: boolean;
   readonly trustedOperators: ReadonlyArray<string>;
@@ -20,8 +22,11 @@ export interface RepoPolicy {
 export interface AttemptBudgets {
   readonly reviewRounds: number;
   readonly ciFixAttempts: number;
+  readonly renovateCiFixAttempts: number;
   readonly conflictAttempts: number;
 }
+
+export const MAX_AUTO_TICKETS = 8;
 
 export const WORKFLOW_LABELS = {
   needsTriage: "needs-triage",
@@ -32,6 +37,7 @@ export const WORKFLOW_LABELS = {
   agentWaiting: "agent-waiting",
   wontfix: "wontfix",
   spec: "spec",
+  specConfirm: "spec:confirm",
   retro: "retro",
   tierStrong: "tier:strong",
   legacyModelOpus: "model:opus",
@@ -66,6 +72,7 @@ export const DEFAULT_PROTECTED_EXACT: ReadonlyArray<string> = ["CODEOWNERS"];
 export const DEFAULT_BUDGETS: AttemptBudgets = {
   reviewRounds: 2,
   ciFixAttempts: 2,
+  renovateCiFixAttempts: 1,
   conflictAttempts: 2,
 };
 
@@ -161,6 +168,8 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     projectPath: projectPath("openfit"),
     defaultBranch: "main",
     enabled: true,
+    autoTriage: true,
+    retroEnabled: true,
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -173,6 +182,8 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     projectPath: projectPath("openbudget"),
     defaultBranch: "main",
     enabled: true,
+    autoTriage: true,
+    retroEnabled: true,
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -190,6 +201,8 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     projectPath: projectPath("openstudy"),
     defaultBranch: "main",
     enabled: true,
+    autoTriage: true,
+    retroEnabled: true,
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -201,7 +214,9 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/dotfiles",
     projectPath: resolveDotfilesProjectPath(),
     defaultBranch: "main",
-    enabled: false,
+    enabled: true,
+    autoTriage: false,
+    retroEnabled: false,
     mergePolicy: "manual",
     renovateUsesExemption: false,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -216,6 +231,10 @@ export function getRepoPolicy(repoOrId: string): RepoPolicy | undefined {
 
 export function getEnabledRepos(): ReadonlyArray<RepoPolicy> {
   return MANAGED_REPOS.filter((entry) => entry.enabled);
+}
+
+export function getRetroRepos(): ReadonlyArray<RepoPolicy> {
+  return MANAGED_REPOS.filter((entry) => entry.enabled && entry.retroEnabled);
 }
 
 export function getDotfilesRepoPolicy(): RepoPolicy {
@@ -262,6 +281,16 @@ export function isTrustedPrAuthor(
 export function isRenovateBot(login: string): boolean {
   const normalized = normalizeLogin(login);
   return RENOVATE_BOT_LOGINS.some((bot) => normalizeLogin(bot) === normalized);
+}
+
+/**
+ * Same-repo Renovate PRs (never forks) are eligible for a single bounded CI auto-fix round.
+ */
+export function canAutoFixRenovatePr(pr: {
+  readonly author: string;
+  readonly isCrossRepository?: boolean;
+}): boolean {
+  return isRenovateBot(pr.author) && pr.isCrossRepository === false;
 }
 
 export function isProtectedPath(filePath: string, policy: RepoPolicy): boolean {

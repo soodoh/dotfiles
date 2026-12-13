@@ -1,4 +1,4 @@
-import { getRepoPolicy, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isTrustedOperator, MAX_AUTO_TICKETS, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   clearWorkingLabel,
@@ -121,44 +121,50 @@ export function registerToTicketsWorkflow(
       }
 
       const plan = draftAttempt.value;
-      const preview = plan.tickets
-        .map(
-          (t) =>
-            `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`,
-        )
-        .join("\n");
+      const needsHumanApproval =
+        plan.tickets.length > MAX_AUTO_TICKETS ||
+        issue.labels.includes(WORKFLOW_LABELS.specConfirm);
 
-      yield* step(
-        "mark-waiting-approval",
-        { returns: Schema.Void },
-        editIssueLabels(policy.repo, issue.number, {
-          add: [WORKFLOW_LABELS.agentWaiting],
-          remove: [WORKFLOW_LABELS.agentWorking],
-        }),
-      );
+      if (needsHumanApproval) {
+        const preview = plan.tickets
+          .map(
+            (t) =>
+              `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`,
+          )
+          .join("\n");
 
-      const approval = yield* ask("approve-tickets", {
-        kind: "tickets",
-        title: `Create ${plan.tickets.length} sub-issues for ${policy.id}#${issue.number}?`,
-        choices: [
-          { value: "create", description: "Create all sub-issues, attach blockers, and queue unblocked work" },
-          { value: "cancel", description: "Do not create sub-issues" },
-        ],
-        data: { summary: plan.summary, preview },
-        links: [{ label: `${policy.repo}#${issue.number}`, url: issue.url }],
-        timeout: "7 days",
-      });
-
-      if (Option.isNone(approval) || approval.value.choice !== "create") {
         yield* step(
-          "clear-waiting-cancelled",
+          "mark-waiting-approval",
           { returns: Schema.Void },
           editIssueLabels(policy.repo, issue.number, {
-            remove: [WORKFLOW_LABELS.agentWaiting],
-            add: [WORKFLOW_LABELS.readyForHuman],
+            add: [WORKFLOW_LABELS.agentWaiting],
+            remove: [WORKFLOW_LABELS.agentWorking],
           }),
         );
-        return yield* stop("ticket breakdown not approved");
+
+        const approval = yield* ask("approve-tickets", {
+          kind: "tickets",
+          title: `Create ${plan.tickets.length} sub-issues for ${policy.id}#${issue.number}?`,
+          choices: [
+            { value: "create", description: "Create all sub-issues, attach blockers, and queue unblocked work" },
+            { value: "cancel", description: "Do not create sub-issues" },
+          ],
+          data: { summary: plan.summary, preview },
+          links: [{ label: `${policy.repo}#${issue.number}`, url: issue.url }],
+          timeout: "7 days",
+        });
+
+        if (Option.isNone(approval) || approval.value.choice !== "create") {
+          yield* step(
+            "clear-waiting-cancelled",
+            { returns: Schema.Void },
+            editIssueLabels(policy.repo, issue.number, {
+              remove: [WORKFLOW_LABELS.agentWaiting],
+              add: [WORKFLOW_LABELS.readyForHuman],
+            }),
+          );
+          return yield* stop("ticket breakdown not approved");
+        }
       }
 
       // Pass 2: Deterministically create sub-issues in dependency order and wire blocking edges.
@@ -235,7 +241,11 @@ export function registerToTicketsWorkflow(
             `### Sub-issues Created\n\n${lines.join("\n")}`,
           );
           yield* editIssueLabels(policy.repo, issue.number, {
-            remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWaiting],
+            remove: [
+              WORKFLOW_LABELS.readyForAgent,
+              WORKFLOW_LABELS.agentWorking,
+              WORKFLOW_LABELS.agentWaiting,
+            ],
           });
         }),
       );

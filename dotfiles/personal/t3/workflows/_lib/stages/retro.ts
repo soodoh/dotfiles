@@ -1,10 +1,10 @@
 import {
   getDotfilesRepoPolicy,
-  getEnabledRepos,
+  getRetroRepos,
   RETRO_THRESHOLDS,
   WORKFLOW_LABELS,
 } from "../config.ts";
-import { createIssue, listOpenIssues } from "../github.ts";
+import { createIssue, listOpenIssues, listRecentClosedIssues } from "../github.ts";
 import { buildRetroBrief } from "../prompts.ts";
 import {
   DismissedFindingSchema,
@@ -20,7 +20,7 @@ import {
 import { runAgentWithFallback, type WorkflowRegistry } from "./shared.ts";
 
 export function registerRetroWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, title, tags, daily, store, start, Tick } = T3;
+  const { workflow, step, title, tags, daily, store, start, Tick } = T3;
 
   const RetroFindingSchema = Schema.Struct({
     destination: Schema.Literals(["project_issue", "dotfiles_improvement"]),
@@ -57,11 +57,11 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
       yield* title(`Retro check ${tick.scheduledAt.slice(0, 10)}`);
       yield* tags(["retro"]);
 
-      const enabledRepos = getEnabledRepos();
+      const retroRepos = getRetroRepos();
       const dotfilesPolicy = getDotfilesRepoPolicy();
       const processed: Array<{ readonly repo: string; readonly routed: number }> = [];
 
-      for (const policy of enabledRepos) {
+      for (const policy of retroRepos) {
         const snapshot = yield* step(
           `check-due-${policy.id}`,
           { returns: DueSnapshotSchema },
@@ -89,10 +89,25 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
               WORKFLOW_LABELS.retro,
               50,
             );
+            const closedProjectRetro = yield* listRecentClosedIssues(
+              policy.repo,
+              WORKFLOW_LABELS.retro,
+              50,
+            );
+            const closedDotfilesRetro = yield* listRecentClosedIssues(
+              dotfilesPolicy.repo,
+              WORKFLOW_LABELS.retro,
+              50,
+            );
             const dismissedRows = yield* store.entries(dismissedPrefix(), DismissedFindingSchema());
-            const activeDismissed = dismissedRows
-              .filter((row) => isDismissedActive(row.value.dismissedAt, nowMs))
-              .map((row) => row.value.title);
+            const activeDismissed = [
+              ...dismissedRows
+                .filter((row) => isDismissedActive(row.value.dismissedAt, nowMs))
+                .map((row) => row.value.title),
+              ...[...closedProjectRetro, ...closedDotfilesRetro]
+                .filter((i) => isDismissedActive(i.updatedAt, nowMs))
+                .map((i) => i.title),
+            ];
 
             return {
               due: true,
@@ -139,12 +154,16 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
         }
 
         const validRunIds = new Set(snapshot.notes.map((n) => n.runId));
-        const openTitleSet = new Set(snapshot.openRetroTitles.map((t) => findingFingerprint(t)));
+        const suppressedTitleSet = new Set(
+          [...snapshot.openRetroTitles, ...snapshot.dismissedTitles].map((t) =>
+            findingFingerprint(t),
+          ),
+        );
 
         // Deterministic contract enforcement: cap at 5 findings, require concrete evidence, deduplicate.
         const vetted = retroAttempt.value.findings
           .filter((f) => f.evidenceRunIds.some((id) => validRunIds.has(id)))
-          .filter((f) => !openTitleSet.has(findingFingerprint(f.title)))
+          .filter((f) => !suppressedTitleSet.has(findingFingerprint(f.title)))
           .slice(0, RETRO_THRESHOLDS.maxFindings);
 
         let routedCount = 0;
@@ -169,60 +188,20 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
             continue;
           }
 
-          // `dotfiles_improvement`: ask operator in Needs You before opening a dotfiles PR or issue.
-          const decision = yield* ask(`retro-dotfiles-${policy.id}-${i}`, {
-            kind: "retro",
-            title: `[${policy.id} retro -> dotfiles] ${finding.title}`,
-            choices: [
-              {
-                value: "pr",
-                description: "Create a soodoh/dotfiles issue & start an implement PR (manual merge)",
-              },
-              {
-                value: "issue",
-                description: "File a retro issue on soodoh/dotfiles for later",
-              },
-              {
-                value: "dismiss",
-                description: `Dismiss for ${RETRO_THRESHOLDS.dismissCooldownDays} days`,
-              },
-            ],
-            data: { body: finding.body, evidenceRunIds: finding.evidenceRunIds },
-            timeout: "7 days",
-          });
-
-          if (Option.isNone(decision)) continue;
-
-          if (decision.value.choice === "dismiss") {
-            yield* step(
-              `dismiss-retro-${policy.id}-${i}`,
-              { returns: Schema.Void },
-              store
-                .entry(`${dismissedPrefix()}${findingFingerprint(finding.title)}`, DismissedFindingSchema())
-                .set({
-                  fingerprint: findingFingerprint(finding.title),
-                  title: finding.title,
-                  dismissedAt: new Date().toISOString(),
-                }),
-            );
-            continue;
-          }
-
+          // `dotfiles_improvement`: auto-file retro issue + kick off a manual-merge PR on soodoh/dotfiles
+          // (single human gate at PR merge via `mergePolicy: "manual"`, instead of asking twice).
           const createdDotfilesIssue = yield* step(
             `file-dotfiles-issue-${policy.id}-${i}`,
             { returns: Schema.Struct({ number: Schema.Number, url: Schema.String }) },
             createIssue(dotfilesPolicy.repo, {
               title: finding.title,
               body: `${finding.body}${evidenceFooter}`,
-              labels:
-                decision.value.choice === "pr"
-                  ? [WORKFLOW_LABELS.retro, WORKFLOW_LABELS.readyForAgent]
-                  : [WORKFLOW_LABELS.retro],
+              labels: [WORKFLOW_LABELS.retro, WORKFLOW_LABELS.readyForAgent],
             }),
           );
           routedCount++;
 
-          if (decision.value.choice === "pr" && registry.implement) {
+          if (registry.implement) {
             const implWorkflow = registry.implement;
             yield* step(
               `start-dotfiles-pr-${policy.id}-${i}`,

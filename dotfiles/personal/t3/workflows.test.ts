@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  canAutoFixRenovatePr,
+  DEFAULT_BUDGETS,
   findProtectedPaths,
   getDotfilesRepoPolicy,
   getEnabledRepos,
   getRepoPolicy,
+  getRetroRepos,
   hasTriagedRole,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
@@ -26,14 +29,21 @@ import {
 import { findingFingerprint, isDismissedActive, isRetroDue } from "./workflows/_lib/run-notes.ts";
 
 describe("t3 workflows config & guardrails", () => {
-  it("enables openfit, openbudget, and openstudy while keeping dotfiles manual-merge for retro", () => {
+  it("enables openfit, openbudget, openstudy, and manual-merge dotfiles without dotfiles auto-triage or meta-retro", () => {
     const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy"]);
+    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy", "dotfiles"]);
+
+    const retroRepos = getRetroRepos().map((r) => r.id);
+    assert.deepEqual(retroRepos, ["openfit", "openbudget", "openstudy"]);
 
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
+    assert.equal(dotfiles.enabled, true);
+    assert.equal(dotfiles.autoTriage, false);
+    assert.equal(dotfiles.retroEnabled, false);
     assert.equal(dotfiles.mergePolicy, "manual");
     assert.equal(dotfiles.renovateUsesExemption, false);
+    assert.equal(DEFAULT_BUDGETS.renovateCiFixAttempts, 1);
 
     for (const id of ["openfit", "openbudget", "openstudy", "dotfiles"]) {
       assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
@@ -50,6 +60,9 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(isRenovateBot("renovate[bot]"), true);
     assert.equal(isRenovateBot("app/renovate"), true);
     assert.equal(isRenovateBot("soodoh"), false);
+    assert.equal(canAutoFixRenovatePr({ author: "app/renovate", isCrossRepository: false }), true);
+    assert.equal(canAutoFixRenovatePr({ author: "app/renovate", isCrossRepository: true }), false);
+    assert.equal(canAutoFixRenovatePr({ author: "random-user", isCrossRepository: false }), false);
 
     // Deleted GitHub App (`app/`) is trusted ONLY for same-repo `agent/*` PRs, never forks.
     assert.equal(

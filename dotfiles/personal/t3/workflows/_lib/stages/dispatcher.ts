@@ -60,7 +60,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             const openIssues = yield* listOpenIssues(policy.repo, undefined, 50);
 
             // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label).
-            if (registry.triage) {
+            if (policy.autoTriage && registry.triage) {
               for (const issue of openIssues) {
                 if (!needsAutoTriage(issue)) continue;
                 const prefix = `triage/${policy.repo}#${issue.number}/`;
