@@ -1014,6 +1014,10 @@ class MiseConfigurationTests(unittest.TestCase):
                     self.assertEqual(applied_client["favorites"], ["local-favorite"])
                     self.assertEqual(applied_client["confirmQuit"], common_client["confirmQuit"])
                     if mise_env == "personal,personal-linux":
+                        workflows_dir = home / ".t3/workflows"
+                        # T3 Code creates an empty ~/.t3/workflows directory on boot;
+                        # symlink-each must link entries inside it without failing.
+                        workflows_dir.mkdir(parents=True, exist_ok=True)
                         workflows_result = subprocess.run(
                             [mise, "--env", mise_env, "dot", "apply", "--yes", "~/.t3/workflows"],
                             cwd=home,
@@ -1021,9 +1025,8 @@ class MiseConfigurationTests(unittest.TestCase):
                             capture_output=True, text=True, timeout=30, check=False,
                         )
                         self.assertEqual(workflows_result.returncode, 0, workflows_result.stderr)
-                        workflows_dir = home / ".t3/workflows"
-                        self.assertTrue(workflows_dir.is_symlink())
-                        self.assertTrue((workflows_dir / "agent-workflows.ts").is_file())
+                        self.assertTrue((workflows_dir / "agent-workflows.ts").is_symlink())
+                        self.assertTrue((workflows_dir / "_lib/config.ts").is_file())
                     claude_prefs = applied_client["providerModelPreferences"]["claudeAgent"]
                     self.assertEqual(
                         claude_prefs["hiddenModels"],
