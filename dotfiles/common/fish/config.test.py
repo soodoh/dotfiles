@@ -14,7 +14,7 @@ FISH = shutil.which("fish")
 
 
 class AutostartTests(unittest.TestCase):
-    def startup(self, *, interactive=True, available=True, markers=None, exit_code=0, remote_attach=False, os_name="Darwin"):
+    def startup(self, *, interactive=True, available=True, markers=None, exit_code=0, remote_attach=False, os_name="Darwin", expect_osc=False):
         self.assertIsNotNone(FISH, "fish must be installed")
         with tempfile.TemporaryDirectory(prefix="fish-herdr-test-") as directory:
             home = Path(directory)
@@ -74,6 +74,9 @@ class AutostartTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            if expect_osc:
+                self.assertTrue(result.stdout.endswith("OUTER_SHELL_USABLE\n"))
+                return result.stdout.removesuffix("OUTER_SHELL_USABLE\n")
             self.assertEqual(result.stdout.strip(), "OUTER_SHELL_USABLE")
             return log.read_text().splitlines() if log.exists() else []
 
@@ -110,6 +113,22 @@ class AutostartTests(unittest.TestCase):
         self.assertFalse(
             any(c.startswith("herdr") for c in self.startup(os_name="Linux"))
         )
+
+    def test_t3code_emits_only_ansi_osc4_palette_when_interactive(self):
+        output = self.startup(
+            markers={"TERM_PROGRAM": "t3code"},
+            os_name="Linux",
+            expect_osc=True,
+        )
+        self.assertIn("\x1b]4;0;#15161e\x07", output)
+        self.assertIn("\x1b]4;5;#bb9af7\x07", output)
+        self.assertIn("\x1b]4;15;#c0caf5\x07", output)
+        for index in range(16):
+            self.assertIn(f"\x1b]4;{index};#", output)
+        for osc in ("10", "11", "12"):
+            self.assertNotIn(f"\x1b]{osc};", output)
+        # Non-interactive shells must not pollute stdout with escape sequences.
+        self.startup(interactive=False, markers={"TERM_PROGRAM": "t3code"}, os_name="Linux")
 
     def test_nested_and_editor_exclusions(self):
         for markers in (

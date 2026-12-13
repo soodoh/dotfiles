@@ -1,0 +1,24 @@
+{
+  "defaultAppearance": "dark",
+  "defaultTheme": "tokyo-night",
+  "enableDeviceSupport": true,
+  "idleCompaction": "onReturn",
+  "providerInstances": {
+    "codex": {
+      "driver": "codex",
+      "enabled": false
+    },
+    "claudeAgent": {
+      "driver": "claudeAgent",
+      "usageAccess": "allowed"
+    },
+    "antigravity": {
+      "driver": "antigravity",
+      "displayName": "Antigravity",
+      "enabled": true,
+      "config": {
+        "authMethod": "gemini-api-key"
+      }
+    }
+  }
+}

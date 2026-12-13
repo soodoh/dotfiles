@@ -45,6 +45,22 @@ if status is-interactive
         __abbr_tips_init
     end
 
+    # T3 Code hardcodes the VS Code Dark+ 16-color ANSI palette in its
+    # libghostty-vt terminal drawer even with a custom app theme; apply
+    # Ghostty's TokyoNight ANSI palette (0-15) via OSC 4 while letting
+    # T3's Tokyo Night theme own background, foreground, and cursor.
+    if test "$TERM_PROGRAM" = t3code
+        set -l idx 0
+        for color in \
+            '#15161e' '#f7768e' '#9ece6a' '#e0af68' \
+            '#7aa2f7' '#bb9af7' '#7dcfff' '#a9b1d6' \
+            '#414868' '#f7768e' '#9ece6a' '#e0af68' \
+            '#7aa2f7' '#bb9af7' '#7dcfff' '#c0caf5'
+            printf '\e]4;%d;%s\a' $idx $color
+            set idx (math $idx + 1)
+        end
+    end
+
     # Herdr is macOS-only. HERDR_ENV covers panes AND popup terminals; TMUX allows safe coexistence.
     # Command-style startup means detach returns here without a restart loop.
     if test (uname -s) = Darwin; and command -q herdr; and not set -q HERDR_ENV; and not set -q HERDR_PANE_ID; and not set -q TMUX; and not set -q VSCODE_RESOLVING_ENVIRONMENT

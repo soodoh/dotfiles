@@ -320,6 +320,14 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.gemini/antigravity-cli/settings.json/common" = { source = "dotfiles/common/antigravity/settings.json", merge = true }
 "~/.gemini/antigravity-cli/settings.json/defaults" = { source = "dotfiles/common/antigravity/settings.defaults.json", merge = "missing" }
 "~/.gemini/config/mcp_config.json/common" = { source = "dotfiles/common/antigravity/mcp_config.json", merge = true }
+# T3 Code rewrites settings.json and client-settings.json atomically at runtime
+# (migration flags, redacted secrets, onboarding state), so mise merges only the
+# keys it owns; profiles add profile-specific provider or UI overrides.
+# Environment theme files are opened with O_NOFOLLOW, so copy instead of symlink.
+"~/.t3/userdata/themes/tokyo-night.json" = { source = "dotfiles/common/t3/themes/tokyo-night.json", mode = "copy" }
+"~/.t3/userdata/settings.json/common" = { source = "dotfiles/common/t3/settings.json", merge = true }
+"~/.t3/userdata/client-settings.json/common" = { source = "dotfiles/common/t3/client-settings.json", merge = true }
+"~/.t3/userdata/client-settings.json/defaults" = { source = "dotfiles/common/t3/client-settings.defaults.json", merge = "missing" }
 
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"

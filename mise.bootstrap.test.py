@@ -784,17 +784,25 @@ class MiseConfigurationTests(unittest.TestCase):
                                 continue  # Merged settings are tested against runtime files separately.
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict):
-                                self.assertEqual(source["mode"], "template")
-                                self.assertTrue(target.is_file())
-                                self.assertFalse(target.is_symlink())
-                                rendered = tomllib.loads(target.read_text())
-                                common = tomllib.loads((ROOT / "dotfiles/common/herdr/config.toml").read_text())
-                                # Both profile discovery paths must compose the same
-                                # overlay without losing the shared Herdr commands.
-                                self.assertEqual(rendered["keys"]["toggle_sidebar"], common["keys"]["toggle_sidebar"])
-                                commands = rendered["keys"]["command"]
-                                self.assertEqual(commands[:len(common["keys"]["command"])], common["keys"]["command"])
-                                self.assertEqual({command["key"] for command in commands} & {"prefix+b", "prefix+shift+b"}, {"prefix+b", "prefix+shift+b"})
+                                if source["mode"] == "copy":
+                                    self.assertTrue(target.is_file())
+                                    self.assertFalse(target.is_symlink())
+                                    self.assertEqual(
+                                        target.read_bytes(),
+                                        (ROOT / source["source"]).read_bytes(),
+                                    )
+                                else:
+                                    self.assertEqual(source["mode"], "template")
+                                    self.assertTrue(target.is_file())
+                                    self.assertFalse(target.is_symlink())
+                                    rendered = tomllib.loads(target.read_text())
+                                    common = tomllib.loads((ROOT / "dotfiles/common/herdr/config.toml").read_text())
+                                    # Both profile discovery paths must compose the same
+                                    # overlay without losing the shared Herdr commands.
+                                    self.assertEqual(rendered["keys"]["toggle_sidebar"], common["keys"]["toggle_sidebar"])
+                                    commands = rendered["keys"]["command"]
+                                    self.assertEqual(commands[:len(common["keys"]["command"])], common["keys"]["command"])
+                                    self.assertEqual({command["key"] for command in commands} & {"prefix+b", "prefix+shift+b"}, {"prefix+b", "prefix+shift+b"})
                             else:
                                 self.assertEqual(target.resolve(), (ROOT / source).resolve())
 
@@ -922,6 +930,65 @@ class MiseConfigurationTests(unittest.TestCase):
                         workspace = json.loads((ROOT / "dotfiles/work/claude/workspace-mcp.json").read_text())
                         denied = {entry["serverName"] for entry in applied["deniedMcpServers"]}
                         self.assertTrue(workspace["mcpServers"].keys() <= denied)
+
+    def test_t3_settings_merge_preserves_runtime_state_and_redacted_secrets(self) -> None:
+        mise = shutil.which("mise")
+        self.assertIsNotNone(mise)
+        with self.workstation_home("personal,personal-macos") as (home, environment):
+            userdata = home / ".t3/userdata"
+            userdata.mkdir(parents=True)
+            settings = userdata / "settings.json"
+            client_settings = userdata / "client-settings.json"
+            # T3 Code moves inline provider secrets to ~/.t3/userdata/secrets/ and leaves
+            # a redacted placeholder in settings.json; merging must preserve both that
+            # nested placeholder and runtime migration/onboarding markers.
+            settings.write_text(json.dumps({
+                "projectSettingsFolded": True,
+                "providerDisplayNamesMigrated": True,
+                "providerInstances": {
+                    "codex": {"driver": "codex", "enabled": True},
+                    "antigravity": {
+                        "driver": "antigravity",
+                        "config": {"authMethod": "oauth", "apiKey": "\u2022\u2022\u2022\u2022\u2022\u2022"},
+                    },
+                },
+            }))
+            client_settings.write_text(json.dumps({
+                "onboardingCompletedAt": "2026-12-12T23:03:05.553Z",
+                "confirmQuit": "hold",
+                "favorites": ["local-favorite"],
+            }))
+            common_settings = json.loads((ROOT / "dotfiles/common/t3/settings.json").read_text())
+            common_client = json.loads((ROOT / "dotfiles/common/t3/client-settings.json").read_text())
+            for mise_env in ("work-macos", "personal,personal-macos"):
+                with self.subTest(profile=mise_env):
+                    result = subprocess.run(
+                        [mise, "--env", mise_env, "dot", "apply", "--yes",
+                         "~/.t3/userdata/settings.json", "~/.t3/userdata/client-settings.json"],
+                        cwd=home,
+                        env=environment | {"MISE_AGE_STRICT": "false"},
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(settings.is_symlink())
+                    self.assertFalse(client_settings.is_symlink())
+                    applied = json.loads(settings.read_text())
+                    self.assertTrue(applied["projectSettingsFolded"])
+                    self.assertTrue(applied["providerDisplayNamesMigrated"])
+                    self.assertEqual(
+                        applied["providerInstances"]["codex"]["enabled"],
+                        common_settings["providerInstances"]["codex"]["enabled"],
+                    )
+                    antigravity = applied["providerInstances"]["antigravity"]["config"]
+                    self.assertEqual(
+                        antigravity["authMethod"],
+                        common_settings["providerInstances"]["antigravity"]["config"]["authMethod"],
+                    )
+                    self.assertEqual(antigravity["apiKey"], "\u2022\u2022\u2022\u2022\u2022\u2022")
+                    applied_client = json.loads(client_settings.read_text())
+                    self.assertEqual(applied_client["onboardingCompletedAt"], "2026-12-12T23:03:05.553Z")
+                    self.assertEqual(applied_client["favorites"], ["local-favorite"])
+                    self.assertEqual(applied_client["confirmQuit"], common_client["confirmQuit"])
 
     def test_workstation_profiles_require_age_keys(self) -> None:
         mise = shutil.which("mise")

@@ -28,3 +28,6 @@
 "~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/personal/antigravity/mcp_config.json", merge = true }
 "~/.gemini/antigravity-cli/skills" = { source = "dotfiles/personal/agents/skills", mode = "symlink-each", manifest = "git" }
 "~/.gemini/GEMINI.md" = "dotfiles/personal/claude/ynab.md"
+# T3 Code: profile overrides merge over the common layer.
+"~/.t3/userdata/settings.json/shared" = { source = "dotfiles/personal/t3/settings.json", merge = true }
+"~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/personal/t3/client-settings.json", merge = true }
