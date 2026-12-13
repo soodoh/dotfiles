@@ -36,7 +36,11 @@ export const WORKFLOW_LABELS = {
   tierStrong: "tier:strong",
 } as const;
 
-export const DEFAULT_TRUSTED_OPERATORS: ReadonlyArray<string> = ["soodoh"];
+export const DEFAULT_TRUSTED_OPERATORS: ReadonlyArray<string> = [
+  "soodoh",
+  "app/soodoh-agent",
+  "soodoh-agent[bot]",
+];
 
 export const RENOVATE_BOT_LOGINS: ReadonlyArray<string> = ["renovate[bot]", "app/renovate"];
 

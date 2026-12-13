@@ -41,6 +41,7 @@ describe("t3 workflows config & guardrails", () => {
     const openfit = getRepoPolicy("openfit")!;
     assert.equal(isTrustedOperator("soodoh", openfit), true);
     assert.equal(isTrustedOperator("SOODOH", openfit), true);
+    assert.equal(isTrustedOperator("app/soodoh-agent", openfit), true);
     assert.equal(isTrustedOperator("random-user", openfit), false);
     assert.equal(isRenovateBot("renovate[bot]"), true);
     assert.equal(isRenovateBot("app/renovate"), true);
