@@ -209,7 +209,7 @@ export function parseAiUsageSnapshot(
 ): ProviderUsageReading | null {
   try {
     const parsed = JSON.parse(raw) as {
-      readonly generatedAt?: string;
+      readonly generatedAt?: string | number;
       readonly providers?: ReadonlyArray<{
         readonly id?: string;
         readonly auth?: string;
@@ -223,7 +223,12 @@ export function parseAiUsageSnapshot(
         readonly usedPercent?: number | null;
       }>;
     };
-    const generatedMs = parsed.generatedAt ? Date.parse(parsed.generatedAt) : Number.NaN;
+    const generatedMs =
+      typeof parsed.generatedAt === "number"
+        ? parsed.generatedAt
+        : typeof parsed.generatedAt === "string"
+          ? Date.parse(parsed.generatedAt)
+          : Number.NaN;
     if (!Number.isFinite(generatedMs) || nowMs - generatedMs > MAX_SNAPSHOT_AGE_MS) {
       return null;
     }

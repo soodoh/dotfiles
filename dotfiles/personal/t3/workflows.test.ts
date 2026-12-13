@@ -174,6 +174,14 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(fresh.status, "ok");
     assert.equal(fresh.usedPercent, 42);
 
+    const numericSnap = JSON.stringify({
+      generatedAt: nowMs - 60_000,
+      providers: [{ id: "anthropic", auth: "ok", usedPercent: 31 }],
+    });
+    const fromNumeric = parseAiUsageSnapshot(numericSnap, nowMs, "anthropic")!;
+    assert.equal(fromNumeric.status, "ok");
+    assert.equal(fromNumeric.usedPercent, 31);
+
     const staleSnap = JSON.stringify({
       generatedAt: "2026-12-13T06:00:00Z",
       providers: [{ id: "anthropic", auth: "ok", usedPercent: 42 }],
