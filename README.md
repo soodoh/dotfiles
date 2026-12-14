@@ -1,12 +1,19 @@
 # mise development environments
 
-This repository is the canonical configuration for three explicit profiles:
+This repository is the canonical configuration for two explicit profiles, `personal`
+and `work`, on three machines: personal macOS, personal Linux, and work macOS.
 
-- `personal,personal-macos`
-- `personal,personal-linux`
-- `work-macos`
+| Layer | Loaded | Owns |
+| --- | --- | --- |
+| `mise.toml` | Always | Pinned runtimes and every tool (OS-filtered where needed), portable dotfiles, the login shell, and lifecycle tasks |
+| `mise.macos.toml` / `mise.linux.toml` | By the host OS (`auto_env`) | Homebrew/App Store or apt packages, macOS defaults, LaunchAgents, and platform-only dotfiles and settings |
+| `mise.personal.toml` / `mise.work.toml` | By the selected profile | Identity, agent configuration, complete skill catalog, applications, and credential policy |
 
-The shared mise layer owns pinned runtimes, portable tools, common dotfiles, macOS defaults, packages, LaunchAgents, and lifecycle tasks. Each profile owns its identity, agent configuration, complete skill catalog, applications, and credential policy.
+Later layers take precedence. The platform layer needs no selection: `auto_env`
+(in this checkout's `.miserc.toml` and each installed profile `miserc.toml`) loads
+the file for the current OS, and it never appears in `MISE_ENV`. Platform files
+declare no tools because they have no lockfiles. The few profile entries that
+apply to only one OS use `os` filters (packages) or `variants` (whole-file dotfiles).
 
 Shared, locally authored skills belong in `dotfiles/common/agents/skills/` and are
 linked into both profile catalogs with relative symlinks. Edit the shared source
@@ -80,15 +87,14 @@ chmod 600 ~/.config/mise/age.txt
   bootstrap installs packages:
 
 ```bash
-mise --env personal,personal-macos dot apply --yes
-# Or on personal Linux: mise --env personal,personal-linux dot apply --yes
-# Or on the work Mac: mise --env work-macos dot apply --yes
+mise --env personal dot apply --yes
+# Or on the work Mac: mise --env work dot apply --yes
 mise bootstrap
 ```
 
 Global `miserc.toml` now selects the profile for plain `mise bootstrap`; no Fish
-profile or `MISE_ENV` export is needed. `mise --env personal,personal-macos bootstrap`
-(or `personal,personal-linux` / `work-macos`) also works when you want to select the profile explicitly.
+profile or `MISE_ENV` export is needed. `mise --env personal bootstrap` (or `work`)
+also works when you want to select the profile explicitly.
 
 Run `mise dot apply` and `mise bootstrap` (which applies dotfiles too) from this
 checkout, `~/Projects/dotfiles`, not from `~` or through `~/.local/share/dotfiles`.
@@ -115,8 +121,8 @@ Mise uses its standard `~/.config/mise` directory, without Fish-specific configu
 overrides. Shared bootstrap links this checkout as `conf.d/dotfiles`, plus the three
 committed `mise*.lock` files beside global `config.toml`: folder fragments share the
 enclosing global directory's lockfiles. Each explicit profile links its own
-`dotfiles/{personal,work}/miserc*.toml` as global `miserc.toml`, selecting
-`personal,personal-macos`, `personal,personal-linux`, or `work-macos` before config discovery. There is no default profile
+`dotfiles/{personal,work}/miserc.toml` as global `miserc.toml`, selecting
+`personal` or `work` and enabling `auto_env` before config discovery. There is no default profile
 in the checkout. `--env` can override the installed choice, including outside this
 repository; project `.miserc.toml` files can override it too.
 
@@ -130,14 +136,18 @@ and `mise config ls` from outside the checkout.
 
 ### Updating an existing workstation
 
-After pulling the credential-config split, install the new global links once from
-this checkout (choose your profile):
+After pulling a change to the global mise links, install them once from this
+checkout (choose your profile):
 
 ```bash
-mise --env personal,personal-macos dot apply --yes
-# Or: mise --env personal,personal-linux dot apply --yes
-# Or: mise --env work-macos dot apply --yes
+mise --env personal dot apply --yes
+# Or: mise --env work dot apply --yes
 ```
+
+When moving from the older `personal,personal-macos`, `personal,personal-linux`, and
+`work-macos` profiles, run the apply above with the new name, then remove the links it
+no longer manages: `rm -f ~/.config/mise/config.{personal,work}-macos.toml
+~/.config/mise/mise.work-macos.lock`.
 
 This applies declared dotfiles only, not packages, login shells, or services.
 The encrypted values are unchanged, but they load only after these links exist.
@@ -196,13 +206,13 @@ Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
 ### Claude Code
 
 Both profiles install the same mise-pinned Claude Code. On an already configured
-Mac, run these from this checkout (use `work-macos` on the work Mac):
+Mac, run these from this checkout (use `work` on the work Mac):
 
 ```bash
-mise --env personal,personal-macos install aqua:anthropics/claude-code
-mise --env personal,personal-macos dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
+mise --env personal install aqua:anthropics/claude-code
+mise --env personal dot apply '~/.config/claude-code/common' '~/.config/claude-code/profile' \
   '~/.claude/settings.json' '~/.claude/skills' '~/.claude/agents' '~/.claude/rules/dotfiles-profile.md'
-mise --env personal,personal-macos run configure:terminal-browser-skill
+mise --env personal run configure:terminal-browser-skill
 ```
 
 Open a fresh Fish shell and run `claude auth login` with the account approved
@@ -355,7 +365,7 @@ not overwrite an existing server; if one needs replacement, inspect it and use
 
 ```fish
 for server in gws-calendar gws-gmail gws-docs gws-sheets gws-slides
-    mise --env work-macos run configure:claude-workspace "$server"
+    mise --env work run configure:claude-workspace "$server"
 end
 ```
 
@@ -373,13 +383,13 @@ Both profiles install the same mise-pinned `agy` (`http:agy`; Renovate cannot se
 its build-stamped archives, so `python3 mise.lock.py update-manual` bumps it in a
 separate weekly PR that requires manual merge).
 `AGY_CLI_DISABLE_AUTO_UPDATE` keeps its self-updater from replacing the locked binary.
-On an already configured Mac (use `work-macos` on the work Mac):
+On an already configured Mac (use `work` on the work Mac):
 
 ```bash
-mise --env personal,personal-macos install http:agy npm:@upstash/context7-mcp
-mise --env personal,personal-macos dot apply '~/.gemini/antigravity-cli/settings.json' \
+mise --env personal install http:agy npm:@upstash/context7-mcp
+mise --env personal dot apply '~/.gemini/antigravity-cli/settings.json' \
   '~/.gemini/config/mcp_config.json' '~/.gemini/antigravity-cli/skills' '~/.gemini/GEMINI.md'
-mise --env personal,personal-macos run configure:agy-hooks
+mise --env personal run configure:agy-hooks
 ```
 
 Antigravity uses native Google OAuth directly (no CLIProxyAPI):
@@ -487,7 +497,7 @@ for installation and usage.
 - Install ACM ([Agent Capability Manager CLI](https://github.docusignhq.com/FrontEndShared/agent-capabilities#installation)) on the work Mac, then explicitly install or refresh the 1DS plugin:
 
 ```bash
-mise --env work-macos run update:acm
+mise --env work run update:acm
 ```
 
 - Open `pi` for the first time:
@@ -560,11 +570,11 @@ cleanup does not stop processes or restart services there.
 
 ## Updates
 
-For routine workstation upgrades, run locally with the selected macOS profile:
+For routine workstation upgrades, run locally on a Mac. The installed `miserc.toml`
+selects the profile, so no `--env` is needed:
 
 ```bash
-mise --env personal,personal-macos run upgrade
-mise --env work-macos run upgrade
+mise run upgrade
 ```
 
 This runs `mise bootstrap --upgrade --yes`, offers to refresh the managed Tailscale
@@ -588,8 +598,8 @@ are a no-op. Explicit work-profile grouped updates also reconcile this snapshot.
 To refresh it separately after changing the pin:
 
 ```bash
-mise --env work-macos install --locked http:twg
-mise --env work-macos run update:twg-skills
+mise --env work install --locked http:twg
+mise --env work run update:twg-skills
 ```
 
 After intentional tool changes, refresh the committed lockfiles on Linux:
@@ -621,12 +631,12 @@ Encrypted environment values are workstation-only native global configuration:
 | Source in this checkout | Installed global path |
 | --- | --- |
 | `dotfiles/common/mise/credentials.toml` | `~/.config/mise/conf.d/credentials.toml` |
-| `dotfiles/personal/mise-credentials.toml` | `~/.config/mise/config.personal-macos.toml` |
-| `dotfiles/work/mise-credentials.toml` | `~/.config/mise/config.work-macos.toml` |
+| `dotfiles/personal/mise-credentials.toml` | `~/.config/mise/config.personal.toml` |
+| `dotfiles/work/mise-credentials.toml` | `~/.config/mise/config.work.toml` |
 
-Each macOS profile links only the shared credential file and its own profile
-overlay (`personal,personal-linux` links none, so containers and headless Linux
-hosts need no `age.txt`). The work file also owns its proxy and certificate
+Each macOS profile links only the shared credential file (from `mise.macos.toml`)
+and its own profile overlay (an `os = "macos"` variant). Linux links none, so
+containers and headless Linux hosts need no `age.txt`. The work file also owns its proxy and certificate
 environment. `age.strict = true` remains enabled: macOS workstations fail closed
 on missing or invalid identities, inside and outside the checkout, without Fish
 exports. The separate global `config.toml` remains settings-only and supplies

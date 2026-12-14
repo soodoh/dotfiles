@@ -15,6 +15,7 @@ from mise_resolution import (
     CONFIG_FILES,
     LOCK_FILES,
     LOCK_PROFILES,
+    PLATFORM_CONFIG_FILES,
     PLATFORMS,
     PROFILES,
     LockRecords,
@@ -33,7 +34,7 @@ from mise_resolution import (
 
 ROOT = Path(__file__).resolve().parent
 UNSUPPORTED_TOOLS = {
-    "work-macos": ("http:gcloud", "http:twg"),
+    "work": ("http:gcloud", "http:twg"),
 }
 MANUAL_MERGE_TOOLS = {
     # Shared tool: bumping it under one profile updates mise.toml for both.
@@ -108,15 +109,15 @@ def merge_profile_lockfiles(
     results: dict[str, dict[str, bytes]],
 ) -> dict[str, bytes]:
     personal_shared = results["personal"]["mise.lock"]
-    work_shared = results["work-macos"]["mise.lock"]
+    work_shared = results["work"]["mise.lock"]
     if personal_shared != work_shared:
         raise RuntimeError(
-            "personal and work-macos generated different shared mise.lock files"
+            "personal and work generated different shared mise.lock files"
         )
     return {
         "mise.lock": personal_shared,
         "mise.personal.lock": results["personal"]["mise.personal.lock"],
-        "mise.work-macos.lock": results["work-macos"]["mise.work-macos.lock"],
+        "mise.work.lock": results["work"]["mise.work.lock"],
     }
 
 
@@ -438,6 +439,7 @@ def validate_lockfiles(
     root: Path,
     *,
     config_files: tuple[str, ...] = CONFIG_FILES,
+    platform_files: tuple[str, ...] = PLATFORM_CONFIG_FILES,
     lock_files: tuple[str, ...] = LOCK_FILES,
     profiles: tuple[str, ...] = PROFILES,
     platforms: str = PLATFORMS,
@@ -448,6 +450,12 @@ def validate_lockfiles(
     # artifacts here made unrelated PRs fail when Python published another
     # standalone build for an already-pinned version.
     configs = {name: _read_validation_input(root, name) for name in config_files}
+    for name in platform_files:
+        if (root / name).exists() and _read_validation_input(root, name).get("tools"):
+            raise ValueError(
+                f"{name}: platform configs have no lockfile; declare tools in "
+                "mise.toml with an os filter instead"
+            )
     if configs["mise.toml"].get("tool_config", {}).get("locked") is not True:
         raise ValueError(
             "mise.toml: tool_config.locked must be true for lock validation"

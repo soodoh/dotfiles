@@ -323,7 +323,7 @@ class TailscaleDeploymentTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             code = ts.main(
                 [],
-                env=fake.env(environ={"MISE_ENV": "personal,personal-macos"}),
+                env=fake.env(environ={"MISE_ENV": "personal"}),
                 darwin=True,
             )
         self.assertEqual(code, 0)
@@ -335,7 +335,7 @@ class TailscaleDeploymentTests(unittest.TestCase):
         self.assertEqual(fake.lock_depth, 0)
         self.assertGreaterEqual(fake.local_terminal_check.call_count, 1)
         fake.local_terminal_check.assert_called_with(
-            environ={"MISE_ENV": "personal,personal-macos"}
+            environ={"MISE_ENV": "personal"}
         )
         self.assertEqual(fake.paths.daemon.read_bytes(), b"new-binary")
 

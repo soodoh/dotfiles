@@ -1,0 +1,150 @@
+# Loaded automatically on macOS (auto_env in miserc), for every profile and below
+# the selected profile in precedence. Declare tools in mise.toml with an os filter
+# instead: platform files have no lockfiles.
+
+[bootstrap.packages]
+"brew:fish" = "latest"
+"brew:gnupg" = "latest"
+"brew:lima" = "latest"
+"brew:colima" = "latest"
+"brew:tailscale" = "latest"
+"brew:mas" = "latest"
+# home-lab's pinned Komodo km macOS release binary loads libssl from this keg.
+"brew:openssl@3" = "latest"
+"mas:937984704" = "latest"
+"mas:1474276998" = "latest"
+# Ordinary third-party taps are resolved natively by the minimum mise version.
+"brew:FelixKratz/formulae/sketchybar" = "latest"
+"brew:FelixKratz/formulae/borders" = "latest"
+"brew:vjeantet/tap/alerter" = "latest"
+"brew-cask:nikitabobko/tap/aerospace" = "latest"
+"brew-cask:bitwarden" = "latest"
+"brew-cask:ghostty" = "latest"
+"brew-cask:obsidian" = "latest"
+"brew-cask:mindwtr" = "latest"
+"brew-cask:openwhispr" = "latest"
+"brew-cask:lunar" = "latest"
+"brew-cask:nextcloud" = "latest"
+"brew-cask:t3-code" = "latest"
+"brew-cask:zen" = "latest"
+"brew-cask:font-fira-code-nerd-font" = "latest"
+
+[bootstrap.macos.dock]
+show_recents = false
+
+[bootstrap.macos.defaults.NSGlobalDomain]
+NSWindowShouldDragOnGesture = true
+AppleICUForce24HourTime = true
+AppleInterfaceStyle = "Dark"
+AppleShowAllExtensions = true
+SLSMenuBarUseBlurredAppearance = true
+_HIHideMenuBar = true
+
+[bootstrap.macos.defaults."com.apple.dock"]
+autohide = true
+wvous-br-corner = 0
+
+[bootstrap.macos.defaults."com.apple.finder"]
+AppleShowAllFiles = true
+NewWindowTarget = "PfLo"
+FXPreferredViewStyle = "clmv"
+FXRemoveOldTrashItems = true
+ShowExternalHardDrivesOnDesktop = true
+ShowHardDrivesOnDesktop = false
+ShowMountedServersOnDesktop = false
+ShowRemovableMediaOnDesktop = true
+
+[bootstrap.macos.defaults."com.apple.WindowManager"]
+EnableTiledWindowMargins = false
+EnableStandardClickToShowDesktop = false
+StandardHideWidgets = true
+
+[bootstrap.macos.defaults."com.apple.controlcenter"]
+"NSStatusItem VisibleCC Clock" = true
+"NSStatusItem VisibleCC BentoBox-0" = true
+"NSStatusItem VisibleCC Battery" = true
+"NSStatusItem VisibleCC WiFi" = true
+"NSStatusItem VisibleCC Bluetooth" = true
+# Positions increase moving left from the clock.
+"NSStatusItem Preferred Position BentoBox-0" = 90.0
+"NSStatusItem Preferred Position Battery" = 132.0
+"NSStatusItem Preferred Position WiFi" = 174.0
+"NSStatusItem Preferred Position Bluetooth" = 212.0
+
+[bootstrap.macos.defaults."com.apple.menuextra.clock"]
+ShowDate = 2
+ShowDayOfWeek = true
+ShowAMPM = false
+
+[bootstrap.macos.defaults."com.apple.AppleMultitouchTrackpad"]
+TrackpadRightClick = true
+TrackpadCornerSecondaryClick = 0
+
+[bootstrap.macos.defaults."com.apple.driver.AppleBluetoothMultitouch.trackpad"]
+TrackpadRightClick = true
+TrackpadCornerSecondaryClick = 0
+
+[bootstrap.macos.launchd.agents.aerospace]
+program = "/Applications/AeroSpace.app/Contents/MacOS/AeroSpace"
+run_at_load = true
+environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+stdout_path = "~/Library/Logs/aerospace.log"
+stderr_path = "~/Library/Logs/aerospace.error.log"
+
+[bootstrap.macos.launchd.agents.sketchybar]
+program = "/bin/sh"
+# Check once before startup; launchd retries if AeroSpace is not ready yet.
+args = ["-c", '''
+aerospace list-workspaces --all >/dev/null 2>&1 || exit 1
+exec sketchybar
+''']
+run_at_load = true
+keep_alive = true
+throttle_interval = 10
+environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+stdout_path = "~/Library/Logs/sketchybar.log"
+stderr_path = "~/Library/Logs/sketchybar.error.log"
+
+[bootstrap.macos.launchd.agents.borders]
+program = "/opt/homebrew/bin/borders"
+args = ["active_color=0xff7aa2f7", "inactive_color=0xff3b4261", "width=5.0"]
+run_at_load = true
+environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+stdout_path = "~/Library/Logs/jankyborders.log"
+stderr_path = "~/Library/Logs/jankyborders.error.log"
+
+[bootstrap.macos.launchd.agents.colima-default]
+program = "~/.local/bin/mise"
+# A failed start can leave Lima alive; clean it up before launchd retries.
+args = ["exec", "--", "/bin/sh", "-c", '''
+/opt/homebrew/bin/colima start --foreground --profile default --save-config=false
+status=$?
+if [ "$status" -ne 0 ]; then
+  /opt/homebrew/bin/colima stop --force --profile default
+fi
+exit "$status"
+''']
+run_at_load = true
+keep_alive_on_failure = true
+throttle_interval = 60
+working_directory = "~/.local/share/dotfiles"
+stdout_path = "~/Library/Logs/colima-default.log"
+stderr_path = "~/Library/Logs/colima-default.error.log"
+
+[bootstrap.hooks]
+post-defaults = '''
+defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Projects/"
+'''
+
+[dotfiles]
+"~/.config/aerospace" = "dotfiles/macos/aerospace"
+"~/.config/sketchybar" = "dotfiles/macos/sketchybar"
+"~/.colima/default/colima.yaml" = "dotfiles/macos/colima/colima.yaml"
+"~/.config/ghostty" = "dotfiles/common/ghostty"
+"~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
+# Credentials are macOS workstation-only; a checkout alone or Linux machine loads none.
+"~/.config/mise/conf.d/credentials.toml" = "dotfiles/common/mise/credentials.toml"
+# Keep T3 Workflows off on sleeping laptops; the headless home-lab server runs them.
+"~/.t3/userdata/settings.json/platform" = { source = "dotfiles/macos/t3/settings.json", merge = true }
+# Keep the desktop server on loopback behind Tailscale Serve rather than LAN 0.0.0.0.
+"~/.t3/userdata/desktop-settings.json/macos" = { source = "dotfiles/macos/t3/desktop-settings.json", merge = true }

@@ -26,6 +26,8 @@ SSH_AUTH_SOCK = "{{ env.HOME }}/.bitwarden-ssh-agent.sock"
 CLIPROXYAPI_BASE_URL = "https://llm.ts.diloreto.com/"
 # mise pins agy; its self-updater would replace the locked binary.
 AGY_CLI_DISABLE_AUTO_UPDATE = "true"
+# Homebrew stays here, after ~/.local/bin: a platform layer's paths would be
+# prepended ahead of it. The directories are simply absent on Linux.
 _.path = [
   "{{ env.HOME }}/.local/bin",
   "/opt/homebrew/bin",
@@ -123,145 +125,17 @@ os = ["macos"]
 strip_components = 1
 bin_path = "bin"
 
-[bootstrap.packages]
-"apt:fish" = { version = "latest", os = "linux" }
-"apt:git" = { version = "latest", os = "linux" }
-"apt:gnupg" = { version = "latest", os = "linux" }
-"brew:fish" = { version = "latest", os = "macos" }
-"brew:gnupg" = { version = "latest", os = "macos" }
-"brew:lima" = { version = "latest", os = "macos" }
-"brew:colima" = { version = "latest", os = "macos" }
-"brew:tailscale" = { version = "latest", os = "macos" }
-"brew:mas" = { version = "latest", os = "macos" }
-# home-lab's pinned Komodo km macOS release binary loads libssl from this keg.
-"brew:openssl@3" = { version = "latest", os = "macos" }
-"mas:937984704" = { version = "latest", os = "macos" }
-"mas:1474276998" = { version = "latest", os = "macos" }
-# Ordinary third-party taps are resolved natively by the minimum mise version.
-"brew:FelixKratz/formulae/sketchybar" = { version = "latest", os = "macos" }
-"brew:FelixKratz/formulae/borders" = { version = "latest", os = "macos" }
-"brew:vjeantet/tap/alerter" = { version = "latest", os = "macos" }
-"brew-cask:nikitabobko/tap/aerospace" = { version = "latest", os = "macos" }
-"brew-cask:bitwarden" = { version = "latest", os = "macos" }
-"brew-cask:ghostty" = { version = "latest", os = "macos" }
-"brew-cask:obsidian" = { version = "latest", os = "macos" }
-"brew-cask:mindwtr" = { version = "latest", os = "macos" }
-"brew-cask:openwhispr" = { version = "latest", os = "macos" }
-"brew-cask:lunar" = { version = "latest", os = "macos" }
-"brew-cask:nextcloud" = { version = "latest", os = "macos" }
-"brew-cask:t3-code" = { version = "latest", os = "macos" }
-"brew-cask:zen" = { version = "latest", os = "macos" }
-"brew-cask:font-fira-code-nerd-font" = { version = "latest", os = "macos" }
-
-[bootstrap.macos.dock]
-show_recents = false
-
-[bootstrap.macos.defaults.NSGlobalDomain]
-NSWindowShouldDragOnGesture = true
-AppleICUForce24HourTime = true
-AppleInterfaceStyle = "Dark"
-AppleShowAllExtensions = true
-SLSMenuBarUseBlurredAppearance = true
-_HIHideMenuBar = true
-
-[bootstrap.macos.defaults."com.apple.dock"]
-autohide = true
-wvous-br-corner = 0
-
-[bootstrap.macos.defaults."com.apple.finder"]
-AppleShowAllFiles = true
-NewWindowTarget = "PfLo"
-FXPreferredViewStyle = "clmv"
-FXRemoveOldTrashItems = true
-ShowExternalHardDrivesOnDesktop = true
-ShowHardDrivesOnDesktop = false
-ShowMountedServersOnDesktop = false
-ShowRemovableMediaOnDesktop = true
-
-[bootstrap.macos.defaults."com.apple.WindowManager"]
-EnableTiledWindowMargins = false
-EnableStandardClickToShowDesktop = false
-StandardHideWidgets = true
-
-[bootstrap.macos.defaults."com.apple.controlcenter"]
-"NSStatusItem VisibleCC Clock" = true
-"NSStatusItem VisibleCC BentoBox-0" = true
-"NSStatusItem VisibleCC Battery" = true
-"NSStatusItem VisibleCC WiFi" = true
-"NSStatusItem VisibleCC Bluetooth" = true
-# Positions increase moving left from the clock.
-"NSStatusItem Preferred Position BentoBox-0" = 90.0
-"NSStatusItem Preferred Position Battery" = 132.0
-"NSStatusItem Preferred Position WiFi" = 174.0
-"NSStatusItem Preferred Position Bluetooth" = 212.0
-
-[bootstrap.macos.defaults."com.apple.menuextra.clock"]
-ShowDate = 2
-ShowDayOfWeek = true
-ShowAMPM = false
-
-[bootstrap.macos.defaults."com.apple.AppleMultitouchTrackpad"]
-TrackpadRightClick = true
-TrackpadCornerSecondaryClick = 0
-
-[bootstrap.macos.defaults."com.apple.driver.AppleBluetoothMultitouch.trackpad"]
-TrackpadRightClick = true
-TrackpadCornerSecondaryClick = 0
-
-[bootstrap.macos.launchd.agents.aerospace]
-program = "/Applications/AeroSpace.app/Contents/MacOS/AeroSpace"
-run_at_load = true
-environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
-stdout_path = "~/Library/Logs/aerospace.log"
-stderr_path = "~/Library/Logs/aerospace.error.log"
-
-[bootstrap.macos.launchd.agents.sketchybar]
-program = "/bin/sh"
-# Check once before startup; launchd retries if AeroSpace is not ready yet.
-args = ["-c", '''
-aerospace list-workspaces --all >/dev/null 2>&1 || exit 1
-exec sketchybar
-''']
-run_at_load = true
-keep_alive = true
-throttle_interval = 10
-environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
-stdout_path = "~/Library/Logs/sketchybar.log"
-stderr_path = "~/Library/Logs/sketchybar.error.log"
-
-[bootstrap.macos.launchd.agents.borders]
-program = "/opt/homebrew/bin/borders"
-args = ["active_color=0xff7aa2f7", "inactive_color=0xff3b4261", "width=5.0"]
-run_at_load = true
-environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
-stdout_path = "~/Library/Logs/jankyborders.log"
-stderr_path = "~/Library/Logs/jankyborders.error.log"
-
-[bootstrap.macos.launchd.agents.colima-default]
-program = "~/.local/bin/mise"
-# A failed start can leave Lima alive; clean it up before launchd retries.
-args = ["exec", "--", "/bin/sh", "-c", '''
-/opt/homebrew/bin/colima start --foreground --profile default --save-config=false
-status=$?
-if [ "$status" -ne 0 ]; then
-  /opt/homebrew/bin/colima stop --force --profile default
-fi
-exit "$status"
-''']
-run_at_load = true
-keep_alive_on_failure = true
-throttle_interval = 60
-working_directory = "~/.local/share/dotfiles"
-stdout_path = "~/Library/Logs/colima-default.log"
-stderr_path = "~/Library/Logs/colima-default.error.log"
+[bootstrap.user]
+# Resolved per machine after packages install fish (Homebrew on macOS, apt on Linux).
+login_shell = "fish"
 
 [bootstrap.hooks]
 pre-packages = '''
 # Bootstrap hooks do not export the profile selected by miserc.toml or --env.
 export MISE_ENV={{ mise_env | default(value=[]) | join(sep=",") | quote }}
 case "$MISE_ENV" in
-  personal,personal-macos|personal,personal-linux|work-macos) ;;
-  *) printf 'error: choose an explicit profile: mise --env personal,personal-macos bootstrap, mise --env personal,personal-linux bootstrap, or mise --env work-macos bootstrap\n' >&2; exit 64 ;;
+  personal|work) ;;
+  *) printf 'error: choose an explicit profile: mise --env personal bootstrap or mise --env work bootstrap\n' >&2; exit 64 ;;
 esac
 
 if [ "$(uname -s)" = Darwin ]; then
@@ -270,9 +144,6 @@ if [ "$(uname -s)" = Darwin ]; then
   # The mas package manager must exist before the main package pass discovers it.
   mise bootstrap packages apply brew:mas --yes
 fi
-'''
-post-defaults = '''
-defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Projects/"
 '''
 
 [dotfiles]
@@ -285,19 +156,15 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 # Folder fragments share the enclosing global directory's lockfiles.
 "~/.config/mise/mise.lock" = "mise.lock"
 "~/.config/mise/mise.personal.lock" = "mise.personal.lock"
-"~/.config/mise/mise.work-macos.lock" = "mise.work-macos.lock"
+"~/.config/mise/mise.work.lock" = "mise.work.lock"
 "~/.config/atuin" = "dotfiles/common/atuin"
 "~/.config/fish/config.fish" = "dotfiles/common/fish/config.fish"
 "~/.config/fish/custom" = "dotfiles/common/fish/custom"
 "~/.config/fish/plugins/abbreviation-tips" = "dotfiles/common/fish/plugins/abbreviation-tips"
-"~/.config/ghostty" = "dotfiles/common/ghostty"
 "~/.config/lazygit" = "dotfiles/common/lazygit"
 "~/.config/nvim" = "dotfiles/common/nvim"
 "~/.config/starship.toml" = "dotfiles/common/starship.toml"
 "~/.config/yazi" = "dotfiles/common/yazi"
-"~/.config/aerospace" = "dotfiles/macos/aerospace"
-"~/.config/sketchybar" = "dotfiles/macos/sketchybar"
-"~/.colima/default/colima.yaml" = "dotfiles/macos/colima/colima.yaml"
 "~/.pi/agent/keybindings.json" = "dotfiles/common/pi/agent/keybindings.json"
 "~/.pi/agent/models.json" = "dotfiles/common/pi/agent/models.json"
 "~/.pi/agent/web-search.json" = "dotfiles/common/pi/agent/web-search.json"
@@ -358,7 +225,7 @@ raw = true
 run = '''
 set -eu
 case "$(uname -s):${MISE_ENV:-}" in
-  Darwin:personal,personal-macos|Darwin:work-macos) ;;
+  Darwin:personal|Darwin:work) ;;
   *) printf 'error: choose a macOS profile with --env\n' >&2; exit 64 ;;
 esac
 mise --env "$MISE_ENV" bootstrap --upgrade --yes
@@ -476,8 +343,8 @@ depends = [
 [tasks."validate:bootstrap-plans"]
 description = "Verify macOS profile bootstrap plans on Darwin"
 run = '''if [ "$(uname -s)" = Darwin ]; then
-  mise --env personal,personal-macos bootstrap plan >/dev/null
-  mise --env work-macos bootstrap plan >/dev/null
+  mise --env personal bootstrap plan >/dev/null
+  mise --env work bootstrap plan >/dev/null
 fi'''
 
 [tasks."validate:config"]
@@ -565,11 +432,11 @@ run = "git diff --check"
 description = "Update all explicitly managed dependency groups"
 run = [
   '''case "${MISE_ENV:-}" in
-  personal,personal-macos|personal,personal-linux|work-macos) ;;
+  personal|work) ;;
   *) printf 'error: choose an active profile with --env\n' >&2; exit 64 ;;
 esac''',
   { task = "update:tools" },
-  '''if [ "$MISE_ENV" = work-macos ]; then
+  '''if [ "$MISE_ENV" = work ]; then
   mise run update:twg-skills
 fi''',
   { task = "configure:docker-compose-plugin" },

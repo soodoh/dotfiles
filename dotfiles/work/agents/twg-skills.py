@@ -17,7 +17,7 @@ PROVENANCE = "twg-skills.json"
 
 
 def pinned_version(root: Path) -> str:
-    config = tomllib.loads((root / "mise.work-macos.toml").read_text())
+    config = tomllib.loads((root / "mise.work.toml").read_text())
     return config["tools"]["http:twg"]["version"]
 
 
@@ -74,7 +74,7 @@ def check(root: Path) -> None:
     if recorded != snapshot(agents / "skills", pinned_version(root)):
         raise ValueError(
             "TWG skill snapshot does not match its pinned version or recorded contents; "
-            "run mise --env work-macos run update:twg-skills"
+            "run mise --env work run update:twg-skills"
         )
 
 
@@ -125,7 +125,7 @@ def refresh(root: Path, executable: str | None = None) -> bool:
     executable = executable or shutil.which("twg")
     if not executable:
         raise ValueError(
-            "Install the pinned CLI first: mise --env work-macos install http:twg"
+            "Install the pinned CLI first: mise --env work install http:twg"
         )
     executable = str(Path(executable).resolve())
     # Isolate both the working directory and HOME. No workstation credentials,

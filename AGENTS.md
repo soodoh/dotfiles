@@ -2,7 +2,9 @@
 
 ## Overview
 
-Personal dotfiles managed by mise for three explicit profiles: `personal,personal-macos`, `personal,personal-linux`, and `work-macos`. `mise.toml`, the environment-specific configs, committed locks, and `dotfiles/` are canonical.
+Personal dotfiles managed by mise for two explicit profiles, `personal` and `work`, on three machines: personal macOS, personal Linux, and work macOS. `mise.toml`, the platform and profile configs, committed locks, and `dotfiles/` are canonical.
+
+Layers, lowest to highest precedence: `mise.toml` is shared by every machine; `mise.macos.toml` or `mise.linux.toml` loads automatically from the host OS (`auto_env` in miserc, never part of `MISE_ENV`); `mise.personal.toml` or `mise.work.toml` is the selected profile. Platform files declare no tools (they have no lockfiles): keep every tool in `mise.toml`, with an `os` filter when platform-specific. Scope a profile's single-OS entries with `os` on packages or `variants` on whole-file dotfiles; merge entries cannot be scoped, so they belong in a platform file.
 
 Do not introduce a default profile, username inference, a pre-mise installer, Stow, Ansible, Make, another orchestration layer, or a top-level `scripts/` directory. Prefer native mise declarations and concise TOML tasks; keep genuine tests beside the code or configuration they verify.
 
@@ -10,9 +12,9 @@ The common tool and dotfile layer must remain Linux-compatible. macOS packages, 
 
 ## Layout
 
-- `mise.toml`, `mise.personal.toml`, `mise.*-{macos,linux}.toml`, `mise*.lock` — tools, profiles, bootstrap, tasks, and locks
+- `mise.toml`, `mise.{macos,linux}.toml`, `mise.{personal,work}.toml`, `mise*.lock` — tools, platforms, profiles, bootstrap, tasks, and locks
 - `dotfiles/common/` — portable Fish, Neovim, Herdr, Pi, and CLI configuration
-- `dotfiles/macos/` — AeroSpace, SketchyBar, and Colima configuration
+- `dotfiles/macos/`, `dotfiles/linux/` — platform-only configuration (AeroSpace, SketchyBar, Colima, T3 platform settings)
 - `dotfiles/personal/`, `dotfiles/work/` — profile identity, Pi settings, complete agent catalogs, and work-only apps
 - `pi-extensions/` — local Pi package and Bun lock
 - `ai-usage/` — single-owner subscription usage service (usage and resets of CLIProxyAPI-held accounts, local Antigravity OAuth/transcripts, plus LLM Hub) that Sketchybar drives and agent statuslines only read
@@ -22,14 +24,12 @@ The common tool and dotfile layer must remain Linux-compatible. macOS packages, 
 ## Commands
 
 ```bash
-mise --env personal,personal-macos run status
-MISE_ENV=personal,personal-macos mise bootstrap
-mise --env personal,personal-linux run status
-MISE_ENV=personal,personal-linux mise bootstrap
-mise --env work-macos run status
-MISE_ENV=work-macos mise bootstrap
+mise --env personal run status
+MISE_ENV=personal mise bootstrap
+mise --env work run status
+MISE_ENV=work mise bootstrap
 mise run validate
-mise --env personal,personal-macos run update
+mise --env personal run update
 ```
 
 Never run a workstation bootstrap during repository-only implementation or CI. CI may install bounded dependencies on ephemeral runners but must not alter a login shell, Dock, login items, services, or App Store applications.

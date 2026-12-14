@@ -1,0 +1,3 @@
+# Load mise.macos.toml or mise.linux.toml from this checkout before the profile's
+# global miserc exists, as on a first bootstrap (the mise 2027.6 default).
+auto_env = true

@@ -261,11 +261,9 @@ class MiseCacheKeyTests(unittest.TestCase):
     def test_version_lists_agree_with_lock_validation_and_scope_cache_inputs(self) -> None:
         host, other = ("macos", "linux") if sys.platform == "darwin" else ("linux", "macos")
         check = runpy.run_path(str(ROOT / "mise.lock.py"))["check_lockfiles"]
-        for profile in ("personal", "work-macos"):
+        for profile in ("personal", "work"):
             (self.root / f"mise.{profile}.toml").write_text("[tools]\n")
             (self.root / f"mise.{profile}.lock").write_text("[tools]\n")
-        for overlay in ("personal-macos", "personal-linux"):
-            (self.root / f"mise.{overlay}.toml").write_text("")
 
         def write_versions(active, inactive):
             (self.root / "mise.toml").write_text(
@@ -305,9 +303,9 @@ class MiseCacheKeyTests(unittest.TestCase):
         }
         foreign = self.root / "foreign.toml"
         foreign.write_text('[tools]\nnode = "99.0.0"\n')
-        (self.root / "mise.work-macos.toml").write_bytes(foreign.read_bytes())
+        (self.root / "mise.work.toml").write_bytes(foreign.read_bytes())
         with patch.dict(os.environ, {
-            "MISE_ENV": "work-macos",
+            "MISE_ENV": "work",
             "MISE_CONFIG_DIR": str(self.root),
             "MISE_CONFIG_FILE": str(foreign),
             "MISE_GLOBAL_CONFIG_FILE": str(foreign),

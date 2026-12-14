@@ -29,11 +29,9 @@ def load_module() -> ModuleType:
 
 def write_minimal_repository(root: Path) -> None:
     (root / "mise.toml").write_text("[tool_config]\nlocked = true\n")
-    for profile in ("personal", "work-macos"):
+    for profile in ("personal", "work"):
         (root / f"mise.{profile}.toml").write_text("[tools]\n")
-    for overlay in ("personal-macos", "personal-linux"):
-        (root / f"mise.{overlay}.toml").write_text("")
-    for name in ("mise.lock", "mise.personal.lock", "mise.work-macos.lock"):
+    for name in ("mise.lock", "mise.personal.lock", "mise.work.lock"):
         (root / name).write_bytes(VALID_LOCK)
 
 
@@ -58,11 +56,11 @@ def write_validation_repository(root: Path) -> None:
         + '\n[[tools.rust]]\nversion = "1.99.1"\nbackend = "core:rust"\n'
         '[tools.rust.options]\ncomponents = "clippy,rustfmt"\n'
     )
-    (root / "mise.work-macos.toml").write_text(
+    (root / "mise.work.toml").write_text(
         '[tools]\n"npm:example" = "1.2.3"\n'
         '"pipx:example" = { version = "1.0.0", python = "3.13" }\n'
     )
-    (root / "mise.work-macos.lock").write_text(
+    (root / "mise.work.lock").write_text(
         '[[tools."npm:example"]]\nversion = "1.2.3"\nbackend = "npm:example"\n'
         '[[tools."pipx:example"]]\nversion = "1.0.0"\nbackend = "pipx:example"\n'
         '[tools."pipx:example".options]\npython = "3.13"\n'
@@ -151,17 +149,17 @@ class MiseLockTests(unittest.TestCase):
             global_config = home / ".config/mise"
             global_config.mkdir(parents=True)
             (global_config / "config.toml").write_text('[tools]\npython = "1.2.3"\n')
-            (global_config / "miserc.toml").write_text('env = ["work-macos"]\n')
+            (global_config / "miserc.toml").write_text('env = ["work"]\n')
             root = home / "stage"
             root.mkdir()
             (root / "mise.toml").write_text('[tools]\nnode = "24.22.0"\n')
-            (root / "mise.work-macos.toml").write_text('[tools]\ngo = "1.27.2"\n')
+            (root / "mise.work.toml").write_text('[tools]\ngo = "1.27.2"\n')
             with patch.dict(os.environ, {"HOME": str(home), "PATH": os.defpath}, clear=True):
                 environment = self.module.mise_environment(root)
             shared_settings = ROOT / "dotfiles/common/mise/config.toml"
             for flags, expected in (
                 ([], {root / "mise.toml"}),
-                (["--env", "work-macos"], {root / "mise.toml", root / "mise.work-macos.toml"}),
+                (["--env", "work"], {root / "mise.toml", root / "mise.work.toml"}),
             ):
                 result = subprocess.run(
                     [mise, *flags, "config", "ls", "--json"],
@@ -209,7 +207,7 @@ class MiseLockTests(unittest.TestCase):
             ("mise.toml", 'python = "3.15.2"', 'python = "3.15.3"', "python"),
             ("mise.lock", 'backend = "core:python"', 'backend = "core:node"', "python"),
             ("mise.toml", '["rustfmt", "clippy"]', '["rustfmt"]', "rust"),
-            ("mise.work-macos.lock", 'version = "1.2.3"', 'version = "1.2.4"', "npm:example"),
+            ("mise.work.lock", 'version = "1.2.3"', 'version = "1.2.4"', "npm:example"),
         ):
             with self.subTest(file=file, new=new), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -224,7 +222,7 @@ class MiseLockTests(unittest.TestCase):
                 self.assertIn("refresh", message)
 
     def test_check_accepts_http_urls_using_the_resolved_version_or_literal_urls(self) -> None:
-        for config in ("mise.toml", "mise.work-macos.toml"):
+        for config in ("mise.toml", "mise.work.toml"):
             for literal in (False, True):
                 with self.subTest(config=config, literal=literal), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -296,7 +294,7 @@ class MiseLockTests(unittest.TestCase):
                     config.write_text(original)
 
     def test_check_rejects_http_url_drift_in_declarations_or_locks(self) -> None:
-        for config in ("mise.toml", "mise.work-macos.toml"):
+        for config in ("mise.toml", "mise.work.toml"):
             lock = config.replace(".toml", ".lock")
             for name in (config, lock):
                 for platform in ("linux-arm64", "macos-x64"):
@@ -352,13 +350,13 @@ class MiseLockTests(unittest.TestCase):
                 root = Path(directory)
                 write_validation_repository(root)
                 if array_form:
-                    config = root / "mise.work-macos.toml"
+                    config = root / "mise.work.toml"
                     specification = '{ version = "1.0.0", python = "3.13" }'
                     config.write_text(config.read_text().replace(
                         specification, f"[{specification}]",
                     ))
                 self.module.check_lockfiles(root)
-                path = root / "mise.work-macos.lock"
+                path = root / "mise.work.lock"
                 path.write_text(path.read_text().split('[[tools.python]]')[0])
                 with self.assertRaises(SystemExit) as error:
                     self.module.check_lockfiles(root)
@@ -432,7 +430,7 @@ class MiseLockTests(unittest.TestCase):
             self.assertIn("checksum", str(error.exception))
 
     def test_check_reports_missing_or_malformed_input_file(self) -> None:
-        for name in ("mise.work-macos.lock", "mise.personal.toml", "mise.personal-linux.toml"):
+        for name in ("mise.work.lock", "mise.personal.toml", "mise.work.toml"):
             for content in (None, 'tools = ['):
                 with self.subTest(name=name, content=content), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -446,13 +444,26 @@ class MiseLockTests(unittest.TestCase):
                         self.module.check_lockfiles(root)
                     self.assertIn(name, str(error.exception))
 
+    def test_check_rejects_tools_in_unlocked_platform_configs(self) -> None:
+        # auto_env loads these per host OS, but no lockfile pins their tools.
+        for name in self.module.PLATFORM_CONFIG_FILES:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_validation_repository(root)
+                (root / name).write_text('[bootstrap.packages]\n"brew:fish" = "latest"\n')
+                self.module.check_lockfiles(root)
+                (root / name).write_text('[tools]\n"npm:example" = "1.2.3"\n')
+                with self.assertRaises(SystemExit) as error:
+                    self.module.check_lockfiles(root)
+                self.assertIn(name, str(error.exception))
+
     def test_check_ignores_workstation_tool_and_locking_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_validation_repository(root)
             with patch.dict(os.environ, {
                 "MISE_PYTHON_VERSION": "1.2.3",
-                "MISE_ENV": "work-macos",
+                "MISE_ENV": "work",
                 "MISE_TOOL_CONFIG__LOCKED": "false",
                 "MISE_GLOBAL_CONFIG_FILE": str(root / "missing-global.toml"),
             }):
@@ -488,11 +499,11 @@ class MiseLockTests(unittest.TestCase):
             candidates = {
                 "mise.lock": b"same",
                 "mise.personal.lock": b"new",
-                "mise.work-macos.lock": b"new",
+                "mise.work.lock": b"new",
             }
             self.assertEqual(
                 self.module.plan_changes(root, candidates, self.module.LOCK_FILES),
-                ("mise.personal.lock", "mise.work-macos.lock"),
+                ("mise.personal.lock", "mise.work.lock"),
             )
 
     def test_profile_results_must_agree_on_shared_lock(self) -> None:
@@ -501,9 +512,9 @@ class MiseLockTests(unittest.TestCase):
                 "mise.lock": VALID_LOCK,
                 "mise.personal.lock": b"[tools.personal]\n",
             },
-            "work-macos": {
+            "work": {
                 "mise.lock": VALID_LOCK,
-                "mise.work-macos.lock": b"[tools.work]\n",
+                "mise.work.lock": b"[tools.work]\n",
             },
         }
         merged = self.module.merge_profile_lockfiles(agreeing)
@@ -511,12 +522,12 @@ class MiseLockTests(unittest.TestCase):
 
         disagreeing = {
             **agreeing,
-            "work-macos": {
-                **agreeing["work-macos"],
+            "work": {
+                **agreeing["work"],
                 "mise.lock": b"[tools.different]\n",
             },
         }
-        with self.assertRaisesRegex(RuntimeError, "personal and work-macos"):
+        with self.assertRaisesRegex(RuntimeError, "personal and work"):
             self.module.merge_profile_lockfiles(disagreeing)
 
     def test_profile_generation_uses_an_isolated_unlocked_copy(self) -> None:
@@ -585,7 +596,7 @@ class MiseLockTests(unittest.TestCase):
             candidates = {
                 "mise.lock": VALID_LOCK,
                 "mise.personal.lock": changed_content,
-                "mise.work-macos.lock": VALID_LOCK,
+                "mise.work.lock": VALID_LOCK,
             }
             replacements: list[str] = []
 
@@ -660,12 +671,12 @@ class MiseLockTests(unittest.TestCase):
                 '"http:shared" = "1.0.0"\n'
                 '"http:other" = "2.0.0"\n'
             )
-            (root / "mise.work-macos.toml").write_text(
+            (root / "mise.work.toml").write_text(
                 '[tools]\n"http:work-only" = "3.0.0"\n'
             )
             self.module.MANUAL_MERGE_TOOLS = {
                 "personal": ("http:shared",),
-                "work-macos": ("http:work-only",),
+                "work": ("http:work-only",),
             }
             upgrade_calls: list[tuple[str, ...]] = []
             lock_calls: list[tuple[str, ...]] = []
@@ -687,7 +698,7 @@ class MiseLockTests(unittest.TestCase):
                 upgrade_calls,
                 [
                     ("--env", "personal", "upgrade", "--bump", "http:shared"),
-                    ("--env", "work-macos", "upgrade", "--bump", "http:work-only"),
+                    ("--env", "work", "upgrade", "--bump", "http:work-only"),
                 ],
             )
             self.assertEqual(
@@ -704,7 +715,7 @@ class MiseLockTests(unittest.TestCase):
                     ),
                     (
                         "--env",
-                        "work-macos",
+                        "work",
                         "lock",
                         "--quiet",
                         "--platform",
