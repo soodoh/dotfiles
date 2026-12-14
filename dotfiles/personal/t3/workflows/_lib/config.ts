@@ -177,9 +177,10 @@ function projectPath(name: string): string {
 /**
  * Managed repositories.
  *
- * Canary rollout starts with `openfit` enabled. Flip `openbudget` and `openstudy`
- * to `enabled: true` once `openfit` passes end-to-end verification, then remove
- * `.github/workflows/agents.yml` from each repo.
+ * `openfit`, `openbudget`, and `openstudy` are temporarily paused
+ * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
+ * to resume. `t3-tui` stays `mergePolicy: "manual"` until it has CI to gate
+ * agent PRs, and has no verification checks until it has code.
  *
  * `dotfiles` stays `mergePolicy: "manual"` and serves as the `retro` target for
  * cross-repo workflow/prompt/skill improvements.
@@ -190,7 +191,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/openfit",
     projectPath: projectPath("openfit"),
     defaultBranch: "main",
-    enabled: true,
+    enabled: false,
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
@@ -222,7 +223,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/openbudget",
     projectPath: projectPath("openbudget"),
     defaultBranch: "main",
-    enabled: true,
+    enabled: false,
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
@@ -242,7 +243,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/openstudy",
     projectPath: projectPath("openstudy"),
     defaultBranch: "main",
-    enabled: true,
+    enabled: false,
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
@@ -250,6 +251,21 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test", "bun run build"],
+    extraProtectedPaths: [],
+  },
+  {
+    id: "t3-tui",
+    repo: "soodoh/t3-tui",
+    projectPath: projectPath("t3-tui"),
+    defaultBranch: "main",
+    enabled: true,
+    autoTriage: true,
+    retroEnabled: true,
+    archReviewEnabled: true,
+    mergePolicy: "manual",
+    renovateUsesExemption: true,
+    trustedOperators: DEFAULT_TRUSTED_OPERATORS,
+    verificationChecks: [],
     extraProtectedPaths: [],
   },
   {

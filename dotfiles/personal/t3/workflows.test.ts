@@ -63,15 +63,15 @@ import {
 } from "./workflows/_lib/run-notes.ts";
 
 describe("t3 workflows config & guardrails", () => {
-  it("enables openfit, openbudget, openstudy, and manual-merge dotfiles without dotfiles auto-triage or meta-retro", () => {
+  it("pauses openfit, openbudget, and openstudy; enables manual-merge t3-tui and dotfiles without dotfiles auto-triage or meta-retro", () => {
     const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy", "dotfiles"]);
+    assert.deepEqual(enabled, ["t3-tui", "dotfiles"]);
 
     const retroRepos = getRetroRepos().map((r) => r.id);
-    assert.deepEqual(retroRepos, ["openfit", "openbudget", "openstudy"]);
+    assert.deepEqual(retroRepos, ["t3-tui"]);
 
     const archReviewRepos = getArchReviewRepos().map((r) => r.id);
-    assert.deepEqual(archReviewRepos, ["openfit", "openbudget", "openstudy"]);
+    assert.deepEqual(archReviewRepos, ["t3-tui"]);
 
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
@@ -83,10 +83,20 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(dotfiles.renovateUsesExemption, false);
     assert.equal(DEFAULT_BUDGETS.renovateCiFixAttempts, 1);
 
-    for (const id of ["openfit", "openbudget", "openstudy", "dotfiles"]) {
+    for (const id of ["openfit", "openbudget", "openstudy"]) {
+      assert.equal(getRepoPolicy(id)?.enabled, false, `expected ${id} to be paused`);
+    }
+
+    const t3Tui = getRepoPolicy("t3-tui")!;
+    assert.equal(t3Tui.repo, "soodoh/t3-tui");
+    assert.equal(t3Tui.autoTriage, true);
+    assert.equal(t3Tui.mergePolicy, "manual");
+    assert.deepEqual(t3Tui.verificationChecks, []);
+
+    for (const id of ["openfit", "openbudget", "openstudy", "t3-tui", "dotfiles"]) {
       assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
     }
-    assert.equal(MANAGED_REPOS.length, 4);
+    assert.equal(MANAGED_REPOS.length, 5);
   });
 
   it("enforces author trust and Renovate detection", () => {
