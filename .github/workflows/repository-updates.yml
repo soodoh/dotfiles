@@ -37,7 +37,7 @@ jobs:
 
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5
         with:
-          version: 2026.12.7
+          version: 2026.12.8
           install: true
           install_args: "aqua:FiloSottile/age aqua:neovim/neovim aqua:rhysd/actionlint bun python"
           cache: true
@@ -148,7 +148,7 @@ jobs:
 
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5
         with:
-          version: 2026.12.7
+          version: 2026.12.8
           install: true
           install_args: "python"
           cache: true
