@@ -36,6 +36,11 @@ declare namespace T3WorkflowTypes {
   export type WorkspaceStrategy =
     | { readonly type: "root" }
     | {
+        readonly type: "existing_worktree";
+        readonly worktreePath: string;
+        readonly branch?: string;
+      }
+    | {
         readonly type: "worktree";
         readonly baseRef?: string;
         readonly startFromOrigin?: boolean;

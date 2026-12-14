@@ -249,6 +249,20 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         ? { threadId: payload.implementThreadId }
         : undefined;
 
+      const buildFixSessionTarget = (headRefName: string, branchSlug: string) =>
+        activeThread
+          ? { thread: activeThread }
+          : {
+              project: policy.projectPath,
+              writableWorktree: {
+                stage: "fix" as const,
+                baseBranch: headRefName,
+                branchSlug,
+              },
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+            };
+
       let ciFixesUsed = 0;
       let reviewFixesUsed = 0;
       let conflictFixesUsed = 0;
@@ -335,17 +349,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               name: `fix-conflict-${round}`,
               tier: "standard",
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
-              project: activeThread ? undefined : policy.projectPath,
-              thread: activeThread,
-              workspace: activeThread
-                ? undefined
-                : {
-                    type: "worktree",
-                    baseRef: `origin/${pr.headRefName}`,
-                    startFromOrigin: true,
-                  },
-              runtimeMode: activeThread ? undefined : "full-access",
-              interactionMode: activeThread ? undefined : "default",
+              ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-conflict-${round}`),
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
               brief: buildFixBrief(policy, pr, "conflict", conflictDetails),
               returns: FixOutcomeSchema,
@@ -429,17 +433,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               name: `fix-ci-${round}`,
               tier: "standard",
               seed: `${policy.repo}#${pr.number}:ci:${round}`,
-              project: activeThread ? undefined : policy.projectPath,
-              thread: activeThread,
-              workspace: activeThread
-                ? undefined
-                : {
-                    type: "worktree",
-                    baseRef: `origin/${pr.headRefName}`,
-                    startFromOrigin: true,
-                  },
-              runtimeMode: activeThread ? undefined : "full-access",
-              interactionMode: activeThread ? undefined : "default",
+              ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-ci-${ciFixesUsed}`),
               title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
               brief: buildFixBrief(policy, pr, "ci", ciFixDetails),
               returns: FixOutcomeSchema,
@@ -619,17 +613,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 name: `fix-review-${round}`,
                 tier: "standard",
                 seed: `${policy.repo}#${pr.number}:review-fix:${round}`,
-                project: activeThread ? undefined : policy.projectPath,
-                thread: activeThread,
-                workspace: activeThread
-                  ? undefined
-                  : {
-                      type: "worktree",
-                      baseRef: `origin/${pr.headRefName}`,
-                      startFromOrigin: true,
-                    },
-                runtimeMode: activeThread ? undefined : "full-access",
-                interactionMode: activeThread ? undefined : "default",
+                ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-review-${reviewFixesUsed}`),
                 title: `Fix review ${policy.id}#${pr.number} (round ${reviewFixesUsed})`,
                 brief: buildFixBrief(policy, pr, "review", reviewFixDetails),
                 returns: FixOutcomeSchema,
@@ -740,17 +724,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 name: `fix-owner-${round}`,
                 tier: "standard",
                 seed: `${policy.repo}#${pr.number}:owner:${round}`,
-                project: activeThread ? undefined : policy.projectPath,
-                thread: activeThread,
-                workspace: activeThread
-                  ? undefined
-                  : {
-                      type: "worktree",
-                      baseRef: `origin/${pr.headRefName}`,
-                      startFromOrigin: true,
-                    },
-                runtimeMode: activeThread ? undefined : "full-access",
-                interactionMode: activeThread ? undefined : "default",
+                ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-owner-${round}`),
                 title: `Operator fix ${policy.id}#${pr.number}`,
                 brief: buildFixBrief(policy, pr, "owner", mergeDecision.value.reason),
                 returns: FixOutcomeSchema,

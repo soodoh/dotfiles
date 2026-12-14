@@ -11,6 +11,13 @@ import {
   RouteCheckSchema,
   type RouteDecision,
 } from "../routing.ts";
+import {
+  type ProvisionedWorktree,
+  ProvisionedWorktreeSchema,
+  provisionWritableWorktree,
+  removeWritableWorktree,
+  type WritableWorktreeSpec,
+} from "../worktree.ts";
 
 /**
  * Extended auto-resume schedule for paused workflow runs.
@@ -143,6 +150,7 @@ export function runAgentWithFallback<A>(input: {
   readonly brief: string;
   readonly returns: T3WorkflowTypes.SchemaCodec<A>;
   readonly workspace?: T3WorkflowTypes.WorkspaceStrategy;
+  readonly writableWorktree?: WritableWorktreeSpec;
   readonly runtimeMode?: T3WorkflowTypes.RuntimeMode;
   readonly interactionMode?: T3WorkflowTypes.InteractionMode;
   readonly title?: string;
@@ -185,6 +193,80 @@ export function runAgentWithFallback<A>(input: {
       return attempt;
     }
 
+    type FreshLaunchAttempt =
+      | {
+          readonly outcome: "done";
+          readonly value: A;
+          readonly thread: T3WorkflowTypes.AgentThread;
+        }
+      | {
+          readonly outcome: "failed";
+          readonly reason: string;
+          readonly thread?: T3WorkflowTypes.AgentThread;
+          readonly provisioningFailed?: boolean;
+        };
+
+    const launchFreshAgent = (
+      agentStepName: string,
+      model: T3WorkflowTypes.AgentModel,
+      title: string | undefined,
+    ): T3WorkflowTypes.Effect<FreshLaunchAttempt> =>
+      Effect.gen(function* () {
+        let workspace = input.workspace;
+        let provisioned: ProvisionedWorktree | undefined;
+        if (input.writableWorktree && input.project) {
+          const provisionAttempt = yield* T3.step.try(
+            `${agentStepName}-worktree`,
+            {
+              returns: ProvisionedWorktreeSchema(),
+              retry: { times: 2, schedule: Schedule.exponential("3 seconds") },
+            },
+            provisionWritableWorktree({
+              projectPath: input.project,
+              stage: input.writableWorktree.stage,
+              baseBranch: input.writableWorktree.baseBranch,
+              branchSlug: input.writableWorktree.branchSlug,
+            }),
+          );
+          if (provisionAttempt.outcome === "failed") {
+            return {
+              outcome: "failed" as const,
+              reason: `worktree provisioning failed: ${provisionAttempt.reason}`,
+              provisioningFailed: true,
+            };
+          }
+          provisioned = provisionAttempt.value;
+          workspace = {
+            type: "existing_worktree" as const,
+            worktreePath: provisioned.worktreePath,
+            branch: provisioned.branch,
+          };
+        }
+
+        const agentAttempt = yield* agent.try(agentStepName, {
+          project: input.project,
+          brief: input.brief,
+          returns: input.returns,
+          model,
+          workspace,
+          runtimeMode: input.runtimeMode,
+          interactionMode: input.interactionMode,
+          title,
+          issue: input.issue,
+          timeout: input.timeout ?? "45 minutes",
+        });
+
+        // Clean up immediately when an attempt fails so rate-limit sleeps or quota timeouts never leak worktrees.
+        if (agentAttempt.outcome !== "done" && provisioned && input.project) {
+          yield* T3.step.try(
+            `${agentStepName}-worktree-cleanup`,
+            { returns: Schema.Void },
+            removeWritableWorktree(input.project, provisioned),
+          );
+        }
+        return agentAttempt;
+      });
+
     const runFreshAttempt = (stepPrefix: string, seed: string, minInitialSleepMs?: number) =>
       Effect.gen(function* () {
         const route = yield* waitForAvailableRoute({
@@ -195,47 +277,43 @@ export function runAgentWithFallback<A>(input: {
           minInitialSleepMs,
         });
 
-        const primaryAttempt = yield* agent.try(stepPrefix, {
-          project: input.project,
-          brief: input.brief,
-          returns: input.returns,
-          model: route.primary,
-          workspace: input.workspace,
-          runtimeMode: input.runtimeMode,
-          interactionMode: input.interactionMode,
-          title: input.title,
-          issue: input.issue,
-          timeout: input.timeout ?? "45 minutes",
-        });
-
-        if (primaryAttempt.outcome === "done" || !route.fallback) {
+        const primaryAttempt = yield* launchFreshAgent(stepPrefix, route.primary, input.title);
+        if (
+          primaryAttempt.outcome === "done" ||
+          primaryAttempt.provisioningFailed ||
+          !route.fallback
+        ) {
           return primaryAttempt;
         }
 
-        return yield* agent.try(`${stepPrefix}-fallback`, {
-          project: input.project,
-          brief: input.brief,
-          returns: input.returns,
-          model: route.fallback,
-          workspace: input.workspace,
-          runtimeMode: input.runtimeMode,
-          interactionMode: input.interactionMode,
-          title: input.title ? `${input.title} (fallback)` : undefined,
-          issue: input.issue,
-          timeout: input.timeout ?? "45 minutes",
-        });
+        return yield* launchFreshAgent(
+          `${stepPrefix}-fallback`,
+          route.fallback,
+          input.title ? `${input.title} (fallback)` : undefined,
+        );
       });
 
     let attempt = yield* runFreshAttempt(input.name, input.seed);
     for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
-      if (attempt.outcome === "done" || !isQuotaOrRateLimitError(attempt.reason)) {
-        return attempt;
+      if (
+        attempt.outcome === "done" ||
+        attempt.provisioningFailed ||
+        !isQuotaOrRateLimitError(attempt.reason)
+      ) {
+        break;
       }
       attempt = yield* runFreshAttempt(
         `${input.name}-retry-${retry}`,
         `${input.seed}:retry:${retry}`,
         QUOTA_RATE_LIMIT_COOLDOWN_MS,
       );
+    }
+    if (attempt.outcome === "failed") {
+      return {
+        outcome: "failed" as const,
+        reason: attempt.reason,
+        ...(attempt.thread ? { thread: attempt.thread } : {}),
+      };
     }
     return attempt;
   });
