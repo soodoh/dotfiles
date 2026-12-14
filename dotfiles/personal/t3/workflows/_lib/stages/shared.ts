@@ -192,17 +192,29 @@ export function runAgentWithFallback<A>(input: {
       return attempt;
     }
 
-    let activeProvisionedWorktree: ProvisionedWorktree | undefined;
+    type FreshLaunchAttempt =
+      | {
+          readonly outcome: "done";
+          readonly value: A;
+          readonly thread: T3WorkflowTypes.AgentThread;
+        }
+      | {
+          readonly outcome: "failed";
+          readonly reason: string;
+          readonly thread?: T3WorkflowTypes.AgentThread;
+          readonly provisioningFailed?: boolean;
+        };
 
     const launchFreshAgent = (
       agentStepName: string,
       model: T3WorkflowTypes.AgentModel,
       title: string | undefined,
-    ) =>
+    ): T3WorkflowTypes.Effect<FreshLaunchAttempt> =>
       Effect.gen(function* () {
         let workspace = input.workspace;
+        let provisioned: ProvisionedWorktree | undefined;
         if (input.writableWorktree && input.project) {
-          const provisioned = yield* T3.step(
+          const provisionAttempt = yield* T3.step.try(
             `${agentStepName}-worktree`,
             {
               returns: ProvisionedWorktreeSchema(),
@@ -210,19 +222,27 @@ export function runAgentWithFallback<A>(input: {
             },
             provisionWritableWorktree({
               projectPath: input.project,
+              stage: input.writableWorktree.stage,
               baseBranch: input.writableWorktree.baseBranch,
               branchSlug: input.writableWorktree.branchSlug,
-              replaceWorktree: activeProvisionedWorktree,
             }),
           );
-          activeProvisionedWorktree = provisioned;
+          if (provisionAttempt.outcome === "failed") {
+            return {
+              outcome: "failed" as const,
+              reason: `worktree provisioning failed: ${provisionAttempt.reason}`,
+              provisioningFailed: true,
+            };
+          }
+          provisioned = provisionAttempt.value;
           workspace = {
             type: "existing_worktree" as const,
             worktreePath: provisioned.worktreePath,
             branch: provisioned.branch,
           };
         }
-        return yield* agent.try(agentStepName, {
+
+        const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
           brief: input.brief,
           returns: input.returns,
@@ -234,6 +254,16 @@ export function runAgentWithFallback<A>(input: {
           issue: input.issue,
           timeout: input.timeout ?? "45 minutes",
         });
+
+        // Clean up immediately when an attempt fails so rate-limit sleeps or quota timeouts never leak worktrees.
+        if (agentAttempt.outcome !== "done" && provisioned && input.project) {
+          yield* T3.step.try(
+            `${agentStepName}-worktree-cleanup`,
+            { returns: Schema.Void },
+            removeWritableWorktree(input.project, provisioned),
+          );
+        }
+        return agentAttempt;
       });
 
     const runFreshAttempt = (stepPrefix: string, seed: string, minInitialSleepMs?: number) =>
@@ -247,7 +277,11 @@ export function runAgentWithFallback<A>(input: {
         });
 
         const primaryAttempt = yield* launchFreshAgent(stepPrefix, route.primary, input.title);
-        if (primaryAttempt.outcome === "done" || !route.fallback) {
+        if (
+          primaryAttempt.outcome === "done" ||
+          primaryAttempt.provisioningFailed ||
+          !route.fallback
+        ) {
           return primaryAttempt;
         }
 
@@ -260,7 +294,11 @@ export function runAgentWithFallback<A>(input: {
 
     let attempt = yield* runFreshAttempt(input.name, input.seed);
     for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
-      if (attempt.outcome === "done" || !isQuotaOrRateLimitError(attempt.reason)) {
+      if (
+        attempt.outcome === "done" ||
+        attempt.provisioningFailed ||
+        !isQuotaOrRateLimitError(attempt.reason)
+      ) {
         break;
       }
       attempt = yield* runFreshAttempt(
@@ -269,12 +307,12 @@ export function runAgentWithFallback<A>(input: {
         QUOTA_RATE_LIMIT_COOLDOWN_MS,
       );
     }
-    if (attempt.outcome === "failed" && activeProvisionedWorktree && input.project) {
-      yield* T3.step.try(
-        `${input.name}-worktree-cleanup`,
-        { returns: Schema.Void },
-        removeWritableWorktree(input.project, activeProvisionedWorktree),
-      );
+    if (attempt.outcome === "failed") {
+      return {
+        outcome: "failed" as const,
+        reason: attempt.reason,
+        ...(attempt.thread ? { thread: attempt.thread } : {}),
+      };
     }
     return attempt;
   });

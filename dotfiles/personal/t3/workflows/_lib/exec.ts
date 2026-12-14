@@ -4,6 +4,8 @@ export interface ExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
+  readonly spawnErrorCode?: string;
+  readonly signal?: string;
 }
 
 export interface ExecOptions {
@@ -43,8 +45,16 @@ export function runCommandAsync(
           return;
         }
         const exitCode = typeof error.code === "number" ? error.code : 1;
+        const spawnErrorCode = typeof error.code === "string" ? error.code : undefined;
+        const signal = typeof error.signal === "string" ? error.signal : undefined;
         if (options.allowFailure) {
-          resolve({ stdout: out, stderr: err, exitCode });
+          resolve({
+            stdout: out,
+            stderr: err,
+            exitCode,
+            ...(spawnErrorCode ? { spawnErrorCode } : {}),
+            ...(signal ? { signal } : {}),
+          });
           return;
         }
         reject(

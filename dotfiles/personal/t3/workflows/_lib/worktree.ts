@@ -5,23 +5,23 @@ import * as path from "node:path";
 
 import { runCommandAsync } from "./exec.ts";
 
+export interface WorktreeBinding {
+  readonly worktreePath: string;
+  readonly branch: string;
+}
+
 export interface WritableWorktreeSpec {
+  readonly stage: "implement" | "fix";
   readonly baseBranch: string;
   readonly branchSlug?: string;
 }
 
 export interface ProvisionWritableWorktreeInput extends WritableWorktreeSpec {
   readonly projectPath: string;
-  readonly replaceWorktree?: {
-    readonly worktreePath: string;
-    readonly branch: string;
-  };
   readonly env?: Record<string, string | undefined>;
 }
 
-export interface ProvisionedWorktree {
-  readonly worktreePath: string;
-  readonly branch: string;
+export interface ProvisionedWorktree extends WorktreeBinding {
   readonly baseCommit: string;
   readonly bunInstalled: boolean;
 }
@@ -126,7 +126,7 @@ function buildBunPathEnv(
 
 export async function removeWritableWorktreeAsync(
   projectPath: string,
-  target: { readonly worktreePath: string; readonly branch: string },
+  target: WorktreeBinding,
   env?: Record<string, string | undefined>,
 ): Promise<void> {
   await runCommandAsync("git", ["worktree", "remove", "--force", target.worktreePath], {
@@ -157,10 +157,6 @@ export async function provisionWritableWorktreeAsync(
   const remoteBranch = normalizeRemoteBaseBranch(input.baseBranch);
   if (!remoteBranch) {
     throw new Error("baseBranch must not be empty");
-  }
-
-  if (input.replaceWorktree) {
-    await removeWritableWorktreeAsync(projectPath, input.replaceWorktree, input.env);
   }
 
   const rawWorktreesRoot = path.resolve(resolveT3WorktreesRootDir(input.env));
@@ -259,11 +255,42 @@ export async function provisionWritableWorktreeAsync(
       };
     }
 
-    await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
+    const installRes = await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
       cwd: canonicalWorktreePath,
       env: buildBunPathEnv(input.env),
       timeoutMs: 180_000,
+      allowFailure: true,
     });
+
+    if (installRes.exitCode !== 0) {
+      const isHostOrTimeoutFailure =
+        installRes.spawnErrorCode !== undefined ||
+        installRes.signal !== undefined ||
+        installRes.exitCode === 127;
+      if (input.stage === "fix" && !isHostOrTimeoutFailure) {
+        // Let fix agents enter PR branches whose CI failed due to a drifted/broken bun.lock.
+        fs.rmSync(path.join(canonicalWorktreePath, "node_modules"), {
+          recursive: true,
+          force: true,
+        });
+        succeeded = true;
+        return {
+          worktreePath: canonicalWorktreePath,
+          branch,
+          baseCommit,
+          bunInstalled: false,
+        };
+      }
+      const detail =
+        installRes.stderr.trim() ||
+        installRes.stdout.trim() ||
+        installRes.spawnErrorCode ||
+        installRes.signal ||
+        "non-zero exit";
+      throw new Error(
+        `bun install --frozen-lockfile failed (exit ${installRes.exitCode}): ${detail}`,
+      );
+    }
 
     succeeded = true;
     return {
@@ -303,7 +330,7 @@ export function provisionWritableWorktree(
 
 export function removeWritableWorktree(
   projectPath: string,
-  target: { readonly worktreePath: string; readonly branch: string },
+  target: WorktreeBinding,
 ): T3WorkflowTypes.Effect<void> {
   return Effect.tryPromise({
     try: () => removeWritableWorktreeAsync(projectPath, target),

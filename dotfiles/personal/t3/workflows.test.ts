@@ -61,7 +61,87 @@ import {
   isRetroDue,
   sliceRetroBatch,
 } from "./workflows/_lib/run-notes.ts";
-import { provisionWritableWorktreeAsync } from "./workflows/_lib/worktree.ts";
+import {
+  provisionWritableWorktreeAsync,
+  removeWritableWorktreeAsync,
+} from "./workflows/_lib/worktree.ts";
+
+function createWorkflowSchemaStub() {
+  return {
+    String: { kind: "String" },
+    Number: { kind: "Number" },
+    Boolean: { kind: "Boolean" },
+    Void: { kind: "Void" },
+    Null: { kind: "Null" },
+    Unknown: { kind: "Unknown" },
+    Struct: (fields: unknown) => ({ kind: "Struct", fields }),
+    Array: (item: unknown) => ({ kind: "Array", item }),
+    Literals: (values: unknown) => ({ kind: "Literals", values }),
+    NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+    Union: (members: unknown) => ({ kind: "Union", members }),
+    optional: (item: unknown) => ({ kind: "optional", item }),
+    Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
+  };
+}
+
+function runSyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): A {
+  const iter = effect[Symbol.iterator]();
+  let cur = iter.next();
+  while (!cur.done) {
+    const yielded = cur.value as unknown;
+    if (
+      typeof yielded === "object" &&
+      yielded !== null &&
+      Symbol.iterator in yielded &&
+      typeof (yielded as { [Symbol.iterator]: unknown })[Symbol.iterator] === "function"
+    ) {
+      cur = iter.next(runSyncEffect(yielded as T3WorkflowTypes.Effect<unknown>));
+    } else {
+      cur = iter.next(yielded);
+    }
+  }
+  return cur.value;
+}
+
+async function runAsyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): Promise<A> {
+  const iter = effect[Symbol.iterator]();
+  let cur = iter.next();
+  while (!cur.done) {
+    const yielded = cur.value as unknown;
+    if (
+      typeof yielded === "object" &&
+      yielded !== null &&
+      "__runPromise" in yielded &&
+      typeof (yielded as { __runPromise: unknown }).__runPromise === "function"
+    ) {
+      let resolved: unknown;
+      try {
+        resolved = await (yielded as { __runPromise: () => Promise<unknown> }).__runPromise();
+      } catch (err) {
+        cur = iter.throw!(err);
+        continue;
+      }
+      cur = iter.next(resolved);
+    } else if (
+      typeof yielded === "object" &&
+      yielded !== null &&
+      Symbol.iterator in yielded &&
+      typeof (yielded as { [Symbol.iterator]: unknown })[Symbol.iterator] === "function"
+    ) {
+      let resolved: unknown;
+      try {
+        resolved = await runAsyncEffect(yielded as T3WorkflowTypes.Effect<unknown>);
+      } catch (err) {
+        cur = iter.throw!(err);
+        continue;
+      }
+      cur = iter.next(resolved);
+    } else {
+      cur = iter.next(yielded);
+    }
+  }
+  return cur.value;
+}
 
 describe("t3 workflows config & guardrails", () => {
   it("enables openfit, openbudget, openstudy, and manual-merge dotfiles without dotfiles auto-triage or meta-retro", () => {
@@ -663,33 +743,10 @@ describe("t3 workflows routing & usage caps", () => {
   });
 
   it("durably sleeps on quota exhaustion and retries mid-turn rate limits without pausing", () => {
-    const schemaStub = {
-      String: { kind: "String" },
-      Number: { kind: "Number" },
-      Boolean: { kind: "Boolean" },
-      Void: { kind: "Void" },
-      Null: { kind: "Null" },
-      Unknown: { kind: "Unknown" },
-      Struct: (fields: unknown) => ({ kind: "Struct", fields }),
-      Array: (item: unknown) => ({ kind: "Array", item }),
-      Literals: (values: unknown) => ({ kind: "Literals", values }),
-      NullOr: (item: unknown) => ({ kind: "NullOr", item }),
-      Union: (members: unknown) => ({ kind: "Union", members }),
-      optional: (item: unknown) => ({ kind: "optional", item }),
-      Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
-    };
-
+    const schemaStub = createWorkflowSchemaStub();
     const g = globalThis as Record<string, unknown>;
     const previous = { T3: g.T3, Effect: g.Effect, Schema: g.Schema };
-
-    const runSyncGen = <A>(effect: T3WorkflowTypes.Effect<A>): A => {
-      const iter = effect[Symbol.iterator]();
-      let step = iter.next();
-      while (!step.done) {
-        step = iter.next(step.value);
-      }
-      return step.value;
-    };
+    const runSyncGen = runSyncEffect;
 
     g.Schema = schemaStub;
     g.Effect = {
@@ -1089,22 +1146,7 @@ describe("t3 workflow loader contract", () => {
       readonly resumeAfter: ReadonlyArray<string>;
     }> = [];
 
-    const schemaStub = {
-      String: { kind: "String" },
-      Number: { kind: "Number" },
-      Boolean: { kind: "Boolean" },
-      Void: { kind: "Void" },
-      Null: { kind: "Null" },
-      Unknown: { kind: "Unknown" },
-      Struct: (fields: unknown) => ({ kind: "Struct", fields }),
-      Array: (item: unknown) => ({ kind: "Array", item }),
-      Literals: (values: unknown) => ({ kind: "Literals", values }),
-      NullOr: (item: unknown) => ({ kind: "NullOr", item }),
-      Union: (members: unknown) => ({ kind: "Union", members }),
-      optional: (item: unknown) => ({ kind: "optional", item }),
-      Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
-    };
-
+    const schemaStub = createWorkflowSchemaStub();
     const g = globalThis as Record<string, unknown>;
     const previous = {
       T3: g.T3,
@@ -1268,6 +1310,39 @@ describe("t3 workflows writable worktree provisioning", () => {
     }
   }
 
+  async function writeOfflineBunWorkspaceFixture(
+    dir: string,
+    runQuiet: (cmd: string, args: string[], cwd?: string) => string,
+  ): Promise<void> {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    fs.mkdirSync(path.join(dir, "packages", "core"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".gitignore"), "node_modules/\n");
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify(
+        {
+          name: "fixture-monorepo",
+          private: true,
+          workspaces: ["packages/*"],
+          dependencies: { "@fixture/core": "workspace:*" },
+        },
+        null,
+        2,
+      ),
+    );
+    fs.writeFileSync(
+      path.join(dir, "packages", "core", "package.json"),
+      JSON.stringify({ name: "@fixture/core", version: "1.0.0", main: "index.js" }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(dir, "packages", "core", "index.js"),
+      "export const ready = true;\n",
+    );
+    runQuiet("bun", ["install", "--lockfile-only"], dir);
+  }
+
   it("provisions a canonical worktree and runs bun install --frozen-lockfile when bun.lock exists", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -1281,31 +1356,7 @@ describe("t3 workflows writable worktree provisioning", () => {
       worktreesRootDir,
       runQuiet,
     }) => {
-      fs.mkdirSync(path.join(seedDir, "packages", "core"), { recursive: true });
-      fs.writeFileSync(path.join(seedDir, ".gitignore"), "node_modules/\n");
-      fs.writeFileSync(
-        path.join(seedDir, "package.json"),
-        JSON.stringify(
-          {
-            name: "fixture-monorepo",
-            private: true,
-            workspaces: ["packages/*"],
-            dependencies: { "@fixture/core": "workspace:*" },
-          },
-          null,
-          2,
-        ),
-      );
-      fs.writeFileSync(
-        path.join(seedDir, "packages", "core", "package.json"),
-        JSON.stringify({ name: "@fixture/core", version: "1.0.0", main: "index.js" }, null, 2),
-      );
-      fs.writeFileSync(
-        path.join(seedDir, "packages", "core", "index.js"),
-        "export const ready = true;\n",
-      );
-      runQuiet("bun", ["install", "--lockfile-only"], seedDir);
-
+      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet);
       runQuiet("git", ["-C", seedDir, "add", "."]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: initial workspace"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
@@ -1321,6 +1372,7 @@ describe("t3 workflows writable worktree provisioning", () => {
 
       const provisioned = await provisionWritableWorktreeAsync({
         projectPath: projectDir,
+        stage: "implement",
         baseBranch: "main",
         branchSlug: "issue-455-Stop mutating bun.lock",
         env: { T3CODE_HOME: symlinkedT3Home },
@@ -1345,40 +1397,32 @@ describe("t3 workflows writable worktree provisioning", () => {
       ).trim();
       assert.equal(checkedOutBranch, provisioned.branch);
 
-      // Workspace package link in node_modules proves bun install --frozen-lockfile ran before agent turn.
       assert.equal(
         fs.existsSync(
           path.join(provisioned.worktreePath, "node_modules", "@fixture", "core", "index.js"),
         ),
         true,
       );
-
-      // Worktree must remain completely clean (bun.lock untouched).
       assert.equal(
         runQuiet("git", ["-C", provisioned.worktreePath, "status", "--porcelain"]).trim(),
         "",
       );
 
-      // Replacing a failed attempt's worktree removes the old worktree directory and branch cleanly.
-      const replacement = await provisionWritableWorktreeAsync({
-        projectPath: projectDir,
-        baseBranch: "main",
-        branchSlug: "issue-455-retry",
-        replaceWorktree: provisioned,
-        env: { T3CODE_HOME: symlinkedT3Home },
-      });
+      await removeWritableWorktreeAsync(projectDir, provisioned, { T3CODE_HOME: symlinkedT3Home });
       assert.equal(fs.existsSync(provisioned.worktreePath), false);
-      const branches = runQuiet("git", ["-C", projectDir, "branch", "--list"]);
-      assert.equal(branches.includes(provisioned.branch), false);
-      assert.equal(branches.includes(replacement.branch), true);
+      assert.equal(
+        runQuiet("git", ["-C", projectDir, "branch", "--list"]).includes(provisioned.branch),
+        false,
+      );
     });
   });
 
-  it("skips bun install without bun.lock, fetches non-default PR branches into single-branch clones, and rolls back failed frozen-lockfile installs", async () => {
+  it("skips bun install without bun.lock, rolls back failed implement installs, and lets fix worktrees proceed on drifted PR lockfiles", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
 
     await withTempGitFixture("repo", async ({
+      tmpRoot,
       originDir,
       seedDir,
       projectDir,
@@ -1397,6 +1441,7 @@ describe("t3 workflows writable worktree provisioning", () => {
 
       const noLock = await provisionWritableWorktreeAsync({
         projectPath: projectDir,
+        stage: "implement",
         baseBranch: "origin/main",
         branchSlug: "issue-10-docs",
         env: { T3CODE_HOME: t3HomeDir },
@@ -1406,27 +1451,7 @@ describe("t3 workflows writable worktree provisioning", () => {
 
       // 2. Push a valid Bun PR branch to origin (never fetched into single-branch projectDir yet).
       runQuiet("git", ["-C", seedDir, "checkout", "-b", "t3/valid-pr"]);
-      fs.mkdirSync(path.join(seedDir, "packages", "core"), { recursive: true });
-      fs.writeFileSync(path.join(seedDir, ".gitignore"), "node_modules/\n");
-      fs.writeFileSync(
-        path.join(seedDir, "package.json"),
-        JSON.stringify(
-          {
-            name: "fixture",
-            private: true,
-            workspaces: ["packages/*"],
-            dependencies: { "@fixture/core": "workspace:*" },
-          },
-          null,
-          2,
-        ),
-      );
-      fs.writeFileSync(
-        path.join(seedDir, "packages", "core", "package.json"),
-        JSON.stringify({ name: "@fixture/core", version: "1.0.0", main: "index.js" }, null, 2),
-      );
-      fs.writeFileSync(path.join(seedDir, "packages", "core", "index.js"), "export default 1;\n");
-      runQuiet("bun", ["install", "--lockfile-only"], seedDir);
+      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet);
       runQuiet("git", ["-C", seedDir, "add", "."]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: valid bun pr"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "t3/valid-pr"]);
@@ -1434,6 +1459,7 @@ describe("t3 workflows writable worktree provisioning", () => {
 
       const fixValid = await provisionWritableWorktreeAsync({
         projectPath: projectDir,
+        stage: "fix",
         baseBranch: "t3/valid-pr",
         branchSlug: "pr-41-ci-1",
         env: { T3CODE_HOME: t3HomeDir },
@@ -1445,13 +1471,16 @@ describe("t3 workflows writable worktree provisioning", () => {
         true,
       );
 
-      // 3. Push a branch with a drifted bun.lock -> fails AND rolls back worktree + branch + prunes worktrees.
+      // 3. Push a branch with a drifted bun.lock:
+      // - implement fails AND rolls back worktree + branch.
+      // - fix proceeds cleanly with bunInstalled: false so fix-ci can repair bun.lock.
+      // - fix STILL fails if bun itself fails to launch (e.g. shim exit 127).
       runQuiet("git", ["-C", seedDir, "checkout", "-b", "t3/broken-lock-pr"]);
       fs.writeFileSync(
         path.join(seedDir, "package.json"),
         JSON.stringify(
           {
-            name: "fixture",
+            name: "fixture-monorepo",
             private: true,
             workspaces: ["packages/*"],
             dependencies: { "@fixture/core": "workspace:*", "@fixture/missing": "workspace:*" },
@@ -1463,610 +1492,767 @@ describe("t3 workflows writable worktree provisioning", () => {
       runQuiet("git", ["-C", seedDir, "add", "package.json"]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: drifted lockfile"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "t3/broken-lock-pr"]);
+      const brokenSha = runQuiet("git", ["-C", seedDir, "rev-parse", "HEAD"]).trim();
 
       const beforeBranches = runQuiet("git", ["-C", projectDir, "branch", "--list"]).trim();
       await assert.rejects(
         () =>
           provisionWritableWorktreeAsync({
             projectPath: projectDir,
+            stage: "implement",
             baseBranch: "t3/broken-lock-pr",
-            branchSlug: "pr-42-ci-1",
+            branchSlug: "issue-11-broken-lock",
             env: { T3CODE_HOME: t3HomeDir },
           }),
         /bun install --frozen-lockfile failed/,
       );
-      const afterBranches = runQuiet("git", ["-C", projectDir, "branch", "--list"]).trim();
-      assert.equal(afterBranches, beforeBranches);
-      const worktreeEntries = fs.readdirSync(path.join(worktreesRootDir, "repo"));
-      assert.equal(worktreeEntries.length, 2); // only `noLock` and `fixValid` remain
+      assert.equal(runQuiet("git", ["-C", projectDir, "branch", "--list"]).trim(), beforeBranches);
+      assert.equal(fs.readdirSync(path.join(worktreesRootDir, "repo")).length, 2);
+
+      const fixBroken = await provisionWritableWorktreeAsync({
+        projectPath: projectDir,
+        stage: "fix",
+        baseBranch: "t3/broken-lock-pr",
+        branchSlug: "pr-42-ci-1",
+        env: { T3CODE_HOME: t3HomeDir },
+      });
+      assert.equal(fixBroken.baseCommit, brokenSha);
+      assert.equal(fixBroken.bunInstalled, false);
+      assert.equal(fs.existsSync(fixBroken.worktreePath), true);
+      assert.equal(fs.existsSync(path.join(fixBroken.worktreePath, "node_modules")), false);
+
+      // Missing bun shim (exit 127) still rejects and rolls back even on stage: "fix".
+      const brokenShimDir = path.join(tmpRoot, "broken-bin");
+      fs.mkdirSync(brokenShimDir, { recursive: true });
+      const brokenBun = path.join(brokenShimDir, "bun");
+      fs.writeFileSync(brokenBun, "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+      await assert.rejects(
+        () =>
+          provisionWritableWorktreeAsync({
+            projectPath: projectDir,
+            stage: "fix",
+            baseBranch: "t3/valid-pr",
+            branchSlug: "pr-43-ci-1",
+            env: {
+              T3CODE_HOME: t3HomeDir,
+              HOME: path.join(tmpRoot, "empty-home"),
+              PATH: `${brokenShimDir}:${process.env.PATH ?? ""}`,
+            },
+          }),
+        /exit 127/,
+      );
+      assert.equal(fs.readdirSync(path.join(worktreesRootDir, "repo")).length, 3);
     });
   });
 
-  it("provisions existing_worktree after quota checks for writable implement/fix stages while skipping read-only triage, to-tickets, and review", async () => {
-    const schemaStub = {
-      String: { kind: "String" },
-      Number: { kind: "Number" },
-      Boolean: { kind: "Boolean" },
-      Void: { kind: "Void" },
-      Null: { kind: "Null" },
-      Unknown: { kind: "Unknown" },
-      Struct: (fields: unknown) => ({ kind: "Struct", fields }),
-      Array: (item: unknown) => ({ kind: "Array", item }),
-      Literals: (values: unknown) => ({ kind: "Literals", values }),
-      NullOr: (item: unknown) => ({ kind: "NullOr", item }),
-      Union: (members: unknown) => ({ kind: "Union", members }),
-      optional: (item: unknown) => ({ kind: "optional", item }),
-      Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
-    };
+  it("executes real worktree provisioning and cleanup effects in runAgentWithFallback across fallbacks, provisioning failures, and quota-wait timeouts", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
 
-    const g = globalThis as Record<string, unknown>;
-    const previous = {
-      T3: g.T3,
-      Effect: g.Effect,
-      Schema: g.Schema,
-      Option: g.Option,
-      Duration: g.Duration,
-      Schedule: g.Schedule,
-    };
+    await withTempGitFixture("openbudget", async ({
+      originDir,
+      seedDir,
+      projectDir,
+      t3HomeDir,
+      worktreesRootDir,
+      runQuiet,
+    }) => {
+      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet);
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: valid main"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
 
-    const runSyncGen = <A>(effect: T3WorkflowTypes.Effect<A>): A => {
-      const iter = effect[Symbol.iterator]();
-      let cur = iter.next();
-      while (!cur.done) {
-        cur = iter.next(cur.value);
-      }
-      return cur.value;
-    };
+      // Also push a drifted-lockfile branch to test step.try terminal provisioning failure.
+      runQuiet("git", ["-C", seedDir, "checkout", "-b", "broken-main"]);
+      fs.writeFileSync(
+        path.join(seedDir, "package.json"),
+        JSON.stringify(
+          {
+            name: "fixture-monorepo",
+            private: true,
+            workspaces: ["packages/*"],
+            dependencies: { "@fixture/missing": "workspace:*" },
+          },
+          null,
+          2,
+        ),
+      );
+      runQuiet("git", ["-C", seedDir, "add", "package.json"]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: broken lock"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "broken-main"]);
 
-    g.Schema = schemaStub;
-    g.Effect = {
-      fn: (fn: (...args: unknown[]) => Generator<unknown, unknown, unknown>) => (...args: unknown[]) => ({
-        [Symbol.iterator]: () => fn(...args),
-      }),
-      gen: (fn: () => Generator<unknown, unknown, unknown>) => ({
-        [Symbol.iterator]: () => fn(),
-      }),
-      tryPromise: () => ({}),
-      fail: (err: unknown) => {
-        throw err;
-      },
-    };
-    g.Option = {
-      isNone: (opt: { _tag: string }) => opt._tag === "None",
-      isSome: (opt: { _tag: string }) => opt._tag === "Some",
-    };
-    g.Duration = {};
-    g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+      runQuiet("git", ["clone", "--single-branch", "--branch", "main", originDir, projectDir]);
 
-    try {
-      // 1. runAgentWithFallback: waits on quota FIRST, then provisions separate existing_worktree for primary & fallback.
-      const events: string[] = [];
-      const agentLaunches: Array<{ name: string; workspace: unknown; thread: unknown }> = [];
-      const claimed = new Set<string>();
-      let routeCalls = 0;
-      let worktreeSeq = 0;
-
-      g.T3 = {
-        step: Object.assign(
-          (name: string) => {
-            assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
-            claimed.add(name);
-            events.push(`step:${name}`);
-            let value: unknown;
-            if (name.endsWith("-worktree")) {
-              worktreeSeq++;
-              value = {
-                worktreePath: `/tmp/t3/worktrees/openbudget/t3-wt-${worktreeSeq}`,
-                branch: `t3/issue-455-wt-${worktreeSeq}`,
-                baseCommit: "abc1234",
-                bunInstalled: true,
-              };
-            } else {
-              routeCalls++;
-              value =
-                routeCalls === 1
-                  ? { primary: null, fallback: null, readings: [], waitMs: 5 * 60_000 }
-                  : {
-                      primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
-                      fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
-                      readings: [],
-                    };
-            }
-            return {
-              [Symbol.iterator]: function* () {
-                return value;
+      const schemaStub = createWorkflowSchemaStub();
+      const g = globalThis as Record<string, unknown>;
+      const previous = {
+        T3: g.T3,
+        Effect: g.Effect,
+        Schema: g.Schema,
+        Schedule: g.Schedule,
+        T3CODE_HOME: process.env.T3CODE_HOME,
+      };
+      process.env.T3CODE_HOME = t3HomeDir;
+      g.Schema = schemaStub;
+      g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+      g.Effect = {
+        gen: (fn: () => Generator<unknown, unknown, unknown>) => ({
+          [Symbol.iterator]: () => fn(),
+        }),
+        tryPromise: (opts: { try: () => Promise<unknown>; catch: (err: unknown) => unknown }) => ({
+          [Symbol.iterator]: function* (): Generator<unknown, unknown, unknown> {
+            return yield {
+              __runPromise: async () => {
+                try {
+                  return await opts.try();
+                } catch (err) {
+                  throw opts.catch(err);
+                }
               },
             };
           },
+        }),
+        fail: (err: unknown) => ({
+          [Symbol.iterator]: function* () {
+            throw err;
+          },
+        }),
+      };
+
+      try {
+        const listRepoWorktreesOnDisk = () => {
+          const dir = path.join(worktreesRootDir, "openbudget");
+          return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+        };
+        const listT3Branches = () =>
+          runQuiet("git", ["-C", projectDir, "branch", "--list", "t3/*"])
+            .split("\n")
+            .map((line) => line.replace(/^[*+]\s+/, "").trim())
+            .filter((line) => line.length > 0);
+
+        // Scenario A: Quota sleep -> primary real worktree -> primary fails -> immediate cleanup -> fallback real worktree succeeds.
+        let routeQueue: Array<{
+          primary: { instanceId: string; model: string } | null;
+          fallback: { instanceId: string; model: string } | null;
+          readings: never[];
+          waitMs?: number;
+        }> = [
+          { primary: null, fallback: null, readings: [], waitMs: 5 * 60_000 },
           {
-            try: (name: string) => {
+            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+            fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+            readings: [],
+          },
+        ];
+        let agentHandler: (
+          name: string,
+          workspace: T3WorkflowTypes.WorkspaceStrategy | undefined,
+        ) => { outcome: "done"; value: string; thread: { threadId: string } } | { outcome: "failed"; reason: string } = (
+          name,
+          workspace,
+        ) => {
+          assert.equal(workspace?.type, "existing_worktree");
+          if (workspace?.type === "existing_worktree") {
+            assert.equal(
+              fs.existsSync(path.join(workspace.worktreePath, "node_modules", "@fixture", "core", "index.js")),
+              true,
+            );
+          }
+          return name === "implement-agent"
+            ? { outcome: "failed", reason: "primary crashed" }
+            : { outcome: "done", value: "ok", thread: { threadId: "t-fallback" } };
+        };
+
+        const claimed = new Set<string>();
+        const events: string[] = [];
+        const agentWorkspaces: T3WorkflowTypes.WorkspaceStrategy[] = [];
+
+        g.T3 = {
+          step: Object.assign(
+            (name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) => {
               assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
               claimed.add(name);
-              events.push(`step.try:${name}`);
-              return {
-                [Symbol.iterator]: function* () {
-                  return { outcome: "done", value: undefined };
-                },
-              };
-            },
-          },
-        ),
-        sleep: (name: string, duration: string) => {
-          assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
-          claimed.add(name);
-          events.push(`sleep:${name}:${duration}`);
-          return {
-            [Symbol.iterator]: function* () {
-              return undefined;
-            },
-          };
-        },
-        agent: {
-          try: (name: string, options: { workspace?: unknown; thread?: unknown }) => {
-            assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
-            claimed.add(name);
-            events.push(`agent:${name}`);
-            agentLaunches.push({ name, workspace: options.workspace, thread: options.thread });
-            const outcome =
-              name === "implement-agent"
-                ? { outcome: "failed", reason: "primary crashed" }
-                : { outcome: "done", value: "ok", thread: { threadId: "t-fallback" } };
-            return {
-              [Symbol.iterator]: function* () {
-                return outcome;
-              },
-            };
-          },
-        },
-      };
-
-      const fallbackRes = runSyncGen(
-        runAgentWithFallback({
-          name: "implement-agent",
-          tier: "standard",
-          seed: "soodoh/openbudget#455",
-          project: "/home/dev/Projects/openbudget",
-          brief: "implement",
-          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
-          writableWorktree: {
-            baseBranch: "main",
-            branchSlug: "issue-455-frozen-lockfile",
-          },
-        }),
-      );
-      assert.equal(fallbackRes.outcome, "done");
-      assert.deepEqual(events, [
-        "step:implement-agent-route",
-        "sleep:implement-agent-quota-wait-1:5 minutes",
-        "step:implement-agent-route-2",
-        "step:implement-agent-worktree",
-        "agent:implement-agent",
-        "step:implement-agent-fallback-worktree",
-        "agent:implement-agent-fallback",
-      ]);
-      assert.deepEqual(agentLaunches[0]?.workspace, {
-        type: "existing_worktree",
-        worktreePath: "/tmp/t3/worktrees/openbudget/t3-wt-1",
-        branch: "t3/issue-455-wt-1",
-      });
-      assert.deepEqual(agentLaunches[1]?.workspace, {
-        type: "existing_worktree",
-        worktreePath: "/tmp/t3/worktrees/openbudget/t3-wt-2",
-        branch: "t3/issue-455-wt-2",
-      });
-
-      // Terminal failure cleans up the failed provisioned worktree via step.try("<name>-worktree-cleanup").
-      events.length = 0;
-      claimed.clear();
-      g.T3 = {
-        ...(g.T3 as Record<string, unknown>),
-        agent: {
-          try: (name: string) => {
-            assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
-            claimed.add(name);
-            events.push(`agent:${name}`);
-            return {
-              [Symbol.iterator]: function* () {
-                return { outcome: "failed", reason: "both models failed" };
-              },
-            };
-          },
-        },
-      };
-      const terminalFailRes = runSyncGen(
-        runAgentWithFallback({
-          name: "implement-agent",
-          tier: "standard",
-          seed: "soodoh/openbudget#455",
-          project: "/home/dev/Projects/openbudget",
-          brief: "implement",
-          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
-          writableWorktree: {
-            baseBranch: "main",
-            branchSlug: "issue-455-frozen-lockfile",
-          },
-        }),
-      );
-      assert.equal(terminalFailRes.outcome, "failed");
-      assert.deepEqual(events, [
-        "step:implement-agent-route",
-        "step:implement-agent-worktree",
-        "agent:implement-agent",
-        "step:implement-agent-fallback-worktree",
-        "agent:implement-agent-fallback",
-        "step.try:implement-agent-worktree-cleanup",
-      ]);
-
-      // 2. Stage-level verification across registered triage, to-tickets, implement, and pr-lifecycle workflows.
-      const workflowsByName = new Map<
-        string,
-        { body: (payload: unknown, run: { id: string }) => T3WorkflowTypes.Effect<unknown> }
-      >();
-      const stageSteps: string[] = [];
-      const stageAgents: Array<{ name: string; workspace: unknown; thread: unknown }> = [];
-
-      let currentIssueLabels = ["needs-triage"];
-      const stepMockValues = (name: string): unknown => {
-        if (name === "load-issue" || name === "load-spec") {
-          return {
-            number: 455,
-            title: "Run bun install --frozen-lockfile",
-            body: "Details",
-            url: "https://github.com/soodoh/openbudget/issues/455",
-            state: "OPEN",
-            author: "soodoh",
-            labels: currentIssueLabels,
-            updatedAt: "2026-12-13T18:00:00Z",
-            createdAt: "2026-12-13T18:00:00Z",
-          };
-        }
-        if (name === "check-relations") return { openBlockers: [], subIssueCount: 0 };
-        if (name === "check-existing-pr") return null;
-        if (name.endsWith("-route")) {
-          return {
-            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
-            fallback: null,
-            readings: [],
-          };
-        }
-        if (name.endsWith("-worktree")) {
-          return {
-            worktreePath: `/tmp/t3/worktrees/openbudget/${name}`,
-            branch: `t3/${name}`,
-            baseCommit: "deadbeef",
-            bunInstalled: true,
-          };
-        }
-        if (name.startsWith("pre-publish-guards") || name.startsWith("guard-")) {
-          return {
-            ok: true,
-            reason: "ok",
-            commitsAhead: 1,
-            changedFiles: ["src/index.ts"],
-            protectedFiles: [],
-            hasConflictMarkers: false,
-          };
-        }
-        if (name === "push-and-open-pr" || name.startsWith("push-")) {
-          return {
-            number: 500,
-            url: "https://github.com/soodoh/openbudget/pull/500",
-            headSha: "111122223333",
-          };
-        }
-        if (name === "load-pr-initial" || name.startsWith("reload-pr-")) {
-          return {
-            number: 500,
-            title: "feat: budget",
-            body: "Closes #455",
-            url: "https://github.com/soodoh/openbudget/pull/500",
-            state: "OPEN",
-            isDraft: false,
-            author: "soodoh",
-            isCrossRepository: false,
-            headRefName: "t3/issue-455",
-            headRefOid: "111122223333",
-            baseRefName: "main",
-            mergeable: "MERGEABLE",
-            updatedAt: "2026-12-13T18:00:00Z",
-            labels: [],
-          };
-        }
-        if (name === "load-linked-issues") return { context: "", labels: [] };
-        if (name.startsWith("read-failed-checks-")) return "- test: FAILURE";
-        if (name.startsWith("inspect-diff-")) {
-          return {
-            headSha: "111122223333",
-            patchId: "patch-1",
-            changedFiles: ["src/index.ts"],
-            protectedFiles: [],
-            renovateExempt: false,
-          };
-        }
-        if (name.startsWith("check-carry-review-")) return false;
-        if (name.startsWith("verify-open-before-")) return "OPEN";
-        if (name === "create-sub-issues") return [];
-        return undefined;
-      };
-
-      let waitChecksRound = 0;
-      let reviewRound = 0;
-      g.T3 = {
-        Tick: { kind: "Tick" },
-        workflow: (
-          name: string,
-          _options: unknown,
-          body: (payload: unknown, run: { id: string }) => T3WorkflowTypes.Effect<unknown>,
-        ) => {
-          const def = { name, version: 1, body };
-          workflowsByName.set(name, def);
-          return def;
-        },
-        step: Object.assign(
-          (name: string) => {
-            stageSteps.push(name);
-            const val = stepMockValues(name);
-            return {
-              [Symbol.iterator]: function* () {
-                return val;
-              },
-            };
-          },
-          {
-            try: (name: string) => {
-              stageSteps.push(name);
-              return {
-                [Symbol.iterator]: function* () {
-                  return { outcome: "done", value: undefined };
-                },
-              };
-            },
-          },
-        ),
-        agent: Object.assign(() => ({}), {
-          try: (name: string, options: { workspace?: unknown; thread?: unknown }) => {
-            stageAgents.push({ name, workspace: options.workspace, thread: options.thread });
-            let value: unknown = {};
-            if (name === "triage-agent") {
-              value = {
-                nextRole: "ready-for-human",
-                isSpec: false,
-                needsStrongModel: false,
-                blockerIssueNumbers: [],
-                summary: "triaged",
-                runNotes: "",
-              };
-            } else if (name === "plan-tickets") {
-              value = { summary: "plan", tickets: [], runNotes: "" };
-            } else if (name === "implement-agent") {
-              value = {
-                outcome: "implemented",
-                branch: "t3/implement-agent-worktree",
-                headSha: "111122223333",
-                prTitle: "feat: test",
-                summary: "done",
-                runNotes: "",
-              };
-            } else if (name.startsWith("review-")) {
-              reviewRound++;
-              value = {
-                verdict: reviewRound === 1 ? "changes" : "pass",
-                summary: "review",
-                findings: reviewRound === 1 ? ["fix edge case"] : [],
-                runNotes: "",
-              };
-            } else if (name.startsWith("fix-")) {
-              value = {
-                outcome: "fixed",
-                branch: `t3/${name}-worktree`,
-                headSha: "444455556666",
-                summary: "fixed",
-                runNotes: "",
-              };
-            }
-            return {
-              [Symbol.iterator]: function* () {
-                return { outcome: "done", value, thread: { threadId: `thread-${name}` } };
-              },
-            };
-          },
-        }),
-        ask: () => ({
-          [Symbol.iterator]: function* () {
-            return { _tag: "None" };
-          },
-        }),
-        wait: () => ({}),
-        sleep: () => ({
-          [Symbol.iterator]: function* () {
-            return undefined;
-          },
-        }),
-        invoke: () => ({}),
-        within: (_pool: string, _opts: unknown, effect: unknown) => effect,
-        title: () => ({
-          [Symbol.iterator]: function* () {
-            return undefined;
-          },
-        }),
-        tags: () => ({
-          [Symbol.iterator]: function* () {
-            return undefined;
-          },
-        }),
-        subject: () => ({
-          [Symbol.iterator]: function* () {
-            return undefined;
-          },
-        }),
-        stop: (reason: string) => ({
-          [Symbol.iterator]: function* () {
-            return { stopped: reason };
-          },
-        }),
-        skip: (reason: string) => ({
-          [Symbol.iterator]: function* () {
-            return { skipped: reason };
-          },
-        }),
-        start: () => ({
-          [Symbol.iterator]: function* () {
-            return { runId: "r-child" };
-          },
-        }),
-        runs: () => ({
-          [Symbol.iterator]: function* () {
-            return [];
-          },
-        }),
-        cancel: () => ({}),
-        signal: () => ({}),
-        signalAll: () => ({}),
-        store: {
-          entry: () => ({
-            get: {
-              [Symbol.iterator]: function* () {
-                return { _tag: "None" };
-              },
-            },
-            set: () => ({
-              [Symbol.iterator]: function* () {
-                return undefined;
-              },
-            }),
-          }),
-          entries: () => ({}),
-          transaction: (e: unknown) => e,
-        },
-        every: (interval: string) => ({ kind: "every", interval }),
-        daily: (time: string) => ({ kind: "daily", time }),
-        webhook: (name: string) => ({ kind: "webhook", name }),
-        issues: {},
-        pullRequests: {
-          wait: () => {
-            waitChecksRound++;
-            // Round 1: CI failing -> triggers fresh fix-ci-1 worktree.
-            // Round 2: CI passing -> review-2 requests changes -> fix-review-2 reuses activeThread!
-            // Round 3: CI passing -> review-3 passes -> merges!
-            const checks = waitChecksRound === 1 ? "failing" : "passing";
-            return {
-              [Symbol.iterator]: function* () {
+              events.push(`step:${name}`);
+              if (routeQueue.length > 0) {
+                const nextRoute = routeQueue.shift()!;
                 return {
-                  _tag: "Some",
-                  value: {
-                    state: "open",
-                    checks,
-                    mergeability: "mergeable",
-                    url: "https://github.com/soodoh/openbudget/pull/500",
+                  [Symbol.iterator]: function* () {
+                    return nextRoute;
+                  },
+                };
+              }
+              return effect;
+            },
+            {
+              try: (name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) => {
+                assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+                claimed.add(name);
+                events.push(`step.try:${name}`);
+                return {
+                  [Symbol.iterator]: function* (): Generator<unknown, unknown, unknown> {
+                    return yield {
+                      __runPromise: async () => {
+                        try {
+                          const value = await runAsyncEffect(effect);
+                          return { outcome: "done" as const, value };
+                        } catch (err) {
+                          return {
+                            outcome: "failed" as const,
+                            reason: err instanceof Error ? err.message : String(err),
+                          };
+                        }
+                      },
+                    };
                   },
                 };
               },
+            },
+          ),
+          sleep: (name: string, duration: string) => {
+            assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+            claimed.add(name);
+            events.push(`sleep:${name}:${duration}`);
+            return {
+              [Symbol.iterator]: function* () {
+                return undefined;
+              },
             };
           },
-          comment: () => ({
-            [Symbol.iterator]: function* () {
-              return undefined;
+          agent: {
+            try: (name: string, options: { workspace?: T3WorkflowTypes.WorkspaceStrategy }) => {
+              assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+              claimed.add(name);
+              events.push(`agent:${name}`);
+              if (options.workspace) agentWorkspaces.push(options.workspace);
+              const res = agentHandler(name, options.workspace);
+              return {
+                [Symbol.iterator]: function* () {
+                  return res;
+                },
+              };
+            },
+          },
+        };
+
+        const fallbackRes = await runAsyncEffect(
+          runAgentWithFallback({
+            name: "implement-agent",
+            tier: "standard",
+            seed: "soodoh/openbudget#455",
+            project: projectDir,
+            brief: "implement",
+            returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+            writableWorktree: {
+              stage: "implement",
+              baseBranch: "main",
+              branchSlug: "issue-455-frozen-lockfile",
             },
           }),
-          act: () => ({
-            [Symbol.iterator]: function* () {
-              return undefined;
+        );
+        assert.equal(fallbackRes.outcome, "done");
+        assert.deepEqual(events, [
+          "step:implement-agent-route",
+          "sleep:implement-agent-quota-wait-1:5 minutes",
+          "step:implement-agent-route-2",
+          "step.try:implement-agent-worktree",
+          "agent:implement-agent",
+          "step.try:implement-agent-worktree-cleanup",
+          "step.try:implement-agent-fallback-worktree",
+          "agent:implement-agent-fallback",
+        ]);
+        // Only the winning fallback worktree & branch remain on disk; failed primary was cleaned up.
+        const primaryWs = agentWorkspaces[0] as { type: "existing_worktree"; worktreePath: string; branch: string };
+        const fallbackWs = agentWorkspaces[1] as { type: "existing_worktree"; worktreePath: string; branch: string };
+        assert.equal(fs.existsSync(primaryWs.worktreePath), false);
+        assert.equal(fs.existsSync(fallbackWs.worktreePath), true);
+        assert.deepEqual(listT3Branches(), [fallbackWs.branch]);
+        await removeWritableWorktreeAsync(projectDir, fallbackWs, { T3CODE_HOME: t3HomeDir });
+
+        // Scenario B (Regression): Rate-limit failure cleans up worktree BEFORE retry waitForAvailableRoute times out via Effect.fail.
+        claimed.clear();
+        events.length = 0;
+        agentWorkspaces.length = 0;
+        routeQueue = [
+          {
+            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+            fallback: null,
+            readings: [],
+          },
+          ...Array.from({ length: 200 }, () => ({
+            primary: null,
+            fallback: null,
+            readings: [],
+            waitMs: 15 * 60_000,
+          })),
+        ];
+        agentHandler = () => ({ outcome: "failed", reason: "API Error: 429 rate limit exceeded" });
+
+        await assert.rejects(
+          () =>
+            runAsyncEffect(
+              runAgentWithFallback({
+                name: "implement-agent",
+                tier: "standard",
+                seed: "soodoh/openbudget#456",
+                project: projectDir,
+                brief: "implement",
+                returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+                writableWorktree: {
+                  stage: "implement",
+                  baseBranch: "main",
+                  branchSlug: "issue-456-rate-limit",
+                },
+              }),
+            ),
+          /Timed out waiting for available model quota/,
+        );
+        assert.equal(events.includes("step.try:implement-agent-worktree-cleanup"), true);
+        assert.deepEqual(listRepoWorktreesOnDisk(), []);
+        assert.deepEqual(listT3Branches(), []);
+
+        // Scenario C (Regression): Permanent provisioning failure on implement returns { outcome: "failed" } via step.try without wasting fallback.
+        claimed.clear();
+        events.length = 0;
+        routeQueue = [
+          {
+            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+            fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+            readings: [],
+          },
+        ];
+        const brokenImplRes = await runAsyncEffect(
+          runAgentWithFallback({
+            name: "implement-agent",
+            tier: "standard",
+            seed: "soodoh/openbudget#457",
+            project: projectDir,
+            brief: "implement",
+            returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+            writableWorktree: {
+              stage: "implement",
+              baseBranch: "broken-main",
+              branchSlug: "issue-457-broken",
             },
           }),
+        );
+        assert.equal(brokenImplRes.outcome, "failed");
+        if (brokenImplRes.outcome === "failed") {
+          assert.match(brokenImplRes.reason, /worktree provisioning failed:.*bun install --frozen-lockfile failed/);
+        }
+        assert.deepEqual(events, [
+          "step:implement-agent-route",
+          "step.try:implement-agent-worktree",
+        ]);
+        assert.deepEqual(listRepoWorktreesOnDisk(), []);
+        assert.deepEqual(listT3Branches(), []);
+      } finally {
+        if (previous.T3CODE_HOME === undefined) {
+          delete process.env.T3CODE_HOME;
+        } else {
+          process.env.T3CODE_HOME = previous.T3CODE_HOME;
+        }
+        g.T3 = previous.T3;
+        g.Effect = previous.Effect;
+        g.Schema = previous.Schema;
+        g.Schedule = previous.Schedule;
+      }
+    });
+  });
+
+  it("runs triage, to-tickets, implement escalation, and pr-lifecycle fix/review flows executing all real step effects", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { execFileSync } = await import("node:child_process");
+
+    await withTempGitFixture("openbudget", async ({
+      tmpRoot,
+      originDir,
+      seedDir,
+      projectDir,
+      t3HomeDir,
+      worktreesRootDir,
+      runQuiet,
+    }) => {
+      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet);
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: valid main"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+
+      // PR branch whose CI failed because bun.lock is drifted relative to package.json.
+      runQuiet("git", ["-C", seedDir, "checkout", "-b", "t3/drifted-pr"]);
+      fs.writeFileSync(
+        path.join(seedDir, "package.json"),
+        JSON.stringify(
+          {
+            name: "fixture-monorepo",
+            private: true,
+            workspaces: ["packages/*"],
+            dependencies: { "@fixture/core": "workspace:*", "@fixture/missing": "workspace:*" },
+          },
+          null,
+          2,
+        ),
+      );
+      runQuiet("git", ["-C", seedDir, "add", "package.json"]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: drifted lockfile on PR"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "t3/drifted-pr"]);
+      const driftedPrSha = runQuiet("git", ["-C", seedDir, "rev-parse", "HEAD"]).trim();
+      // Also expose refs/pull/500/head as a symbolic ref to refs/heads/t3/drifted-pr (just like GitHub tracks PR head pushes).
+      runQuiet("git", ["-C", originDir, "symbolic-ref", "refs/pull/500/head", "refs/heads/t3/drifted-pr"]);
+
+      runQuiet("git", ["clone", "--single-branch", "--branch", "main", originDir, projectDir]);
+      runQuiet("git", ["-C", projectDir, "config", "user.name", "Test"]);
+      runQuiet("git", ["-C", projectDir, "config", "user.email", "test@example.com"]);
+
+      // Fresh ai-usage snapshot so real checkRouteForStage succeeds locally with 0 external calls.
+      const snapshotPath = path.join(tmpRoot, "ai-usage.json");
+      fs.writeFileSync(
+        snapshotPath,
+        JSON.stringify({
+          generatedAt: Date.now(),
+          providers: [
+            { id: "anthropic", auth: "ok", usedPercent: 10 },
+            { id: "antigravity", auth: "ok", usedPercent: 10 },
+          ],
+        }),
+      );
+
+      // Fake gh CLI boundary recording every command and reading mutable issue/PR state from tmpRoot/gh-state.json.
+      const ghStatePath = path.join(tmpRoot, "gh-state.json");
+      const ghLogPath = path.join(tmpRoot, "gh-log.jsonl");
+      fs.writeFileSync(
+        ghStatePath,
+        JSON.stringify({
+          issueLabels: ["needs-triage"],
+          prHeadOid: driftedPrSha,
+        }),
+      );
+      const fakeBinDir = path.join(tmpRoot, "bin");
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      const fakeGhPath = path.join(fakeBinDir, "gh");
+      fs.writeFileSync(
+        fakeGhPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(ghLogPath)}, JSON.stringify(args) + "\\n");
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(ghStatePath)}, "utf8"));
+if (args[0] === "issue" && args[1] === "view") {
+  process.stdout.write(JSON.stringify({
+    number: 455,
+    title: "Run bun install --frozen-lockfile",
+    body: "Details",
+    url: "https://github.com/soodoh/openbudget/issues/455",
+    state: "OPEN",
+    author: { login: "soodoh" },
+    labels: state.issueLabels.map((name) => ({ name })),
+    updatedAt: "2026-12-13T18:00:00Z",
+    createdAt: "2026-12-13T18:00:00Z",
+    comments: [],
+  }));
+} else if (args[0] === "api" && args[1] === "graphql") {
+  process.stdout.write(JSON.stringify({ data: { repository: { issue: { blockedBy: { nodes: [] }, subIssuesSummary: { total: 0 }, parent: null } } } }));
+} else if (args[0] === "pr" && args[1] === "list") {
+  process.stdout.write("[]");
+} else if (args[0] === "issue" && args[1] === "list") {
+  process.stdout.write("[]");
+} else if (args[0] === "pr" && args[1] === "view") {
+  if (args.includes("--jq")) {
+    process.stdout.write("OPEN\\n");
+  } else {
+    process.stdout.write(JSON.stringify({
+      number: 500,
+      title: "feat: budget",
+      body: "Closes #455",
+      url: "https://github.com/soodoh/openbudget/pull/500",
+      state: "OPEN",
+      isDraft: false,
+      author: { login: "soodoh" },
+      isCrossRepository: false,
+      headRefName: "t3/drifted-pr",
+      headRefOid: state.prHeadOid,
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-13T18:00:00Z",
+      labels: [],
+    }));
+  }
+} else if (args[0] === "pr" && args[1] === "checks") {
+  process.stdout.write(JSON.stringify([{ name: "ci", state: "FAILURE", bucket: "fail" }]));
+} else if (args[0] === "pr" && args[1] === "create") {
+  process.stdout.write("https://github.com/soodoh/openbudget/pull/501\\n");
+}
+`,
+        { mode: 0o755 },
+      );
+
+      const workflowsEntry = path.resolve(
+        process.cwd(),
+        "dotfiles",
+        "personal",
+        "t3",
+        "workflows",
+        "agent-workflows.ts",
+      );
+      const runnerPath = path.join(tmpRoot, "runner.mts");
+      fs.writeFileSync(
+        runnerPath,
+        `import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+  origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
+
+const schemaStub = {
+  String: { kind: "String" },
+  Number: { kind: "Number" },
+  Boolean: { kind: "Boolean" },
+  Void: { kind: "Void" },
+  Null: { kind: "Null" },
+  Unknown: { kind: "Unknown" },
+  Struct: (fields: unknown) => ({ kind: "Struct", fields }),
+  Array: (item: unknown) => ({ kind: "Array", item }),
+  Literals: (values: unknown) => ({ kind: "Literals", values }),
+  NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+  Union: (members: unknown) => ({ kind: "Union", members }),
+  optional: (item: unknown) => ({ kind: "optional", item }),
+  Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
+};
+
+async function runEff(effect: any): Promise<any> {
+  const iter = effect[Symbol.iterator]();
+  let cur = iter.next();
+  while (!cur.done) {
+    const y = cur.value;
+    if (y && typeof y === "object" && typeof y.__runPromise === "function") {
+      let v: unknown;
+      try { v = await y.__runPromise(); } catch (e) { cur = iter.throw(e); continue; }
+      cur = iter.next(v);
+    } else if (y && typeof y === "object" && typeof y[Symbol.iterator] === "function") {
+      let v: unknown;
+      try { v = await runEff(y); } catch (e) { cur = iter.throw(e); continue; }
+      cur = iter.next(v);
+    } else {
+      cur = iter.next(y);
+    }
+  }
+  return cur.value;
+}
+
+const g = globalThis as Record<string, unknown>;
+g.Schema = schemaStub;
+g.Option = { isNone: (o: any) => o._tag === "None", isSome: (o: any) => o._tag === "Some" };
+g.Duration = {};
+g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+g.Effect = {
+  fn: (fn: any) => (...args: any[]) => ({ [Symbol.iterator]: () => fn(...args) }),
+  gen: (fn: any) => ({ [Symbol.iterator]: () => fn() }),
+  try: (thunk: () => unknown) => ({ [Symbol.iterator]: function* () { return thunk(); } }),
+  tryPromise: (fnOrOpts: any) => ({
+    [Symbol.iterator]: function* () {
+      return yield {
+        __runPromise: async () => {
+          if (typeof fnOrOpts === "function") return await fnOrOpts();
+          try { return await fnOrOpts.try(); } catch (e) { throw fnOrOpts.catch(e); }
         },
       };
+    },
+  }),
+  fail: (err: unknown) => ({ [Symbol.iterator]: function* () { throw err; } }),
+};
 
-      await import(`./workflows/agent-workflows.ts?stage_wiring=${Date.now()}`);
+const workflows = new Map<string, any>();
+const launches: Array<{ name: string; workspace: any; thread: any }> = [];
+const storeMap = new Map<string, unknown>();
+let waitRound = 0;
+let reviewCount = 0;
+let activeFixWorktreePath = "";
+let activeFixBranch = "";
 
-      // Read-only triage: NO worktree provisioning step, plain { type: "worktree" }.
-      currentIssueLabels = ["needs-triage"];
-      stageSteps.length = 0;
-      stageAgents.length = 0;
-      runSyncGen(
-        workflowsByName.get("triage")!.body(
-          { repo: "soodoh/openbudget", issueNumber: 455 },
-          { id: "run-triage" },
-        ),
+g.T3 = {
+  Tick: { kind: "Tick" },
+  workflow: (name: string, _opts: unknown, body: any) => {
+    const def = { name, version: 1, body };
+    workflows.set(name, def);
+    return def;
+  },
+  // Execute EVERY forwarded step effect for real — zero step-name mocks!
+  step: Object.assign(
+    (_name: string, _opts: unknown, effect: any) => effect,
+    {
+      try: (_name: string, _opts: unknown, effect: any) => ({
+        [Symbol.iterator]: function* () {
+          return yield {
+            __runPromise: async () => {
+              try { return { outcome: "done" as const, value: await runEff(effect) }; }
+              catch (e: any) { return { outcome: "failed" as const, reason: e?.message ?? String(e) }; }
+            },
+          };
+        },
+      }),
+    },
+  ),
+  agent: Object.assign(() => ({}), {
+    try: (name: string, options: any) => {
+      launches.push({ name, workspace: options.workspace, thread: options.thread });
+      return {
+        [Symbol.iterator]: function* () {
+          return yield {
+            __runPromise: async () => {
+              if (name === "triage-agent") {
+                return { outcome: "done", value: { nextRole: "ready-for-human", isSpec: false, needsStrongModel: false, blockerIssueNumbers: [], summary: "ok", runNotes: "" }, thread: { threadId: "t-triage" } };
+              }
+              if (name === "plan-tickets") {
+                return { outcome: "done", value: { summary: "ok", tickets: [], runNotes: "" }, thread: { threadId: "t-plan" } };
+              }
+              if (name.startsWith("review-")) {
+                reviewCount++;
+                const verdict = reviewCount === 1 ? "changes" : "pass";
+                return { outcome: "done", value: { verdict, summary: "rev", findings: verdict === "changes" ? ["polish"] : [], runNotes: "" }, thread: { threadId: \`t-\${name}\` } };
+              }
+              if (name === "fix-ci-1") {
+                // Repair drifted package.json inside the real provisioned existing_worktree!
+                activeFixWorktreePath = options.workspace.worktreePath;
+                activeFixBranch = options.workspace.branch;
+                fs.writeFileSync(
+                  path.join(activeFixWorktreePath, "package.json"),
+                  JSON.stringify({ name: "fixture-monorepo", private: true, workspaces: ["packages/*"], dependencies: { "@fixture/core": "workspace:*" } }, null, 2),
+                );
+                execFileSync("git", ["-C", activeFixWorktreePath, "add", "package.json"]);
+                execFileSync("git", ["-C", activeFixWorktreePath, "commit", "-m", "fix: repair lockfile drift"]);
+                const sha = execFileSync("git", ["-C", activeFixWorktreePath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+                fs.writeFileSync(${JSON.stringify(ghStatePath)}, JSON.stringify({ issueLabels: ["ready-for-agent"], prHeadOid: sha }));
+                return { outcome: "done", value: { outcome: "fixed", branch: activeFixBranch, headSha: sha, summary: "repaired", runNotes: "" }, thread: { threadId: "thread-fix-ci-1" } };
+              }
+              if (name === "fix-review-2") {
+                fs.writeFileSync(path.join(activeFixWorktreePath, "NOTE.md"), "polished\\n");
+                execFileSync("git", ["-C", activeFixWorktreePath, "add", "NOTE.md"]);
+                execFileSync("git", ["-C", activeFixWorktreePath, "commit", "-m", "fix: address review"]);
+                const sha = execFileSync("git", ["-C", activeFixWorktreePath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+                fs.writeFileSync(${JSON.stringify(ghStatePath)}, JSON.stringify({ issueLabels: ["ready-for-agent"], prHeadOid: sha }));
+                return { outcome: "done", value: { outcome: "fixed", branch: activeFixBranch, headSha: sha, summary: "polished", runNotes: "" }, thread: { threadId: "thread-fix-ci-1" } };
+              }
+              throw new Error(\`unexpected agent \${name}\`);
+            },
+          };
+        },
+      };
+    },
+  }),
+  ask: () => ({ [Symbol.iterator]: function* () { return { _tag: "None" }; } }),
+  wait: () => ({}),
+  sleep: () => ({ [Symbol.iterator]: function* () { return undefined; } }),
+  invoke: () => ({}),
+  within: (_p: string, _o: unknown, eff: any) => eff,
+  title: () => ({ [Symbol.iterator]: function* () { return undefined; } }),
+  tags: () => ({ [Symbol.iterator]: function* () { return undefined; } }),
+  subject: () => ({ [Symbol.iterator]: function* () { return undefined; } }),
+  stop: (reason: string) => ({ [Symbol.iterator]: function* () { return { stopped: reason }; } }),
+  skip: (reason: string) => ({ [Symbol.iterator]: function* () { return { skipped: reason }; } }),
+  start: () => ({ [Symbol.iterator]: function* () { return { runId: "r-child" }; } }),
+  runs: () => ({ [Symbol.iterator]: function* () { return []; } }),
+  cancel: () => ({}),
+  signal: () => ({}),
+  signalAll: () => ({}),
+  store: {
+    entry: (key: string) => ({
+      get: { [Symbol.iterator]: function* () { return storeMap.has(key) ? { _tag: "Some", value: storeMap.get(key) } : { _tag: "None" }; } },
+      set: (val: unknown) => ({ [Symbol.iterator]: function* () { storeMap.set(key, val); return undefined; } }),
+    }),
+    entries: () => ({ [Symbol.iterator]: function* () { return []; } }),
+    transaction: (e: unknown) => e,
+  },
+  every: (i: string) => ({ kind: "every", i }),
+  daily: (t: string) => ({ kind: "daily", t }),
+  webhook: (n: string) => ({ kind: "webhook", n }),
+  issues: {},
+  pullRequests: {
+    wait: () => {
+      waitRound++;
+      const checks = waitRound === 1 ? "failing" : "passing";
+      return {
+        [Symbol.iterator]: function* () {
+          return { _tag: "Some", value: { state: "open", checks, mergeability: "mergeable", url: "https://github.com/soodoh/openbudget/pull/500" } };
+        },
+      };
+    },
+    comment: () => ({ [Symbol.iterator]: function* () { return undefined; } }),
+    act: () => ({ [Symbol.iterator]: function* () { return undefined; } }),
+  },
+};
+
+await import(${JSON.stringify(workflowsEntry)});
+
+const wtRepoDir = path.join(${JSON.stringify(worktreesRootDir)}, "openbudget");
+const countWorktrees = () => (fs.existsSync(wtRepoDir) ? fs.readdirSync(wtRepoDir).length : 0);
+
+// 1. Read-only triage & to-tickets create 0 writable worktrees on disk.
+await runEff(workflows.get("triage").body({ repo: "soodoh/openbudget", issueNumber: 455 }, { id: "r-triage" }));
+fs.writeFileSync(${JSON.stringify(ghStatePath)}, JSON.stringify({ issueLabels: ["ready-for-agent", "spec"], prHeadOid: ${JSON.stringify(driftedPrSha)} }));
+await runEff(workflows.get("to-tickets").body({ repo: "soodoh/openbudget", issueNumber: 455 }, { id: "r-tickets" }));
+assert.equal(countWorktrees(), 0);
+assert.deepEqual(launches[0]?.workspace, { type: "worktree", baseRef: "origin/main", startFromOrigin: true });
+assert.deepEqual(launches[1]?.workspace, { type: "worktree", baseRef: "origin/main", startFromOrigin: true });
+
+// 2. pr-lifecycle on a drifted-bun.lock PR:
+// - fix-ci-1 enters existing_worktree (bunInstalled: false, no deadlock!) and pushes fix
+// - review-2 & review-3 use read-only { type: "worktree" } (0 extra writable worktrees)
+// - fix-review-2 reuses activeThread (0 extra writable worktrees)
+launches.length = 0;
+const prOut = await runEff(workflows.get("pr-lifecycle").body({ repo: "soodoh/openbudget", prNumber: 500 }, { id: "r-pr" }));
+assert.equal(prOut.merged, true);
+assert.equal(countWorktrees(), 1);
+assert.equal(launches.find((l) => l.name === "fix-ci-1")?.workspace?.type, "existing_worktree");
+assert.deepEqual(launches.find((l) => l.name === "review-2")?.workspace, { type: "worktree", baseRef: "origin/main", startFromOrigin: true });
+assert.equal(launches.find((l) => l.name === "fix-review-2")?.workspace, undefined);
+assert.deepEqual(launches.find((l) => l.name === "fix-review-2")?.thread, { threadId: "thread-fix-ci-1" });
+
+// 3. implement permanent provisioning failure (broken bun.lock on origin/main) escalates to ready-for-human via step.try instead of pausing!
+execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "checkout", "main"]);
+fs.writeFileSync(
+  path.join(${JSON.stringify(seedDir)}, "package.json"),
+  JSON.stringify({ name: "fixture-monorepo", private: true, workspaces: ["packages/*"], dependencies: { "@fixture/missing": "workspace:*" } }, null, 2),
+);
+execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "add", "package.json"]);
+execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "commit", "-m", "chore: break main lockfile"]);
+execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "push", "origin", "main"]);
+
+fs.writeFileSync(${JSON.stringify(ghStatePath)}, JSON.stringify({ issueLabels: ["ready-for-agent"], prHeadOid: ${JSON.stringify(driftedPrSha)} }));
+fs.writeFileSync(${JSON.stringify(ghLogPath)}, "");
+launches.length = 0;
+const implOut = await runEff(workflows.get("implement").body({ repo: "soodoh/openbudget", issueNumber: 455 }, { id: "r-impl-fail" }));
+assert.match(String(implOut?.stopped ?? ""), /implement failed: worktree provisioning failed:/);
+assert.equal(launches.length, 0);
+assert.equal(countWorktrees(), 1); // broken implement worktree rolled back cleanly
+
+const ghCalls = fs.readFileSync(${JSON.stringify(ghLogPath)}, "utf8").trim().split("\\n").map((l) => JSON.parse(l));
+assert.equal(
+  ghCalls.some((c: string[]) => c[0] === "issue" && c[1] === "edit" && c.includes("--add-label") && c.includes("ready-for-human")),
+  true,
+  "expected escalate-implement-failure to add ready-for-human label",
+);
+assert.equal(
+  ghCalls.some((c: string[]) => c[0] === "issue" && c[1] === "comment" && c.some((arg) => arg.includes("worktree provisioning failed"))),
+  true,
+  "expected escalate-implement-failure to comment provisioning failure on issue",
+);
+`,
       );
-      assert.equal(stageSteps.some((s) => s.endsWith("-worktree")), false);
-      assert.deepEqual(stageAgents[0]?.workspace, {
-        type: "worktree",
-        baseRef: "origin/main",
-        startFromOrigin: true,
+
+      execFileSync(process.execPath, [runnerPath], {
+        cwd: tmpRoot,
+        stdio: "pipe",
+        env: {
+          ...process.env,
+          T3_PROJECTS_DIR: tmpRoot,
+          T3CODE_HOME: t3HomeDir,
+          AI_USAGE_SNAPSHOT: snapshotPath,
+          PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+        },
       });
-
-      // Read-only to-tickets: NO worktree provisioning step, plain { type: "worktree" }.
-      currentIssueLabels = ["ready-for-agent", "spec"];
-      stageSteps.length = 0;
-      stageAgents.length = 0;
-      runSyncGen(
-        workflowsByName.get("to-tickets")!.body(
-          { repo: "soodoh/openbudget", issueNumber: 455 },
-          { id: "run-tickets" },
-        ),
-      );
-      assert.equal(stageSteps.some((s) => s.endsWith("-worktree")), false);
-      assert.deepEqual(stageAgents[0]?.workspace, {
-        type: "worktree",
-        baseRef: "origin/main",
-        startFromOrigin: true,
-      });
-
-      // Writable implement: runs implement-agent-worktree step and binds existing_worktree.
-      currentIssueLabels = ["ready-for-agent"];
-      stageSteps.length = 0;
-      stageAgents.length = 0;
-      runSyncGen(
-        workflowsByName.get("implement")!.body(
-          { repo: "soodoh/openbudget", issueNumber: 455 },
-          { id: "run-impl" },
-        ),
-      );
-      assert.equal(stageSteps.includes("implement-agent-worktree"), true);
-      assert.deepEqual(stageAgents[0]?.workspace, {
-        type: "existing_worktree",
-        worktreePath: "/tmp/t3/worktrees/openbudget/implement-agent-worktree",
-        branch: "t3/implement-agent-worktree",
-      });
-
-      // PR lifecycle without implementThreadId:
-      // - fix-ci-1 (round 1): provisions writable fix-ci-1-worktree + existing_worktree
-      // - review-2 (round 2): read-only plain { type: "worktree" }, NO review-2-worktree step!
-      // - fix-review-2 (round 2): reuses activeThread from fix-ci-1, NO second worktree provisioned!
-      // - review-3 (round 3): read-only plain { type: "worktree" }, NO review-3-worktree step!
-      stageSteps.length = 0;
-      stageAgents.length = 0;
-      runSyncGen(
-        workflowsByName.get("pr-lifecycle")!.body(
-          { repo: "soodoh/openbudget", prNumber: 500 },
-          { id: "run-pr" },
-        ),
-      );
-      const provisionedSteps = stageSteps.filter((s) => s.endsWith("-worktree"));
-      assert.deepEqual(provisionedSteps, ["fix-ci-1-worktree"]);
-
-      const fixCiLaunch = stageAgents.find((a) => a.name === "fix-ci-1")!;
-      assert.deepEqual(fixCiLaunch.workspace, {
-        type: "existing_worktree",
-        worktreePath: "/tmp/t3/worktrees/openbudget/fix-ci-1-worktree",
-        branch: "t3/fix-ci-1-worktree",
-      });
-
-      const reviewLaunches = stageAgents.filter((a) => a.name.startsWith("review-"));
-      assert.equal(reviewLaunches.length, 2);
-      for (const rev of reviewLaunches) {
-        assert.deepEqual(rev.workspace, {
-          type: "worktree",
-          baseRef: "origin/main",
-          startFromOrigin: true,
-        });
-      }
-
-      const fixReviewLaunch = stageAgents.find((a) => a.name === "fix-review-2")!;
-      assert.equal(fixReviewLaunch.workspace, undefined);
-      assert.deepEqual(fixReviewLaunch.thread, { threadId: "thread-fix-ci-1" });
-    } finally {
-      Object.assign(g, previous);
-    }
+    });
   });
 });

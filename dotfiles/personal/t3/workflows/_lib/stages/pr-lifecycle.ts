@@ -255,6 +255,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           : {
               project: policy.projectPath,
               writableWorktree: {
+                stage: "fix" as const,
                 baseBranch: headRefName,
                 branchSlug,
               },

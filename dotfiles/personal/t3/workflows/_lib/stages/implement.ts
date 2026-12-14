@@ -146,6 +146,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           brief: buildImplementBrief(policy, issue, payload.reason),
           returns: ImplementOutcomeSchema,
           writableWorktree: {
+            stage: "implement",
             baseBranch: policy.defaultBranch,
             branchSlug: `issue-${issue.number}-${issue.title}`,
           },
