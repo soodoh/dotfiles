@@ -196,6 +196,9 @@ declare const Schema: {
     literals: L,
   ) => T3WorkflowTypes.SchemaCodec<L[number]>;
   NullOr: <A>(item: T3WorkflowTypes.SchemaCodec<A>) => T3WorkflowTypes.SchemaCodec<A | null>;
+  Union: <const M extends ReadonlyArray<T3WorkflowTypes.SchemaCodec<any>>>(
+    members: M,
+  ) => T3WorkflowTypes.SchemaCodec<M[number]["Type"]>;
   optional: <A>(
     item: T3WorkflowTypes.SchemaCodec<A>,
   ) => T3WorkflowTypes.SchemaCodec<A | undefined>;

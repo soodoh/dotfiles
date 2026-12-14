@@ -550,6 +550,7 @@ describe("t3 workflows routing & usage caps", () => {
       Array: (item: unknown) => ({ kind: "Array", item }),
       Literals: (values: unknown) => ({ kind: "Literals", values }),
       NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+      Union: (members: unknown) => ({ kind: "Union", members }),
       optional: (item: unknown) => ({ kind: "optional", item }),
       Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
     };
@@ -975,6 +976,7 @@ describe("t3 workflow loader contract", () => {
       Array: (item: unknown) => ({ kind: "Array", item }),
       Literals: (values: unknown) => ({ kind: "Literals", values }),
       NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+      Union: (members: unknown) => ({ kind: "Union", members }),
       optional: (item: unknown) => ({ kind: "optional", item }),
       Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
     };

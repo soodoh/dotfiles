@@ -177,13 +177,17 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       }
 
       const linkedNumbers = extractClosingIssueNumbers(pr.body);
+      // Accept legacy string journals from runs started before arch-review added `labels`.
       const linkedIssuesInfo = yield* step(
         "load-linked-issues",
         {
-          returns: Schema.Struct({
-            context: Schema.String,
-            labels: Schema.Array(Schema.String),
-          }),
+          returns: Schema.Union([
+            Schema.String,
+            Schema.Struct({
+              context: Schema.String,
+              labels: Schema.Array(Schema.String),
+            }),
+          ]),
         },
         Effect.gen(function* () {
           if (linkedNumbers.length === 0) return { context: "", labels: [] };
@@ -199,8 +203,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           return { context: chunks.join("\n\n"), labels: [...labelSet] };
         }),
       );
-      const linkedIssueContext = linkedIssuesInfo.context;
-      const linkedIssueLabels = linkedIssuesInfo.labels;
+      const linkedIssueContext =
+        typeof linkedIssuesInfo === "string" ? linkedIssuesInfo : linkedIssuesInfo.context;
+      const linkedIssueLabels =
+        typeof linkedIssuesInfo === "string" ? [] : linkedIssuesInfo.labels;
 
       let activeThread: T3WorkflowTypes.AgentThread | undefined = payload.implementThreadId
         ? { threadId: payload.implementThreadId }
