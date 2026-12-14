@@ -293,20 +293,31 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
   },
 ];
 
+function withResolvedProjectPath(entry: RepoPolicy): RepoPolicy {
+  const resolvedPath =
+    entry.id === "dotfiles" ? resolveDotfilesProjectPath() : projectPath(entry.id);
+  return resolvedPath === entry.projectPath ? entry : { ...entry, projectPath: resolvedPath };
+}
+
 export function getRepoPolicy(repoOrId: string): RepoPolicy | undefined {
-  return MANAGED_REPOS.find((entry) => entry.repo === repoOrId || entry.id === repoOrId);
+  const found = MANAGED_REPOS.find((entry) => entry.repo === repoOrId || entry.id === repoOrId);
+  return found ? withResolvedProjectPath(found) : undefined;
 }
 
 export function getEnabledRepos(): ReadonlyArray<RepoPolicy> {
-  return MANAGED_REPOS.filter((entry) => entry.enabled);
+  return MANAGED_REPOS.filter((entry) => entry.enabled).map(withResolvedProjectPath);
 }
 
 export function getRetroRepos(): ReadonlyArray<RepoPolicy> {
-  return MANAGED_REPOS.filter((entry) => entry.enabled && entry.retroEnabled);
+  return MANAGED_REPOS.filter((entry) => entry.enabled && entry.retroEnabled).map(
+    withResolvedProjectPath,
+  );
 }
 
 export function getArchReviewRepos(): ReadonlyArray<RepoPolicy> {
-  return MANAGED_REPOS.filter((entry) => entry.enabled && entry.archReviewEnabled);
+  return MANAGED_REPOS.filter((entry) => entry.enabled && entry.archReviewEnabled).map(
+    withResolvedProjectPath,
+  );
 }
 
 export function getDotfilesRepoPolicy(): RepoPolicy {
@@ -314,7 +325,7 @@ export function getDotfilesRepoPolicy(): RepoPolicy {
   if (!found) {
     throw new Error("Missing required 'dotfiles' entry in MANAGED_REPOS");
   }
-  return found;
+  return withResolvedProjectPath(found);
 }
 
 export function normalizeLogin(login: string): string {

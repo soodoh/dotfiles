@@ -13,6 +13,8 @@ import {
 } from "../config.ts";
 import {
   checkPrePublishGuards,
+  cleanupReviewWorktree,
+  cleanupRunReviewWorktrees,
   closeIssue,
   commentOnIssue,
   editIssueLabels,
@@ -27,6 +29,7 @@ import {
   isPrDiffEmpty,
   listOpenIssues,
   listRecentMergedPrs,
+  prepareReviewWorktree,
   pushAndCreatePr,
   tryGetIssueRelations,
   viewIssue,
@@ -117,6 +120,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     runNotes: Schema.String,
   });
 
+  const ReviewWorktreeSchema = Schema.Struct({
+    worktreePath: Schema.String,
+    headSha: Schema.String,
+  });
+
   const FixOutcomeSchema = Schema.Struct({
     outcome: Schema.Literals(["fixed", "needs_info"]),
     branch: Schema.String,
@@ -160,9 +168,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       },
       onEnd: (payload, end) =>
         Effect.gen(function* () {
-          if (end.outcome !== "stopped") return;
           const policy = getRepoPolicy(payload.repo);
           if (!policy) return;
+          yield* cleanupRunReviewWorktrees(policy, payload.prNumber, end.id);
+          if (end.outcome !== "stopped") return;
           yield* recordRunNote(policy.id, {
             runId: end.id,
             repo: policy.repo,
@@ -609,28 +618,48 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           const reviewAttempt = yield* within(
             "agent-pool:review",
             { limit: 3 },
-            runAgentWithFallback({
-              name: `review-${round}`,
-              tier: "strong",
-              seed: `${policy.repo}#${pr.number}:review:${inspection.headSha}`,
-              project: policy.projectPath,
-              brief: buildReviewBrief(
-                policy,
-                pr,
-                inspection.changedFiles,
-                linkedIssueContext,
-                renovateAuthor,
-              ),
-              returns: ReviewOutcomeSchema,
-              workspace: {
-                type: "worktree",
-                baseRef: `origin/${pr.baseRefName}`,
-                startFromOrigin: true,
-              },
-              interactionMode: "default",
-              runtimeMode: "full-access",
-              title: `Review ${policy.id}#${pr.number} (round ${round})`,
-              timeout: "30 minutes",
+            Effect.gen(function* () {
+              const reviewWorktree = yield* step(
+                `prepare-review-worktree-${round}`,
+                { returns: ReviewWorktreeSchema },
+                prepareReviewWorktree(policy, pr, {
+                  runId: run.id,
+                  round,
+                  expectedHeadSha: inspection.headSha,
+                }),
+              );
+
+              const attempt = yield* runAgentWithFallback({
+                name: `review-${round}`,
+                tier: "strong",
+                seed: `${policy.repo}#${pr.number}:review:${reviewWorktree.headSha}`,
+                project: policy.projectPath,
+                brief: buildReviewBrief(
+                  policy,
+                  pr,
+                  inspection.changedFiles,
+                  linkedIssueContext,
+                  renovateAuthor,
+                  reviewWorktree.headSha,
+                ),
+                returns: ReviewOutcomeSchema,
+                workspace: {
+                  type: "existing_worktree",
+                  worktreePath: reviewWorktree.worktreePath,
+                },
+                interactionMode: "default",
+                runtimeMode: "full-access",
+                title: `Review ${policy.id}#${pr.number} (round ${round})`,
+                timeout: "30 minutes",
+              });
+
+              yield* step(
+                `cleanup-review-worktree-${round}`,
+                { returns: Schema.Void },
+                cleanupReviewWorktree(policy, reviewWorktree.worktreePath),
+              );
+
+              return attempt;
             }),
           );
 
