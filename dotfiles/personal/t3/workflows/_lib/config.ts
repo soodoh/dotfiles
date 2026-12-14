@@ -175,7 +175,7 @@ function projectPath(name: string): string {
  *
  * `openfit`, `openbudget`, and `openstudy` are temporarily paused
  * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
- * to resume. `t3-tui` stays `mergePolicy: "manual"` until its CI runs
+ * to resume. `hame` (formerly `t3-tui`) stays `mergePolicy: "manual"` until its CI runs
  * typecheck and tests, not just lint.
  *
  * `dotfiles` stays `mergePolicy: "manual"` and serves as the `retro` target for
@@ -250,9 +250,9 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     extraProtectedPaths: [],
   },
   {
-    id: "t3-tui",
-    repo: "soodoh/t3-tui",
-    projectPath: projectPath("t3-tui"),
+    id: "hame",
+    repo: "soodoh/hame",
+    projectPath: projectPath("hame"),
     defaultBranch: "main",
     enabled: true,
     autoTriage: true,
