@@ -1221,7 +1221,18 @@ describe("t3 workflow loader contract", () => {
 });
 
 describe("t3 workflows writable worktree provisioning", () => {
-  it("provisions an implement worktree and runs bun install --frozen-lockfile when bun.lock exists", async () => {
+  async function withTempGitFixture(
+    repoName: string,
+    fn: (ctx: {
+      readonly tmpRoot: string;
+      readonly originDir: string;
+      readonly seedDir: string;
+      readonly projectDir: string;
+      readonly t3HomeDir: string;
+      readonly worktreesRootDir: string;
+      readonly runQuiet: (cmd: string, args: string[], cwd?: string) => string;
+    }) => Promise<void>,
+  ): Promise<void> {
     const fs = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");
@@ -1231,7 +1242,7 @@ describe("t3 workflows writable worktree provisioning", () => {
     try {
       const originDir = path.join(tmpRoot, "origin.git");
       const seedDir = path.join(tmpRoot, "seed");
-      const projectDir = path.join(tmpRoot, "openbudget");
+      const projectDir = path.join(tmpRoot, repoName);
       const t3HomeDir = path.join(tmpRoot, "t3home");
       const worktreesRootDir = path.join(t3HomeDir, "worktrees");
 
@@ -1243,11 +1254,35 @@ describe("t3 workflows writable worktree provisioning", () => {
       runQuiet("git", ["-C", seedDir, "config", "user.name", "Test"]);
       runQuiet("git", ["-C", seedDir, "config", "user.email", "test@example.com"]);
 
+      await fn({
+        tmpRoot,
+        originDir,
+        seedDir,
+        projectDir,
+        t3HomeDir,
+        worktreesRootDir,
+        runQuiet,
+      });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  it("provisions a canonical worktree and runs bun install --frozen-lockfile when bun.lock exists", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    await withTempGitFixture("openbudget", async ({
+      tmpRoot,
+      originDir,
+      seedDir,
+      projectDir,
+      t3HomeDir,
+      worktreesRootDir,
+      runQuiet,
+    }) => {
       fs.mkdirSync(path.join(seedDir, "packages", "core"), { recursive: true });
-      fs.writeFileSync(
-        path.join(seedDir, ".gitignore"),
-        "node_modules/\n",
-      );
+      fs.writeFileSync(path.join(seedDir, ".gitignore"), "node_modules/\n");
       fs.writeFileSync(
         path.join(seedDir, "package.json"),
         JSON.stringify(
@@ -1279,73 +1314,78 @@ describe("t3 workflows writable worktree provisioning", () => {
       runQuiet("git", ["clone", "--single-branch", "--branch", "main", originDir, projectDir]);
       assert.equal(fs.existsSync(path.join(projectDir, "node_modules")), false);
 
+      // Route T3CODE_HOME through a symlink to verify canonical realpath resolution (e.g. macOS /var -> /private/var).
+      fs.mkdirSync(t3HomeDir, { recursive: true });
+      const symlinkedT3Home = path.join(tmpRoot, "t3home-link");
+      fs.symlinkSync(t3HomeDir, symlinkedT3Home);
+
       const provisioned = await provisionWritableWorktreeAsync({
         projectPath: projectDir,
-        stage: "implement",
         baseBranch: "main",
         branchSlug: "issue-455-Stop mutating bun.lock",
-        env: { T3CODE_HOME: t3HomeDir },
+        env: { T3CODE_HOME: symlinkedT3Home },
       });
 
       assert.equal(provisioned.bunInstalled, true);
       assert.equal(provisioned.baseCommit, expectedSha);
+      assert.equal(provisioned.worktreePath, fs.realpathSync.native(provisioned.worktreePath));
       assert.match(provisioned.branch, /^t3\/issue-455-stop-mutating-bun-lock-[0-9a-f]{6}$/);
       assert.equal(provisioned.branch.endsWith(".lock"), false);
 
       // Must match T3's 2-segment managed worktrees layout: <worktreesRoot>/<repoName>/t3-<token>.
-      const rel = path.relative(worktreesRootDir, provisioned.worktreePath);
+      const rel = path.relative(fs.realpathSync.native(worktreesRootDir), provisioned.worktreePath);
       const segments = rel.split(path.sep);
       assert.equal(segments.length, 2);
       assert.equal(segments[0], "openbudget");
       assert.match(segments[1] ?? "", /^t3-[0-9a-f]{8}-[0-9a-f]{16}$/);
 
-      const checkedOutBranch = execFileSync(
+      const checkedOutBranch = runQuiet(
         "git",
         ["-C", provisioned.worktreePath, "branch", "--show-current"],
-        { encoding: "utf8" },
       ).trim();
       assert.equal(checkedOutBranch, provisioned.branch);
 
       // Workspace package link in node_modules proves bun install --frozen-lockfile ran before agent turn.
       assert.equal(
-        fs.existsSync(path.join(provisioned.worktreePath, "node_modules", "@fixture", "core", "index.js")),
+        fs.existsSync(
+          path.join(provisioned.worktreePath, "node_modules", "@fixture", "core", "index.js"),
+        ),
         true,
       );
 
       // Worktree must remain completely clean (bun.lock untouched).
-      const status = execFileSync(
-        "git",
-        ["-C", provisioned.worktreePath, "status", "--porcelain"],
-        { encoding: "utf8" },
-      ).trim();
-      assert.equal(status, "");
-    } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    }
+      assert.equal(
+        runQuiet("git", ["-C", provisioned.worktreePath, "status", "--porcelain"]).trim(),
+        "",
+      );
+
+      // Replacing a failed attempt's worktree removes the old worktree directory and branch cleanly.
+      const replacement = await provisionWritableWorktreeAsync({
+        projectPath: projectDir,
+        baseBranch: "main",
+        branchSlug: "issue-455-retry",
+        replaceWorktree: provisioned,
+        env: { T3CODE_HOME: symlinkedT3Home },
+      });
+      assert.equal(fs.existsSync(provisioned.worktreePath), false);
+      const branches = runQuiet("git", ["-C", projectDir, "branch", "--list"]);
+      assert.equal(branches.includes(provisioned.branch), false);
+      assert.equal(branches.includes(replacement.branch), true);
+    });
   });
 
-  it("skips bun install without bun.lock, rolls back failed implement installs, and lets fix worktrees proceed on broken PR lockfiles", async () => {
+  it("skips bun install without bun.lock, fetches non-default PR branches into single-branch clones, and rolls back failed frozen-lockfile installs", async () => {
     const fs = await import("node:fs");
-    const os = await import("node:os");
     const path = await import("node:path");
-    const { execFileSync } = await import("node:child_process");
 
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "t3-worktree-edge-"));
-    try {
-      const originDir = path.join(tmpRoot, "origin.git");
-      const seedDir = path.join(tmpRoot, "seed");
-      const projectDir = path.join(tmpRoot, "repo");
-      const t3HomeDir = path.join(tmpRoot, "t3home");
-      const worktreesRootDir = path.join(t3HomeDir, "worktrees");
-
-      const runQuiet = (cmd: string, args: string[], cwd?: string) =>
-        execFileSync(cmd, args, { cwd, stdio: "pipe", encoding: "utf8" });
-
-      runQuiet("git", ["init", "--bare", "--initial-branch=main", originDir]);
-      runQuiet("git", ["clone", originDir, seedDir]);
-      runQuiet("git", ["-C", seedDir, "config", "user.name", "Test"]);
-      runQuiet("git", ["-C", seedDir, "config", "user.email", "test@example.com"]);
-
+    await withTempGitFixture("repo", async ({
+      originDir,
+      seedDir,
+      projectDir,
+      t3HomeDir,
+      worktreesRootDir,
+      runQuiet,
+    }) => {
       // 1. main branch has NO bun.lock -> bun install skipped cleanly.
       fs.writeFileSync(path.join(seedDir, "README.md"), "# Non-Bun repo\n");
       runQuiet("git", ["-C", seedDir, "add", "."]);
@@ -1357,32 +1397,56 @@ describe("t3 workflows writable worktree provisioning", () => {
 
       const noLock = await provisionWritableWorktreeAsync({
         projectPath: projectDir,
-        stage: "implement",
         baseBranch: "origin/main",
         branchSlug: "issue-10-docs",
-        worktreesRootDir,
+        env: { T3CODE_HOME: t3HomeDir },
       });
       assert.equal(noLock.bunInstalled, false);
-      assert.equal(noLock.installWarning, undefined);
       assert.equal(fs.existsSync(path.join(noLock.worktreePath, "node_modules")), false);
 
-      // 2. Push a branch with a stale/mismatched bun.lock to origin (never fetched into single-branch projectDir yet).
-      runQuiet("git", ["-C", seedDir, "checkout", "-b", "t3/broken-lock-pr"]);
+      // 2. Push a valid Bun PR branch to origin (never fetched into single-branch projectDir yet).
+      runQuiet("git", ["-C", seedDir, "checkout", "-b", "t3/valid-pr"]);
       fs.mkdirSync(path.join(seedDir, "packages", "core"), { recursive: true });
+      fs.writeFileSync(path.join(seedDir, ".gitignore"), "node_modules/\n");
       fs.writeFileSync(
         path.join(seedDir, "package.json"),
         JSON.stringify(
-          { name: "fixture", private: true, workspaces: ["packages/*"] },
+          {
+            name: "fixture",
+            private: true,
+            workspaces: ["packages/*"],
+            dependencies: { "@fixture/core": "workspace:*" },
+          },
           null,
           2,
         ),
       );
       fs.writeFileSync(
         path.join(seedDir, "packages", "core", "package.json"),
-        JSON.stringify({ name: "@fixture/core", version: "1.0.0" }, null, 2),
+        JSON.stringify({ name: "@fixture/core", version: "1.0.0", main: "index.js" }, null, 2),
       );
+      fs.writeFileSync(path.join(seedDir, "packages", "core", "index.js"), "export default 1;\n");
       runQuiet("bun", ["install", "--lockfile-only"], seedDir);
-      // Now mutate package.json without updating bun.lock so --frozen-lockfile fails offline.
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: valid bun pr"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "t3/valid-pr"]);
+      const validPrSha = runQuiet("git", ["-C", seedDir, "rev-parse", "HEAD"]).trim();
+
+      const fixValid = await provisionWritableWorktreeAsync({
+        projectPath: projectDir,
+        baseBranch: "t3/valid-pr",
+        branchSlug: "pr-41-ci-1",
+        env: { T3CODE_HOME: t3HomeDir },
+      });
+      assert.equal(fixValid.baseCommit, validPrSha);
+      assert.equal(fixValid.bunInstalled, true);
+      assert.equal(
+        fs.existsSync(path.join(fixValid.worktreePath, "node_modules", "@fixture", "core", "index.js")),
+        true,
+      );
+
+      // 3. Push a branch with a drifted bun.lock -> fails AND rolls back worktree + branch + prunes worktrees.
+      runQuiet("git", ["-C", seedDir, "checkout", "-b", "t3/broken-lock-pr"]);
       fs.writeFileSync(
         path.join(seedDir, "package.json"),
         JSON.stringify(
@@ -1396,48 +1460,26 @@ describe("t3 workflows writable worktree provisioning", () => {
           2,
         ),
       );
-      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "add", "package.json"]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: drifted lockfile"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "t3/broken-lock-pr"]);
-      const brokenSha = runQuiet("git", ["-C", seedDir, "rev-parse", "HEAD"]).trim();
 
-      // implement on a broken lockfile rejects AND rolls back the created worktree + branch.
       const beforeBranches = runQuiet("git", ["-C", projectDir, "branch", "--list"]).trim();
       await assert.rejects(
         () =>
           provisionWritableWorktreeAsync({
             projectPath: projectDir,
-            stage: "implement",
             baseBranch: "t3/broken-lock-pr",
-            branchSlug: "issue-11-should-rollback",
-            worktreesRootDir,
+            branchSlug: "pr-42-ci-1",
+            env: { T3CODE_HOME: t3HomeDir },
           }),
         /bun install --frozen-lockfile failed/,
       );
       const afterBranches = runQuiet("git", ["-C", projectDir, "branch", "--list"]).trim();
       assert.equal(afterBranches, beforeBranches);
       const worktreeEntries = fs.readdirSync(path.join(worktreesRootDir, "repo"));
-      assert.equal(worktreeEntries.length, 1); // only `noLock` remains
-
-      // fix on the same broken-lockfile PR branch fetches into the single-branch clone and succeeds with installWarning
-      // so a fix-ci agent can still launch and repair the PR's drifted lockfile.
-      const fixProvisioned = await provisionWritableWorktreeAsync({
-        projectPath: projectDir,
-        stage: "fix",
-        baseBranch: "t3/broken-lock-pr",
-        branchSlug: "pr-42-ci-1",
-        worktreesRootDir,
-      });
-      assert.equal(fixProvisioned.baseCommit, brokenSha);
-      assert.equal(fixProvisioned.bunInstalled, false);
-      assert.ok(
-        (fixProvisioned.installWarning ?? "").length > 0,
-        "expected installWarning when fix worktree hits a broken PR lockfile",
-      );
-      assert.equal(fs.existsSync(fixProvisioned.worktreePath), true);
-    } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    }
+      assert.equal(worktreeEntries.length, 2); // only `noLock` and `fixValid` remain
+    });
   });
 
   it("provisions existing_worktree after quota checks for writable implement/fix stages while skipping read-only triage, to-tickets, and review", async () => {
@@ -1505,36 +1547,50 @@ describe("t3 workflows writable worktree provisioning", () => {
       let worktreeSeq = 0;
 
       g.T3 = {
-        step: (name: string) => {
-          assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
-          claimed.add(name);
-          events.push(`step:${name}`);
-          let value: unknown;
-          if (name.endsWith("-worktree")) {
-            worktreeSeq++;
-            value = {
-              worktreePath: `/tmp/t3/worktrees/openbudget/t3-wt-${worktreeSeq}`,
-              branch: `t3/issue-455-wt-${worktreeSeq}`,
-              baseCommit: "abc1234",
-              bunInstalled: true,
+        step: Object.assign(
+          (name: string) => {
+            assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+            claimed.add(name);
+            events.push(`step:${name}`);
+            let value: unknown;
+            if (name.endsWith("-worktree")) {
+              worktreeSeq++;
+              value = {
+                worktreePath: `/tmp/t3/worktrees/openbudget/t3-wt-${worktreeSeq}`,
+                branch: `t3/issue-455-wt-${worktreeSeq}`,
+                baseCommit: "abc1234",
+                bunInstalled: true,
+              };
+            } else {
+              routeCalls++;
+              value =
+                routeCalls === 1
+                  ? { primary: null, fallback: null, readings: [], waitMs: 5 * 60_000 }
+                  : {
+                      primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+                      fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+                      readings: [],
+                    };
+            }
+            return {
+              [Symbol.iterator]: function* () {
+                return value;
+              },
             };
-          } else {
-            routeCalls++;
-            value =
-              routeCalls === 1
-                ? { primary: null, fallback: null, readings: [], waitMs: 5 * 60_000 }
-                : {
-                    primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
-                    fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
-                    readings: [],
-                  };
-          }
-          return {
-            [Symbol.iterator]: function* () {
-              return value;
+          },
+          {
+            try: (name: string) => {
+              assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+              claimed.add(name);
+              events.push(`step.try:${name}`);
+              return {
+                [Symbol.iterator]: function* () {
+                  return { outcome: "done", value: undefined };
+                },
+              };
             },
-          };
-        },
+          },
+        ),
         sleep: (name: string, duration: string) => {
           assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
           claimed.add(name);
@@ -1573,7 +1629,6 @@ describe("t3 workflows writable worktree provisioning", () => {
           brief: "implement",
           returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
           writableWorktree: {
-            stage: "implement",
             baseBranch: "main",
             branchSlug: "issue-455-frozen-lockfile",
           },
@@ -1599,6 +1654,48 @@ describe("t3 workflows writable worktree provisioning", () => {
         worktreePath: "/tmp/t3/worktrees/openbudget/t3-wt-2",
         branch: "t3/issue-455-wt-2",
       });
+
+      // Terminal failure cleans up the failed provisioned worktree via step.try("<name>-worktree-cleanup").
+      events.length = 0;
+      claimed.clear();
+      g.T3 = {
+        ...(g.T3 as Record<string, unknown>),
+        agent: {
+          try: (name: string) => {
+            assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+            claimed.add(name);
+            events.push(`agent:${name}`);
+            return {
+              [Symbol.iterator]: function* () {
+                return { outcome: "failed", reason: "both models failed" };
+              },
+            };
+          },
+        },
+      };
+      const terminalFailRes = runSyncGen(
+        runAgentWithFallback({
+          name: "implement-agent",
+          tier: "standard",
+          seed: "soodoh/openbudget#455",
+          project: "/home/dev/Projects/openbudget",
+          brief: "implement",
+          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+          writableWorktree: {
+            baseBranch: "main",
+            branchSlug: "issue-455-frozen-lockfile",
+          },
+        }),
+      );
+      assert.equal(terminalFailRes.outcome, "failed");
+      assert.deepEqual(events, [
+        "step:implement-agent-route",
+        "step:implement-agent-worktree",
+        "agent:implement-agent",
+        "step:implement-agent-fallback-worktree",
+        "agent:implement-agent-fallback",
+        "step.try:implement-agent-worktree-cleanup",
+      ]);
 
       // 2. Stage-level verification across registered triage, to-tickets, implement, and pr-lifecycle workflows.
       const workflowsByName = new Map<

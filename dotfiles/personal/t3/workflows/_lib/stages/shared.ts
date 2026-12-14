@@ -11,8 +11,10 @@ import {
   type RouteDecision,
 } from "../routing.ts";
 import {
+  type ProvisionedWorktree,
   ProvisionedWorktreeSchema,
   provisionWritableWorktree,
+  removeWritableWorktree,
   type WritableWorktreeSpec,
 } from "../worktree.ts";
 
@@ -190,28 +192,48 @@ export function runAgentWithFallback<A>(input: {
       return attempt;
     }
 
-    const resolveAttemptWorkspace = (
+    let activeProvisionedWorktree: ProvisionedWorktree | undefined;
+
+    const launchFreshAgent = (
       agentStepName: string,
-    ): T3WorkflowTypes.Effect<T3WorkflowTypes.WorkspaceStrategy | undefined> =>
+      model: T3WorkflowTypes.AgentModel,
+      title: string | undefined,
+    ) =>
       Effect.gen(function* () {
-        if (!input.writableWorktree || !input.project) {
-          return input.workspace;
+        let workspace = input.workspace;
+        if (input.writableWorktree && input.project) {
+          const provisioned = yield* T3.step(
+            `${agentStepName}-worktree`,
+            {
+              returns: ProvisionedWorktreeSchema(),
+              retry: { times: 2, schedule: Schedule.exponential("3 seconds") },
+            },
+            provisionWritableWorktree({
+              projectPath: input.project,
+              baseBranch: input.writableWorktree.baseBranch,
+              branchSlug: input.writableWorktree.branchSlug,
+              replaceWorktree: activeProvisionedWorktree,
+            }),
+          );
+          activeProvisionedWorktree = provisioned;
+          workspace = {
+            type: "existing_worktree" as const,
+            worktreePath: provisioned.worktreePath,
+            branch: provisioned.branch,
+          };
         }
-        const provisioned = yield* T3.step(
-          `${agentStepName}-worktree`,
-          { returns: ProvisionedWorktreeSchema() },
-          provisionWritableWorktree({
-            projectPath: input.project,
-            stage: input.writableWorktree.stage,
-            baseBranch: input.writableWorktree.baseBranch,
-            branchSlug: input.writableWorktree.branchSlug,
-          }),
-        );
-        return {
-          type: "existing_worktree" as const,
-          worktreePath: provisioned.worktreePath,
-          branch: provisioned.branch,
-        };
+        return yield* agent.try(agentStepName, {
+          project: input.project,
+          brief: input.brief,
+          returns: input.returns,
+          model,
+          workspace,
+          runtimeMode: input.runtimeMode,
+          interactionMode: input.interactionMode,
+          title,
+          issue: input.issue,
+          timeout: input.timeout ?? "45 minutes",
+        });
       });
 
     const runFreshAttempt = (stepPrefix: string, seed: string, minInitialSleepMs?: number) =>
@@ -224,49 +246,34 @@ export function runAgentWithFallback<A>(input: {
           minInitialSleepMs,
         });
 
-        const primaryWorkspace = yield* resolveAttemptWorkspace(stepPrefix);
-        const primaryAttempt = yield* agent.try(stepPrefix, {
-          project: input.project,
-          brief: input.brief,
-          returns: input.returns,
-          model: route.primary,
-          workspace: primaryWorkspace,
-          runtimeMode: input.runtimeMode,
-          interactionMode: input.interactionMode,
-          title: input.title,
-          issue: input.issue,
-          timeout: input.timeout ?? "45 minutes",
-        });
-
+        const primaryAttempt = yield* launchFreshAgent(stepPrefix, route.primary, input.title);
         if (primaryAttempt.outcome === "done" || !route.fallback) {
           return primaryAttempt;
         }
 
-        const fallbackStepName = `${stepPrefix}-fallback`;
-        const fallbackWorkspace = yield* resolveAttemptWorkspace(fallbackStepName);
-        return yield* agent.try(fallbackStepName, {
-          project: input.project,
-          brief: input.brief,
-          returns: input.returns,
-          model: route.fallback,
-          workspace: fallbackWorkspace,
-          runtimeMode: input.runtimeMode,
-          interactionMode: input.interactionMode,
-          title: input.title ? `${input.title} (fallback)` : undefined,
-          issue: input.issue,
-          timeout: input.timeout ?? "45 minutes",
-        });
+        return yield* launchFreshAgent(
+          `${stepPrefix}-fallback`,
+          route.fallback,
+          input.title ? `${input.title} (fallback)` : undefined,
+        );
       });
 
     let attempt = yield* runFreshAttempt(input.name, input.seed);
     for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
       if (attempt.outcome === "done" || !isQuotaOrRateLimitError(attempt.reason)) {
-        return attempt;
+        break;
       }
       attempt = yield* runFreshAttempt(
         `${input.name}-retry-${retry}`,
         `${input.seed}:retry:${retry}`,
         QUOTA_RATE_LIMIT_COOLDOWN_MS,
+      );
+    }
+    if (attempt.outcome === "failed" && activeProvisionedWorktree && input.project) {
+      yield* T3.step.try(
+        `${input.name}-worktree-cleanup`,
+        { returns: Schema.Void },
+        removeWritableWorktree(input.project, activeProvisionedWorktree),
       );
     }
     return attempt;

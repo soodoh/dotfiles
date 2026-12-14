@@ -6,14 +6,16 @@ import * as path from "node:path";
 import { runCommandAsync } from "./exec.ts";
 
 export interface WritableWorktreeSpec {
-  readonly stage: "implement" | "fix";
   readonly baseBranch: string;
   readonly branchSlug?: string;
 }
 
 export interface ProvisionWritableWorktreeInput extends WritableWorktreeSpec {
   readonly projectPath: string;
-  readonly worktreesRootDir?: string;
+  readonly replaceWorktree?: {
+    readonly worktreePath: string;
+    readonly branch: string;
+  };
   readonly env?: Record<string, string | undefined>;
 }
 
@@ -22,7 +24,6 @@ export interface ProvisionedWorktree {
   readonly branch: string;
   readonly baseCommit: string;
   readonly bunInstalled: boolean;
-  readonly installWarning?: string;
 }
 
 function normalizeRemoteBaseBranch(baseRef: string): string {
@@ -51,19 +52,27 @@ function sanitizeWorktreeBranchSlug(raw: string): string {
   return cleaned.length > 0 ? cleaned : "work";
 }
 
-function resolveT3HomeDir(env: Record<string, string | undefined>): string {
-  const effectiveHome = env.HOME?.trim() || process.env.HOME?.trim() || os.homedir();
-  const raw = (env.T3CODE_HOME ?? process.env.T3CODE_HOME ?? "").trim();
-  if (raw === "") return path.join(effectiveHome, ".t3");
-  if (raw === "~") return effectiveHome;
-  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
-    return path.join(effectiveHome, raw.slice(2));
-  }
-  return path.resolve(raw);
+function resolveHomeDir(env: Record<string, string | undefined> = {}): string {
+  return env.HOME?.trim() || process.env.HOME?.trim() || os.homedir();
 }
 
-export function resolveT3WorktreesRootDir(env: Record<string, string | undefined> = {}): string {
-  const effectiveHome = env.HOME?.trim() || process.env.HOME?.trim() || os.homedir();
+function expandHomePath(rawPath: string, home: string): string {
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(home, rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function resolveT3HomeDir(env: Record<string, string | undefined>): string {
+  const home = resolveHomeDir(env);
+  const raw = (env.T3CODE_HOME ?? process.env.T3CODE_HOME ?? "").trim();
+  if (raw === "") return path.join(home, ".t3");
+  return path.resolve(expandHomePath(raw, home));
+}
+
+function resolveT3WorktreesRootDir(env: Record<string, string | undefined> = {}): string {
+  const home = resolveHomeDir(env);
   const t3Home = resolveT3HomeDir(env);
   const defaultRoot = path.join(t3Home, "worktrees");
   try {
@@ -76,13 +85,7 @@ export function resolveT3WorktreesRootDir(env: Record<string, string | undefined
         typeof parsed.worktreesDirectory === "string" &&
         parsed.worktreesDirectory.trim().length > 0
       ) {
-        const raw = parsed.worktreesDirectory.trim();
-        const expanded =
-          raw === "~"
-            ? effectiveHome
-            : raw.startsWith("~/") || raw.startsWith("~\\")
-              ? path.join(effectiveHome, raw.slice(2))
-              : raw;
+        const expanded = expandHomePath(parsed.worktreesDirectory.trim(), home);
         if (path.isAbsolute(expanded)) {
           const resolved = path.resolve(expanded);
           if (path.dirname(resolved) !== resolved) {
@@ -100,7 +103,7 @@ export function resolveT3WorktreesRootDir(env: Record<string, string | undefined
 function buildBunPathEnv(
   overrides: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
-  const home = overrides.HOME?.trim() || process.env.HOME?.trim() || os.homedir();
+  const home = resolveHomeDir(overrides);
   const currentPath = overrides.PATH ?? process.env.PATH ?? "";
   const entries = currentPath.split(path.delimiter).filter((entry) => entry.length > 0);
   const fallbackDirs = [
@@ -121,24 +124,56 @@ function buildBunPathEnv(
   };
 }
 
+export async function removeWritableWorktreeAsync(
+  projectPath: string,
+  target: { readonly worktreePath: string; readonly branch: string },
+  env?: Record<string, string | undefined>,
+): Promise<void> {
+  await runCommandAsync("git", ["worktree", "remove", "--force", target.worktreePath], {
+    cwd: projectPath,
+    env,
+    allowFailure: true,
+  });
+  fs.rmSync(target.worktreePath, { recursive: true, force: true });
+  await runCommandAsync("git", ["worktree", "prune"], {
+    cwd: projectPath,
+    env,
+    allowFailure: true,
+  });
+  await runCommandAsync("git", ["branch", "-D", target.branch], {
+    cwd: projectPath,
+    env,
+    allowFailure: true,
+  });
+}
+
 export async function provisionWritableWorktreeAsync(
   input: ProvisionWritableWorktreeInput,
 ): Promise<ProvisionedWorktree> {
-  const projectPath = path.resolve(input.projectPath);
+  const resolvedProjectPath = path.resolve(input.projectPath);
+  const projectPath = fs.existsSync(resolvedProjectPath)
+    ? fs.realpathSync.native(resolvedProjectPath)
+    : resolvedProjectPath;
   const remoteBranch = normalizeRemoteBaseBranch(input.baseBranch);
   if (!remoteBranch) {
     throw new Error("baseBranch must not be empty");
   }
 
-  const worktreesRoot = path.resolve(
-    input.worktreesRootDir ?? resolveT3WorktreesRootDir(input.env),
-  );
+  if (input.replaceWorktree) {
+    await removeWritableWorktreeAsync(projectPath, input.replaceWorktree, input.env);
+  }
+
+  const rawWorktreesRoot = path.resolve(resolveT3WorktreesRootDir(input.env));
   const repoDirName = path.basename(projectPath);
+  const rawRepoWorktreesDir = path.join(rawWorktreesRoot, repoDirName);
+  fs.mkdirSync(rawRepoWorktreesDir, { recursive: true });
+  const repoWorktreesDir = fs.realpathSync.native(rawRepoWorktreesDir);
+
   const token = crypto.randomBytes(12).toString("hex");
   const worktreeDirName = `t3-${token.slice(0, 8)}-${token.slice(8)}`;
-  const worktreePath = path.join(worktreesRoot, repoDirName, worktreeDirName);
+  const worktreePath = path.join(repoWorktreesDir, worktreeDirName);
 
-  const slug = sanitizeWorktreeBranchSlug(input.branchSlug ?? `${input.stage}-${remoteBranch}`);
+  const slug = sanitizeWorktreeBranchSlug(input.branchSlug ?? remoteBranch);
   const branch = `t3/${slug}-${token.slice(0, 6)}`;
 
   const originCheck = await runCommandAsync("git", ["remote", "get-url", "origin"], {
@@ -178,7 +213,6 @@ export async function provisionWritableWorktreeAsync(
   });
   const baseCommit = commitRes.stdout.trim();
 
-  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
   await runCommandAsync(
     "git",
     ["worktree", "add", "--no-track", "-b", branch, worktreePath, baseCommit],
@@ -188,6 +222,7 @@ export async function provisionWritableWorktreeAsync(
       timeoutMs: 120_000,
     },
   );
+  const canonicalWorktreePath = fs.realpathSync.native(worktreePath);
 
   let succeeded = false;
   try {
@@ -213,59 +248,37 @@ export async function provisionWritableWorktreeAsync(
       allowFailure: true,
     });
 
-    const bunLockPath = path.join(worktreePath, "bun.lock");
+    const bunLockPath = path.join(canonicalWorktreePath, "bun.lock");
     if (!fs.existsSync(bunLockPath)) {
       succeeded = true;
       return {
-        worktreePath,
+        worktreePath: canonicalWorktreePath,
         branch,
         baseCommit,
         bunInstalled: false,
       };
     }
 
-    try {
-      await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
-        cwd: worktreePath,
-        env: buildBunPathEnv(input.env),
-        timeoutMs: 180_000,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const isSpawnFailure = /\b(?:ENOENT|EACCES)\b/.test(message);
-      if (input.stage === "fix" && !isSpawnFailure) {
-        succeeded = true;
-        return {
-          worktreePath,
-          branch,
-          baseCommit,
-          bunInstalled: false,
-          installWarning: message,
-        };
-      }
-      throw error;
-    }
+    await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
+      cwd: canonicalWorktreePath,
+      env: buildBunPathEnv(input.env),
+      timeoutMs: 180_000,
+    });
 
     succeeded = true;
     return {
-      worktreePath,
+      worktreePath: canonicalWorktreePath,
       branch,
       baseCommit,
       bunInstalled: true,
     };
   } finally {
     if (!succeeded) {
-      await runCommandAsync("git", ["worktree", "remove", "--force", worktreePath], {
-        cwd: projectPath,
-        env: input.env,
-        allowFailure: true,
-      });
-      fs.rmSync(worktreePath, { recursive: true, force: true });
-      await runCommandAsync("git", ["branch", "-D", branch], {
-        cwd: projectPath,
-        env: input.env,
-        allowFailure: true,
-      });
+      await removeWritableWorktreeAsync(
+        projectPath,
+        { worktreePath: canonicalWorktreePath, branch },
+        input.env,
+      );
     }
   }
 }
@@ -276,7 +289,6 @@ export function ProvisionedWorktreeSchema() {
     branch: Schema.String,
     baseCommit: Schema.String,
     bunInstalled: Schema.Boolean,
-    installWarning: Schema.optional(Schema.String),
   });
 }
 
@@ -285,6 +297,16 @@ export function provisionWritableWorktree(
 ): T3WorkflowTypes.Effect<ProvisionedWorktree> {
   return Effect.tryPromise({
     try: () => provisionWritableWorktreeAsync(input),
+    catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+  });
+}
+
+export function removeWritableWorktree(
+  projectPath: string,
+  target: { readonly worktreePath: string; readonly branch: string },
+): T3WorkflowTypes.Effect<void> {
+  return Effect.tryPromise({
+    try: () => removeWritableWorktreeAsync(projectPath, target),
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
   });
 }
