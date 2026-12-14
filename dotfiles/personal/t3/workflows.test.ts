@@ -2155,7 +2155,10 @@ describe("t3 workflows writable worktree provisioning", () => {
           2,
         ),
       );
-      runQuiet("git", ["-C", seedDir, "add", "package.json"]);
+      // The PR also carries a real change, so repairing the drift leaves a non-empty diff
+      // instead of closing the PR as superseded.
+      fs.writeFileSync(path.join(seedDir, "feature.txt"), "PR feature\n");
+      runQuiet("git", ["-C", seedDir, "add", "package.json", "feature.txt"]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: drifted lockfile on PR"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "t3/drifted-pr"]);
       const driftedPrSha = runQuiet("git", ["-C", seedDir, "rev-parse", "HEAD"]).trim();
