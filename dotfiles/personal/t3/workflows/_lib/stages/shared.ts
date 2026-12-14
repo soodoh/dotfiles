@@ -10,6 +10,11 @@ import {
   RouteCheckSchema,
   type RouteDecision,
 } from "../routing.ts";
+import {
+  ProvisionedWorktreeSchema,
+  provisionWritableWorktree,
+  type WritableWorktreeSpec,
+} from "../worktree.ts";
 
 /**
  * Extended auto-resume schedule for paused workflow runs.
@@ -142,6 +147,7 @@ export function runAgentWithFallback<A>(input: {
   readonly brief: string;
   readonly returns: T3WorkflowTypes.SchemaCodec<A>;
   readonly workspace?: T3WorkflowTypes.WorkspaceStrategy;
+  readonly writableWorktree?: WritableWorktreeSpec;
   readonly runtimeMode?: T3WorkflowTypes.RuntimeMode;
   readonly interactionMode?: T3WorkflowTypes.InteractionMode;
   readonly title?: string;
@@ -184,6 +190,30 @@ export function runAgentWithFallback<A>(input: {
       return attempt;
     }
 
+    const resolveAttemptWorkspace = (
+      agentStepName: string,
+    ): T3WorkflowTypes.Effect<T3WorkflowTypes.WorkspaceStrategy | undefined> =>
+      Effect.gen(function* () {
+        if (!input.writableWorktree || !input.project) {
+          return input.workspace;
+        }
+        const provisioned = yield* T3.step(
+          `${agentStepName}-worktree`,
+          { returns: ProvisionedWorktreeSchema() },
+          provisionWritableWorktree({
+            projectPath: input.project,
+            stage: input.writableWorktree.stage,
+            baseBranch: input.writableWorktree.baseBranch,
+            branchSlug: input.writableWorktree.branchSlug,
+          }),
+        );
+        return {
+          type: "existing_worktree" as const,
+          worktreePath: provisioned.worktreePath,
+          branch: provisioned.branch,
+        };
+      });
+
     const runFreshAttempt = (stepPrefix: string, seed: string, minInitialSleepMs?: number) =>
       Effect.gen(function* () {
         const route = yield* waitForAvailableRoute({
@@ -194,12 +224,13 @@ export function runAgentWithFallback<A>(input: {
           minInitialSleepMs,
         });
 
+        const primaryWorkspace = yield* resolveAttemptWorkspace(stepPrefix);
         const primaryAttempt = yield* agent.try(stepPrefix, {
           project: input.project,
           brief: input.brief,
           returns: input.returns,
           model: route.primary,
-          workspace: input.workspace,
+          workspace: primaryWorkspace,
           runtimeMode: input.runtimeMode,
           interactionMode: input.interactionMode,
           title: input.title,
@@ -211,12 +242,14 @@ export function runAgentWithFallback<A>(input: {
           return primaryAttempt;
         }
 
-        return yield* agent.try(`${stepPrefix}-fallback`, {
+        const fallbackStepName = `${stepPrefix}-fallback`;
+        const fallbackWorkspace = yield* resolveAttemptWorkspace(fallbackStepName);
+        return yield* agent.try(fallbackStepName, {
           project: input.project,
           brief: input.brief,
           returns: input.returns,
           model: route.fallback,
-          workspace: input.workspace,
+          workspace: fallbackWorkspace,
           runtimeMode: input.runtimeMode,
           interactionMode: input.interactionMode,
           title: input.title ? `${input.title} (fallback)` : undefined,

@@ -337,12 +337,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
               project: activeThread ? undefined : policy.projectPath,
               thread: activeThread,
-              workspace: activeThread
+              writableWorktree: activeThread
                 ? undefined
                 : {
-                    type: "worktree",
-                    baseRef: `origin/${pr.headRefName}`,
-                    startFromOrigin: true,
+                    stage: "fix",
+                    baseBranch: pr.headRefName,
+                    branchSlug: `pr-${pr.number}-conflict-${round}`,
                   },
               runtimeMode: activeThread ? undefined : "full-access",
               interactionMode: activeThread ? undefined : "default",
@@ -431,12 +431,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               seed: `${policy.repo}#${pr.number}:ci:${round}`,
               project: activeThread ? undefined : policy.projectPath,
               thread: activeThread,
-              workspace: activeThread
+              writableWorktree: activeThread
                 ? undefined
                 : {
-                    type: "worktree",
-                    baseRef: `origin/${pr.headRefName}`,
-                    startFromOrigin: true,
+                    stage: "fix",
+                    baseBranch: pr.headRefName,
+                    branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
                   },
               runtimeMode: activeThread ? undefined : "full-access",
               interactionMode: activeThread ? undefined : "default",
@@ -621,12 +621,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 seed: `${policy.repo}#${pr.number}:review-fix:${round}`,
                 project: activeThread ? undefined : policy.projectPath,
                 thread: activeThread,
-                workspace: activeThread
+                writableWorktree: activeThread
                   ? undefined
                   : {
-                      type: "worktree",
-                      baseRef: `origin/${pr.headRefName}`,
-                      startFromOrigin: true,
+                      stage: "fix",
+                      baseBranch: pr.headRefName,
+                      branchSlug: `pr-${pr.number}-review-${reviewFixesUsed}`,
                     },
                 runtimeMode: activeThread ? undefined : "full-access",
                 interactionMode: activeThread ? undefined : "default",
@@ -742,12 +742,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 seed: `${policy.repo}#${pr.number}:owner:${round}`,
                 project: activeThread ? undefined : policy.projectPath,
                 thread: activeThread,
-                workspace: activeThread
+                writableWorktree: activeThread
                   ? undefined
                   : {
-                      type: "worktree",
-                      baseRef: `origin/${pr.headRefName}`,
-                      startFromOrigin: true,
+                      stage: "fix",
+                      baseBranch: pr.headRefName,
+                      branchSlug: `pr-${pr.number}-owner-${round}`,
                     },
                 runtimeMode: activeThread ? undefined : "full-access",
                 interactionMode: activeThread ? undefined : "default",
