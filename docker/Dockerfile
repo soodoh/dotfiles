@@ -44,6 +44,7 @@ RUN apt-get update \
       procps \
       python3 \
       sqlite3 \
+      tini \
       tzdata \
       unzip \
       zip \
@@ -67,4 +68,8 @@ ENV LANG=en_US.UTF-8 \
 USER dev
 WORKDIR /home/dev
 
+# PID 1 must reap orphaned grandchildren (tsgo, biome, vite, Playwright, ...);
+# otherwise <defunct> zombies exhaust the cgroup pids limit. Baking tini into the
+# entrypoint keeps this true even when a runner overrides CMD and omits `init: true`.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/usr/bin/fish"]
