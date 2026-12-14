@@ -9,6 +9,7 @@ import {
   isRenovateBot,
   isTrustedIssueAuthor,
   isTrustedPrAuthor,
+  type RepoPolicy,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
@@ -33,10 +34,11 @@ import {
   pushAndCreatePr,
   tryGetIssueRelations,
   viewIssue,
+  viewIssueWithComments,
   viewPr,
   waitForChecksRegistration,
 } from "../github.ts";
-import { buildFixBrief, buildReviewBrief } from "../prompts.ts";
+import { buildFixBrief, buildReviewBrief, formatLinkedIssueContext } from "../prompts.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import {
   findInFlightToTicketsParents,
@@ -82,6 +84,25 @@ export function buildEscalationChoices(
     { value: "retry", description: "I pushed fixes; re-run CI & review" },
     { value: "hold", description: "Stop workflow and leave PR open" },
   ];
+}
+
+export function loadLinkedIssuesForReview(
+  policy: RepoPolicy,
+  linkedNumbers: ReadonlyArray<number>,
+): T3WorkflowTypes.Effect<{ readonly context: string; readonly labels: ReadonlyArray<string> }> {
+  return Effect.gen(function* () {
+    if (linkedNumbers.length === 0) return { context: "", labels: [] };
+    const chunks: string[] = [];
+    const labelSet = new Set<string>();
+    for (const num of linkedNumbers.slice(0, 3)) {
+      const issue = yield* viewIssueWithComments(policy.repo, num);
+      chunks.push(formatLinkedIssueContext(policy, issue));
+      for (const label of issue.labels) {
+        labelSet.add(label);
+      }
+    }
+    return { context: chunks.join("\n\n"), labels: [...labelSet] };
+  });
 }
 
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
@@ -229,36 +250,24 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
       }
 
-      const linkedNumbers = extractClosingIssueNumbers(pr.body);
+      const LinkedIssuesInfoSchema = Schema.Union([
+        Schema.String,
+        Schema.Struct({
+          context: Schema.String,
+          labels: Schema.Array(Schema.String),
+        }),
+      ]);
+
+      let linkedNumbers = extractClosingIssueNumbers(pr.body);
       // Accept legacy string journals from runs started before arch-review added `labels`.
       const linkedIssuesInfo = yield* step(
         "load-linked-issues",
-        {
-          returns: Schema.Union([
-            Schema.String,
-            Schema.Struct({
-              context: Schema.String,
-              labels: Schema.Array(Schema.String),
-            }),
-          ]),
-        },
-        Effect.gen(function* () {
-          if (linkedNumbers.length === 0) return { context: "", labels: [] };
-          const chunks: string[] = [];
-          const labelSet = new Set<string>();
-          for (const num of linkedNumbers.slice(0, 3)) {
-            const issue = yield* viewIssue(policy.repo, num);
-            chunks.push(`#### #${issue.number}: ${issue.title}\n${issue.body}`);
-            for (const label of issue.labels) {
-              labelSet.add(label);
-            }
-          }
-          return { context: chunks.join("\n\n"), labels: [...labelSet] };
-        }),
+        { returns: LinkedIssuesInfoSchema },
+        loadLinkedIssuesForReview(policy, linkedNumbers),
       );
-      const linkedIssueContext =
+      let linkedIssueContext =
         typeof linkedIssuesInfo === "string" ? linkedIssuesInfo : linkedIssuesInfo.context;
-      const linkedIssueLabels =
+      let linkedIssueLabels =
         typeof linkedIssuesInfo === "string" ? [] : linkedIssuesInfo.labels;
 
       let activeThread: T3WorkflowTypes.AgentThread | undefined = payload.implementThreadId
@@ -311,6 +320,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           if (pr.state !== "OPEN") {
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }
+          linkedNumbers = extractClosingIssueNumbers(pr.body);
+          const refreshedIssues = yield* step(
+            `reload-linked-issues-${round}`,
+            { returns: LinkedIssuesInfoSchema },
+            loadLinkedIssuesForReview(policy, linkedNumbers),
+          );
+          linkedIssueContext =
+            typeof refreshedIssues === "string" ? refreshedIssues : refreshedIssues.context;
+          linkedIssueLabels =
+            typeof refreshedIssues === "string" ? [] : refreshedIssues.labels;
         }
 
         // 0. A PR whose net diff against base is empty (e.g. main already received the same work) has nothing

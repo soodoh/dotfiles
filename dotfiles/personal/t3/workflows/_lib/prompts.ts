@@ -1,6 +1,6 @@
 import type { CompletedSpecRecord, ProductDiffStats } from "./arch-review-state.ts";
-import { DEFAULT_SKILLS_DIR, type RepoPolicy } from "./config.ts";
-import type { GhIssueSummary, GhPrSummary } from "./github.ts";
+import { DEFAULT_SKILLS_DIR, isTrustedOperator, type RepoPolicy } from "./config.ts";
+import type { GhComment, GhIssueSummary, GhIssueWithComments, GhPrSummary } from "./github.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
 
 const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
@@ -132,6 +132,155 @@ Labels: ${issue.labels.join(", ") || "(none)"}
 ${issue.body || "(empty body)"}${extraContext ? `\n\n### Additional Operator / Prior Context\n${extraContext}` : ""}`;
 }
 
+export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
+
+export const WORKFLOW_COMMENT_PREFIXES = {
+  implementFailed: "Automated implementation failed and needs human attention:",
+  implementPausedBlocked: "Implementation paused (blocked):",
+  implementNoOutput: "Automated implementation produced no publishable changes:",
+  prePublishGuardBlocked: "Pre-publish guard blocked pushing branch",
+  subIssuesCreatedHeading: "### Sub-issues Created",
+} as const;
+
+function isWorkflowStatusComment(body: string): boolean {
+  const trimmed = body.trim();
+  if (/^#{1,6}\s+Run notes\b/i.test(trimmed)) return true;
+  return Object.values(WORKFLOW_COMMENT_PREFIXES).some((prefix) =>
+    trimmed.toLowerCase().startsWith(prefix.toLowerCase()),
+  );
+}
+
+function isTriageAgentBriefComment(body: string): boolean {
+  return /^(?:#{1,6}\s+Agent Brief\b|\*\*Agent Brief:?\*\*\s*$)/im.test(body);
+}
+
+function formatCommentHeader(comment: GhComment): string {
+  const authorLabel = comment.author ? `@${comment.author}` : "triage-bot";
+  return `_Comment by ${authorLabel} (${comment.createdAt}):_`;
+}
+
+function truncateMiddleWithNotice(
+  text: string,
+  maxChars: number,
+  ghCommentsCmd: string,
+): string {
+  if (text.length <= maxChars) return text;
+  const notice = `\n\n...[truncated; run \`${ghCommentsCmd}\` for full text]...\n\n`;
+  if (maxChars <= notice.length + 20) {
+    const compactNotice = `...[truncated; run \`${ghCommentsCmd}\`]`;
+    return compactNotice.slice(0, Math.max(0, maxChars));
+  }
+  const remaining = maxChars - notice.length;
+  const headLen = Math.ceil(remaining * 0.55);
+  const tailLen = remaining - headLen;
+  return `${text.slice(0, headLen)}${notice}${text.slice(text.length - tailLen)}`;
+}
+
+function renderRecentCommentsWithinBudget(
+  comments: ReadonlyArray<GhComment>,
+  maxChars: number,
+  ghCommentsCmd: string,
+): string {
+  const omissionNotice = `_(Earlier issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`;
+  const keptReversed: string[] = [];
+  let usedChars = 0;
+
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const comment = comments[i]!;
+    const entry = `${formatCommentHeader(comment)}\n${comment.body.trim()}`;
+    const sepChars = keptReversed.length > 0 ? 2 : 0;
+    const reserveForNotice = i > 0 ? omissionNotice.length + 2 : 0;
+
+    if (usedChars + sepChars + entry.length + reserveForNotice <= maxChars) {
+      keptReversed.push(entry);
+      usedChars += sepChars + entry.length;
+      continue;
+    }
+
+    if (keptReversed.length === 0) {
+      const available = Math.max(0, maxChars - reserveForNotice);
+      keptReversed.push(truncateMiddleWithNotice(entry, available, ghCommentsCmd));
+    }
+    break;
+  }
+
+  const chronological = keptReversed.reverse();
+  if (chronological.length < comments.length) {
+    return `${omissionNotice}\n\n${chronological.join("\n\n")}`;
+  }
+  return chronological.join("\n\n");
+}
+
+export function formatLinkedIssueContext(
+  policy: RepoPolicy,
+  issue: GhIssueWithComments,
+  options?: { readonly maxCommentChars?: number },
+): string {
+  const maxCommentChars = options?.maxCommentChars ?? MAX_LINKED_ISSUE_COMMENTS_CHARS;
+  const ghCommentsCmd = `gh issue view ${issue.number} -R ${policy.repo} --comments`;
+  const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
+  const relevantComments = issue.comments.filter(
+    (comment) =>
+      !comment.isMinimized &&
+      comment.body.trim().length > 0 &&
+      isTrustedOperator(comment.author, policy) &&
+      !isWorkflowStatusComment(comment.body),
+  );
+
+  if (relevantComments.length === 0) {
+    return `${header}\n\n_(No triage Agent Brief or issue comments.)_`;
+  }
+
+  let latestBriefIdx = -1;
+  for (let i = relevantComments.length - 1; i >= 0; i--) {
+    if (isTriageAgentBriefComment(relevantComments[i]!.body)) {
+      latestBriefIdx = i;
+      break;
+    }
+  }
+
+  if (latestBriefIdx === -1) {
+    const renderedComments = renderRecentCommentsWithinBudget(
+      relevantComments,
+      maxCommentChars,
+      ghCommentsCmd,
+    );
+    return `${header}\n\n##### Issue Comments\n${renderedComments}`;
+  }
+
+  const briefComment = relevantComments[latestBriefIdx]!;
+  const boundedBrief = truncateMiddleWithNotice(
+    briefComment.body.trim(),
+    maxCommentChars,
+    ghCommentsCmd,
+  );
+  const supersededNote =
+    latestBriefIdx > 0
+      ? `_(${latestBriefIdx} earlier comment(s) superseded by the Triage Agent Brief; run \`${ghCommentsCmd}\` for full thread.)_\n\n`
+      : "";
+  const sections = [header, `##### Triage Agent Brief\n${supersededNote}${boundedBrief}`];
+
+  const followUps = relevantComments.slice(latestBriefIdx + 1);
+  if (followUps.length > 0) {
+    const remainingBudget = maxCommentChars - boundedBrief.length;
+    const minFollowUpBudget = `_(Earlier issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`.length + 140;
+    if (remainingBudget >= minFollowUpBudget) {
+      const renderedFollowUps = renderRecentCommentsWithinBudget(
+        followUps,
+        remainingBudget,
+        ghCommentsCmd,
+      );
+      sections.push(`##### Follow-up Issue Comments\n${renderedFollowUps}`);
+    } else {
+      sections.push(
+        `##### Follow-up Issue Comments\n_(Follow-up issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`,
+      );
+    }
+  }
+
+  return sections.join("\n\n");
+}
+
 export function buildReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -153,6 +302,7 @@ Follow the \`code-review\` skill to review this PR read-only (do NOT modify file
 
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or \`scripts/review-diff.sh origin/${pr.baseRefName}\` when present) against repository standards and ticket requirements.
+- When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation notice indicates omitted text.
 - Emit:
   - \`verdict: "pass"\` when requirements, tests, edge cases, and quality bars are satisfied.
   - \`verdict: "changes"\` when concrete, actionable defects can be fixed automatically in the PR branch.
