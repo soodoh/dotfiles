@@ -33,6 +33,7 @@ import {
   MANAGED_REPOS,
   needsAutoTriage,
   parsePrNumberFromRunKey,
+  type RepoPolicy,
 } from "./workflows/_lib/config.ts";
 import {
   extractClosingIssueNumbers,
@@ -370,11 +371,17 @@ describe("t3 workflows config & guardrails", () => {
 });
 
 describe("t3 workflow prompt skill references", () => {
-  // The vendored catalog that target repos copy into `.agents/skills/`.
-  const catalogDir = path.join(import.meta.dirname, "..", "agents", "skills");
+  // The catalog that other target repos vendor; the dotfiles repo is the only one visible here.
+  const repoRoot = path.join(import.meta.dirname, "..", "..", "..");
+  const catalogDir = path.join(repoRoot, "dotfiles", "personal", "agents", "skills");
 
-  it("points every named stage skill at a SKILL.md that exists, and never asks the Skill tool to load a user-invoked-only skill", () => {
-    const policy = getRepoPolicy("openbudget")!;
+  it("points every managed repo's stage skills at a SKILL.md that exists, and never asks the Skill tool to load a user-invoked-only skill", () => {
+    for (const policy of MANAGED_REPOS) {
+      assertSkillReferences(policy);
+    }
+  });
+
+  function assertSkillReferences(policy: RepoPolicy) {
     const issue = {
       number: 419,
       title: "Spec",
@@ -437,21 +444,32 @@ describe("t3 workflow prompt skill references", () => {
     const isUserInvokedOnly = (name: string) =>
       /^disable-model-invocation:\s*true\s*$/m.test(fs.readFileSync(skillMd(name), "utf8"));
 
-    const pathRefs = [...briefs.matchAll(/\.agents\/skills\/([\w-]+)\/SKILL\.md/g)].map((m) => m[1]!);
-    assert.ok(pathRefs.length >= 5, "expected stage prompts to cite SKILL.md paths");
+    const dir = policy.skillsDir ?? ".agents/skills";
+    const escapedDir = dir.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+    const pathRefs = [...briefs.matchAll(new RegExp(`${escapedDir}/([\\w-]+)/SKILL\\.md`, "g"))].map(
+      (m) => m[1]!,
+    );
+    assert.ok(pathRefs.length >= 5, `${policy.id}: expected stage prompts to cite SKILL.md paths`);
     for (const name of pathRefs) {
-      assert.ok(fs.existsSync(skillMd(name)), `prompt cites missing skill ${name}`);
+      assert.ok(fs.existsSync(skillMd(name)), `${policy.id}: prompt cites missing skill ${name}`);
+      // The dotfiles repo is checked out here, so verify the cited path itself resolves.
+      if (policy.id === "dotfiles") {
+        assert.ok(
+          fs.existsSync(path.join(repoRoot, dir, name, "SKILL.md")),
+          `dotfiles: cited path ${dir}/${name}/SKILL.md does not exist in the repo`,
+        );
+      }
     }
 
     const invokeRefs = [...briefs.matchAll(/the `([\w-]+)` skill/g)].map((m) => m[1]!);
     for (const name of invokeRefs) {
-      assert.ok(fs.existsSync(skillMd(name)), `prompt names missing skill ${name}`);
+      assert.ok(fs.existsSync(skillMd(name)), `${policy.id}: prompt names missing skill ${name}`);
       assert.ok(
         !isUserInvokedOnly(name),
-        `prompt tells the agent to invoke ${name}, but it sets disable-model-invocation; cite its SKILL.md path instead`,
+        `${policy.id}: prompt tells the agent to invoke ${name}, but it sets disable-model-invocation; cite its SKILL.md path instead`,
       );
     }
-  });
+  }
 });
 
 describe("t3 workflows routing & usage caps", () => {
