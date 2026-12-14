@@ -146,6 +146,7 @@ export function buildReviewBrief(
 
 ## Stage: Code Review (${policy.repo}#${pr.number})
 Follow the \`code-review\` skill to review this PR read-only (do NOT modify files, commit, push, or post GitHub comments directly).${renovateNote}
+- Start both review sub-agents in one message with \`run_in_background: false\` (Claude \`Agent\`), or wait for them to finish (Codex \`spawn_agent\` then wait). Never end the turn while a sub-agent is running.
 
 - Inspect \`git diff origin/${pr.baseRefName}...origin/pr-${pr.number}\` (or the checked-out PR diff) against repository standards and ticket requirements.
 - Emit:

@@ -465,6 +465,9 @@ describe("t3 workflows config & guardrails", () => {
 
     const reviewBrief = buildReviewBrief(openfit, samplePr, ["apps/openfit/visual/components/__screenshots__/signal.visual.tsx/a.png"], "", false);
     assert.match(reviewBrief, /verdict: "pass"/);
+    // Background sub-agents lose their findings when the turn ends (#469).
+    assert.match(reviewBrief, /`run_in_background: false`/);
+    assert.match(reviewBrief, /Never end the turn while a sub-agent is running/);
     assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
   });
 
