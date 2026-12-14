@@ -1,24 +1,170 @@
 import { getRepoPolicy, isTrustedIssueAuthor, MAX_AUTO_TICKETS, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
-  clearWorkingLabel,
   commentOnIssue,
   createIssue,
   editIssueLabels,
+  getIssueRelations,
   viewIssue,
 } from "../github.ts";
 import { buildToTicketsPlanBrief } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
+  claimWorkingLabel,
+  clearWorkingLabelOnEnd,
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
+  releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
 
+export function buildChildTicketLabels(
+  ticket: { readonly strongTier: boolean },
+  parentLabels: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const labels: string[] = [WORKFLOW_LABELS.readyForAgent];
+  if (ticket.strongTier) labels.push(WORKFLOW_LABELS.tierStrong);
+  if (parentLabels.includes(WORKFLOW_LABELS.archReview)) {
+    labels.push(WORKFLOW_LABELS.archReview);
+  }
+  if (parentLabels.includes(WORKFLOW_LABELS.retro)) {
+    labels.push(WORKFLOW_LABELS.retro);
+  }
+  return labels;
+}
+
+const PARENT_SPEC_REF_PATTERN =
+  "[*_]{0,2}Parent\\s+spec[*_]{0,2}\\s*:[*_]{0,2}\\s*[*_`]{0,2}(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#(\\d+)[*_`]{0,2}";
+
+const PARENT_SPEC_LINE_RE = new RegExp(`^(?:[-*]\\s+)?${PARENT_SPEC_REF_PATTERN}\\s*$`, "i");
+
+function parsePositiveIssueNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const num = Number(raw);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function matchParentSpecLine(line: string): number | null {
+  const match = PARENT_SPEC_LINE_RE.exec(line.trim());
+  return parsePositiveIssueNumber(match?.[1]);
+}
+
+function extractAllInlineParentSpecNumbers(text: string): ReadonlyArray<number> {
+  const re = new RegExp(PARENT_SPEC_REF_PATTERN, "gi");
+  const nums: number[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const num = parsePositiveIssueNumber(match[1]);
+    if (num !== null) nums.push(num);
+  }
+  return nums;
+}
+
+export function extractParentSpecNumber(body: string): number | null {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const lineNum = matchParentSpecLine(lines[i] ?? "");
+    if (lineNum !== null) return lineNum;
+  }
+  const inline = extractAllInlineParentSpecNumbers(body);
+  return inline.length > 0 ? (inline[inline.length - 1] ?? null) : null;
+}
+
+export function formatChildTicketBody(body: string, parentIssueNumber: number): string {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1]?.trim() ?? "";
+    if (last.length === 0 || matchParentSpecLine(last) === parentIssueNumber) {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+
+  const cleaned = lines.join("\n").trim();
+  if (cleaned.length === 0) {
+    return `Parent spec: #${parentIssueNumber}`;
+  }
+  if (extractAllInlineParentSpecNumbers(cleaned).includes(parentIssueNumber)) {
+    return cleaned;
+  }
+  return `${cleaned}\n\nParent spec: #${parentIssueNumber}`;
+}
+
+export function orderDraftTickets<
+  T extends { readonly draftId: string; readonly blockedBy: ReadonlyArray<string> },
+>(tickets: ReadonlyArray<T>): ReadonlyArray<T> {
+  const byId = new Map<string, T>();
+  for (const ticket of tickets) {
+    if (!byId.has(ticket.draftId)) {
+      byId.set(ticket.draftId, ticket);
+    }
+  }
+
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const ordered: T[] = [];
+
+  const visit = (ticket: T) => {
+    if (visited.has(ticket.draftId) || visiting.has(ticket.draftId)) return;
+    visiting.add(ticket.draftId);
+    for (const depId of ticket.blockedBy) {
+      const dep = byId.get(depId);
+      if (dep && dep.draftId !== ticket.draftId) {
+        visit(dep);
+      }
+    }
+    visiting.delete(ticket.draftId);
+    visited.add(ticket.draftId);
+    ordered.push(ticket);
+  };
+
+  for (const ticket of tickets) {
+    visit(ticket);
+  }
+  const placed = new Set<T>(ordered);
+  for (const ticket of tickets) {
+    if (!placed.has(ticket)) ordered.push(ticket);
+  }
+  return ordered;
+}
+
+export function resolveChildTicketBlockers(input: {
+  readonly ticketBlockedBy: ReadonlyArray<string>;
+  readonly idMap: ReadonlyMap<string, number>;
+  readonly parentNumber: number;
+  readonly childNumber: number;
+  readonly parentOpenBlockers: ReadonlyArray<number>;
+}): ReadonlyArray<number> {
+  const intra = [
+    ...new Set(
+      input.ticketBlockedBy
+        .map((dep) => input.idMap.get(dep))
+        .filter(
+          (n): n is number =>
+            typeof n === "number" &&
+            n > 0 &&
+            n !== input.childNumber &&
+            n !== input.parentNumber,
+        ),
+    ),
+  ];
+  if (intra.length > 0) {
+    return intra;
+  }
+  return [
+    ...new Set(
+      input.parentOpenBlockers.filter(
+        (n) => n > 0 && n !== input.childNumber && n !== input.parentNumber,
+      ),
+    ),
+  ];
+}
+
 export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs } = T3;
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store } = T3;
 
   const DraftTicketSchema = Schema.Struct({
     draftId: Schema.String,
@@ -56,7 +202,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       asks: {
         tickets: "Approve ticket breakdown",
       },
-      onEnd: (payload) => clearWorkingLabel(payload.repo, payload.issueNumber),
+      onEnd: clearWorkingLabelOnEnd,
     },
     Effect.fn(function* (payload: IssueTargetPayload, run) {
       const policy = getRepoPolicy(payload.repo);
@@ -75,11 +221,36 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       if (issue.state !== "OPEN" || !isTrustedIssueAuthor(issue, policy)) {
         return yield* skip(`spec #${issue.number} not open or not authored by trusted operator`);
       }
+      if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) {
+        return yield* skip(`spec #${issue.number} is already split`);
+      }
+      if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
+        return yield* skip(`spec #${issue.number} already has agent-working label`);
+      }
+
+      const relations = yield* step(
+        "check-relations",
+        {
+          returns: Schema.Struct({
+            openBlockers: Schema.Array(Schema.Number),
+            subIssueCount: Schema.Number,
+          }),
+        },
+        getIssueRelations(policy.repo, issue.number),
+      );
+      if (relations.subIssueCount > 0) {
+        return yield* skip(`spec #${issue.number} already has ${relations.subIssueCount} sub-issues`);
+      }
+      if (relations.openBlockers.length > 0) {
+        return yield* skip(
+          `spec #${issue.number} is blocked by #${relations.openBlockers.join(", #")}`,
+        );
+      }
 
       yield* step(
         "mark-working",
         { returns: Schema.Void },
-        editIssueLabels(policy.repo, issue.number, { add: [WORKFLOW_LABELS.agentWorking] }),
+        claimWorkingLabel(policy.repo, issue.number, run.id),
       );
 
       // Pass 1: Draft vertical-slice tickets read-only (strong model).
@@ -111,9 +282,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         yield* step(
           "mark-plan-failed",
           { returns: Schema.Void },
-          editIssueLabels(policy.repo, issue.number, {
-            add: [WORKFLOW_LABELS.readyForHuman],
-            remove: [WORKFLOW_LABELS.agentWorking],
+          Effect.gen(function* () {
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [WORKFLOW_LABELS.agentWorking],
+            });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
         return yield* stop(`to-tickets planning failed: ${draftAttempt.reason}`);
@@ -135,9 +309,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         yield* step(
           "mark-waiting-approval",
           { returns: Schema.Void },
-          editIssueLabels(policy.repo, issue.number, {
-            add: [WORKFLOW_LABELS.agentWaiting],
-            remove: [WORKFLOW_LABELS.agentWorking],
+          Effect.gen(function* () {
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.agentWaiting],
+              remove: [WORKFLOW_LABELS.agentWorking],
+            });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
 
@@ -166,72 +343,124 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         }
       }
 
-      // Pass 2: Deterministically create sub-issues in dependency order and wire blocking edges.
-      const created = yield* step(
-        "create-sub-issues",
+      // Pass 2: Re-verify live parent state/relations (after up to 7 days waiting on approval),
+      // then create and link sub-issues in per-ticket durable steps so retries replay only linking.
+      const parentBeforeCreate = yield* step(
+        "load-parent-before-create",
         {
-          returns: Schema.Array(
-            Schema.Struct({
-              draftId: Schema.String,
-              number: Schema.Number,
-              url: Schema.String,
-              unblocked: Schema.Boolean,
-            }),
-          ),
+          returns: Schema.Struct({
+            state: Schema.String,
+            labels: Schema.Array(Schema.String),
+            openBlockers: Schema.Array(Schema.Number),
+            subIssueCount: Schema.Number,
+          }),
         },
         Effect.gen(function* () {
-          const idMap = new Map<string, number>();
-          const results: Array<{
-            readonly draftId: string;
-            readonly number: number;
-            readonly url: string;
-            readonly unblocked: boolean;
-          }> = [];
+          const liveParent = yield* viewIssue(policy.repo, issue.number);
+          const rel = yield* getIssueRelations(policy.repo, issue.number);
+          return {
+            state: liveParent.state,
+            labels: liveParent.labels,
+            openBlockers: rel.openBlockers,
+            subIssueCount: rel.subIssueCount,
+          };
+        }),
+      );
 
-          for (const ticket of plan.tickets) {
-            const labels: string[] = [];
-            if (ticket.strongTier) labels.push(WORKFLOW_LABELS.tierStrong);
-            if (issue.labels.includes(WORKFLOW_LABELS.archReview)) {
-              labels.push(WORKFLOW_LABELS.archReview);
-            }
-            if (issue.labels.includes(WORKFLOW_LABELS.retro)) {
-              labels.push(WORKFLOW_LABELS.retro);
-            }
+      if (
+        parentBeforeCreate.state !== "OPEN" ||
+        parentBeforeCreate.labels.includes(WORKFLOW_LABELS.specSplit) ||
+        parentBeforeCreate.subIssueCount > 0
+      ) {
+        if (parentBeforeCreate.labels.includes(WORKFLOW_LABELS.agentWaiting)) {
+          yield* step(
+            "clear-waiting-already-split",
+            { returns: Schema.Void },
+            editIssueLabels(policy.repo, issue.number, {
+              remove: [WORKFLOW_LABELS.agentWaiting],
+            }),
+          );
+        }
+        const reason =
+          parentBeforeCreate.state !== "OPEN"
+            ? `spec #${issue.number} is ${parentBeforeCreate.state}`
+            : parentBeforeCreate.subIssueCount > 0
+              ? `spec #${issue.number} already has ${parentBeforeCreate.subIssueCount} sub-issues`
+              : `spec #${issue.number} is already split`;
+        return yield* skip(reason);
+      }
 
-            const createdIssue = yield* createIssue(policy.repo, {
-              title: ticket.title,
-              body: `${ticket.body}\n\nParent spec: #${issue.number}`,
-              labels,
-            });
-            idMap.set(ticket.draftId, createdIssue.number);
+      const orderedTickets = orderDraftTickets(plan.tickets);
+      const idMap = new Map<string, number>();
+      const created: Array<{
+        readonly draftId: string;
+        readonly number: number;
+        readonly url: string;
+        readonly unblocked: boolean;
+      }> = [];
 
-            const blockerNumbers = ticket.blockedBy
-              .map((dep) => idMap.get(dep))
-              .filter((n): n is number => typeof n === "number" && n > 0 && n !== createdIssue.number);
+      for (let idx = 0; idx < orderedTickets.length; idx++) {
+        const ticket = orderedTickets[idx]!;
+        const labels = buildChildTicketLabels(ticket, parentBeforeCreate.labels);
+        const createdIssue = yield* step(
+          `create-sub-issue-${idx}`,
+          {
+            returns: Schema.Struct({
+              number: Schema.Number,
+              url: Schema.String,
+            }),
+          },
+          createIssue(policy.repo, {
+            title: ticket.title,
+            body: formatChildTicketBody(ticket.body, issue.number),
+            labels,
+          }),
+        );
+        idMap.set(ticket.draftId, createdIssue.number);
 
+        const blockerNumbers = resolveChildTicketBlockers({
+          ticketBlockedBy: ticket.blockedBy,
+          idMap,
+          parentNumber: issue.number,
+          childNumber: createdIssue.number,
+          parentOpenBlockers: parentBeforeCreate.openBlockers,
+        });
+
+        const quarantineKey = `quarantined-child/${policy.repo}#${createdIssue.number}`;
+        yield* step(
+          `wire-sub-issue-${idx}`,
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            const quarantineEntry = store.entry(quarantineKey, Schema.Boolean);
             yield* addSubIssueAndBlockers(
               policy.repo,
               issue.number,
               createdIssue.number,
               blockerNumbers,
+              {
+                quarantineOnFailure: blockerNumbers.length > 0,
+                onQuarantined:
+                  blockerNumbers.length > 0 ? quarantineEntry.set(true) : undefined,
+              },
             );
+            const wasQuarantined = yield* quarantineEntry.get;
+            if (Option.isSome(wasQuarantined) && wasQuarantined.value) {
+              yield* editIssueLabels(policy.repo, createdIssue.number, {
+                add: [WORKFLOW_LABELS.readyForAgent],
+                remove: [WORKFLOW_LABELS.readyForHuman],
+              });
+              yield* quarantineEntry.delete;
+            }
+          }),
+        );
 
-            // Attach ready-for-agent ONLY after blocking edges are wired.
-            yield* editIssueLabels(policy.repo, createdIssue.number, {
-              add: [WORKFLOW_LABELS.readyForAgent],
-            });
-
-            results.push({
-              draftId: ticket.draftId,
-              number: createdIssue.number,
-              url: createdIssue.url,
-              unblocked: blockerNumbers.length === 0,
-            });
-          }
-
-          return results;
-        }),
-      );
+        created.push({
+          draftId: ticket.draftId,
+          number: createdIssue.number,
+          url: createdIssue.url,
+          unblocked: blockerNumbers.length === 0,
+        });
+      }
 
       yield* step(
         "post-created-summary",
@@ -246,12 +475,14 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             `### Sub-issues Created\n\n${lines.join("\n")}`,
           );
           yield* editIssueLabels(policy.repo, issue.number, {
+            add: [WORKFLOW_LABELS.specSplit],
             remove: [
               WORKFLOW_LABELS.readyForAgent,
               WORKFLOW_LABELS.agentWorking,
               WORKFLOW_LABELS.agentWaiting,
             ],
           });
+          yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
         }),
       );
 

@@ -2,10 +2,11 @@ import {
   findProtectedPaths,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
+  needsAutoTriage,
   type RepoPolicy,
   WORKFLOW_LABELS,
 } from "./config.ts";
-import { runGh, runGhJson, runGit } from "./exec.ts";
+import { type ExecResult, runGh, runGhJson, runGit } from "./exec.ts";
 
 export interface GhIssueSummary {
   readonly number: number;
@@ -316,6 +317,34 @@ export function listIssueComments(
   });
 }
 
+function runGhWithMissingLabelCreation(
+  repo: string,
+  args: ReadonlyArray<string>,
+  labels: ReadonlyArray<string>,
+  errorContext: string,
+): T3WorkflowTypes.Effect<ExecResult> {
+  return Effect.gen(function* () {
+    if (labels.length === 0) {
+      return yield* runGh(args);
+    }
+    const first = yield* runGh(args, { allowFailure: true });
+    if (first.exitCode === 0) {
+      return first;
+    }
+    const detail = `${first.stderr}\n${first.stdout}`;
+    if (/not found/i.test(detail)) {
+      for (const label of labels) {
+        yield* runGh(
+          ["label", "create", label, "-R", repo, "--color", "5319E7", "--force"],
+          { allowFailure: true },
+        );
+      }
+      return yield* runGh(args);
+    }
+    return yield* Effect.fail(new Error(`${errorContext}: ${detail.trim()}`));
+  });
+}
+
 export function editIssueLabels(
   repo: string,
   number: number,
@@ -338,23 +367,12 @@ export function editIssueLabels(
     if (toAdd.length > 0) {
       const addArgs = ["issue", "edit", String(number), "-R", repo];
       for (const label of toAdd) addArgs.push("--add-label", label);
-      const first = yield* runGh(addArgs, { allowFailure: true });
-      if (first.exitCode !== 0) {
-        const detail = `${first.stderr}\n${first.stdout}`;
-        if (/not found/i.test(detail)) {
-          for (const label of toAdd) {
-            yield* runGh(
-              ["label", "create", label, "-R", repo, "--color", "5319E7", "--force"],
-              { allowFailure: true },
-            );
-          }
-          yield* runGh(addArgs);
-        } else {
-          return yield* Effect.fail(
-            new Error(`Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}: ${detail.trim()}`),
-          );
-        }
-      }
+      yield* runGhWithMissingLabelCreation(
+        repo,
+        addArgs,
+        toAdd,
+        `Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}`,
+      );
     }
   });
 }
@@ -391,6 +409,7 @@ export function createIssue(
   },
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string }> {
   return Effect.gen(function* () {
+    const labels = [...new Set(input.labels ?? [])].filter((l) => l.length > 0);
     const args = [
       "issue",
       "create",
@@ -401,10 +420,17 @@ export function createIssue(
       "--body",
       input.body,
     ];
-    for (const label of input.labels ?? []) {
+    for (const label of labels) {
       args.push("--label", label);
     }
-    const res = yield* runGh(args);
+
+    const res = yield* runGhWithMissingLabelCreation(
+      repo,
+      args,
+      labels,
+      `Failed to create issue in ${repo}`,
+    );
+
     const url = res.stdout.trim().split("\n").pop()?.trim() ?? "";
     const match = /\/issues\/(\d+)$/.exec(url);
     const number = match ? Number(match[1]) : 0;
@@ -417,17 +443,19 @@ export interface IssueRelations {
   readonly subIssueCount: number;
 }
 
-/**
- * Queries both open `blockedBy` dependencies and `subIssuesSummary.total` in one GraphQL call.
- * Fails open to `{ openBlockers: [], subIssueCount: 0 }` if the API does not expose them.
- */
-export function getIssueRelations(
+type IssueRelationsAttempt =
+  | { readonly ok: true; readonly value: IssueRelations }
+  | { readonly ok: false; readonly reason: string };
+
+function queryIssueRelationsAttempt(
   repo: string,
   number: number,
-): T3WorkflowTypes.Effect<IssueRelations> {
+): T3WorkflowTypes.Effect<IssueRelationsAttempt> {
   return Effect.gen(function* () {
     const [owner, name] = repo.split("/");
-    if (!owner || !name) return { openBlockers: [], subIssueCount: 0 };
+    if (!owner || !name) {
+      return { ok: false, reason: `Invalid repository '${repo}'` };
+    }
     const query = `
       query($owner: String!, $name: String!, $number: Int!) {
         repository(owner: $owner, name: $name) {
@@ -459,7 +487,12 @@ export function getIssueRelations(
       ],
       { allowFailure: true },
     );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return { openBlockers: [], subIssueCount: 0 };
+    if (res.exitCode !== 0 || !res.stdout.trim()) {
+      return {
+        ok: false,
+        reason: `Unable to query issue relations for ${repo}#${number}: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      };
+    }
     try {
       const parsed = JSON.parse(res.stdout) as {
         readonly data?: {
@@ -467,21 +500,145 @@ export function getIssueRelations(
             readonly issue?: {
               readonly blockedBy?: {
                 readonly nodes?: ReadonlyArray<{ readonly number: number; readonly state: string }>;
-              };
+              } | null;
               readonly subIssuesSummary?: { readonly total?: number } | null;
-            };
-          };
+            } | null;
+          } | null;
         };
+        readonly errors?: ReadonlyArray<{ readonly message?: string }>;
       };
       const issueNode = parsed.data?.repository?.issue;
-      const nodes = issueNode?.blockedBy?.nodes ?? [];
+      if ((parsed.errors?.length ?? 0) > 0 || !issueNode) {
+        const errMsg = (parsed.errors ?? [])
+          .map((e) => e.message ?? "")
+          .filter((m) => m.length > 0)
+          .join("; ");
+        return {
+          ok: false,
+          reason: `Unable to read issue relations for ${repo}#${number}${errMsg ? `: ${errMsg}` : ""}`,
+        };
+      }
+      const nodes = issueNode.blockedBy?.nodes ?? [];
       return {
-        openBlockers: nodes.filter((n) => n.state === "OPEN").map((n) => n.number),
-        subIssueCount: issueNode?.subIssuesSummary?.total ?? 0,
+        ok: true,
+        value: {
+          openBlockers: nodes.filter((n) => n.state === "OPEN").map((n) => n.number),
+          subIssueCount: issueNode.subIssuesSummary?.total ?? 0,
+        },
       };
-    } catch {
-      return { openBlockers: [], subIssueCount: 0 };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `Malformed GraphQL response for ${repo}#${number}: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
+  });
+}
+
+/**
+ * Queries both open `blockedBy` dependencies and `subIssuesSummary.total` in one GraphQL call.
+ * Fails closed on CLI/network/GraphQL errors (including partial GraphQL `errors[]`) so transient
+ * GitHub failures never treat blocked tickets as unblocked or split parent specs as having zero sub-issues.
+ */
+export function getIssueRelations(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<IssueRelations> {
+  return Effect.gen(function* () {
+    const attempt = yield* queryIssueRelationsAttempt(repo, number);
+    if (!attempt.ok) {
+      return yield* Effect.fail(new Error(attempt.reason));
+    }
+    return attempt.value;
+  });
+}
+
+/**
+ * Per-issue isolated variant for batch loops (`dispatcher`, `sweep`, `pr-lifecycle`): returns
+ * `null` on transient API/GraphQL failures so callers fail closed for that single issue without
+ * aborting remaining issues, PRs, or repositories in the batch.
+ */
+export function tryGetIssueRelations(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<IssueRelations | null> {
+  return Effect.gen(function* () {
+    const attempt = yield* queryIssueRelationsAttempt(repo, number);
+    return attempt.ok ? attempt.value : null;
+  });
+}
+
+export interface LiveTriageState {
+  readonly issue: GhIssueSummary;
+  readonly subIssueCount: number;
+  readonly eligible: boolean;
+}
+
+/**
+ * Fetches live GitHub issue labels/state and (when not explicitly labeled `needs-triage`)
+ * `subIssuesSummary.total` to determine whether an issue currently qualifies for `triage`.
+ */
+export function loadLiveTriageState(
+  repo: string,
+  issueNumber: number,
+): T3WorkflowTypes.Effect<LiveTriageState> {
+  return Effect.gen(function* () {
+    const issue = yield* viewIssue(repo, issueNumber);
+    if (issue.state !== "OPEN" || !needsAutoTriage(issue)) {
+      return { issue, subIssueCount: 0, eligible: false };
+    }
+    if (issue.labels.includes(WORKFLOW_LABELS.needsTriage)) {
+      return { issue, subIssueCount: 0, eligible: true };
+    }
+    const relations = yield* getIssueRelations(repo, issue.number);
+    const eligible = needsAutoTriage({ ...issue, subIssueCount: relations.subIssueCount });
+    return { issue, subIssueCount: relations.subIssueCount, eligible };
+  });
+}
+
+/**
+ * Per-issue isolated variant of `loadLiveTriageState` for `dispatcher` batch polling: returns
+ * `null` on transient API/GraphQL errors so a single failing issue neither fails open into `triage`
+ * nor aborts polling of remaining issues/PRs.
+ */
+export function tryLoadLiveTriageState(
+  repo: string,
+  issueNumber: number,
+): T3WorkflowTypes.Effect<LiveTriageState | null> {
+  return Effect.gen(function* () {
+    const viewRes = yield* runGh(
+      [
+        "issue",
+        "view",
+        String(issueNumber),
+        "-R",
+        repo,
+        "--json",
+        "number,title,body,url,state,author,labels,updatedAt,createdAt",
+      ],
+      { allowFailure: true },
+    );
+    if (viewRes.exitCode !== 0 || !viewRes.stdout.trim()) {
+      return null;
+    }
+    let issue: GhIssueSummary;
+    try {
+      issue = normalizeIssue(JSON.parse(viewRes.stdout) as RawGhIssue);
+    } catch {
+      return null;
+    }
+    if (issue.state !== "OPEN" || !needsAutoTriage(issue)) {
+      return { issue, subIssueCount: 0, eligible: false };
+    }
+    if (issue.labels.includes(WORKFLOW_LABELS.needsTriage)) {
+      return { issue, subIssueCount: 0, eligible: true };
+    }
+    const relations = yield* tryGetIssueRelations(repo, issue.number);
+    if (!relations) {
+      return null;
+    }
+    const eligible = needsAutoTriage({ ...issue, subIssueCount: relations.subIssueCount });
+    return { issue, subIssueCount: relations.subIssueCount, eligible };
   });
 }
 
@@ -691,17 +848,44 @@ export function readGitLogNumstatAndAdded(
   });
 }
 
+export function isIdempotentLinkError(detail: string): boolean {
+  return (
+    /\b(?:422|unprocessable)\b/i.test(detail) &&
+    /\b(?:already|duplicat(?:e|ed|ing)|exists)\b/i.test(detail)
+  );
+}
+
 export function addSubIssueAndBlockers(
   repo: string,
   parentNumber: number,
   childNumber: number,
   blockedByNumbers: ReadonlyArray<number>,
+  options?: {
+    readonly quarantineOnFailure?: boolean;
+    readonly onQuarantined?: T3WorkflowTypes.Effect<void>;
+  },
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
     const [owner, name] = repo.split("/");
-    if (!owner || !name) return;
+    if (!owner || !name) {
+      return yield* Effect.fail(new Error(`Invalid repository '${repo}'`));
+    }
 
-    const getId = (issueNum: number) =>
+    const quarantineAndFail = (message: string): T3WorkflowTypes.Effect<never> =>
+      Effect.gen(function* () {
+        if (options?.quarantineOnFailure) {
+          if (options.onQuarantined) {
+            yield* options.onQuarantined;
+          }
+          yield* editIssueLabels(repo, childNumber, {
+            add: [WORKFLOW_LABELS.readyForHuman],
+            remove: [WORKFLOW_LABELS.readyForAgent],
+          });
+        }
+        return yield* Effect.fail(new Error(message));
+      });
+
+    const getId = (issueNum: number): T3WorkflowTypes.Effect<{ readonly id: number; readonly detail: string }> =>
       Effect.gen(function* () {
         const out = yield* runGh(
           [
@@ -712,39 +896,67 @@ export function addSubIssueAndBlockers(
           ],
           { allowFailure: true },
         );
-        return out.exitCode === 0 ? Number(out.stdout.trim()) : 0;
+        const id = out.exitCode === 0 ? Number(out.stdout.trim()) : 0;
+        return {
+          id: Number.isFinite(id) && id > 0 ? id : 0,
+          detail: `${out.stderr}\n${out.stdout}`.trim() || `exit ${out.exitCode}`,
+        };
       });
 
-    const childId = yield* getId(childNumber);
-    if (parentNumber > 0 && childId > 0) {
-      yield* runGh(
+    if (parentNumber > 0) {
+      const childLookup = yield* getId(childNumber);
+      if (childLookup.id <= 0) {
+        return yield* quarantineAndFail(
+          `Failed to resolve database ID for sub-issue ${repo}#${childNumber}: ${childLookup.detail}`,
+        );
+      }
+      const subRes = yield* runGh(
         [
           "api",
           "--method",
           "POST",
           `repos/${owner}/${name}/issues/${parentNumber}/sub_issues`,
           "-F",
-          `sub_issue_id=${childId}`,
+          `sub_issue_id=${childLookup.id}`,
         ],
         { allowFailure: true },
       );
+      if (subRes.exitCode !== 0) {
+        const detail = `${subRes.stderr}\n${subRes.stdout}`.trim();
+        if (!isIdempotentLinkError(detail)) {
+          return yield* quarantineAndFail(
+            `Failed to attach ${repo}#${childNumber} as sub-issue of #${parentNumber}: ${detail || `exit ${subRes.exitCode}`}`,
+          );
+        }
+      }
     }
 
     for (const blockerNum of blockedByNumbers) {
       if (blockerNum === childNumber) continue;
-      const blockerId = yield* getId(blockerNum);
-      if (blockerId > 0) {
-        yield* runGh(
-          [
-            "api",
-            "--method",
-            "POST",
-            `repos/${owner}/${name}/issues/${childNumber}/dependencies/blocked_by`,
-            "-F",
-            `issue_id=${blockerId}`,
-          ],
-          { allowFailure: true },
+      const blockerLookup = yield* getId(blockerNum);
+      if (blockerLookup.id <= 0) {
+        return yield* quarantineAndFail(
+          `Failed to resolve blocker database ID for ${repo}#${blockerNum} (blocking #${childNumber}): ${blockerLookup.detail}`,
         );
+      }
+      const blkRes = yield* runGh(
+        [
+          "api",
+          "--method",
+          "POST",
+          `repos/${owner}/${name}/issues/${childNumber}/dependencies/blocked_by`,
+          "-F",
+          `issue_id=${blockerLookup.id}`,
+        ],
+        { allowFailure: true },
+      );
+      if (blkRes.exitCode !== 0) {
+        const detail = `${blkRes.stderr}\n${blkRes.stdout}`.trim();
+        if (!isIdempotentLinkError(detail)) {
+          return yield* quarantineAndFail(
+            `Failed to wire blocked_by #${blockerNum} on ${repo}#${childNumber}: ${detail || `exit ${blkRes.exitCode}`}`,
+          );
+        }
       }
     }
   });

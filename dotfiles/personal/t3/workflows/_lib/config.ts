@@ -50,6 +50,7 @@ export const WORKFLOW_LABELS = {
   wontfix: "wontfix",
   spec: "spec",
   specConfirm: "spec:confirm",
+  specSplit: "spec:split",
   retro: "retro",
   archReview: "arch-review",
   tierStrong: "tier:strong",
@@ -114,6 +115,7 @@ export const WORKFLOW_ROLE_LABELS: ReadonlyArray<string> = [
   WORKFLOW_LABELS.agentWorking,
   WORKFLOW_LABELS.agentWaiting,
   WORKFLOW_LABELS.wontfix,
+  WORKFLOW_LABELS.specSplit,
 ];
 
 export function hasTriagedRole(labels: ReadonlyArray<string>): boolean {
@@ -122,19 +124,21 @@ export function hasTriagedRole(labels: ReadonlyArray<string>): boolean {
     labels.includes(WORKFLOW_LABELS.readyForAgent) ||
     labels.includes(WORKFLOW_LABELS.readyForHuman) ||
     labels.includes(WORKFLOW_LABELS.needsInfo) ||
-    labels.includes(WORKFLOW_LABELS.wontfix)
+    labels.includes(WORKFLOW_LABELS.wontfix) ||
+    labels.includes(WORKFLOW_LABELS.specSplit)
   );
 }
 
 /**
- * Returns true when an open issue should be picked up by `aw-triage`:
+ * Returns true when an open issue should be picked up by `triage`:
  * - Explicitly labeled `needs-triage` (and not already working/waiting), OR
- * - Newly opened without any workflow role label or `wayfinder:*` HITL label
+ * - Newly opened without any workflow role label, `wayfinder:*` HITL label, or existing sub-issues
  *   (excluding Renovate's Dependency Dashboard).
  */
 export function needsAutoTriage(issue: {
   readonly labels: ReadonlyArray<string>;
   readonly author: string;
+  readonly subIssueCount?: number;
 }): boolean {
   if (
     issue.labels.includes(WORKFLOW_LABELS.agentWorking) ||
@@ -144,6 +148,9 @@ export function needsAutoTriage(issue: {
   }
   if (issue.labels.includes(WORKFLOW_LABELS.needsTriage)) {
     return true;
+  }
+  if ((issue.subIssueCount ?? 0) > 0) {
+    return false;
   }
   if (isRenovateBot(issue.author)) {
     return false;
@@ -341,10 +348,14 @@ export function isTrustedIssueAuthor(
 }
 
 /**
- * Extracts the PR number from a `pr-lifecycle` idempotency key (`pr/<owner>/<repo>#<num>/<sha>`).
+ * Extracts the issue number from an issue-stage idempotency key (`<stage>/<owner>/<repo>#<num>/...`).
  */
-export function parsePrNumberFromRunKey(key: string, repo: string): number | null {
-  const prefix = `pr/${repo}#`;
+export function parseIssueNumberFromRunKey(
+  key: string,
+  stage: string,
+  repo: string,
+): number | null {
+  const prefix = `${stage}/${repo}#`;
   if (!key.startsWith(prefix)) return null;
   const rest = key.slice(prefix.length);
   const slashIdx = rest.indexOf("/");
@@ -352,6 +363,13 @@ export function parsePrNumberFromRunKey(key: string, repo: string): number | nul
   if (!/^\d+$/.test(numStr)) return null;
   const num = Number(numStr);
   return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+/**
+ * Extracts the PR number from a `pr-lifecycle` idempotency key (`pr/<owner>/<repo>#<num>/<sha>`).
+ */
+export function parsePrNumberFromRunKey(key: string, repo: string): number | null {
+  return parseIssueNumberFromRunKey(key, "pr", repo);
 }
 
 /**

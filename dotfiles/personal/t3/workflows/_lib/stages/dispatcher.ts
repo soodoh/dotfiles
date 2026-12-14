@@ -7,16 +7,15 @@ import {
 } from "../config.ts";
 import {
   findOpenPrForIssue,
-  getIssueRelations,
+  type GhIssueSummary,
   getPrState,
   listOpenIssues,
   listOpenPrs,
+  tryGetIssueRelations,
+  tryLoadLiveTriageState,
 } from "../github.ts";
-import type { WorkflowRegistry } from "./shared.ts";
-
-function isActiveStatus(status: T3WorkflowTypes.RunSummary["status"]): boolean {
-  return status === "running" || status === "waiting" || status === "paused";
-}
+import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
+import { extractParentSpecNumber } from "./to-tickets.ts";
 
 export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, every, skip, start, runs, cancel, store, Tick } = T3;
@@ -63,8 +62,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
           for (const policy of enabledRepos) {
             const openIssues = yield* listOpenIssues(policy.repo, undefined, 50);
+            const liveIssuesByNumber = new Map<number, GhIssueSummary>();
 
-            // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label).
+            // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label or sub-issues).
             if (policy.autoTriage && registry.triage) {
               for (const issue of openIssues) {
                 if (!needsAutoTriage(issue)) continue;
@@ -74,28 +74,54 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                   keyPrefix: prefix,
                   limit: 10,
                 });
-                const key = `${prefix}${issue.updatedAt}`;
-                if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
+                const snapshotKey = `${prefix}${issue.updatedAt}`;
+                if (existing.some((r) => isActiveStatus(r.status) || r.key === snapshotKey)) {
+                  continue;
+                }
+
+                // Re-check live GitHub labels and sub-issue count before dispatching triage so
+                // decomposed parent specs (`subIssuesSummary.total > 0`) and freshly labeled child
+                // tickets never race into triage from a lagging `issue list` snapshot.
+                const liveTriage = yield* tryLoadLiveTriageState(policy.repo, issue.number);
+                if (!liveTriage) continue;
+                liveIssuesByNumber.set(issue.number, liveTriage.issue);
+                if (!liveTriage.eligible) continue;
+
+                const liveKey = `${prefix}${liveTriage.issue.updatedAt}`;
+                if (existing.some((r) => isActiveStatus(r.status) || r.key === liveKey)) continue;
 
                 yield* start(
                   registry.triage,
-                  { repo: policy.repo, issueNumber: issue.number, reason: "poll" },
-                  { key, subject: issue.url },
+                  { repo: policy.repo, issueNumber: liveTriage.issue.number, reason: "poll" },
+                  { key: liveKey, subject: liveTriage.issue.url },
                 );
                 triageStarted++;
               }
             }
 
             // 2. Issues ready for agent (`ready-for-agent`): specs -> to-tickets, tasks -> implement.
-            const readyIssues = openIssues.filter((issue) =>
-              issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
+            const inFlightParentSpecs = yield* findInFlightToTicketsParents(policy.repo, registry);
+
+            const effectiveOpenIssues = openIssues.map(
+              (issue) => liveIssuesByNumber.get(issue.number) ?? issue,
+            );
+            const readyIssues = effectiveOpenIssues.filter(
+              (issue) =>
+                issue.state === "OPEN" && issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
             );
             for (const issue of readyIssues) {
               if (!isTrustedIssueAuthor(issue, policy)) continue;
+              if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
 
-              const relations = yield* getIssueRelations(policy.repo, issue.number);
+              // Defer child tickets while their parent's `to-tickets` run is still running/paused
+              // and wiring `blocked_by` edges (`to-tickets` queues unblocked children itself).
+              const parentSpecNum = extractParentSpecNumber(issue.body);
+              if (parentSpecNum !== null && inFlightParentSpecs.has(parentSpecNum)) continue;
+
+              const relations = yield* tryGetIssueRelations(policy.repo, issue.number);
+              if (!relations) continue;
               // Never run monolithic implement or re-split a parent spec that already has sub-issues,
               // and wait until open blockers resolve before decomposing specs or implementing tasks.
               if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
