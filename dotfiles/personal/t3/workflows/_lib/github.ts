@@ -128,6 +128,33 @@ export function extractClosingIssueNumbers(text: string): ReadonlyArray<number> 
   return [...found];
 }
 
+export interface MergedPrSummary {
+  readonly number: number;
+  readonly url: string;
+  readonly body: string;
+  readonly mergedAt: string;
+}
+
+/**
+ * Most recently merged PR (other than `selfNumber`) whose body closes any of `issueNumbers`.
+ * Used to attribute an empty-diff PR to the PR that already delivered its work.
+ */
+export function findSupersedingMergedPr(
+  candidates: ReadonlyArray<MergedPrSummary>,
+  issueNumbers: ReadonlyArray<number>,
+  selfNumber: number,
+): MergedPrSummary | null {
+  if (issueNumbers.length === 0) return null;
+  const wanted = new Set(issueNumbers);
+  let best: MergedPrSummary | null = null;
+  for (const candidate of candidates) {
+    if (candidate.number === selfNumber) continue;
+    if (!extractClosingIssueNumbers(candidate.body).some((n) => wanted.has(n))) continue;
+    if (best === null || candidate.mergedAt > best.mergedAt) best = candidate;
+  }
+  return best;
+}
+
 export function extractPatchIdHash(stdout: string): string {
   const lines = stdout
     .split("\n")
@@ -756,6 +783,60 @@ export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhP
       "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
     ]);
     return normalizePr(raw);
+  });
+}
+
+export function listRecentMergedPrs(
+  repo: string,
+  limit = 100,
+): T3WorkflowTypes.Effect<ReadonlyArray<MergedPrSummary>> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<
+      ReadonlyArray<{
+        readonly number: number;
+        readonly url: string;
+        readonly body?: string | null;
+        readonly mergedAt?: string | null;
+      }>
+    >([
+      "pr",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "merged",
+      "--limit",
+      String(limit),
+      "--json",
+      "number,url,body,mergedAt",
+    ]);
+    return raw.map((p) => ({
+      number: p.number,
+      url: p.url,
+      body: p.body ?? "",
+      mergedAt: p.mergedAt ?? "",
+    }));
+  });
+}
+
+/**
+ * True only when the PR's net diff against its base branch is provably empty
+ * (`git diff --quiet` exit 0). Any fetch/diff failure returns false so the normal lifecycle proceeds.
+ */
+export function isPrDiffEmpty(policy: RepoPolicy, pr: GhPrSummary): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const base = pr.baseRefName || policy.defaultBranch;
+    const prRef = `refs/remotes/origin/pr-${pr.number}`;
+    const fetched = yield* runGit(
+      policy.projectPath,
+      ["fetch", "origin", base, `+refs/pull/${pr.number}/head:${prRef}`],
+      { allowFailure: true },
+    );
+    if (fetched.exitCode !== 0) return false;
+    const diff = yield* runGit(policy.projectPath, ["diff", "--quiet", `origin/${base}...${prRef}`], {
+      allowFailure: true,
+    });
+    return diff.exitCode === 0;
   });
 }
 
