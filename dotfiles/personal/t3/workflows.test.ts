@@ -53,6 +53,7 @@ import {
   type ProviderUsageReading,
   ROUTE_CATALOG,
 } from "./workflows/_lib/routing.ts";
+import { buildEscalationChoices } from "./workflows/_lib/stages/pr-lifecycle.ts";
 import { runAgentWithFallback } from "./workflows/_lib/stages/shared.ts";
 import {
   findingFingerprint,
@@ -332,6 +333,28 @@ describe("t3 workflows config & guardrails", () => {
     const reviewBrief = buildReviewBrief(openfit, samplePr, ["apps/openfit/visual/components/__screenshots__/signal.visual.tsx/a.png"], "", false);
     assert.match(reviewBrief, /verdict: "pass"/);
     assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
+  });
+
+  it("exposes one-click grant_round on trusted PR escalations and omits it for untrusted PRs", () => {
+    for (const kind of ["conflict", "ci", "review"] as const) {
+      const trustedChoices = buildEscalationChoices(kind, true);
+      assert.equal(trustedChoices[0]?.value, "grant_round");
+      assert.equal(trustedChoices[0]?.requireReason, undefined);
+
+      const untrustedChoices = buildEscalationChoices(kind, false);
+      assert.equal(
+        untrustedChoices.some((c) => c.value === "grant_round"),
+        false,
+      );
+      assert.ok(untrustedChoices.some((c) => c.value === "retry"));
+      assert.ok(untrustedChoices.some((c) => c.value === "hold"));
+    }
+
+    assert.ok(buildEscalationChoices("review", true).some((c) => c.value === "merge"));
+    assert.equal(
+      buildEscalationChoices("ci", true).some((c) => c.value === "merge"),
+      false,
+    );
   });
 });
 

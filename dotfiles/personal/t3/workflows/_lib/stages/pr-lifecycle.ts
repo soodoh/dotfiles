@@ -39,6 +39,41 @@ import {
   type WorkflowRegistry,
 } from "./shared.ts";
 
+export type EscalationKind = "conflict" | "ci" | "review";
+
+export function buildEscalationChoices(
+  kind: EscalationKind,
+  canGrantAgentRound: boolean,
+): ReadonlyArray<T3WorkflowTypes.AskChoiceObject> {
+  const grantChoice: T3WorkflowTypes.AskChoiceObject =
+    kind === "conflict"
+      ? { value: "grant_round", description: "Grant 1 more agent conflict-fix round" }
+      : kind === "ci"
+        ? { value: "grant_round", description: "Grant 1 more agent CI-fix round" }
+        : { value: "grant_round", description: "Grant 1 more agent review-fix round" };
+
+  if (kind === "conflict") {
+    return [
+      ...(canGrantAgentRound ? [grantChoice] : []),
+      { value: "retry", description: "I resolved conflicts; re-check PR" },
+      { value: "hold", description: "Stop workflow and handle manually" },
+    ];
+  }
+  if (kind === "ci") {
+    return [
+      ...(canGrantAgentRound ? [grantChoice] : []),
+      { value: "retry", description: "Re-check CI after manual fix" },
+      { value: "hold", description: "Stop workflow and handle manually" },
+    ];
+  }
+  return [
+    ...(canGrantAgentRound ? [grantChoice] : []),
+    { value: "merge", description: "Override and squash-merge anyway" },
+    { value: "retry", description: "I pushed fixes; re-run CI & review" },
+    { value: "hold", description: "Stop workflow and leave PR open" },
+  ];
+}
+
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store, pullRequests } =
     T3;
@@ -154,11 +189,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
       const canAutoFixCi = trustedAuthor || canAutoFixRenovatePr(pr);
-      const maxCiFixes = trustedAuthor
+      let maxCiFixes = trustedAuthor
         ? DEFAULT_BUDGETS.ciFixAttempts
         : canAutoFixRenovatePr(pr)
           ? DEFAULT_BUDGETS.renovateCiFixAttempts
           : 0;
+      let maxReviewFixes = trustedAuthor ? DEFAULT_BUDGETS.reviewRounds : 0;
+      let maxConflictFixes = trustedAuthor ? DEFAULT_BUDGETS.conflictAttempts : 0;
 
       if (!trustedAuthor && !renovateAuthor) {
         const externalDecision = yield* ask("approve-external-pr", {
@@ -215,7 +252,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       let ciFixesUsed = 0;
       let reviewFixesUsed = 0;
       let conflictFixesUsed = 0;
-      const maxTotalLoops =
+      let maxTotalLoops =
         DEFAULT_BUDGETS.ciFixAttempts +
         DEFAULT_BUDGETS.reviewRounds +
         DEFAULT_BUDGETS.conflictAttempts +
@@ -262,24 +299,35 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
         // 2. Handle merge conflicts (trusted authors only; never execute untrusted PR branches).
         if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
-          if (!trustedAuthor || conflictFixesUsed >= DEFAULT_BUDGETS.conflictAttempts) {
+          let operatorNote = "";
+          if (!trustedAuthor || conflictFixesUsed >= maxConflictFixes) {
             const choice = yield* ask(`escalate-conflict-${round}`, {
               kind: "escalate",
-              title: `PR ${policy.id}#${pr.number} has merge conflicts`,
-              choices: [
-                { value: "retry", description: "I resolved conflicts; re-check PR" },
-                { value: "hold", description: "Stop workflow and handle manually" },
-              ],
+              title: trustedAuthor
+                ? `PR ${policy.id}#${pr.number} has merge conflicts (${conflictFixesUsed}/${maxConflictFixes} fix rounds used)`
+                : `PR ${policy.id}#${pr.number} has merge conflicts`,
+              choices: buildEscalationChoices("conflict", trustedAuthor),
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
             });
-            if (Option.isNone(choice) || choice.value.choice !== "retry") {
+            if (Option.isNone(choice) || choice.value.choice === "hold") {
               return yield* stop("merge conflicts handed off to human");
             }
-            continue;
+            if (choice.value.choice === "grant_round" && trustedAuthor) {
+              maxConflictFixes++;
+              maxTotalLoops++;
+              operatorNote = choice.value.reason?.trim() ?? "";
+            } else if (choice.value.choice === "retry") {
+              maxTotalLoops++;
+              continue;
+            } else {
+              return yield* stop("merge conflicts handed off to human");
+            }
           }
 
           conflictFixesUsed++;
+          const conflictDetails =
+            `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
           const conflictFix = yield* within(
             `repo-work:${policy.id}`,
             { limit: 1 },
@@ -299,12 +347,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               runtimeMode: activeThread ? undefined : "full-access",
               interactionMode: activeThread ? undefined : "default",
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
-              brief: buildFixBrief(
-                policy,
-                pr,
-                "conflict",
-                `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.`,
-              ),
+              brief: buildFixBrief(policy, pr, "conflict", conflictDetails),
               returns: FixOutcomeSchema,
               timeout: "45 minutes",
             }),
@@ -352,25 +395,33 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             getFailedChecksSummary(policy.repo, pr.number),
           );
 
+          let operatorNote = "";
           if (!canAutoFixCi || ciFixesUsed >= maxCiFixes) {
             const ciDecision = yield* ask(`escalate-ci-${round}`, {
               kind: "escalate",
               title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`,
-              choices: [
-                { value: "retry", description: "Re-check CI after manual fix" },
-                { value: "hold", description: "Stop workflow and handle manually" },
-              ],
+              choices: buildEscalationChoices("ci", canAutoFixCi),
               data: { failedChecks: ciDetails },
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
             });
-            if (Option.isNone(ciDecision) || ciDecision.value.choice !== "retry") {
+            if (Option.isNone(ciDecision) || ciDecision.value.choice === "hold") {
               return yield* stop("CI failure escalated to human");
             }
-            continue;
+            if (ciDecision.value.choice === "grant_round" && canAutoFixCi) {
+              maxCiFixes++;
+              maxTotalLoops++;
+              operatorNote = ciDecision.value.reason?.trim() ?? "";
+            } else if (ciDecision.value.choice === "retry") {
+              maxTotalLoops++;
+              continue;
+            } else {
+              return yield* stop("CI failure escalated to human");
+            }
           }
 
           ciFixesUsed++;
+          const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
           const ciFix = yield* within(
             `repo-work:${policy.id}`,
             { limit: 1 },
@@ -390,7 +441,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               runtimeMode: activeThread ? undefined : "full-access",
               interactionMode: activeThread ? undefined : "default",
               title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
-              brief: buildFixBrief(policy, pr, "ci", ciDetails),
+              brief: buildFixBrief(policy, pr, "ci", ciFixDetails),
               returns: FixOutcomeSchema,
               timeout: "45 minutes",
             }),
@@ -528,15 +579,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
         // 5. Handle requested changes via bounded fix loop (trusted authors only).
         if (verdict === "changes") {
-          if (!trustedAuthor || reviewFixesUsed >= DEFAULT_BUDGETS.reviewRounds) {
+          let runReviewFix = true;
+          let operatorNote = "";
+          if (!trustedAuthor || reviewFixesUsed >= maxReviewFixes) {
             const escalateReview = yield* ask(`escalate-review-${round}`, {
               kind: "escalate",
-              title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${DEFAULT_BUDGETS.reviewRounds} fix rounds used)`,
-              choices: [
-                { value: "merge", description: "Override and squash-merge anyway" },
-                { value: "retry", description: "I pushed fixes; re-run CI & review" },
-                { value: "hold", description: "Stop workflow and leave PR open" },
-              ],
+              title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used)`,
+              choices: buildEscalationChoices("review", trustedAuthor),
               data: { summary: reviewSummary, findings },
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
@@ -544,13 +593,25 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             if (Option.isNone(escalateReview) || escalateReview.value.choice === "hold") {
               return yield* stop("review changes escalated to human");
             }
-            if (escalateReview.value.choice === "retry") {
+            if (escalateReview.value.choice === "grant_round" && trustedAuthor) {
+              maxReviewFixes++;
+              maxTotalLoops++;
+              operatorNote = escalateReview.value.reason?.trim() ?? "";
+            } else if (escalateReview.value.choice === "retry") {
+              maxTotalLoops++;
               continue;
+            } else if (escalateReview.value.choice === "merge") {
+              // Fall through to merge on explicit operator override.
+              verdict = "pass";
+              runReviewFix = false;
+            } else {
+              return yield* stop("review changes escalated to human");
             }
-            // Fall through to merge on explicit operator override.
-            verdict = "pass";
-          } else {
+          }
+
+          if (runReviewFix) {
             reviewFixesUsed++;
+            const reviewFixDetails = `${reviewSummary}\n\n${findings.map((f) => `- ${f}`).join("\n")}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
             const reviewFix = yield* within(
               `repo-work:${policy.id}`,
               { limit: 1 },
@@ -570,12 +631,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 runtimeMode: activeThread ? undefined : "full-access",
                 interactionMode: activeThread ? undefined : "default",
                 title: `Fix review ${policy.id}#${pr.number} (round ${reviewFixesUsed})`,
-                brief: buildFixBrief(
-                  policy,
-                  pr,
-                  "review",
-                  `${reviewSummary}\n\n${findings.map((f) => `- ${f}`).join("\n")}`,
-                ),
+                brief: buildFixBrief(policy, pr, "review", reviewFixDetails),
                 returns: FixOutcomeSchema,
                 timeout: "45 minutes",
               }),
@@ -724,6 +780,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 return pushed;
               }),
             );
+            maxTotalLoops++;
             continue;
           }
         }
