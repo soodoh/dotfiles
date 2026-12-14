@@ -14,16 +14,20 @@ import {
 import {
   checkPrePublishGuards,
   closeIssue,
+  commentOnIssue,
   editIssueLabels,
   extractClosingIssueNumbers,
   findOpenPrForIssue,
+  findSupersedingMergedPr,
   getFailedChecksSummary,
   getIssueRelations,
   getParentSpecStatus,
   getPrMergeCommitSha,
   getPrState,
   inspectPrDiff,
+  isPrDiffEmpty,
   listOpenIssues,
+  listRecentMergedPrs,
   pushAndCreatePr,
   viewIssue,
   viewPr,
@@ -294,6 +298,94 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           );
           if (pr.state !== "OPEN") {
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
+          }
+        }
+
+        // 0. A PR whose net diff against base is empty (e.g. main already received the same work) has nothing
+        // to review or merge: close it as superseded without CI wait, review, or a human ask.
+        // Trusted/Renovate authors only; external PRs keep the explicit approval flow.
+        if (trustedAuthor || renovateAuthor) {
+          const diffIsEmpty = yield* step(
+            `check-empty-diff-${round}`,
+            { returns: Schema.Boolean },
+            isPrDiffEmpty(policy, pr),
+          );
+          if (diffIsEmpty) {
+            const superseding = yield* step(
+              `find-superseding-pr-${round}`,
+              { returns: Schema.Struct({ number: Schema.Number, url: Schema.String }) },
+              Effect.gen(function* () {
+                if (linkedNumbers.length === 0) return { number: 0, url: "" };
+                const merged = yield* listRecentMergedPrs(policy.repo);
+                const found = findSupersedingMergedPr(merged, linkedNumbers, pr.number);
+                return found ? { number: found.number, url: found.url } : { number: 0, url: "" };
+              }),
+            );
+            const supersededBy = superseding.number > 0 ? `#${superseding.number}` : "";
+
+            yield* step(
+              `comment-superseded-${round}`,
+              { returns: Schema.Void },
+              pullRequests.comment(
+                prRef,
+                supersededBy
+                  ? `Closing as superseded: this PR has no remaining changes against \`${pr.baseRefName}\` because ${supersededBy} already delivered the same work.`
+                  : `Closing as superseded: this PR has no remaining changes against \`${pr.baseRefName}\`, so its work is already on the base branch.`,
+              ),
+            );
+            yield* step(`close-superseded-${round}`, { returns: Schema.Void }, pullRequests.act(prRef, "close"));
+
+            yield* step(
+              `resolve-superseded-issues-${round}`,
+              { returns: Schema.Void },
+              Effect.gen(function* () {
+                for (const issueNum of linkedNumbers.slice(0, 3)) {
+                  const issue = yield* viewIssue(policy.repo, issueNum);
+                  if (issue.state !== "OPEN") continue;
+                  if (supersededBy) {
+                    yield* editIssueLabels(policy.repo, issueNum, {
+                      remove: [
+                        WORKFLOW_LABELS.readyForAgent,
+                        WORKFLOW_LABELS.agentWorking,
+                        WORKFLOW_LABELS.agentWaiting,
+                      ],
+                    });
+                    yield* closeIssue(
+                      policy.repo,
+                      issueNum,
+                      "completed",
+                      `Delivered by ${supersededBy} (${superseding.url}); PR #${pr.number} was closed as superseded.`,
+                    );
+                  } else {
+                    yield* commentOnIssue(
+                      policy.repo,
+                      issueNum,
+                      `PR #${pr.number} was closed as superseded (empty diff against \`${pr.baseRefName}\`), but no merged PR claiming this issue was found. Verify that the work is on \`${pr.baseRefName}\` before closing.`,
+                    );
+                  }
+                }
+              }),
+            );
+
+            yield* step(
+              `note-superseded-${round}`,
+              { returns: Schema.Void },
+              recordRunNote(policy.id, {
+                runId: run.id,
+                repo: policy.repo,
+                stage: "pr",
+                targetRef: `PR #${pr.number}`,
+                outcome: "superseded",
+                notes: `Closed PR #${pr.number} with an empty diff against ${pr.baseRefName}${supersededBy ? `; superseded by ${supersededBy}` : "; no merged PR attributed"}.`,
+                fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
+              }),
+            );
+            return {
+              prNumber: pr.number,
+              merged: false,
+              superseded: true,
+              fixRounds: ciFixesUsed + reviewFixesUsed,
+            };
           }
         }
 

@@ -40,6 +40,7 @@ import {
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
   findBlockedPublishArtifacts,
+  findSupersedingMergedPr,
   isCoreDumpPath,
   parseGitLsTreeSizes,
   scanConflictMarkers,
@@ -333,6 +334,35 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(hasTriagedRole(["ready-for-agent", "spec"]), true);
     assert.equal(hasTriagedRole(["ready-for-agent", "needs-triage"]), false);
     assert.equal(hasTriagedRole(["bug"]), false);
+  });
+
+  it("finds the merged PR that already delivered an empty-diff PR's linked work", () => {
+    const merged = (number: number, body: string, mergedAt: string) => ({
+      number,
+      url: `https://github.com/o/r/pull/${number}`,
+      body,
+      mergedAt,
+    });
+    const candidates = [
+      merged(430, "Closes #999", "2026-05-01T00:00:00Z"),
+      merged(435, "Duplicate of the same work.\n\nCloses #426", "2026-05-02T10:00:00Z"),
+      merged(440, "Fixes #426", "2026-05-03T10:00:00Z"),
+      merged(433, "Closes #426", "2026-05-04T10:00:00Z"),
+    ];
+
+    // Most recently merged PR that closes a linked issue wins; the PR being closed never supersedes itself.
+    assert.equal(findSupersedingMergedPr(candidates, [426], 433)?.number, 440);
+    assert.equal(findSupersedingMergedPr(candidates, [426, 999], 433)?.number, 440);
+    assert.equal(findSupersedingMergedPr(candidates.slice(0, 2), [426], 433)?.number, 435);
+
+    // No linked issue overlap (or no linked issues at all) means nothing can be attributed.
+    assert.equal(findSupersedingMergedPr(candidates, [12], 433), null);
+    assert.equal(findSupersedingMergedPr(candidates, [], 433), null);
+    // Issue numbers that merely appear in prose do not count without a closing keyword.
+    assert.equal(
+      findSupersedingMergedPr([merged(441, "Related to #426", "2026-05-05T00:00:00Z")], [426], 433),
+      null,
+    );
   });
 
   it("scans added diff lines for leftover merge conflict markers and extracts closing issues", () => {
