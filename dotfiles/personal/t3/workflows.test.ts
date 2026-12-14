@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -31,6 +33,7 @@ import {
   MANAGED_REPOS,
   needsAutoTriage,
   parsePrNumberFromRunKey,
+  type RepoPolicy,
 } from "./workflows/_lib/config.ts";
 import {
   extractClosingIssueNumbers,
@@ -41,7 +44,16 @@ import {
   parseGitLsTreeSizes,
   scanConflictMarkers,
 } from "./workflows/_lib/github.ts";
-import { buildFixBrief, buildImplementBrief, buildReviewBrief } from "./workflows/_lib/prompts.ts";
+import {
+  buildArchScanBrief,
+  buildArchSpecBrief,
+  buildFixBrief,
+  buildImplementBrief,
+  buildReviewBrief,
+  buildRetroBrief,
+  buildToTicketsPlanBrief,
+  buildTriageBrief,
+} from "./workflows/_lib/prompts.ts";
 import {
   chooseRoute,
   computeQuotaWaitMs,
@@ -447,6 +459,108 @@ describe("t3 workflows config & guardrails", () => {
       false,
     );
   });
+});
+
+describe("t3 workflow prompt skill references", () => {
+  // The catalog that other target repos vendor; the dotfiles repo is the only one visible here.
+  const repoRoot = path.join(import.meta.dirname, "..", "..", "..");
+  const catalogDir = path.join(repoRoot, "dotfiles", "personal", "agents", "skills");
+
+  it("points every managed repo's stage skills at a SKILL.md that exists, and never asks the Skill tool to load a user-invoked-only skill", () => {
+    for (const policy of MANAGED_REPOS) {
+      assertSkillReferences(policy);
+    }
+  });
+
+  function assertSkillReferences(policy: RepoPolicy) {
+    const issue = {
+      number: 419,
+      title: "Spec",
+      body: "Body",
+      url: "https://github.com/soodoh/openbudget/issues/419",
+      state: "OPEN",
+      author: "soodoh",
+      labels: [],
+      updatedAt: "2026-12-14T00:00:00Z",
+      createdAt: "2026-12-14T00:00:00Z",
+    };
+    const pr = {
+      number: 177,
+      title: "feat",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/177",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/x",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const briefs = [
+      buildTriageBrief(policy, issue, true),
+      buildToTicketsPlanBrief(policy, issue),
+      buildImplementBrief(policy, issue),
+      buildReviewBrief(policy, pr, [], "", false),
+      buildFixBrief(policy, pr, "ci", "details"),
+      buildRetroBrief(policy, [], [], []),
+      buildArchScanBrief(policy, {
+        triggerReason: "test",
+        fromSha: "a".repeat(40),
+        toSha: "b".repeat(40),
+        diff: {
+          changedFiles: [],
+          addedFiles: [],
+          changedLines: 0,
+          productCommitCount: 0,
+          topHotspots: [],
+          recentSubjects: [],
+        },
+        completedSpecs: [],
+        suppressedIssues: [],
+      }),
+      buildArchSpecBrief(policy, {
+        draftId: "A1",
+        title: "t",
+        files: ["a.ts"],
+        problem: "p",
+        proposedDeepening: "d",
+      }),
+    ].join("\n");
+
+    const skillMd = (name: string) => path.join(catalogDir, name, "SKILL.md");
+    const isUserInvokedOnly = (name: string) =>
+      /^disable-model-invocation:\s*true\s*$/m.test(fs.readFileSync(skillMd(name), "utf8"));
+
+    const dir = policy.skillsDir ?? ".agents/skills";
+    const escapedDir = dir.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+    const pathRefs = [...briefs.matchAll(new RegExp(`${escapedDir}/([\\w-]+)/SKILL\\.md`, "g"))].map(
+      (m) => m[1]!,
+    );
+    assert.ok(pathRefs.length >= 5, `${policy.id}: expected stage prompts to cite SKILL.md paths`);
+    for (const name of pathRefs) {
+      assert.ok(fs.existsSync(skillMd(name)), `${policy.id}: prompt cites missing skill ${name}`);
+      // The dotfiles repo is checked out here, so verify the cited path itself resolves.
+      if (policy.id === "dotfiles") {
+        assert.ok(
+          fs.existsSync(path.join(repoRoot, dir, name, "SKILL.md")),
+          `dotfiles: cited path ${dir}/${name}/SKILL.md does not exist in the repo`,
+        );
+      }
+    }
+
+    const invokeRefs = [...briefs.matchAll(/the `([\w-]+)` skill/g)].map((m) => m[1]!);
+    for (const name of invokeRefs) {
+      assert.ok(fs.existsSync(skillMd(name)), `${policy.id}: prompt names missing skill ${name}`);
+      assert.ok(
+        !isUserInvokedOnly(name),
+        `${policy.id}: prompt tells the agent to invoke ${name}, but it sets disable-model-invocation; cite its SKILL.md path instead`,
+      );
+    }
+  }
 });
 
 describe("t3 workflows routing & usage caps", () => {

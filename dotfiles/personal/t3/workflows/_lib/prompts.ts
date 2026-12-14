@@ -1,5 +1,5 @@
 import type { CompletedSpecRecord, ProductDiffStats } from "./arch-review-state.ts";
-import type { RepoPolicy } from "./config.ts";
+import { DEFAULT_SKILLS_DIR, type RepoPolicy } from "./config.ts";
 import type { GhIssueSummary, GhPrSummary } from "./github.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
 
@@ -10,6 +10,18 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - Write Conventional Commits without \`Co-authored-by\` or \`Generated with\` trailers.
 - Do not modify Protected Paths (\`.github/**\`, \`CODEOWNERS\`, \`.agent-workflows/**\`, \`.claude/**\`, \`.codex/**\`, \`.pi/**\`, \`.agents/**\`) unless the ticket explicitly asks for it.
 - Keep work strictly scoped to the assigned ticket. Record concise \`runNotes\` (< 12 lines) capturing any friction, missing context, or slow/flaky checks for \`retro\`.`;
+
+/**
+ * Stage skills that set `disable-model-invocation: true` are user-invoked only, so the Skill
+ * tool cannot load them. Point the agent at the vendored SKILL.md instead.
+ */
+export function skillPath(policy: RepoPolicy, name: string): string {
+  return `${policy.skillsDir ?? DEFAULT_SKILLS_DIR}/${name}/SKILL.md`;
+}
+
+function readSkill(policy: RepoPolicy, name: string): string {
+  return `Read \`${skillPath(policy, name)}\` and follow it (it is user-invoked only, so the Skill tool can't load it)`;
+}
 
 export function buildTriageBrief(
   policy: RepoPolicy,
@@ -23,7 +35,7 @@ export function buildTriageBrief(
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: Triage (${policy.repo}#${issue.number})
-Follow the \`triage\` skill to classify this issue without editing files or pushing commits.
+${readSkill(policy, "triage")} to classify this issue without editing files or pushing commits.
 
 ${trustNotice}
 
@@ -45,7 +57,7 @@ export function buildToTicketsPlanBrief(policy: RepoPolicy, issue: GhIssueSummar
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: To-Tickets Planning (${policy.repo}#${issue.number})
-Follow the \`to-tickets\` skill to break this spec into vertical-slice implementation tickets.
+${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implementation tickets.
 
 - Read the codebase and \`AGENTS.md\` / \`GLOSSARY.md\` as needed, but do NOT edit files or create GitHub issues yet.
 - Number draft tickets \`T1\`, \`T2\`, etc. so they never collide with real GitHub issue numbers.
@@ -100,7 +112,7 @@ export function buildImplementBrief(
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: Implement (${policy.repo}#${issue.number})
-Follow the \`implement\` and \`tdd\` skills to implement this issue on your isolated worktree branch.
+${readSkill(policy, "implement")}, plus the \`tdd\` skill, to implement this issue on your isolated worktree branch.
 
 ### Critical Publishing Contract
 - Commit your changes locally on the current worktree branch ONLY.
@@ -204,7 +216,7 @@ export function buildRetroBrief(
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: Retro (${policy.repo})
-Follow the \`retro\` and \`writing-for-agents\` skills to synthesize concrete **environment and workflow** improvements from these snapshotted Run Notes. Do NOT modify files or create issues/PRs yourself—return structured findings.
+${readSkill(policy, "retro")}, plus the \`writing-for-agents\` skill, to synthesize concrete **environment and workflow** improvements from these snapshotted Run Notes. Do NOT modify files or create issues/PRs yourself—return structured findings.
 
 ### Improvement Hierarchy (Matt Pocock \`/retro\` lens)
 1. **Deterministic guardrails first:** When an agent made a mistake or needed CI/review fix rounds, prefer a deterministic check (lint rule, typecheck, schema validation, unit/integration test, or CI script) over adding more prose rules to \`AGENTS.md\`.
@@ -270,7 +282,7 @@ export function buildArchScanBrief(
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: Architecture Review — Pass 1: Scan & Select (${policy.repo})
-Follow Step 1 of the \`improve-codebase-architecture\` skill and the \`codebase-design\` vocabulary (**module**, **interface**, **depth**, **seam**, **adapter**, **leverage**, **locality**; avoid "component", "service", "API", "boundary") to scan recent hot spots for **deepening opportunities**.
+${readSkill(policy, "improve-codebase-architecture")} (Step 1 only), together with the \`codebase-design\` vocabulary (**module**, **interface**, **depth**, **seam**, **adapter**, **leverage**, **locality**; avoid "component", "service", "API", "boundary") to scan recent hot spots for **deepening opportunities**.
 
 ### Critical Unattended Overrides
 - Do **NOT** generate an HTML report, open a browser, edit files, or create GitHub issues/PRs.

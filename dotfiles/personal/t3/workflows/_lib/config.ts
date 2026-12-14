@@ -25,7 +25,11 @@ export interface RepoPolicy {
   readonly verificationChecks: ReadonlyArray<string>;
   readonly visualTesting?: VisualTestingConfig;
   readonly extraProtectedPaths: ReadonlyArray<string>;
+  /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */
+  readonly skillsDir?: string;
 }
+
+export const DEFAULT_SKILLS_DIR = ".agents/skills";
 
 export interface AttemptBudgets {
   readonly reviewRounds: number;
@@ -278,6 +282,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["mise run validate:fast"],
     extraProtectedPaths: ["dotfiles/personal/t3/workflows/"],
+    skillsDir: "dotfiles/personal/agents/skills",
   },
 ];
 
