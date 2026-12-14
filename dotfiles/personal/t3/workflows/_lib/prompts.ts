@@ -59,6 +59,33 @@ URL: ${issue.url}
 ${issue.body || "(empty body)"}`;
 }
 
+function buildVisualTestingGuidance(
+  policy: RepoPolicy,
+  stage: "implement" | "fix",
+): string {
+  if (policy.visualTesting) {
+    const compareList = policy.visualTesting.compareCommands.map((c) => `- \`${c}\``).join("\n");
+    const triggerNote =
+      stage === "implement"
+        ? "When your changes affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:"
+        : "When a visual/snapshot CI check failed (or your fix changes rendered UI), run the visual compare checks in the foreground:";
+
+    return `
+### Visual Regression & Screenshot Baselines
+- ${triggerNote}
+${compareList}
+- On any screenshot mismatch, inspect the diff evidence (\`*-expected.png\`, \`*-actual.png\`, \`*-diff.png\`, or Vitest attachments) to determine whether the delta is an intentional, reasonable consequence of this ticket or an unintentional regression.
+- If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${policy.visualTesting.updateHint}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
+- If **unintentional or defective** (layout break, clipping, overlap, wrong theme/contrast, or an unrelated screen changed): fix the code instead of updating the reference.
+- Never modify visual-harness configs, tolerances, masks, or base images to make a visual check pass unless the ticket explicitly asks for it.`;
+  }
+
+  return `
+### Visual & Snapshot Baselines
+- If this change intentionally updates rendered UI covered by committed screenshot or snapshot baselines, regenerate only the affected baselines in a matching render environment, visually/carefully inspect the updated outputs to verify they match the ticket cleanly, and include them in the PR diff.
+- If a snapshot/screenshot diff is unintentional or shows a defect, fix the code instead of re-baselining.`;
+}
+
 export function buildImplementBrief(
   policy: RepoPolicy,
   issue: GhIssueSummary,
@@ -68,6 +95,7 @@ export function buildImplementBrief(
     policy.verificationChecks.length > 0
       ? policy.verificationChecks.map((c) => `- \`${c}\``).join("\n")
       : "- Run the repository's documented lint/test checks.";
+  const visualGuidance = buildVisualTestingGuidance(policy, "implement");
 
   return `${UNATTENDED_PREAMBLE}
 
@@ -82,6 +110,7 @@ ${checks}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
+${visualGuidance}
 
 ### Issue #${issue.number}: ${issue.title}
 URL: ${issue.url}
@@ -110,8 +139,14 @@ Follow the \`code-review\` skill to review this PR read-only (do NOT modify file
 - Emit:
   - \`verdict: "pass"\` when requirements, tests, edge cases, and quality bars are satisfied.
   - \`verdict: "changes"\` when concrete, actionable defects can be fixed automatically in the PR branch.
-  - \`verdict: "human"\` when a human decision, security/policy exception, or breaking dependency change requires operator review.
+  - \`verdict: "human"\` when a genuine human decision, irreversible/policy exception, or breaking dependency change requires operator review.
 - Keep findings concrete (file paths, behavior, edge cases) rather than stylistic nitpicks.
+
+### Visual & Snapshot Diffs
+- When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show origin/${pr.baseRefName}:<path>\` against the PR file) rather than treating binary image diffs as opaque.
+- Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
+- Emit \`verdict: "changes"\` if screenshot references are missing/stale, show a visual defect (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
+- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.
 
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
@@ -134,6 +169,8 @@ export function buildFixBrief(
     policy.verificationChecks.length > 0
       ? policy.verificationChecks.map((c) => `- \`${c}\``).join("\n")
       : "- Run relevant repository lint/test checks.";
+  const visualGuidance =
+    trigger === "ci" || trigger === "review" ? buildVisualTestingGuidance(policy, "fix") : "";
 
   return `${UNATTENDED_PREAMBLE}
 
@@ -145,7 +182,7 @@ Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in thi
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}
 
 ### Trigger Details (${trigger})
 ${details}`;

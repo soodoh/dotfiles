@@ -4,6 +4,12 @@ import * as path from "node:path";
 
 export type MergePolicy = "auto" | "manual";
 
+export interface VisualTestingConfig {
+  readonly compareCommands: ReadonlyArray<string>;
+  readonly updateHint: string;
+  readonly referencePaths: ReadonlyArray<string>;
+}
+
 export interface RepoPolicy {
   readonly id: string;
   readonly repo: string; // owner/name
@@ -17,6 +23,7 @@ export interface RepoPolicy {
   readonly renovateUsesExemption: boolean;
   readonly trustedOperators: ReadonlyArray<string>;
   readonly verificationChecks: ReadonlyArray<string>;
+  readonly visualTesting?: VisualTestingConfig;
   readonly extraProtectedPaths: ReadonlyArray<string>;
 }
 
@@ -191,7 +198,24 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test:run"],
-    extraProtectedPaths: [],
+    visualTesting: {
+      compareCommands: [
+        "apps/openfit/scripts/visual-test.sh components",
+        "apps/openfit/scripts/visual-test.sh app",
+      ],
+      updateHint:
+        "apps/openfit/scripts/visual-test.sh {components|app} --update <test-file> [<test-file>...]",
+      referencePaths: [
+        "apps/openfit/visual/components/__screenshots__/",
+        "apps/openfit/e2e/visual/__screenshots__/",
+      ],
+    },
+    extraProtectedPaths: [
+      "apps/openfit/scripts/Dockerfile.visual",
+      "apps/openfit/scripts/visual-test.sh",
+      "apps/openfit/playwright.visual.config.ts",
+      "apps/openfit/vitest.visual.config.ts",
+    ],
   },
   {
     id: "openbudget",

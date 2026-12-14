@@ -812,6 +812,47 @@ export function findOpenPrForIssue(
   });
 }
 
+export function extractGitHubActionsJobId(link: string | undefined): string | null {
+  if (!link) return null;
+  const match = /\/actions\/runs\/\d+\/job\/(\d+)\b/.exec(link);
+  return match?.[1] ?? null;
+}
+
+export function extractFailedJobLogExcerpt(
+  rawLog: string,
+  maxLines = 35,
+  maxChars = 2500,
+): string {
+  const cleanedLines = rawLog
+    .replace(/\r\n/g, "\n")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .split("\n")
+    .map((line) => {
+      const parts = line.split("\t");
+      const content = parts.length >= 3 ? parts.slice(2).join("\t") : line;
+      return content.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s*/, "");
+    })
+    .filter((line) => line.trim().length > 0);
+
+  if (cleanedLines.length === 0) return "";
+
+  let endIdx = cleanedLines.length;
+  for (let i = cleanedLines.length - 1; i >= 0; i--) {
+    if (cleanedLines[i]?.includes("##[error]")) {
+      endIdx = i + 1;
+      break;
+    }
+  }
+  if (endIdx === cleanedLines.length) {
+    const postCleanupIdx = cleanedLines.findIndex((line) => line.startsWith("Post job cleanup."));
+    if (postCleanupIdx > 0) endIdx = postCleanupIdx;
+  }
+
+  const startIdx = Math.max(0, endIdx - maxLines);
+  const excerpt = cleanedLines.slice(startIdx, endIdx).join("\n");
+  return excerpt.length > maxChars ? excerpt.slice(excerpt.length - maxChars) : excerpt;
+}
+
 export function getFailedChecksSummary(
   repo: string,
   prNumber: number,
@@ -835,7 +876,32 @@ export function getFailedChecksSummary(
         (c) => c.bucket === "fail" || c.state === "FAILURE" || c.state === "ERROR",
       );
       if (failed.length === 0) return "No failing checks reported.";
-      return failed.map((c) => `- ${c.name}: ${c.state}${c.link ? ` (${c.link})` : ""}`).join("\n");
+
+      const summaryLines = failed.map(
+        (c) => `- ${c.name}: ${c.state}${c.link ? ` (${c.link})` : ""}`,
+      );
+
+      // Prefer concrete failed jobs over umbrella gate checks when attaching log excerpts.
+      const concrete = failed.filter((c) => c.name.toLowerCase() !== "ci gate");
+      const toInspect = (concrete.length > 0 ? concrete : failed).slice(0, 3);
+      const excerpts: string[] = [];
+
+      for (const check of toInspect) {
+        const jobId = extractGitHubActionsJobId(check.link);
+        if (!jobId) continue;
+        const logRes = yield* runGh(
+          ["run", "view", "--repo", repo, "--job", jobId, "--log-failed"],
+          { allowFailure: true, timeoutMs: 20_000 },
+        );
+        if (logRes.exitCode !== 0 || !logRes.stdout.trim()) continue;
+        const excerpt = extractFailedJobLogExcerpt(logRes.stdout);
+        if (excerpt) {
+          excerpts.push(`#### ${check.name} (job ${jobId})\n\`\`\`\n${excerpt}\n\`\`\``);
+        }
+      }
+
+      if (excerpts.length === 0) return summaryLines.join("\n");
+      return `${summaryLines.join("\n")}\n\n### Failed Job Log Excerpts\n${excerpts.join("\n\n")}`;
     } catch {
       return res.stdout.trim().slice(0, 2000);
     }

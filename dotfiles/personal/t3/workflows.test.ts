@@ -34,11 +34,14 @@ import {
 } from "./workflows/_lib/config.ts";
 import {
   extractClosingIssueNumbers,
+  extractFailedJobLogExcerpt,
+  extractGitHubActionsJobId,
   findBlockedPublishArtifacts,
   isCoreDumpPath,
   parseGitLsTreeSizes,
   scanConflictMarkers,
 } from "./workflows/_lib/github.ts";
+import { buildFixBrief, buildImplementBrief, buildReviewBrief } from "./workflows/_lib/prompts.ts";
 import {
   chooseRoute,
   computeQuotaWaitMs,
@@ -166,6 +169,26 @@ describe("t3 workflows config & guardrails", () => {
       findProtectedPaths(["src/index.ts", ".github/workflows/ci.yml", "CODEOWNERS"], openfit),
       [".github/workflows/ci.yml", "CODEOWNERS"],
     );
+    // Visual screenshot baselines may auto-merge; visual-harness configs/images stay human-gated.
+    assert.deepEqual(
+      findProtectedPaths(
+        [
+          "apps/openfit/visual/components/__screenshots__/signal.visual.tsx/signal-progress-dark-390.png",
+          "apps/openfit/e2e/visual/__screenshots__/chromium-desktop-1280/home.spec.ts/home-dashboard-dark.png",
+          "apps/openfit/scripts/Dockerfile.visual",
+          "apps/openfit/scripts/visual-test.sh",
+          "apps/openfit/playwright.visual.config.ts",
+          "apps/openfit/vitest.visual.config.ts",
+        ],
+        openfit,
+      ),
+      [
+        "apps/openfit/scripts/Dockerfile.visual",
+        "apps/openfit/scripts/visual-test.sh",
+        "apps/openfit/playwright.visual.config.ts",
+        "apps/openfit/vitest.visual.config.ts",
+      ],
+    );
     assert.deepEqual(
       findProtectedPaths(["dotfiles/personal/t3/workflows/agent-workflows.ts"], dotfiles),
       ["dotfiles/personal/t3/workflows/agent-workflows.ts"],
@@ -232,6 +255,83 @@ describe("t3 workflows config & guardrails", () => {
       "apps/web/core.64454 (core dump)",
       "assets/huge.bin (20.0 MiB exceeds 10 MiB limit)",
     ]);
+  });
+
+  it("extracts failed GitHub Actions job IDs and trims log excerpts around ##[error]", () => {
+    assert.equal(
+      extractGitHubActionsJobId(
+        "https://github.com/soodoh/openfit/actions/runs/49183767062/job/151302577862",
+      ),
+      "151302577862",
+    );
+    assert.equal(extractGitHubActionsJobId("https://example.com/status"), null);
+    assert.equal(extractGitHubActionsJobId(undefined), null);
+
+    const rawLog = [
+      "Visual / components\tCompare\t2026-12-14T00:16:43.584Z \u001b[31mFAIL visual/components/signal.visual.tsx\u001b[39m",
+      "Visual / components\tCompare\t2026-12-14T00:16:43.963Z ##[error]Process completed with exit code 1.",
+      "Visual / components\tPost\t2026-12-14T00:16:45.471Z Post job cleanup.",
+      "Visual / components\tPost\t2026-12-14T00:16:45.641Z Cleaning up orphan processes",
+    ].join("\n");
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.equal(
+      excerpt,
+      "FAIL visual/components/signal.visual.tsx\n##[error]Process completed with exit code 1.",
+    );
+
+    const noErrorLog = [
+      "CI\tTest\t2026-12-14T00:16:43.100Z assertion failed in home.spec.ts",
+      "CI\tPost\t2026-12-14T00:16:45.471Z Post job cleanup.",
+      "CI\tPost\t2026-12-14T00:16:45.641Z Cleaning up orphan processes",
+    ].join("\n");
+    assert.equal(extractFailedJobLogExcerpt(noErrorLog), "assertion failed in home.spec.ts");
+  });
+
+  it("wires visual-baseline guidance into implement, fix, and review briefs across repos", () => {
+    const openfit = getRepoPolicy("openfit")!;
+    const openbudget = getRepoPolicy("openbudget")!;
+    const sampleIssue = {
+      number: 144,
+      title: "Dashboard Records list",
+      body: "Update Records card.",
+      url: "https://github.com/soodoh/openfit/issues/144",
+      state: "OPEN",
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: "2026-12-14T00:00:00Z",
+      createdAt: "2026-12-14T00:00:00Z",
+    };
+    const samplePr = {
+      number: 177,
+      title: "feat: dashboard records",
+      body: "Closes #144",
+      url: "https://github.com/soodoh/openfit/pull/177",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/records",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+
+    const openfitImpl = buildImplementBrief(openfit, sampleIssue);
+    assert.match(openfitImpl, /apps\/openfit\/scripts\/visual-test\.sh components/);
+    assert.match(openfitImpl, /--update <test-file>/);
+
+    const openbudgetImpl = buildImplementBrief(openbudget, sampleIssue);
+    assert.match(openbudgetImpl, /Visual & Snapshot Baselines/);
+    assert.doesNotMatch(openbudgetImpl, /apps\/openfit\/scripts\/visual-test\.sh/);
+
+    const openfitCiFix = buildFixBrief(openfit, samplePr, "ci", "- Visual / app: FAILURE");
+    assert.match(openfitCiFix, /apps\/openfit\/scripts\/visual-test\.sh app/);
+
+    const reviewBrief = buildReviewBrief(openfit, samplePr, ["apps/openfit/visual/components/__screenshots__/signal.visual.tsx/a.png"], "", false);
+    assert.match(reviewBrief, /verdict: "pass"/);
+    assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
   });
 });
 
