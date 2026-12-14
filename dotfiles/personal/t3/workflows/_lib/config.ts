@@ -118,6 +118,21 @@ export const WORKFLOW_ROLE_LABELS: ReadonlyArray<string> = [
   WORKFLOW_LABELS.specSplit,
 ];
 
+/**
+ * Deterministic role resolution for triage: untrusted authors never become ready-for-agent, and a
+ * ticket flagged as a likely duplicate of another open ticket/PR is held in needs-info instead.
+ */
+export function resolveTriageRole(
+  nextRole: "ready-for-agent" | "ready-for-human" | "needs-info" | "wontfix",
+  authorTrusted: boolean,
+  likelyDuplicateOf: ReadonlyArray<number>,
+): "ready-for-agent" | "ready-for-human" | "needs-info" | "wontfix" {
+  if (nextRole !== "ready-for-agent") return nextRole;
+  if (!authorTrusted) return "ready-for-human";
+  if (likelyDuplicateOf.length > 0) return "needs-info";
+  return nextRole;
+}
+
 export function hasTriagedRole(labels: ReadonlyArray<string>): boolean {
   if (labels.includes(WORKFLOW_LABELS.needsTriage)) return false;
   return (

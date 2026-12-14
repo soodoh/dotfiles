@@ -4,7 +4,10 @@ import {
   commentOnIssue,
   createIssue,
   editIssueLabels,
+  findTicketWithSameTitle,
+  type GhIssueSummary,
   getIssueRelations,
+  listOpenIssues,
   viewIssue,
 } from "../github.ts";
 import { buildToTicketsPlanBrief } from "../prompts.ts";
@@ -70,6 +73,21 @@ export function extractParentSpecNumber(body: string): number | null {
   }
   const inline = extractAllInlineParentSpecNumbers(body);
   return inline.length > 0 ? (inline[inline.length - 1] ?? null) : null;
+}
+
+/** Open tickets already created for a spec (children carry its `Parent spec: #N` reference). */
+export function findOpenSpecChildren(
+  issues: ReadonlyArray<GhIssueSummary>,
+  specNumber: number,
+  excludeNumber?: number,
+): ReadonlyArray<GhIssueSummary> {
+  return issues.filter(
+    (i) =>
+      i.state === "OPEN" &&
+      i.number !== excludeNumber &&
+      i.number !== specNumber &&
+      extractParentSpecNumber(i.body) === specNumber,
+  );
 }
 
 export function formatChildTicketBody(body: string, parentIssueNumber: number): string {
@@ -180,6 +198,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     runNotes: Schema.String,
   });
 
+  const ExistingChildSchema = Schema.Struct({ number: Schema.Number, title: Schema.String });
+
   const IssueSnapshotSchema = Schema.Struct({
     number: Schema.Number,
     title: Schema.String,
@@ -253,6 +273,19 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         claimWorkingLabel(policy.repo, issue.number, run.id),
       );
 
+      // Slices already ticketed for this spec (open children) must not be ticketed again.
+      const existingChildren = yield* step(
+        "load-existing-children",
+        { returns: Schema.Array(ExistingChildSchema) },
+        Effect.gen(function* () {
+          const open = yield* listOpenIssues(policy.repo, undefined, 200);
+          return findOpenSpecChildren(open, issue.number).map((i) => ({
+            number: i.number,
+            title: i.title,
+          }));
+        }),
+      );
+
       // Pass 1: Draft vertical-slice tickets read-only (strong model).
       const draftAttempt = yield* within(
         "agent-pool:to-tickets",
@@ -264,7 +297,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: issue.url },
-          brief: buildToTicketsPlanBrief(policy, issue),
+          brief: buildToTicketsPlanBrief(policy, issue, existingChildren),
           returns: TicketPlanSchema,
           workspace: {
             type: "worktree",
@@ -401,6 +434,13 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
 
       for (let idx = 0; idx < orderedTickets.length; idx++) {
         const ticket = orderedTickets[idx]!;
+        // Deterministic backstop: skip a draft that duplicates an open child, and let later
+        // drafts that depend on it block on the existing ticket instead.
+        const duplicate = findTicketWithSameTitle(ticket.title, existingChildren);
+        if (duplicate) {
+          idMap.set(ticket.draftId, duplicate.number);
+          continue;
+        }
         const labels = buildChildTicketLabels(ticket, parentBeforeCreate.labels);
         const createdIssue = yield* step(
           `create-sub-issue-${idx}`,

@@ -36,6 +36,7 @@ import {
   needsAutoTriage,
   parsePrNumberFromRunKey,
   type RepoPolicy,
+  resolveTriageRole,
 } from "./workflows/_lib/config.ts";
 import {
   cleanupReviewWorktree,
@@ -46,6 +47,7 @@ import {
   findBlockedPublishArtifacts,
   findSupersedingMergedPr,
   inspectPrDiff,
+  findTicketWithSameTitle,
   isCoreDumpPath,
   parseGitLsTreeSizes,
   prepareReviewWorktree,
@@ -80,6 +82,7 @@ import { registerSweepWorkflow } from "./workflows/_lib/stages/sweep.ts";
 import {
   buildChildTicketLabels,
   extractParentSpecNumber,
+  findOpenSpecChildren,
   formatChildTicketBody,
   orderDraftTickets,
   registerToTicketsWorkflow,
@@ -741,6 +744,72 @@ describe("t3 workflow prompt skill references", () => {
       );
     }
   }
+});
+
+describe("t3 workflows duplicate-ticket guards", () => {
+  const issue = (number: number, title: string, body: string, state = "OPEN") => ({
+    number,
+    title,
+    body,
+    url: `https://github.com/soodoh/openbudget/issues/${number}`,
+    state,
+    author: "soodoh",
+    labels: [],
+    updatedAt: "2026-12-14T00:00:00Z",
+    createdAt: "2026-12-14T00:00:00Z",
+  });
+
+  it("finds only open children of the same parent spec", () => {
+    const all = [
+      issue(421, "Slice 1: editable payee", "Body\n\nParent spec: #419"),
+      issue(426, "Slice 1: edit payee inline", "Body\n\nParent spec: #419"),
+      issue(430, "Other spec slice", "Body\n\nParent spec: #400"),
+      issue(431, "Closed slice", "Body\n\nParent spec: #419", "CLOSED"),
+      issue(419, "Spec", "mentions Parent spec: #419 inline"),
+      issue(440, "No footer", "see #419"),
+    ];
+    assert.equal(extractParentSpecNumber("x\n\nParent spec: #419\n"), 419);
+    assert.equal(extractParentSpecNumber("see #419"), null);
+    assert.deepEqual(
+      findOpenSpecChildren(all, 419).map((i) => i.number),
+      [421, 426],
+    );
+    assert.deepEqual(
+      findOpenSpecChildren(all, 419, 426).map((i) => i.number),
+      [421],
+    );
+  });
+
+  it("matches draft titles to existing tickets ignoring case and punctuation only", () => {
+    const existing = [{ number: 421, title: "Slice 1: Editable payee" }];
+    assert.equal(findTicketWithSameTitle("slice 1 - editable payee!", existing)?.number, 421);
+    assert.equal(findTicketWithSameTitle("Slice 2: Editable payee", existing), undefined);
+    assert.equal(findTicketWithSameTitle("!!!", existing), undefined);
+  });
+
+  it("holds likely duplicates in needs-info without weakening the trust boundary", () => {
+    assert.equal(resolveTriageRole("ready-for-agent", true, []), "ready-for-agent");
+    assert.equal(resolveTriageRole("ready-for-agent", true, [421]), "needs-info");
+    assert.equal(resolveTriageRole("ready-for-agent", false, [421]), "ready-for-human");
+    assert.equal(resolveTriageRole("ready-for-human", true, [421]), "ready-for-human");
+    assert.equal(resolveTriageRole("wontfix", true, [421]), "wontfix");
+  });
+
+  it("surfaces existing tickets and PRs to the to-tickets and triage briefs", () => {
+    const policy = getRepoPolicy("openbudget")!;
+    const spec = issue(419, "Spec", "body");
+    const planBrief = buildToTicketsPlanBrief(policy, spec, [{ number: 421, title: "Slice 1" }]);
+    assert.match(planBrief, /- #421: Slice 1/);
+
+    const triageBrief = buildTriageBrief(policy, issue(426, "Slice 1 dup", "x"), true, {
+      siblings: [{ number: 421, title: "Slice 1" }],
+      openPrs: [{ number: 435, title: "feat: slice 1" }],
+      parentSpec: 419,
+    });
+    assert.match(triageBrief, /- #421: Slice 1/);
+    assert.match(triageBrief, /- #435: feat: slice 1/);
+    assert.match(triageBrief, /likelyDuplicateOf/);
+  });
 });
 
 describe("t3 workflows routing & usage caps", () => {
@@ -3523,6 +3592,9 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
         //    root child tickets inherit `blocked_by: #52` and do NOT start `implement` early.
         startedRuns.length = 0;
         const resetState = readGh();
+        // Close the first run's children; otherwise the rerun reuses them as duplicate slices.
+        resetState.issues["357"]!.state = "CLOSED";
+        resetState.issues["358"]!.state = "CLOSED";
         resetState.issues["53"]!.labels = ["enhancement", "spec", "ready-for-agent"];
         resetState.relations["53"] = { openBlockers: [], subIssueCount: 0 };
         writeGh(resetState);
@@ -3770,6 +3842,7 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
             thread: { threadId: "t-triage" },
             value: {
               nextRole: "ready-for-agent",
+              likelyDuplicateOf: [],
               isSpec: true,
               needsStrongModel: true,
               blockerIssueNumbers: [],
@@ -4179,6 +4252,7 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
             thread: { threadId: "t-triage-retry" },
             value: {
               nextRole: "ready-for-agent",
+              likelyDuplicateOf: [],
               isSpec: false,
               needsStrongModel: false,
               blockerIssueNumbers: [],

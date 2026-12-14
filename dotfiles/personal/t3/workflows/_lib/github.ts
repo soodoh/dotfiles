@@ -166,6 +166,20 @@ export function findSupersedingMergedPr(
   return best;
 }
 
+function normalizeTicketTitle(title: string): string {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/** Returns the existing ticket whose title matches the draft title exactly (modulo case/punctuation). */
+export function findTicketWithSameTitle<T extends { readonly title: string }>(
+  title: string,
+  existing: ReadonlyArray<T>,
+): T | undefined {
+  const wanted = normalizeTicketTitle(title);
+  if (wanted.length === 0) return undefined;
+  return existing.find((i) => normalizeTicketTitle(i.title) === wanted);
+}
+
 export function extractPatchIdHash(stdout: string): string {
   const lines = stdout
     .split("\n")

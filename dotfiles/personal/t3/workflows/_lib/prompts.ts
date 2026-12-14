@@ -23,10 +23,28 @@ function readSkill(policy: RepoPolicy, name: string): string {
   return `Read \`${skillPath(policy, name)}\` and follow it (it is user-invoked only, so the Skill tool can't load it)`;
 }
 
+interface TicketRef {
+  readonly number: number;
+  readonly title: string;
+}
+
+export interface TriageOverlapContext {
+  readonly siblings: ReadonlyArray<TicketRef>;
+  readonly openPrs: ReadonlyArray<TicketRef>;
+  readonly parentSpec: number | null;
+}
+
+function formatTicketList(items: ReadonlyArray<TicketRef>): string {
+  return items.length > 0
+    ? items.map((i) => `- #${i.number}: ${i.title}`).join("\n")
+    : "- (none)";
+}
+
 export function buildTriageBrief(
   policy: RepoPolicy,
   issue: GhIssueSummary,
   authorTrusted: boolean,
+  overlap: TriageOverlapContext = { siblings: [], openPrs: [], parentSpec: null },
 ): string {
   const trustNotice = authorTrusted
     ? "The issue author is a trusted operator. Assign `ready-for-agent` if the issue is reproduced or clear, complete, and sized for a single PR."
@@ -45,6 +63,15 @@ ${trustNotice}
 - If the issue is blocked by an existing open issue, include its number in \`blockerIssueNumbers\`.
 - Do NOT mutate GitHub labels or post comments yourself—return the structured output and the workflow will apply them deterministically.
 
+### Duplicate check (required before \`ready-for-agent\`)
+Compare this issue's title and acceptance criteria against the open tickets and open PRs below (open the bodies with \`gh issue view\` / \`gh pr view\` when titles are not enough). If any of them describes the same behaviour or slice, list its number in \`likelyDuplicateOf\` (otherwise return \`[]\`) and name it in \`summary\` with the reason. The workflow will then apply \`needs-info\` instead of releasing this ticket, so do not also pick \`ready-for-agent\`.
+
+Open tickets with the same parent spec${overlap.parentSpec === null ? " (this issue has no parent spec)" : ` (#${overlap.parentSpec})`}:
+${formatTicketList(overlap.siblings)}
+
+Open PRs:
+${formatTicketList(overlap.openPrs)}
+
 ### Issue #${issue.number}: ${issue.title}
 URL: ${issue.url}
 Author: ${issue.author}
@@ -53,7 +80,11 @@ Labels: ${issue.labels.join(", ") || "(none)"}
 ${issue.body || "(empty body)"}`;
 }
 
-export function buildToTicketsPlanBrief(policy: RepoPolicy, issue: GhIssueSummary): string {
+export function buildToTicketsPlanBrief(
+  policy: RepoPolicy,
+  issue: GhIssueSummary,
+  existingChildren: ReadonlyArray<TicketRef> = [],
+): string {
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: To-Tickets Planning (${policy.repo}#${issue.number})
@@ -65,6 +96,10 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Mark complex architectural tickets with \`strongTier: true\`.
 - Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.
 - Return the full structured ticket plan so the operator can approve it before issues are created.
+
+### Already-ticketed slices
+These open tickets already exist for this spec. Do NOT draft a ticket for a slice any of them already covers (compare behaviour and acceptance criteria, not just titles). Omit such slices and mention the existing ticket number in \`summary\`. The workflow also drops any draft whose title exactly matches an existing ticket.
+${formatTicketList(existingChildren)}
 
 ### Spec Issue #${issue.number}: ${issue.title}
 URL: ${issue.url}
