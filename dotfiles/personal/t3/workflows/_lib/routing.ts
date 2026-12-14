@@ -6,17 +6,28 @@ import * as path from "node:path";
 import { runCommandAsync } from "./exec.ts";
 
 export type ModelTier = "standard" | "strong";
-export type ProviderRouteId = "claudeAgent" | "antigravity";
+export const PROVIDER_ROUTE_IDS = ["claudeAgent", "antigravity", "antigravityClaude"] as const;
+export type ProviderRouteId = (typeof PROVIDER_ROUTE_IDS)[number];
+
+/**
+ * Independent quota pools gating routes:
+ * - `anthropic`: the Claude subscription behind CLIProxyAPI
+ * - `antigravity`: agy's Gemini pool (key kept for replay of recorded route checks)
+ * - `antigravity-claude`: agy's separate Claude/GPT pool
+ */
+export const USAGE_POOL_KEYS = ["anthropic", "antigravity", "antigravity-claude"] as const;
+export type UsagePoolKey = (typeof USAGE_POOL_KEYS)[number];
+type AntigravityPoolKey = Exclude<UsagePoolKey, "anthropic">;
 
 export interface RouteModelConfig {
   readonly id: ProviderRouteId;
-  readonly providerKey: "anthropic" | "antigravity";
+  readonly providerKey: UsagePoolKey;
   readonly standard: T3WorkflowTypes.AgentModel;
   readonly strong: T3WorkflowTypes.AgentModel;
 }
 
 export interface ProviderUsageReading {
-  readonly providerKey: "anthropic" | "antigravity";
+  readonly providerKey: UsagePoolKey;
   readonly status: "ok" | "exhausted" | "reauth_required" | "unknown";
   readonly usedPercent: number | null;
   readonly source: string;
@@ -50,9 +61,11 @@ export const QUOTA_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 export const MAX_QUOTA_WAIT_ROUNDS = 200;
 
 /**
- * Two configured personal subscriptions:
+ * Routes across two personal subscriptions and three quota pools:
  * - `claudeAgent`: Claude Sonnet 5.5 / Opus 5.5 via CLIProxyAPI (`ANTHROPIC_BASE_URL`)
  * - `antigravity`: Gemini 4 Carbon / Neon via direct OAuth (`authMethod: "oauth-personal"`)
+ * - `antigravityClaude`: Claude Sonnet 5.5 / Opus 5.5 on the same agy OAuth, gated by
+ *   agy's Claude/GPT pool rather than its Gemini pool
  */
 export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
   {
@@ -81,6 +94,19 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
       model: "gemini-4-neon-high",
     },
   },
+  {
+    id: "antigravityClaude",
+    providerKey: "antigravity-claude",
+    standard: {
+      instanceId: "antigravity",
+      model: "claude-sonnet-5-5",
+    },
+    strong: {
+      instanceId: "antigravity",
+      model: "claude-opus-5-5",
+      options: [{ id: "thought_level", value: "high" }],
+    },
+  },
 ];
 
 export function modelForRoute(route: RouteModelConfig, tier: ModelTier): T3WorkflowTypes.AgentModel {
@@ -96,12 +122,22 @@ function stableHash(input: string): number {
   return hash >>> 0;
 }
 
+const HEADROOM_BIAS_PERCENT = 15;
+
+function isConfirmed(reading: ProviderUsageReading | undefined): reading is ProviderUsageReading & {
+  readonly usedPercent: number;
+} {
+  return reading?.status === "ok" && reading.usedPercent !== null;
+}
+
 /**
  * Pure route selector:
- * - Excludes routes whose usage reading is `exhausted` (>= maxPercent) or `reauth_required`.
- * - If all routes are explicitly exhausted/reauth_required, returns `null` (fail-closed).
- * - If multiple routes are eligible, balances uniformly using `seed` (or prefers confirmed
- *   healthy routes over `unknown` probes, and prefers lower utilization when spread >= 15%).
+ * - Excludes routes whose quota pool reading is `exhausted` (>= maxPercent) or `reauth_required`.
+ * - If every route is excluded, returns `null` (fail-closed).
+ * - Primary: prefers routes with confirmed healthy readings over `unknown` probes, then the
+ *   routes within 15% of the most headroom, balanced uniformly across them using `seed`.
+ * - Fallback: the best remaining route, preferring another provider instance so one outage
+ *   cannot take down both attempts.
  */
 export function chooseRoute(
   tier: ModelTier,
@@ -111,9 +147,10 @@ export function chooseRoute(
   maxPercent: number = MAX_USAGE_PERCENT,
 ): RouteDecision | null {
   const byProvider = new Map(readings.map((r) => [r.providerKey, r]));
+  const readingFor = (route: RouteModelConfig) => byProvider.get(route.providerKey);
 
   const eligible = ROUTE_CATALOG.filter((route) => {
-    const reading = byProvider.get(route.providerKey);
+    const reading = readingFor(route);
     if (!reading) return true;
     if (reading.status === "reauth_required" || reading.status === "exhausted") return false;
     if (reading.usedPercent !== null && reading.usedPercent >= maxPercent) return false;
@@ -124,78 +161,58 @@ export function chooseRoute(
     return null;
   }
 
-  if (preferredProvider) {
-    const forced = eligible.find((r) => r.id === preferredProvider);
-    if (forced) {
-      const other = eligible.find((r) => r.id !== forced.id);
-      return {
-        primary: modelForRoute(forced, tier),
-        fallback: other ? modelForRoute(other, tier) : null,
-        readings,
-      };
-    }
-  }
+  // Confirmed routes by ascending usage, then unconfirmed probes in catalog order.
+  const ranked = [
+    ...eligible
+      .filter((route) => isConfirmed(readingFor(route)))
+      .sort((a, b) => (readingFor(a)?.usedPercent ?? 0) - (readingFor(b)?.usedPercent ?? 0)),
+    ...eligible.filter((route) => !isConfirmed(readingFor(route))),
+  ];
 
-  if (eligible.length === 1) {
-    return {
-      primary: modelForRoute(eligible[0], tier),
-      fallback: null,
-      readings,
-    };
-  }
+  const pickPrimary = (): RouteModelConfig => {
+    const forced = preferredProvider ? eligible.find((r) => r.id === preferredProvider) : undefined;
+    if (forced) return forced;
+    const leastUsed = readingFor(ranked[0]);
+    const candidates = isConfirmed(leastUsed)
+      ? ranked.filter((route) => {
+          const reading = readingFor(route);
+          return (
+            isConfirmed(reading) &&
+            reading.usedPercent - leastUsed.usedPercent < HEADROOM_BIAS_PERCENT
+          );
+        })
+      : ranked;
+    return candidates[stableHash(`${seed}:${tier}`) % candidates.length];
+  };
 
-  const [a, b] = eligible;
-  const readingA = byProvider.get(a.providerKey);
-  const readingB = byProvider.get(b.providerKey);
+  const primaryRoute = pickPrimary();
+  const remaining = ranked.filter((route) => route !== primaryRoute);
+  const fallbackRoute =
+    remaining.find((route) => route.standard.instanceId !== primaryRoute.standard.instanceId) ??
+    remaining[0];
 
-  // Prefer confirmed healthy readings over unknown probes when only one probe succeeded.
-  if (readingA?.status === "ok" && readingB?.status === "unknown") {
-    return {
-      primary: modelForRoute(a, tier),
-      fallback: modelForRoute(b, tier),
-      readings,
-    };
-  }
-  if (readingB?.status === "ok" && readingA?.status === "unknown") {
-    return {
-      primary: modelForRoute(b, tier),
-      fallback: modelForRoute(a, tier),
-      readings,
-    };
-  }
-
-  // If both have fresh numeric usage and one has >= 15% more headroom, bias to the fresher pool.
-  if (
-    readingA?.status === "ok" &&
-    readingA.usedPercent !== null &&
-    readingB?.status === "ok" &&
-    readingB.usedPercent !== null &&
-    Math.abs(readingA.usedPercent - readingB.usedPercent) >= 15
-  ) {
-    const primaryRoute = readingA.usedPercent <= readingB.usedPercent ? a : b;
-    const fallbackRoute = primaryRoute === a ? b : a;
-    return {
-      primary: modelForRoute(primaryRoute, tier),
-      fallback: modelForRoute(fallbackRoute, tier),
-      readings,
-    };
-  }
-
-  // Otherwise distribute uniformly across eligible subscriptions using the deterministic seed.
-  const index = stableHash(`${seed}:${tier}`) % eligible.length;
-  const primaryRoute = eligible[index];
-  const fallbackRoute = eligible[(index + 1) % eligible.length];
   return {
     primary: modelForRoute(primaryRoute, tier),
-    fallback: modelForRoute(fallbackRoute, tier),
+    fallback: fallbackRoute ? modelForRoute(fallbackRoute, tier) : null,
     readings,
   };
 }
 
+const AGY_POOL_GROUP_PATTERNS: Record<AntigravityPoolKey, RegExp> = {
+  antigravity: /gemini/i,
+  "antigravity-claude": /claude/i,
+};
+
+/**
+ * Reads one agy quota pool (a `groups[]` entry such as "Gemini Models" or
+ * "Claude and GPT models") from `agy usage --json`.
+ */
 export function parseAgyUsageJson(
   raw: string,
   nowMs: number = Date.now(),
+  pool: AntigravityPoolKey = "antigravity",
 ): ProviderUsageReading {
+  const label = pool === "antigravity" ? "Gemini" : "Claude/GPT";
   try {
     const parsed = JSON.parse(raw) as {
       readonly status?: string;
@@ -217,12 +234,18 @@ export function parseAgyUsageJson(
       };
     };
     const groups = parsed.command?.data?.groups ?? [];
-    const geminiGroup =
-      groups.find((g) =>
-        (g.name ?? g.displayName ?? g.display_name ?? "").toLowerCase().includes("gemini"),
-      ) ?? groups[0];
+    const groupName = (g: (typeof groups)[number]) => g.name ?? g.displayName ?? g.display_name ?? "";
+    const otherPools = Object.entries(AGY_POOL_GROUP_PATTERNS)
+      .filter(([key]) => key !== pool)
+      .map(([, pattern]) => pattern);
+    // An unnamed lone group has always been read as the Gemini pool.
+    const poolGroup =
+      groups.find((g) => AGY_POOL_GROUP_PATTERNS[pool].test(groupName(g))) ??
+      (pool === "antigravity"
+        ? groups.find((g) => !otherPools.some((pattern) => pattern.test(groupName(g))))
+        : undefined);
     const windows: SnapshotUsageWindow[] = [];
-    for (const bucket of geminiGroup?.buckets ?? []) {
+    for (const bucket of poolGroup?.buckets ?? []) {
       if (bucket.disabled === true) continue;
       const rawRemaining = bucket.remaining_fraction ?? bucket.remainingFraction;
       const remaining =
@@ -241,23 +264,23 @@ export function parseAgyUsageJson(
     const summary = summarizeWindows(windows, nowMs);
     if (!summary) {
       return {
-        providerKey: "antigravity",
+        providerKey: pool,
         status: "unknown",
         usedPercent: null,
         resetAtMs: null,
-        source: "agy usage --json (no buckets)",
+        source: `agy usage --json (no ${label} buckets)`,
       };
     }
     return {
-      providerKey: "antigravity",
+      providerKey: pool,
       status: summary.usedPercent >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
       usedPercent: summary.usedPercent,
       resetAtMs: summary.resetAtMs,
-      source: "agy usage --json",
+      source: `agy usage --json (${label})`,
     };
   } catch {
     return {
-      providerKey: "antigravity",
+      providerKey: pool,
       status: "unknown",
       usedPercent: null,
       resetAtMs: null,
@@ -506,20 +529,40 @@ async function readAnthropicUsageAsync(nowMs: number): Promise<ProviderUsageRead
   };
 }
 
-async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageReading> {
+const ANTIGRAVITY_POOLS: ReadonlyArray<AntigravityPoolKey> = ["antigravity", "antigravity-claude"];
+
+function forEachAntigravityPool(
+  reading: Omit<ProviderUsageReading, "providerKey">,
+): ProviderUsageReading[] {
+  return ANTIGRAVITY_POOLS.map((providerKey) => ({ ...reading, providerKey }));
+}
+
+async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageReading[]> {
   const home = process.env.HOME || os.homedir();
   const snapshotPath =
     process.env.AI_USAGE_SNAPSHOT || path.join(home, ".cache", "ai-usage", "snapshot.json");
-  if (fs.existsSync(snapshotPath)) {
-    const fromSnapshot = parseAiUsageSnapshot(
-      fs.readFileSync(snapshotPath, "utf8"),
-      nowMs,
-      "antigravity",
-    );
-    if (fromSnapshot) return fromSnapshot;
+  const fromSnapshot = fs.existsSync(snapshotPath)
+    ? parseAiUsageSnapshot(fs.readFileSync(snapshotPath, "utf8"), nowMs, "antigravity")
+    : null;
+  // The snapshot reports only agy's tightest pool, which settles every pool when it shows
+  // headroom or a sign-in problem; otherwise ask agy which pool is short.
+  if (fromSnapshot && (fromSnapshot.status === "ok" || fromSnapshot.status === "reauth_required")) {
+    return forEachAntigravityPool(fromSnapshot);
   }
 
-  // Probe direct personal Antigravity OAuth quota via `agy usage --json`.
+  const probed = await probeAgyUsageAsync(home, nowMs);
+  if (probed) return probed;
+
+  return forEachAntigravityPool(
+    fromSnapshot ?? { status: "unknown", usedPercent: null, source: "unconfigured" },
+  );
+}
+
+/** Per-pool quota of the direct personal Antigravity OAuth via `agy usage --json`. */
+async function probeAgyUsageAsync(
+  home: string,
+  nowMs: number,
+): Promise<ProviderUsageReading[] | null> {
   // T3 Code stores its isolated OAuth token under ~/.t3/userdata/providers/antigravity/<hash>/;
   // stage it into a private temp HOME with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 just like ai-usage.
   let isolatedHome: string | undefined;
@@ -551,16 +594,15 @@ async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageRe
       allowFailure: true,
     });
     if (res.exitCode === 0 && res.stdout.trim().length > 0) {
-      return parseAgyUsageJson(res.stdout, nowMs);
+      return ANTIGRAVITY_POOLS.map((pool) => parseAgyUsageJson(res.stdout, nowMs, pool));
     }
     const detail = `${res.stderr}\n${res.stdout}`;
     if (/please sign in|not logged in/i.test(detail)) {
-      return {
-        providerKey: "antigravity",
+      return forEachAntigravityPool({
         status: "reauth_required",
         usedPercent: null,
         source: "agy usage --json (sign-in required)",
-      };
+      });
     }
   } catch {
     // agy not on PATH or offline
@@ -569,13 +611,7 @@ async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageRe
       fs.rmSync(isolatedHome, { recursive: true, force: true });
     }
   }
-
-  return {
-    providerKey: "antigravity",
-    status: "unknown",
-    usedPercent: null,
-    source: "unconfigured",
-  };
+  return null;
 }
 
 /**
@@ -685,6 +721,14 @@ export function evaluateRouteAvailability(
   };
 }
 
+async function readAllUsageAsync(nowMs: number): Promise<ProviderUsageReading[]> {
+  const [anthropic, antigravity] = await Promise.all([
+    readAnthropicUsageAsync(nowMs),
+    readAntigravityUsageAsync(nowMs),
+  ]);
+  return [anthropic, ...antigravity];
+}
+
 export function checkRouteForStage(
   tier: ModelTier,
   seed: string,
@@ -693,10 +737,7 @@ export function checkRouteForStage(
   return Effect.tryPromise({
     try: async () => {
       const nowMs = Date.now();
-      const readings = await Promise.all([
-        readAnthropicUsageAsync(nowMs),
-        readAntigravityUsageAsync(nowMs),
-      ]);
+      const readings = await readAllUsageAsync(nowMs);
       return evaluateRouteAvailability(tier, readings, seed, nowMs, preferredProvider);
     },
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -711,10 +752,7 @@ export function selectModelForStage(
   return Effect.tryPromise({
     try: async () => {
       const nowMs = Date.now();
-      const readings = await Promise.all([
-        readAnthropicUsageAsync(nowMs),
-        readAntigravityUsageAsync(nowMs),
-      ]);
+      const readings = await readAllUsageAsync(nowMs);
       const decision = chooseRoute(tier, readings, seed, preferredProvider);
       if (!decision) {
         const detail = formatUsageReadings(readings);
@@ -742,7 +780,7 @@ const AgentModelSchema = () =>
 
 const ProviderUsageReadingSchema = () =>
   Schema.Struct({
-    providerKey: Schema.Literals(["anthropic", "antigravity"]),
+    providerKey: Schema.Literals(USAGE_POOL_KEYS),
     status: Schema.Literals(["ok", "exhausted", "reauth_required", "unknown"]),
     usedPercent: Schema.NullOr(Schema.Number),
     source: Schema.String,

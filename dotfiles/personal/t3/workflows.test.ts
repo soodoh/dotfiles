@@ -359,9 +359,10 @@ describe("t3 workflows config & guardrails", () => {
 });
 
 describe("t3 workflows routing & usage caps", () => {
-  it("configures Claude (Sonnet/Opus + effort: high) and Antigravity (Carbon/Neon)", () => {
+  it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Carbon/Neon), and agy Claude", () => {
     const claude = ROUTE_CATALOG.find((r) => r.id === "claudeAgent")!;
     const agy = ROUTE_CATALOG.find((r) => r.id === "antigravity")!;
+    const agyClaude = ROUTE_CATALOG.find((r) => r.id === "antigravityClaude")!;
 
     assert.equal(claude.standard.model, "claude-sonnet-5-5");
     assert.equal(claude.strong.model, "claude-opus-5-5");
@@ -369,18 +370,27 @@ describe("t3 workflows routing & usage caps", () => {
 
     assert.equal(agy.standard.model, "gemini-4-carbon-high");
     assert.equal(agy.strong.model, "gemini-4-neon-high");
+
+    // agy's Sonnet/Opus run on the Antigravity instance but draw on its separate Claude/GPT pool.
+    assert.equal(agyClaude.standard.instanceId, "antigravity");
+    assert.equal(agyClaude.strong.instanceId, "antigravity");
+    assert.equal(agyClaude.standard.model, "claude-sonnet-5-5");
+    assert.equal(agyClaude.strong.model, "claude-opus-5-5");
+    assert.notEqual(agyClaude.providerKey, agy.providerKey);
   });
 
   it("fails closed when all routes are exhausted and biases toward higher headroom", () => {
-    const bothExhausted: ProviderUsageReading[] = [
+    const allExhausted: ProviderUsageReading[] = [
       { providerKey: "anthropic", status: "exhausted", usedPercent: 95, source: "test" },
       { providerKey: "antigravity", status: "exhausted", usedPercent: 92, source: "test" },
+      { providerKey: "antigravity-claude", status: "exhausted", usedPercent: 97, source: "test" },
     ];
-    assert.equal(chooseRoute("strong", bothExhausted, "seed-1"), null);
+    assert.equal(chooseRoute("strong", allExhausted, "seed-1"), null);
 
     const oneExhausted: ProviderUsageReading[] = [
       { providerKey: "anthropic", status: "exhausted", usedPercent: 91, source: "test" },
       { providerKey: "antigravity", status: "ok", usedPercent: 25, source: "test" },
+      { providerKey: "antigravity-claude", status: "reauth_required", usedPercent: null, source: "test" },
     ];
     const onlyAgy = chooseRoute("strong", oneExhausted, "seed-1")!;
     assert.equal(onlyAgy.primary.instanceId, "antigravity");
@@ -390,12 +400,93 @@ describe("t3 workflows routing & usage caps", () => {
     const headroomSpread: ProviderUsageReading[] = [
       { providerKey: "anthropic", status: "ok", usedPercent: 72, source: "test" },
       { providerKey: "antigravity", status: "ok", usedPercent: 20, source: "test" },
+      { providerKey: "antigravity-claude", status: "ok", usedPercent: 80, source: "test" },
     ];
     const biased = chooseRoute("standard", headroomSpread, "seed-any")!;
     assert.equal(biased.primary.instanceId, "antigravity");
     assert.equal(biased.primary.model, "gemini-4-carbon-high");
     assert.equal(biased.fallback?.instanceId, "claudeAgent");
     assert.equal(biased.fallback?.model, "claude-sonnet-5-5");
+  });
+
+  it("gates agy's Opus/Sonnet on its Claude/GPT pool independently of its Gemini pool", () => {
+    const claudePoolShort: ProviderUsageReading[] = [
+      { providerKey: "anthropic", status: "exhausted", usedPercent: 99, source: "test" },
+      { providerKey: "antigravity", status: "ok", usedPercent: 10, source: "test" },
+      { providerKey: "antigravity-claude", status: "exhausted", usedPercent: 93, source: "test" },
+    ];
+    const geminiOnly = chooseRoute("strong", claudePoolShort, "seed-1")!;
+    assert.equal(geminiOnly.primary.model, "gemini-4-neon-high");
+    assert.equal(geminiOnly.fallback, null);
+
+    const geminiPoolShort: ProviderUsageReading[] = [
+      { providerKey: "anthropic", status: "exhausted", usedPercent: 99, source: "test" },
+      { providerKey: "antigravity", status: "exhausted", usedPercent: 95, source: "test" },
+      { providerKey: "antigravity-claude", status: "ok", usedPercent: 10, source: "test" },
+    ];
+    const agyOpus = chooseRoute("strong", geminiPoolShort, "seed-1")!;
+    assert.deepEqual(
+      [agyOpus.primary.instanceId, agyOpus.primary.model],
+      ["antigravity", "claude-opus-5-5"],
+    );
+    const agySonnet = chooseRoute("standard", geminiPoolShort, "seed-1")!;
+    assert.deepEqual(
+      [agySonnet.primary.instanceId, agySonnet.primary.model],
+      ["antigravity", "claude-sonnet-5-5"],
+    );
+
+    // Balanced routes: every route wins some seeds, and the fallback never shares the
+    // primary's provider instance while another instance is eligible.
+    const balanced: ProviderUsageReading[] = [
+      { providerKey: "anthropic", status: "ok", usedPercent: 30, source: "test" },
+      { providerKey: "antigravity", status: "ok", usedPercent: 35, source: "test" },
+      { providerKey: "antigravity-claude", status: "ok", usedPercent: 40, source: "test" },
+    ];
+    const primaries = new Set<string>();
+    for (let i = 0; i < 64; i++) {
+      const decision = chooseRoute("strong", balanced, `seed-${i}`)!;
+      primaries.add(`${decision.primary.instanceId}/${decision.primary.model}`);
+      assert.notEqual(decision.fallback?.instanceId, decision.primary.instanceId);
+    }
+    assert.deepEqual(
+      [...primaries].sort(),
+      ["antigravity/claude-opus-5-5", "antigravity/gemini-4-neon-high", "claudeAgent/claude-opus-5-5"],
+    );
+
+    // agy reports each model family as its own group; each route reads only its own.
+    const nowMs = Date.parse("2026-12-13T08:00:00Z");
+    const claudeReset = nowMs + 3 * 60 * 60_000;
+    const agyGroups = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "cg-5h", remaining_fraction: 0.04, reset_time: new Date(claudeReset).toISOString() },
+                { id: "cg-weekly", remaining_fraction: 0.5 },
+              ],
+            },
+            { name: "Gemini Models", buckets: [{ id: "g-5h", remaining_fraction: 0.8 }] },
+          ],
+        },
+      },
+    });
+    const gemini = parseAgyUsageJson(agyGroups, nowMs, "antigravity");
+    assert.deepEqual([gemini.providerKey, gemini.status, gemini.usedPercent], ["antigravity", "ok", 20]);
+    const claudePool = parseAgyUsageJson(agyGroups, nowMs, "antigravity-claude");
+    assert.deepEqual(
+      [claudePool.providerKey, claudePool.status, claudePool.usedPercent, claudePool.resetAtMs],
+      ["antigravity-claude", "exhausted", 96, claudeReset],
+    );
+
+    // An account whose agy usage has no Claude/GPT group is not mistaken for its Gemini pool.
+    const geminiGroupOnly = JSON.stringify({
+      command: { data: { groups: [{ name: "Gemini Models", buckets: [{ remaining_fraction: 0.01 }] }] } },
+    });
+    assert.equal(parseAgyUsageJson(geminiGroupOnly, nowMs, "antigravity-claude").status, "unknown");
   });
 
   it("parses agy usage --json and ai-usage snapshots with staleness checks", () => {
@@ -514,6 +605,7 @@ describe("t3 workflows routing & usage caps", () => {
       [
         { providerKey: "anthropic", status: "unknown", usedPercent: null, source: "test" },
         { providerKey: "antigravity", status: "ok", usedPercent: 16, source: "test" },
+        { providerKey: "antigravity-claude", status: "unknown", usedPercent: null, source: "test" },
       ],
       "seed-any",
     )!;
@@ -631,9 +723,16 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(computeQuotaWaitMs(null, nowMs), 15 * 60_000);
 
     // evaluateRouteAvailability returns a wait decision when exhausted (picks earliest provider reset).
+    const agyClaudeExhausted: ProviderUsageReading = {
+      providerKey: "antigravity-claude",
+      status: "exhausted",
+      usedPercent: 100,
+      resetAtMs: weeklyReset,
+      source: "test",
+    };
     const waiting = evaluateRouteAvailability(
       "strong",
-      [parsed5h, agyParsed],
+      [parsed5h, agyParsed, agyClaudeExhausted],
       "seed-1",
       nowMs,
     );
@@ -649,6 +748,12 @@ describe("t3 workflows routing & usage caps", () => {
           [
             { providerKey: "anthropic", status: "reauth_required", usedPercent: null, source: "test" },
             { providerKey: "antigravity", status: "reauth_required", usedPercent: null, source: "test" },
+            {
+              providerKey: "antigravity-claude",
+              status: "reauth_required",
+              usedPercent: null,
+              source: "test",
+            },
           ],
           "seed-1",
           nowMs,

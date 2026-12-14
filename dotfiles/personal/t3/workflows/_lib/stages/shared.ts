@@ -3,6 +3,7 @@ import {
   formatSleepDuration,
   isQuotaOrRateLimitError,
   MAX_QUOTA_WAIT_ROUNDS,
+  PROVIDER_ROUTE_IDS,
   type ModelTier,
   type ProviderRouteId,
   QUOTA_RATE_LIMIT_COOLDOWN_MS,
@@ -66,7 +67,7 @@ export function IssueTargetPayloadSchema() {
     repo: Schema.String,
     issueNumber: Schema.Number,
     reason: Schema.optional(Schema.String),
-    preferredProvider: Schema.optional(Schema.Literals(["claudeAgent", "antigravity"])),
+    preferredProvider: Schema.optional(Schema.Literals(PROVIDER_ROUTE_IDS)),
   });
 }
 

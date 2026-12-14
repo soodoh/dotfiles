@@ -2,6 +2,7 @@ import { getEnabledRepos, getRepoPolicy } from "../config.ts";
 import { runGh } from "../exec.ts";
 import {
   modelForRoute,
+  PROVIDER_ROUTE_IDS,
   type ProviderRouteId,
   ROUTE_CATALOG,
   RouteDecisionSchema,
@@ -12,7 +13,7 @@ export function registerSmokeWorkflow() {
   const { workflow, step, agent, title, tags, stop } = T3;
 
   const SmokePayloadSchema = Schema.Struct({
-    provider: Schema.optional(Schema.Literals(["claudeAgent", "antigravity"])),
+    provider: Schema.optional(Schema.Literals(PROVIDER_ROUTE_IDS)),
     repo: Schema.optional(Schema.String),
   });
 
