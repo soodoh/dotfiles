@@ -27,8 +27,8 @@ usage() {
 
 tenant_for() {
   case $1 in
-    dev) printf '%s' "${AZURE_DEV_TENANT_ID:?Load the work-macos mise environment}" ;;
-    prod) printf '%s' "${AZURE_PROD_TENANT_ID:?Load the work-macos mise environment}" ;;
+    dev) printf '%s' "${AZURE_DEV_TENANT_ID:?Load the work mise environment}" ;;
+    prod) printf '%s' "${AZURE_PROD_TENANT_ID:?Load the work mise environment}" ;;
     *) usage ;;
   esac
 }

@@ -24,7 +24,7 @@ LSOF = "/usr/sbin/lsof"
 MISE_PACKAGES = ("mise", "bootstrap", "packages", "prune", "--manager")
 BREW_CLEANUP = ("brew", "cleanup")
 BREW_PREFIX = Path(os.environ.get("MISE_SYSTEM_BREW_PREFIX") or "/opt/homebrew")
-MACOS_PROFILES = frozenset({"personal,personal-macos", "work-macos"})
+MACOS_PROFILES = frozenset({"personal", "work"})
 
 # Wait even if mise itself fails before starting the Python worker, and leave
 # successful runs with nonfatal warnings readable without trying to parse them.
@@ -413,7 +413,7 @@ class _ServiceInspector:
         prefix = self.env.brew_prefix
         bin_dir = prefix / "bin"
         applications = (
-            home / "Applications" if profile == "work-macos" else Path("/Applications")
+            home / "Applications" if profile == "work" else Path("/Applications")
         )
         agents = (
             ("aerospace", (applications / "AeroSpace.app/Contents/MacOS/AeroSpace",)),
@@ -421,7 +421,7 @@ class _ServiceInspector:
             ("borders", (bin_dir / "borders",)),
             ("colima-default", (bin_dir / "colima", bin_dir / "limactl")),
         )
-        if profile == "work-macos":
+        if profile == "work":
             agents += (("tailscale-control-proxy", (bin_dir / "gost",)),)
         gui = f"gui/{self.env.uid()}"
         return [
@@ -1162,7 +1162,7 @@ class MacOSMaintenance:
     def validate_profile(self, profile: str | None) -> str:
         if profile not in MACOS_PROFILES:
             raise ValueError(
-                "select personal,personal-macos or work-macos before reviewing or pruning Homebrew"
+                "select personal or work before reviewing or pruning Homebrew"
             )
         return profile
 

@@ -1,0 +1,12 @@
+# Loaded automatically on Linux (auto_env in miserc), for every profile and below
+# the selected profile in precedence. Declare tools in mise.toml with an os filter
+# instead: platform files have no lockfiles.
+
+[bootstrap.packages]
+"apt:fish" = "latest"
+"apt:git" = "latest"
+"apt:gnupg" = "latest"
+
+[dotfiles]
+# The headless home-lab server runs T3 Workflows independently of sleeping laptops.
+"~/.t3/userdata/settings.json/platform" = { source = "dotfiles/linux/t3/settings.json", merge = true }

@@ -47,8 +47,8 @@ jobs:
 
       - name: Refresh TWG skills from the updated CLI
         run: |
-          mise --env work-macos install --locked http:twg
-          mise --env work-macos run update:twg-skills
+          mise --env work install --locked http:twg
+          mise --env work run update:twg-skills
 
       - name: Update profile skills
         shell: bash
@@ -87,10 +87,8 @@ jobs:
             mise.lock \
             mise.personal.toml \
             mise.personal.lock \
-            mise.personal-macos.toml \
-            mise.personal-linux.toml \
-            mise.work-macos.toml \
-            mise.work-macos.lock \
+            mise.work.toml \
+            mise.work.lock \
             dotfiles/common/nvim/lazy-lock.json \
             dotfiles/personal/agents \
             dotfiles/work/agents

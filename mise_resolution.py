@@ -20,17 +20,20 @@ RunCommand = Callable[..., subprocess.CompletedProcess[str]]
 CONFIG_FILES = (
     "mise.toml",
     "mise.personal.toml",
-    "mise.personal-macos.toml",
-    "mise.personal-linux.toml",
-    "mise.work-macos.toml",
+    "mise.work.toml",
+)
+# Selected by auto_env from the host OS; they have no lockfiles, so no tools.
+PLATFORM_CONFIG_FILES = (
+    "mise.macos.toml",
+    "mise.linux.toml",
 )
 LOCK_FILES = (
     "mise.lock",
     "mise.personal.lock",
-    "mise.work-macos.lock",
+    "mise.work.lock",
 )
-LOCK_PROFILES = ("personal", "work-macos")
-PROFILES = ("personal,personal-macos", "personal,personal-linux", "work-macos")
+PROFILES = ("personal", "work")
+LOCK_PROFILES = PROFILES
 PLATFORMS = "linux-x64,linux-arm64,macos-x64,macos-arm64"
 PLATFORM_PREFIX = "platforms."
 

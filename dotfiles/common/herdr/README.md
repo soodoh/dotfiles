@@ -11,9 +11,9 @@ The declared Aqua registry backend is `aqua:herdrdev/herdr`; `mise.toml` owns it
 macOS-only version (`os = ["macos"]`) and `mise.lock` owns release-asset checksums for
 macOS x64/arm64.
 
-Both macOS profiles render `~/.config/herdr/config.toml` from `dotfiles/common/herdr/config.toml`
-plus a browser overlay; `personal,personal-linux` neither installs Herdr nor links its
-config. Never link the
+Both macOS profiles render `~/.config/herdr/config.toml` (declared in `mise.macos.toml`)
+from `dotfiles/common/herdr/config.toml` plus a browser overlay; Linux neither installs
+Herdr nor links its config. Never link the
 whole directory: sockets, session snapshots, logs, plugins, and optional history
 are runtime data. The existing native cwd policy is `follow`. Native restoration
 and 10,000,000-byte scrollback defaults remain; optional `experimental.pane_history`
@@ -184,7 +184,7 @@ the native mise package phase supplies the declared alerter formula. Desired ful
   `plugin install --ref <SHA> --yes` for absent plugins or healthy managed
   installations at a different pin. Matching healthy installations are no-ops,
   with no network/build. Reconciliation never resolves the latest upstream version.
-- `mise --env personal,personal-macos run update:herdr-plugins` (or `work-macos`) remains
+- `mise --env personal run update:herdr-plugins` (or `work`) remains
   a plugin-only entry point with the same reconciliation behavior. The grouped
   `update` includes it after native package updates.
 - An explicit profile is required on macOS. On Linux, `bootstrap` and `update:herdr-plugins`
@@ -246,11 +246,11 @@ Alt+E opens `fullerzz/herdr-plugin-sesh` as a 90% session-modal popup through
 workspace selection cannot leave native `last_pane` pointing at a pane that has
 already exited. `$HERDR_BIN_PATH` ensures the detached custom command uses the
 same Herdr binary and socket. Native `goto` is unbound.
-Provision on macOS through mise (substitute `work-macos` as appropriate):
+Provision on macOS through mise (substitute `work` as appropriate):
 
 ```sh
 mise install cargo:eza
-mise --env personal,personal-macos run update:herdr-plugins
+mise --env personal run update:herdr-plugins
 ```
 
 On Linux, `mise run update:herdr-plugins` is a no-op. Normal macOS workstation

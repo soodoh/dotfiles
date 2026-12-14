@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${GOST_AUTH_USERNAME:?Set GOST_AUTH_USERNAME in the work-macos mise environment}"
-: "${GOST_AUTH_PASSWORD:?Set GOST_AUTH_PASSWORD in the work-macos mise environment}"
+: "${GOST_AUTH_USERNAME:?Set GOST_AUTH_USERNAME in the work mise environment}"
+: "${GOST_AUTH_PASSWORD:?Set GOST_AUTH_PASSWORD in the work mise environment}"
 
 if [[ $GOST_AUTH_USERNAME == *:* || $GOST_AUTH_USERNAME == *$'\n'* ]]; then
   printf 'error: GOST_AUTH_USERNAME cannot contain a colon or newline\n' >&2

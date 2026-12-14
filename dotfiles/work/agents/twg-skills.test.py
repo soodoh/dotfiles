@@ -18,7 +18,7 @@ class TwgSkillsTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        (self.root / "mise.work-macos.toml").write_text(
+        (self.root / "mise.work.toml").write_text(
             '[tools."http:twg"]\nversion = "9.1.0"\n'
         )
         self.agents = self.root / "dotfiles/work/agents"
@@ -170,7 +170,7 @@ else:
     def test_manifest_publication_failure_restores_existing_skills(self):
         twg.refresh(self.root, str(self.binary))
         initial = self.contents()
-        (self.root / "mise.work-macos.toml").write_text(
+        (self.root / "mise.work.toml").write_text(
             '[tools."http:twg"]\nversion = "9.2.0"\n'
         )
         self.configure(version="9.2.0", names=["twg", "twg-replacement"])
@@ -191,12 +191,12 @@ else:
 
     def test_checker_detects_version_and_content_drift_without_running_cli(self):
         twg.refresh(self.root, str(self.binary))
-        (self.root / "mise.work-macos.toml").write_text(
+        (self.root / "mise.work.toml").write_text(
             '[tools."http:twg"]\nversion = "9.2.0"\n'
         )
         with self.assertRaisesRegex(ValueError, "does not match"):
             twg.check(self.root)
-        (self.root / "mise.work-macos.toml").write_text(
+        (self.root / "mise.work.toml").write_text(
             '[tools."http:twg"]\nversion = "9.1.0"\n'
         )
         (self.catalog / "twg/references/guide.md").write_text("Unexpected edit")
@@ -205,7 +205,7 @@ else:
 
     def test_cli_pin_changes_regenerate_the_corresponding_snapshot(self):
         twg.refresh(self.root, str(self.binary))
-        (self.root / "mise.work-macos.toml").write_text(
+        (self.root / "mise.work.toml").write_text(
             '[tools."http:twg"]\nversion = "9.2.0"\n'
         )
         self.configure(version="9.2.0", names=["twg", "twg-new"])

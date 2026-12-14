@@ -59,8 +59,8 @@ owner = "root"
 group = "wheel"
 mode = "0644"
 
-# Work casks install in ~/Applications instead of /Applications.
-# Profile agent overrides replace the shared definition, so keep its settings in sync.
+# Work casks install in ~/Applications instead of /Applications. This profile layer
+# replaces mise.macos.toml's whole agent definition, so keep its settings in sync.
 [bootstrap.macos.launchd.agents.aerospace]
 program = "~/Applications/AeroSpace.app/Contents/MacOS/AeroSpace"
 run_at_load = true
@@ -72,7 +72,7 @@ stderr_path = "~/Library/Logs/aerospace.error.log"
 program = "~/.local/bin/mise"
 args = [
   "--env",
-  "work-macos",
+  "work",
   "exec",
   "--",
   "bash",
@@ -91,7 +91,7 @@ stderr_path = "~/Library/Logs/tailscale-control-proxy.error.log"
 program = "~/.local/bin/mise"
 args = [
   "--env",
-  "work-macos",
+  "work",
   "exec",
   "--",
   "bash",
@@ -104,9 +104,6 @@ working_directory = "~/.local/share/dotfiles"
 environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", MISE_EXEC_AUTO_INSTALL = "false" }
 stdout_path = "~/Library/Logs/azure-auth.log"
 stderr_path = "~/Library/Logs/azure-auth.error.log"
-
-[bootstrap.user]
-login_shell = "/opt/homebrew/bin/fish"
 
 [bootstrap.hooks]
 final = '''
@@ -126,11 +123,9 @@ fi
 '''
 
 [dotfiles]
-"~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
 "~/.config/mise/miserc.toml" = "dotfiles/work/miserc.toml"
-# Credentials are macOS workstation-only; a checkout alone or Linux profile loads none.
-"~/.config/mise/conf.d/credentials.toml" = "dotfiles/common/mise/credentials.toml"
-"~/.config/mise/config.work-macos.toml" = "dotfiles/work/mise-credentials.toml"
+# Credentials are macOS workstation-only, like the platform's shared layer.
+"~/.config/mise/config.work.toml" = { source = "dotfiles/work/mise-credentials.toml", variants = [{ os = "macos" }] }
 "~/.gitconfig" = "dotfiles/work/gitconfig"
 # Merged over the common layer: the profile's model and enabled models win on every apply.
 "~/.pi/agent/settings.json/shared" = { source = "dotfiles/work/pi/agent/settings.json", merge = true }
@@ -157,8 +152,6 @@ fi
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/work/t3/settings.json", merge = true }
 "~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/work/t3/client-settings.json", merge = true }
-# Keep the desktop server on loopback behind Tailscale Serve rather than LAN 0.0.0.0.
-"~/.t3/userdata/desktop-settings.json/macos" = { source = "dotfiles/macos/t3/desktop-settings.json", merge = true }
 
 [tasks."configure:claude-workspace"]
 description = "Register one Google Workspace server with Claude's native OAuth credential store"
