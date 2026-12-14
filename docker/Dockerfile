@@ -44,6 +44,7 @@ RUN apt-get update \
       procps \
       python3 \
       sqlite3 \
+      tini \
       tzdata \
       unzip \
       zip \
@@ -67,4 +68,5 @@ ENV LANG=en_US.UTF-8 \
 USER dev
 WORKDIR /home/dev
 
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["/usr/bin/fish"]

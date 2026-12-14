@@ -482,6 +482,7 @@ fi'''
 
 [tasks."validate:config"]
 run = [
+  "python3 docker/dockerfile.test.py",
   "python3 mise.bootstrap.test.py",
   "python3 mise.lock.test.py",
   "python3 dotfiles/common/mise/cleanup.test.py",
