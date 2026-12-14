@@ -63,15 +63,15 @@ import {
 } from "./workflows/_lib/run-notes.ts";
 
 describe("t3 workflows config & guardrails", () => {
-  it("pauses openfit, openbudget, and openstudy; enables manual-merge t3-tui and dotfiles without dotfiles auto-triage or meta-retro", () => {
+  it("pauses openfit, openbudget, and openstudy; enables manual-merge hame and dotfiles without dotfiles auto-triage or meta-retro", () => {
     const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["t3-tui", "dotfiles"]);
+    assert.deepEqual(enabled, ["hame", "dotfiles"]);
 
     const retroRepos = getRetroRepos().map((r) => r.id);
-    assert.deepEqual(retroRepos, ["t3-tui"]);
+    assert.deepEqual(retroRepos, ["hame"]);
 
     const archReviewRepos = getArchReviewRepos().map((r) => r.id);
-    assert.deepEqual(archReviewRepos, ["t3-tui"]);
+    assert.deepEqual(archReviewRepos, ["hame"]);
 
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
@@ -87,13 +87,13 @@ describe("t3 workflows config & guardrails", () => {
       assert.equal(getRepoPolicy(id)?.enabled, false, `expected ${id} to be paused`);
     }
 
-    const t3Tui = getRepoPolicy("t3-tui")!;
-    assert.equal(t3Tui.repo, "soodoh/t3-tui");
-    assert.equal(t3Tui.autoTriage, true);
-    assert.equal(t3Tui.mergePolicy, "manual");
-    assert.deepEqual(t3Tui.verificationChecks, ["bun run lint"]);
+    const hame = getRepoPolicy("hame")!;
+    assert.equal(hame.repo, "soodoh/hame");
+    assert.equal(hame.autoTriage, true);
+    assert.equal(hame.mergePolicy, "manual");
+    assert.deepEqual(hame.verificationChecks, ["bun run lint"]);
 
-    for (const id of ["openfit", "openbudget", "openstudy", "t3-tui", "dotfiles"]) {
+    for (const id of ["openfit", "openbudget", "openstudy", "hame", "dotfiles"]) {
       assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
     }
     assert.equal(MANAGED_REPOS.length, 5);
