@@ -144,11 +144,6 @@ mise --env personal dot apply --yes
 # Or: mise --env work dot apply --yes
 ```
 
-When moving from the older `personal,personal-macos`, `personal,personal-linux`, and
-`work-macos` profiles, run the apply above with the new name, then remove the links it
-no longer manages: `rm -f ~/.config/mise/config.{personal,work}-macos.toml
-~/.config/mise/mise.work-macos.lock`.
-
 This applies declared dotfiles only, not packages, login shells, or services.
 The encrypted values are unchanged, but they load only after these links exist.
 Subsequent mise invocations use them automatically. Open a fresh shell to discard
