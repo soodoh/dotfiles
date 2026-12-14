@@ -468,6 +468,202 @@ export function getOpenBlockerNumbers(
   });
 }
 
+export interface ParentSpecStatus {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly state: string;
+  readonly labels: ReadonlyArray<string>;
+  readonly totalSubIssues: number;
+  readonly completedSubIssues: number;
+  readonly allSubIssuesClosed: boolean;
+}
+
+/**
+ * Queries the parent issue (if any) of a child issue using GitHub's `sub_issues` GraphQL API.
+ * Counts `justClosedNumbers` as closed to avoid eventual-consistency lag right after closing.
+ */
+export function getParentSpecStatus(
+  repo: string,
+  childNumber: number,
+  justClosedNumbers: ReadonlyArray<number> = [],
+): T3WorkflowTypes.Effect<ParentSpecStatus | null> {
+  return Effect.gen(function* () {
+    const [owner, name] = repo.split("/");
+    if (!owner || !name) return null;
+    const query = `
+      query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          issue(number: $number) {
+            parent {
+              number
+              title
+              url
+              state
+              labels(first: 20) {
+                nodes { name }
+              }
+              subIssuesSummary {
+                total
+                completed
+              }
+              subIssues(first: 50) {
+                nodes { number state }
+              }
+            }
+          }
+        }
+      }
+    `;
+    const res = yield* runGh(
+      [
+        "api",
+        "graphql",
+        "-H",
+        "GraphQL-Features: sub_issues",
+        "-f",
+        `query=${query}`,
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${childNumber}`,
+      ],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        readonly data?: {
+          readonly repository?: {
+            readonly issue?: {
+              readonly parent?: {
+                readonly number: number;
+                readonly title: string;
+                readonly url: string;
+                readonly state: string;
+                readonly labels?: { readonly nodes?: ReadonlyArray<{ readonly name: string }> };
+                readonly subIssuesSummary?: {
+                  readonly total?: number;
+                  readonly completed?: number;
+                } | null;
+                readonly subIssues?: {
+                  readonly nodes?: ReadonlyArray<{ readonly number: number; readonly state: string }>;
+                } | null;
+              } | null;
+            };
+          };
+        };
+      };
+      const parent = parsed.data?.repository?.issue?.parent;
+      if (!parent) return null;
+
+      const justClosed = new Set(justClosedNumbers);
+      const nodes = parent.subIssues?.nodes ?? [];
+      const summaryTotal = parent.subIssuesSummary?.total ?? 0;
+      const summaryCompleted = parent.subIssuesSummary?.completed ?? 0;
+      const totalSubIssues = Math.max(summaryTotal, nodes.length);
+
+      let completedSubIssues = summaryCompleted;
+      let allSubIssuesClosed = false;
+      if (totalSubIssues > 0 && nodes.length >= totalSubIssues) {
+        completedSubIssues = nodes.filter(
+          (n) => n.state === "CLOSED" || justClosed.has(n.number),
+        ).length;
+        allSubIssuesClosed = completedSubIssues >= totalSubIssues;
+      } else if (totalSubIssues > 0) {
+        allSubIssuesClosed = completedSubIssues >= totalSubIssues;
+      }
+
+      return {
+        number: parent.number,
+        title: parent.title,
+        url: parent.url,
+        state: parent.state,
+        labels: (parent.labels?.nodes ?? []).map((l) => l.name),
+        totalSubIssues,
+        completedSubIssues,
+        allSubIssuesClosed,
+      };
+    } catch {
+      return null;
+    }
+  });
+}
+
+export function getPrMergeCommitSha(
+  repo: string,
+  prNumber: number,
+): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      [
+        "pr",
+        "view",
+        String(prNumber),
+        "-R",
+        repo,
+        "--json",
+        "mergeCommit",
+        "--jq",
+        ".mergeCommit.oid // \"\"",
+      ],
+      { allowFailure: true },
+    );
+    return res.exitCode === 0 ? res.stdout.trim() : "";
+  });
+}
+
+export function getOriginBranchHeadSha(
+  projectPath: string,
+  defaultBranch: string,
+): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    yield* runGit(projectPath, ["fetch", "origin", defaultBranch, "--quiet"], {
+      allowFailure: true,
+    });
+    const rev = yield* runGit(projectPath, ["rev-parse", `origin/${defaultBranch}`], {
+      allowFailure: true,
+    });
+    return rev.exitCode === 0 ? rev.stdout.trim() : "";
+  });
+}
+
+export function readGitLogNumstatAndAdded(
+  projectPath: string,
+  fromSha: string,
+  toSha: string,
+): T3WorkflowTypes.Effect<{ readonly numstat: string; readonly added: string; readonly ok: boolean }> {
+  return Effect.gen(function* () {
+    if (!fromSha || !toSha || fromSha === toSha) {
+      return { numstat: "", added: "", ok: true };
+    }
+    const ancestor = yield* runGit(projectPath, ["merge-base", "--is-ancestor", fromSha, toSha], {
+      allowFailure: true,
+    });
+    if (ancestor.exitCode !== 0) {
+      return { numstat: "", added: "", ok: false };
+    }
+    const range = `${fromSha}..${toSha}`;
+    const numstatRes = yield* runGit(
+      projectPath,
+      ["log", "--no-merges", "--numstat", "--format=__COMMIT__%H%x09%an%x09%s", range],
+      { allowFailure: true },
+    );
+    const addedRes = yield* runGit(
+      projectPath,
+      ["log", "--no-merges", "--diff-filter=A", "--name-only", "--format=__COMMIT__%H", range],
+      { allowFailure: true },
+    );
+    return {
+      numstat: numstatRes.exitCode === 0 ? numstatRes.stdout : "",
+      added: addedRes.exitCode === 0 ? addedRes.stdout : "",
+      ok: numstatRes.exitCode === 0 && addedRes.exitCode === 0,
+    };
+  });
+}
+
 export function addSubIssueAndBlockers(
   repo: string,
   parentNumber: number,

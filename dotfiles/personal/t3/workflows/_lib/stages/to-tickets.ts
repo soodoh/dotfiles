@@ -189,6 +189,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           for (const ticket of plan.tickets) {
             const labels: string[] = [];
             if (ticket.strongTier) labels.push(WORKFLOW_LABELS.tierStrong);
+            if (issue.labels.includes(WORKFLOW_LABELS.archReview)) {
+              labels.push(WORKFLOW_LABELS.archReview);
+            }
+            if (issue.labels.includes(WORKFLOW_LABELS.retro)) {
+              labels.push(WORKFLOW_LABELS.retro);
+            }
 
             const createdIssue = yield* createIssue(policy.repo, {
               title: ticket.title,

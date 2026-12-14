@@ -2,9 +2,21 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  computeFileOverlapBlockers,
+  evaluateArchReviewDue,
+  extractFilesFromIssueBody,
+  formatArchReviewFilesMetadata,
+  hasHighFileOverlap,
+  isArchDismissedActive,
+  isProductSourceFile,
+  normalizeGitNumstatPath,
+  parseProductGitDiff,
+} from "./workflows/_lib/arch-review-state.ts";
+import {
   canAutoFixRenovatePr,
   DEFAULT_BUDGETS,
   findProtectedPaths,
+  getArchReviewRepos,
   getDotfilesRepoPolicy,
   getEnabledRepos,
   getRepoPolicy,
@@ -49,11 +61,15 @@ describe("t3 workflows config & guardrails", () => {
     const retroRepos = getRetroRepos().map((r) => r.id);
     assert.deepEqual(retroRepos, ["openfit", "openbudget", "openstudy"]);
 
+    const archReviewRepos = getArchReviewRepos().map((r) => r.id);
+    assert.deepEqual(archReviewRepos, ["openfit", "openbudget", "openstudy"]);
+
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
     assert.equal(dotfiles.enabled, true);
     assert.equal(dotfiles.autoTriage, false);
     assert.equal(dotfiles.retroEnabled, false);
+    assert.equal(dotfiles.archReviewEnabled, false);
     assert.equal(dotfiles.mergePolicy, "manual");
     assert.equal(dotfiles.renovateUsesExemption, false);
     assert.equal(DEFAULT_BUDGETS.renovateCiFixAttempts, 1);
@@ -422,8 +438,156 @@ describe("t3 workflows retro cadence & cooldowns", () => {
   });
 });
 
+describe("t3 workflows arch-review change signals & serialization", () => {
+  it("filters product source files and parses git numstat while excluding Renovate and recorded SHAs", () => {
+    assert.equal(isProductSourceFile("src/orders/intake.ts"), true);
+    assert.equal(isProductSourceFile("apps/web/components/BudgetChart.tsx"), true);
+    assert.equal(isProductSourceFile("src/orders/intake.test.ts"), false);
+    assert.equal(isProductSourceFile("src/__tests__/intake.ts"), false);
+    assert.equal(isProductSourceFile("docs/adr/0001-auth.md"), false);
+    assert.equal(isProductSourceFile("bun.lock"), false);
+    assert.equal(isProductSourceFile(".github/workflows/ci.yml"), false);
+    assert.equal(isProductSourceFile("vite.config.ts"), false);
+    assert.equal(isProductSourceFile("src/types/env.d.ts"), false);
+    assert.equal(normalizeGitNumstatPath("src/orders/{old.ts => new.ts}"), "src/orders/new.ts");
+    assert.equal(normalizeGitNumstatPath("src/a.ts => src/b.ts"), "src/b.ts");
+
+    const numstat = [
+      "__COMMIT__aaa111\tsoodoh\tfeat: add order intake",
+      "120\t10\tsrc/orders/intake.ts",
+      "80\t5\tsrc/orders/intake.test.ts",
+      "200\t0\tREADME.md",
+      "__COMMIT__bbb222\trenovate[bot]\tchore(deps): bump drizzle",
+      "500\t500\tsrc/db/client.ts",
+      "__COMMIT__ccc333\tsoodoh\trefactor: deepen billing module",
+      "450\t300\tsrc/billing/invoice.ts",
+      "__COMMIT__ddd444\tsoodoh\tfeat: split pricing",
+      "90\t20\tsrc/orders/{legacy.ts => pricing.ts}",
+    ].join("\n");
+
+    const added = [
+      "__COMMIT__aaa111",
+      "src/orders/intake.ts",
+      "src/orders/intake.test.ts",
+      "__COMMIT__ccc333",
+      "src/billing/invoice.ts",
+    ].join("\n");
+
+    // Exclude ccc333 (e.g. a previous arch-review PR merge commit) so it cannot self-trigger.
+    const stats = parseProductGitDiff(numstat, added, ["ccc333"]);
+    assert.deepEqual(stats.changedFiles, ["src/orders/intake.ts", "src/orders/pricing.ts"]);
+    assert.deepEqual(stats.addedFiles, ["src/orders/intake.ts"]);
+    assert.equal(stats.changedLines, 130 + 110);
+    assert.equal(stats.productCommitCount, 2);
+    assert.equal(stats.topHotspots[0]?.file, "src/orders/intake.ts");
+    assert.equal(stats.topHotspots[0]?.added, true);
+  });
+
+  it("evaluates temporally agnostic arch-review readiness and change bars", () => {
+    const makeDiff = (changedCount: number, addedCount: number, changedLines: number) => ({
+      changedFiles: Array.from({ length: changedCount }, (_, i) => `src/m${i}/index.ts`),
+      addedFiles: Array.from({ length: addedCount }, (_, i) => `src/m${i}/index.ts`),
+      changedLines,
+      productCommitCount: Math.max(1, changedCount),
+      topHotspots: [],
+      recentSubjects: [],
+    });
+
+    // Idle repo or small spec does not fire.
+    assert.equal(
+      evaluateArchReviewDue({
+        diff: makeDiff(0, 0, 0),
+        completedSpecCount: 0,
+        openArchIssueCount: 0,
+        hasActiveWork: false,
+      }).due,
+      false,
+    );
+    assert.equal(
+      evaluateArchReviewDue({
+        diff: makeDiff(3, 1, 90),
+        completedSpecCount: 1,
+        openArchIssueCount: 0,
+        hasActiveWork: false,
+      }).due,
+      false,
+    );
+
+    // Substantial completed spec fires immediately when repo is quiet and backlog is clear.
+    const specDue = evaluateArchReviewDue({
+      diff: makeDiff(7, 2, 420),
+      completedSpecCount: 1,
+      openArchIssueCount: 0,
+      hasActiveWork: false,
+    });
+    assert.equal(specDue.due, true);
+    assert.match(specDue.reason, /^completed-spec/);
+
+    // Accumulated product churn fires even without a parent spec.
+    const churnDue = evaluateArchReviewDue({
+      diff: makeDiff(13, 2, 750),
+      completedSpecCount: 0,
+      openArchIssueCount: 0,
+      hasActiveWork: false,
+    });
+    assert.equal(churnDue.due, true);
+    assert.match(churnDue.reason, /^product-churn/);
+
+    // New-module burst fires even when fewer total files changed.
+    const burstDue = evaluateArchReviewDue({
+      diff: makeDiff(5, 5, 450),
+      completedSpecCount: 0,
+      openArchIssueCount: 0,
+      hasActiveWork: false,
+    });
+    assert.equal(burstDue.due, true);
+    assert.match(burstDue.reason, /^new-module-burst/);
+
+    // Open arch-review issues or active repo work block scanning.
+    assert.equal(
+      evaluateArchReviewDue({
+        diff: makeDiff(15, 6, 900),
+        completedSpecCount: 1,
+        openArchIssueCount: 1,
+        hasActiveWork: false,
+      }).due,
+      false,
+    );
+    assert.equal(
+      evaluateArchReviewDue({
+        diff: makeDiff(15, 6, 900),
+        completedSpecCount: 1,
+        openArchIssueCount: 0,
+        hasActiveWork: true,
+      }).due,
+      false,
+    );
+  });
+
+  it("serializes overlapping module refactors and round-trips arch-review file metadata", () => {
+    const blockers = computeFileOverlapBlockers([
+      { draftId: "A1", files: ["src/orders/intake.ts"], blockedBy: [] },
+      { draftId: "A2", files: ["src/billing/invoice.ts"], blockedBy: [] },
+      { draftId: "A3", files: ["src/orders/pricing.ts"], blockedBy: ["A3", "A99"] },
+    ]);
+    // A2 is in a disjoint module directory -> runs in parallel with A1.
+    // A3 shares `src/orders` with A1 -> serialized behind A1 (self/unknown deps ignored).
+    assert.deepEqual(blockers, [[], [], ["A1"]]);
+
+    const body = `## Problem\nShallow module.\n\n${formatArchReviewFilesMetadata(["src/orders/intake.ts", "./src/orders/pricing.ts"])}`;
+    const extracted = extractFilesFromIssueBody(body);
+    assert.deepEqual(extracted, ["src/orders/intake.ts", "src/orders/pricing.ts"]);
+    assert.equal(hasHighFileOverlap(["src/orders/intake.ts"], extracted), true);
+    assert.equal(hasHighFileOverlap(["src/billing/invoice.ts"], extracted), false);
+
+    const now = Date.parse("2026-12-13T09:11:00Z");
+    assert.equal(isArchDismissedActive("2026-11-01T00:00:00Z", now), true);
+    assert.equal(isArchDismissedActive("2026-09-01T00:00:00Z", now), false);
+  });
+});
+
 describe("t3 workflow loader contract", () => {
-  it("loads agent-workflows.ts under Node type-stripping and registers all 8 unique workflows", async () => {
+  it("loads agent-workflows.ts under Node type-stripping and registers all 9 unique workflows", async () => {
     const registered: Array<{ readonly name: string; readonly version: number; readonly triggers: unknown[] }> = [];
 
     const schemaStub = {
@@ -498,11 +662,12 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 8);
-      assert.equal(mod.default.length, 8);
+      assert.equal(registered.length, 9);
+      assert.equal(mod.default.length, 9);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
+        "arch-review",
         "dispatcher",
         "implement",
         "pr-lifecycle",
@@ -515,10 +680,11 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 8);
+      assert.equal(keys.size, 9);
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
+      assert.equal(registered.find((w) => w.name === "arch-review")?.triggers.length, 1);
     } finally {
       Object.assign(g, previous);
     }

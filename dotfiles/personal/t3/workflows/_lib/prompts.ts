@@ -1,3 +1,4 @@
+import type { CompletedSpecRecord, ProductDiffStats } from "./arch-review-state.ts";
 import type { RepoPolicy } from "./config.ts";
 import type { GhIssueSummary, GhPrSummary } from "./github.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
@@ -186,4 +187,132 @@ ${dismissedTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
 
 ### Snapshotted Run Notes (${notes.length})
 ${formattedNotes}`;
+}
+
+export function buildArchScanBrief(
+  policy: RepoPolicy,
+  context: {
+    readonly triggerReason: string;
+    readonly fromSha: string;
+    readonly toSha: string;
+    readonly diff: ProductDiffStats;
+    readonly completedSpecs: ReadonlyArray<CompletedSpecRecord>;
+    readonly suppressedIssues: ReadonlyArray<{
+      readonly title: string;
+      readonly files: ReadonlyArray<string>;
+    }>;
+  },
+): string {
+  const hotspots =
+    context.diff.topHotspots.length > 0
+      ? context.diff.topHotspots
+          .map((h) => `- \`${h.file}\` (${h.linesChanged} lines${h.added ? ", new" : ""})`)
+          .join("\n")
+      : "- (none)";
+
+  const specs =
+    context.completedSpecs.length > 0
+      ? context.completedSpecs.map((s) => `- #${s.number}: ${s.title}`).join("\n")
+      : "- (none)";
+
+  const subjects =
+    context.diff.recentSubjects.length > 0
+      ? context.diff.recentSubjects.map((s) => `- ${s}`).join("\n")
+      : "- (none)";
+
+  const suppressed =
+    context.suppressedIssues.length > 0
+      ? context.suppressedIssues
+          .map(
+            (i) =>
+              `- ${i.title}${i.files.length > 0 ? ` (files: ${i.files.map((f) => `\`${f}\``).join(", ")})` : ""}`,
+          )
+          .join("\n")
+      : "- (none)";
+
+  return `${UNATTENDED_PREAMBLE}
+
+## Stage: Architecture Review — Pass 1: Scan & Select (${policy.repo})
+Follow Step 1 of the \`improve-codebase-architecture\` skill and the \`codebase-design\` vocabulary (**module**, **interface**, **depth**, **seam**, **adapter**, **leverage**, **locality**; avoid "component", "service", "API", "boundary") to scan recent hot spots for **deepening opportunities**.
+
+### Critical Unattended Overrides
+- Do **NOT** generate an HTML report, open a browser, edit files, or create GitHub issues/PRs.
+- Return structured JSON only.
+- **Anti-noise rule (0–3 upper bound, never a quota):** Returning \`0\` candidates is the preferred outcome when recent changes are already deep and clean. Only mark a candidate \`strength: "strong"\` when the architectural friction is unmistakable in code, passes the **deletion test**, and meaningfully improves locality, leverage, or testability.
+- Read \`GLOSSARY.md\` and any relevant ADRs in \`docs/adr/\` before proposing candidates. Only flag an ADR conflict when real friction warrants revisiting it.
+
+### Scope & Recent Product Changes (\`${context.fromSha.slice(0, 12)}..${context.toSha.slice(0, 12)}\`)
+- Trigger: ${context.triggerReason}
+- Product diff: ${context.diff.changedFiles.length} source files changed (${context.diff.addedFiles.length} new), ${context.diff.changedLines} lines across ${context.diff.productCommitCount} product commits.
+
+#### Completed Specs Since Last Review
+${specs}
+
+#### Top Changed Product Files
+${hotspots}
+
+#### Recent Product Commit Subjects
+${subjects}
+
+#### Do NOT Duplicate These Recent / Cooled-Down Architecture Issues (60-day window)
+${suppressed}
+
+### Output Rules
+- Number candidates \`A1\`, \`A2\`, \`A3\` (at most 3).
+- Cite exact, existing repo-relative file paths in \`files\`.
+- Only include \`blockedBy\` (referencing earlier draft IDs like \`"A1"\`) when two candidates must be sequenced because they touch the same subsystem.`;
+}
+
+export function buildArchSpecBrief(
+  policy: RepoPolicy,
+  candidate: {
+    readonly draftId: string;
+    readonly title: string;
+    readonly files: ReadonlyArray<string>;
+    readonly problem: string;
+    readonly proposedDeepening: string;
+    readonly adrConflict?: string;
+  },
+): string {
+  const checks =
+    policy.verificationChecks.length > 0
+      ? policy.verificationChecks.map((c) => `- \`${c}\``).join("\n")
+      : "- Run the repository's documented lint/typecheck/test checks.";
+
+  return `${UNATTENDED_PREAMBLE}
+
+## Stage: Architecture Review — Pass 2: Research & Full Spec (${policy.repo} / ${candidate.draftId})
+You are turning a vetted architectural deepening candidate into an **implementation-ready ticket spec** that another agent can execute autonomously without human grilling—unless it genuinely requires a human decision.
+
+### Research & Design Method (Read-Only)
+- Do **NOT** edit files, commit, push, or create GitHub issues yourself.
+- Follow the \`codebase-design\` skill, including its **Deepening** dependency categories (\`in_process\`, \`local_substitutable\`, \`remote_owned\`, \`external\`), seam discipline ("one adapter = hypothetical seam, two = real"), and **replace-don't-layer** testing principle.
+- Read \`GLOSSARY.md\`, relevant ADRs in \`docs/adr/\`, every file in the candidate cluster, **all callers**, and **all existing tests**.
+- Run an internal **Design It Twice** comparison: sketch at least 2 radically different interfaces (e.g. minimal 1–3 entry-point interface vs. caller-ergonomic or ports-and-adapters shape), contrast them on **depth**, **locality**, and **seam placement**, and pick the strongest one.
+- If deep inspection reveals this candidate is NOT actually worth deepening (e.g. shallow appearance hides a real seam, or churn outweighs leverage), set \`shouldFile: false\` and explain why in \`summary\`.
+
+### Autonomous Routing Rules (Avoid Human Gates Unless Truly Needed)
+- Set \`route: "implement"\` (autonomous single PR -> \`ready-for-agent\`) when the refactor is a **behavior-preserving internal deepening** (\`in_process\` or \`local_substitutable\` dependencies, no ADR conflict, no one-way door, clear interface) sized for one clean PR.
+- Set \`route: "spec"\` (autonomous multi-PR spec -> \`spec\` + \`ready-for-agent\`) when it meets the exact same autonomous safety bar, but spans enough callers/modules that \`to-tickets\` should break it into sequential vertical slices.
+- Set \`route: "human"\` (\`ready-for-human\`) **ONLY** when at least one of these is true (and set the corresponding boolean flag):
+  - \`hasAdrConflict: true\`: contradicts an existing ADR in \`docs/adr/\`
+  - \`touchesOneWayDoor: true\`: alters a database schema/migration, public/external HTTP or SDK contract, cross-service wire protocol, auth/security boundary, or adds a major new third-party dependency
+  - \`isAmbiguous: true\`: two designs have materially different product or domain-model tradeoffs that cannot be resolved from the codebase and \`GLOSSARY.md\`
+
+### Required Ticket Body Structure (\`body\`)
+Write crisp, actionable Markdown in \`codebase-design\` + \`GLOSSARY.md\` vocabulary containing:
+1. **Problem**: exact shallow modules / leaking seams / locality gaps with file paths.
+2. **Chosen Interface & Invariants**: concrete types/entry points, ordering/error invariants, and 2–3 sentences on the runner-up design considered and why it lost.
+3. **Dependency & Seam Strategy**: dependency category and adapter/seam placement.
+4. **Before / After Diagram**: concise Mermaid diagram illustrating the deepening.
+5. **Caller Migration Checklist**: every caller file to update.
+6. **Testing Strategy (Replace, Don't Layer)**: which shallow unit tests to delete/consolidate and what interface-level tests replace them.
+7. **Verification**:
+${checks}
+8. *(Only if \`route === "human"\`)* **Decision Needed**: the concrete ambiguity/tradeoff, top 2 options, and your recommendation.
+
+### Candidate (${candidate.draftId}): ${candidate.title}
+- Target files: ${candidate.files.map((f) => `\`${f}\``).join(", ")}
+- Problem: ${candidate.problem}
+- Initial deepening direction: ${candidate.proposedDeepening}${candidate.adrConflict ? `\n- Potential ADR conflict: ${candidate.adrConflict}` : ""}`;
 }

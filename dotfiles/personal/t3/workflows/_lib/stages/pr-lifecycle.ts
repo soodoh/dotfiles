@@ -1,4 +1,8 @@
 import {
+  maybeStartArchReviewIfDue,
+  recordArchReviewMergeEvent,
+} from "../arch-review-state.ts";
+import {
   canAutoFixRenovatePr,
   DEFAULT_BUDGETS,
   getRepoPolicy,
@@ -15,6 +19,8 @@ import {
   findOpenPrForIssue,
   getFailedChecksSummary,
   getIssueRelations,
+  getParentSpecStatus,
+  getPrMergeCommitSha,
   getPrState,
   inspectPrDiff,
   listOpenIssues,
@@ -169,19 +175,30 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       }
 
       const linkedNumbers = extractClosingIssueNumbers(pr.body);
-      const linkedIssueContext = yield* step(
+      const linkedIssuesInfo = yield* step(
         "load-linked-issues",
-        { returns: Schema.String },
+        {
+          returns: Schema.Struct({
+            context: Schema.String,
+            labels: Schema.Array(Schema.String),
+          }),
+        },
         Effect.gen(function* () {
-          if (linkedNumbers.length === 0) return "";
+          if (linkedNumbers.length === 0) return { context: "", labels: [] };
           const chunks: string[] = [];
+          const labelSet = new Set<string>();
           for (const num of linkedNumbers.slice(0, 3)) {
             const issue = yield* viewIssue(policy.repo, num);
             chunks.push(`#### #${issue.number}: ${issue.title}\n${issue.body}`);
+            for (const label of issue.labels) {
+              labelSet.add(label);
+            }
           }
-          return chunks.join("\n\n");
+          return { context: chunks.join("\n\n"), labels: [...labelSet] };
         }),
       );
+      const linkedIssueContext = linkedIssuesInfo.context;
+      const linkedIssueLabels = linkedIssuesInfo.labels;
 
       let activeThread: T3WorkflowTypes.AgentThread | undefined = payload.implementThreadId
         ? { threadId: payload.implementThreadId }
@@ -746,6 +763,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           `post-merge-unblock-${round}`,
           { returns: Schema.Void },
           Effect.gen(function* () {
+            const seenParentSpecs = new Set<number>();
+            const completedSpecs: Array<{ readonly number: number; readonly title: string }> = [];
+            let parentHasExcludedLabel = false;
+
             for (const issueNum of linkedNumbers) {
               yield* editIssueLabels(policy.repo, issueNum, {
                 remove: [
@@ -755,6 +776,57 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 ],
               });
               yield* closeIssue(policy.repo, issueNum, "completed");
+
+              const parent = yield* getParentSpecStatus(policy.repo, issueNum, linkedNumbers);
+              if (!parent || seenParentSpecs.has(parent.number)) continue;
+              seenParentSpecs.add(parent.number);
+
+              const parentIsExcluded =
+                parent.labels.includes(WORKFLOW_LABELS.archReview) ||
+                parent.labels.includes(WORKFLOW_LABELS.retro);
+              if (parentIsExcluded) {
+                parentHasExcludedLabel = true;
+              }
+
+              if (
+                parent.state === "OPEN" &&
+                parent.labels.includes(WORKFLOW_LABELS.spec) &&
+                parent.allSubIssuesClosed
+              ) {
+                yield* editIssueLabels(policy.repo, parent.number, {
+                  remove: [
+                    WORKFLOW_LABELS.readyForAgent,
+                    WORKFLOW_LABELS.agentWorking,
+                    WORKFLOW_LABELS.agentWaiting,
+                  ],
+                });
+                yield* closeIssue(
+                  policy.repo,
+                  parent.number,
+                  "completed",
+                  `All ${parent.totalSubIssues} sub-issues completed (final PR #${pr.number}).`,
+                );
+                if (!parentIsExcluded) {
+                  completedSpecs.push({ number: parent.number, title: parent.title });
+                }
+              }
+            }
+
+            if (policy.archReviewEnabled) {
+              const isExcludedForArchReview =
+                renovateAuthor ||
+                parentHasExcludedLabel ||
+                pr.labels.includes(WORKFLOW_LABELS.archReview) ||
+                pr.labels.includes(WORKFLOW_LABELS.retro) ||
+                linkedIssueLabels.includes(WORKFLOW_LABELS.archReview) ||
+                linkedIssueLabels.includes(WORKFLOW_LABELS.retro);
+              const excludeCommitSha = isExcludedForArchReview
+                ? yield* getPrMergeCommitSha(policy.repo, pr.number)
+                : undefined;
+              yield* recordArchReviewMergeEvent(policy, {
+                excludeCommitSha,
+                completedSpecs,
+              });
             }
 
             yield* recordRunNote(policy.id, {
@@ -805,6 +877,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 );
               }
             }
+
+            // Evaluate arch-review AFTER unblocking dependent tickets so `hasActiveRepoWork` sees newly queued runs.
+            yield* maybeStartArchReviewIfDue(registry.archReview, policy, registry);
           }),
         );
 

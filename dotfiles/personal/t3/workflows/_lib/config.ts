@@ -12,6 +12,7 @@ export interface RepoPolicy {
   readonly enabled: boolean;
   readonly autoTriage: boolean;
   readonly retroEnabled: boolean;
+  readonly archReviewEnabled: boolean;
   readonly mergePolicy: MergePolicy;
   readonly renovateUsesExemption: boolean;
   readonly trustedOperators: ReadonlyArray<string>;
@@ -39,6 +40,7 @@ export const WORKFLOW_LABELS = {
   spec: "spec",
   specConfirm: "spec:confirm",
   retro: "retro",
+  archReview: "arch-review",
   tierStrong: "tier:strong",
   legacyModelOpus: "model:opus",
 } as const;
@@ -82,6 +84,19 @@ export const RETRO_THRESHOLDS = {
   maxAgeDays: 7,
   maxFindings: 5,
   dismissCooldownDays: 30,
+} as const;
+
+export const ARCH_REVIEW_THRESHOLDS = {
+  specMinChangedFiles: 6,
+  specMinChangedLines: 300,
+  churnMinChangedFiles: 12,
+  churnMinChangedLines: 600,
+  burstMinAddedFiles: 5,
+  burstMinChangedLines: 400,
+  maxCandidates: 3,
+  maxOpenArchIssues: 0,
+  dismissCooldownDays: 60,
+  maxTrackedExcludedShas: 500,
 } as const;
 
 export const WORKFLOW_ROLE_LABELS: ReadonlyArray<string> = [
@@ -171,6 +186,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     enabled: true,
     autoTriage: true,
     retroEnabled: true,
+    archReviewEnabled: true,
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -185,6 +201,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     enabled: true,
     autoTriage: true,
     retroEnabled: true,
+    archReviewEnabled: true,
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -204,6 +221,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     enabled: true,
     autoTriage: true,
     retroEnabled: true,
+    archReviewEnabled: true,
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -218,6 +236,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     enabled: true,
     autoTriage: false,
     retroEnabled: false,
+    archReviewEnabled: false,
     mergePolicy: "manual",
     renovateUsesExemption: false,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
@@ -236,6 +255,10 @@ export function getEnabledRepos(): ReadonlyArray<RepoPolicy> {
 
 export function getRetroRepos(): ReadonlyArray<RepoPolicy> {
   return MANAGED_REPOS.filter((entry) => entry.enabled && entry.retroEnabled);
+}
+
+export function getArchReviewRepos(): ReadonlyArray<RepoPolicy> {
+  return MANAGED_REPOS.filter((entry) => entry.enabled && entry.archReviewEnabled);
 }
 
 export function getDotfilesRepoPolicy(): RepoPolicy {

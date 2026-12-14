@@ -22,6 +22,7 @@ export interface WorkflowRegistry {
   prLifecycle?: T3WorkflowTypes.WorkflowDefinition<PrTargetPayload, unknown>;
   sweep?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
   retro?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
+  archReview?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
   dispatcher?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
   smoke?: T3WorkflowTypes.WorkflowDefinition<
     { readonly provider?: ProviderRouteId; readonly repo?: string },

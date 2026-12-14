@@ -3,9 +3,10 @@
 // T3 Code loads every top-level `*.ts` file in `~/.t3/workflows/` and ignores
 // subfolders (`_lib/`). Registering all cooperating workflows from this single
 // file gives `dispatcher`, `triage`, `to-tickets`, `implement`, `pr-lifecycle`,
-// `sweep`, and `retro` direct typed handles to each other for `start()`/`invoke()`
+// `sweep`, `retro`, and `arch-review` direct typed handles to each other for `start()`/`invoke()`
 // without duplicate `(name, version)` registrations.
 
+import { registerArchReviewWorkflow } from "./_lib/stages/arch-review.ts";
 import { registerDispatcherWorkflow } from "./_lib/stages/dispatcher.ts";
 import { registerImplementWorkflow } from "./_lib/stages/implement.ts";
 import { registerPrLifecycleWorkflow } from "./_lib/stages/pr-lifecycle.ts";
@@ -24,6 +25,7 @@ registry.implement = registerImplementWorkflow(registry);
 registry.prLifecycle = registerPrLifecycleWorkflow(registry);
 registry.sweep = registerSweepWorkflow(registry);
 registry.retro = registerRetroWorkflow(registry);
+registry.archReview = registerArchReviewWorkflow(registry);
 registry.dispatcher = registerDispatcherWorkflow(registry);
 registry.smoke = registerSmokeWorkflow();
 
@@ -34,6 +36,7 @@ export default [
   registry.prLifecycle,
   registry.sweep,
   registry.retro,
+  registry.archReview,
   registry.dispatcher,
   registry.smoke,
 ];
