@@ -20,7 +20,6 @@ import {
   findOpenPrForIssue,
   findSupersedingMergedPr,
   getFailedChecksSummary,
-  getIssueRelations,
   getParentSpecStatus,
   getPrMergeCommitSha,
   getPrState,
@@ -29,6 +28,7 @@ import {
   listOpenIssues,
   listRecentMergedPrs,
   pushAndCreatePr,
+  tryGetIssueRelations,
   viewIssue,
   viewPr,
   waitForChecksRegistration,
@@ -36,12 +36,15 @@ import {
 import { buildFixBrief, buildReviewBrief } from "../prompts.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import {
+  findInFlightToTicketsParents,
+  isActiveStatus,
   type PrTargetPayload,
   PrTargetPayloadSchema,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
+import { extractParentSpecNumber } from "./to-tickets.ts";
 
 export type EscalationKind = "conflict" | "ci" | "review";
 
@@ -971,38 +974,51 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             });
             yield* maybeStartRetroIfDue(registry.retro, policy);
 
-            if (registry.implement) {
-              const implWorkflow = registry.implement;
+            if (registry.implement || registry.toTickets) {
+              const inFlightParentSpecs = yield* findInFlightToTicketsParents(
+                policy.repo,
+                registry,
+              );
               const readyIssues = yield* listOpenIssues(
                 policy.repo,
                 WORKFLOW_LABELS.readyForAgent,
                 25,
               );
               for (const candidate of readyIssues) {
+                if (candidate.state !== "OPEN") continue;
                 if (!isTrustedIssueAuthor(candidate, policy)) continue;
-                if (candidate.labels.includes(WORKFLOW_LABELS.spec)) continue;
+                if (candidate.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
-                const relations = yield* getIssueRelations(policy.repo, candidate.number);
+                if (candidate.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
+                const parentSpecNum = extractParentSpecNumber(candidate.body);
+                if (parentSpecNum !== null && inFlightParentSpecs.has(parentSpecNum)) continue;
+                const relations = yield* tryGetIssueRelations(policy.repo, candidate.number);
+                if (!relations) continue;
                 if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
                 const existing = yield* findOpenPrForIssue(policy.repo, candidate.number);
                 if (existing) continue;
-                const activeImpl = yield* runs({
-                  workflow: implWorkflow,
-                  keyPrefix: `implement/${policy.repo}#${candidate.number}/`,
+
+                const isSpec = candidate.labels.includes(WORKFLOW_LABELS.spec);
+                const nextWorkflow = isSpec ? registry.toTickets : registry.implement;
+                if (!nextWorkflow) continue;
+                const stagePrefix = `${isSpec ? "to-tickets" : "implement"}/${policy.repo}#${candidate.number}/`;
+                const activeRuns = yield* runs({
+                  workflow: nextWorkflow,
+                  keyPrefix: stagePrefix,
                   limit: 10,
                 });
-                if (
-                  activeImpl.some(
-                    (r) => r.status === "running" || r.status === "waiting" || r.status === "paused",
-                  )
-                ) {
+                if (activeRuns.some((r) => isActiveStatus(r.status))) {
                   continue;
                 }
                 yield* start(
-                  implWorkflow,
-                  { repo: policy.repo, issueNumber: candidate.number, reason: `unblocked-by-pr-${pr.number}` },
+                  nextWorkflow,
                   {
-                    key: `implement/${policy.repo}#${candidate.number}/${candidate.updatedAt}`,
+                    repo: policy.repo,
+                    issueNumber: candidate.number,
+                    reason: `unblocked-by-pr-${pr.number}`,
+                  },
+                  {
+                    key: `${stagePrefix}${candidate.updatedAt}`,
                     subject: candidate.url,
                   },
                 );

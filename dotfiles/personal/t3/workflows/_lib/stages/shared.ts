@@ -1,3 +1,5 @@
+import { parseIssueNumberFromRunKey, WORKFLOW_LABELS } from "../config.ts";
+import { clearWorkingLabel, editIssueLabels } from "../github.ts";
 import {
   checkRouteForStage,
   formatSleepDuration,
@@ -18,6 +20,115 @@ import {
   removeWritableWorktree,
   type WritableWorktreeSpec,
 } from "../worktree.ts";
+
+export function isActiveStatus(status: T3WorkflowTypes.RunSummary["status"]): boolean {
+  return status === "running" || status === "waiting" || status === "paused";
+}
+
+function workingClaimKey(repo: string, issueNumber: number): string {
+  return `working-claim/${repo}#${issueNumber}`;
+}
+
+function WorkingClaimSchema() {
+  return Schema.Struct({ runId: Schema.String });
+}
+
+export function claimWorkingLabel(
+  repo: string,
+  issueNumber: number,
+  runId: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* T3.store
+      .entry(workingClaimKey(repo, issueNumber), WorkingClaimSchema())
+      .set({ runId });
+    yield* editIssueLabels(repo, issueNumber, { add: [WORKFLOW_LABELS.agentWorking] });
+  });
+}
+
+export function releaseWorkingClaim(
+  repo: string,
+  issueNumber: number,
+  runId: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const entry = T3.store.entry(workingClaimKey(repo, issueNumber), WorkingClaimSchema());
+    const current = yield* entry.get;
+    if (Option.isSome(current) && current.value.runId === runId) {
+      yield* entry.delete;
+    }
+  });
+}
+
+export function ownsWorkingClaim(
+  repo: string,
+  issueNumber: number,
+  runId: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const current = yield* T3.store
+      .entry(workingClaimKey(repo, issueNumber), WorkingClaimSchema())
+      .get;
+    return Option.isSome(current) && current.value.runId === runId;
+  });
+}
+
+export function clearWorkingLabelIfOwned(
+  repo: string,
+  issueNumber: number,
+  runId: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const entry = T3.store.entry(workingClaimKey(repo, issueNumber), WorkingClaimSchema());
+    const current = yield* entry.get;
+    if (!Option.isSome(current) || current.value.runId !== runId) {
+      return;
+    }
+    yield* entry.delete;
+    yield* clearWorkingLabel(repo, issueNumber);
+  });
+}
+
+export function clearWorkingLabelOnEnd(
+  payload: IssueTargetPayload,
+  end: T3WorkflowTypes.WorkflowEndInfo,
+): T3WorkflowTypes.Effect<void> {
+  return clearWorkingLabelIfOwned(payload.repo, payload.issueNumber, end.id);
+}
+
+/**
+ * Returns parent spec issue numbers whose `to-tickets` run is currently `running` or `paused`
+ * (excluding `"waiting"` on human approval, where no sub-issues have been created yet), so
+ * discovery/unblock loops never start `implement` on a child ticket before its `blocked_by`
+ * edges finish wiring.
+ */
+export function findInFlightToTicketsParents(
+  repo: string,
+  registry: WorkflowRegistry,
+): T3WorkflowTypes.Effect<ReadonlySet<number>> {
+  return Effect.gen(function* () {
+    const parents = new Set<number>();
+    if (!registry.toTickets) return parents;
+    const keyPrefix = `to-tickets/${repo}#`;
+    const running = yield* T3.runs({
+      workflow: registry.toTickets,
+      status: "running",
+      keyPrefix,
+      limit: 50,
+    });
+    const paused = yield* T3.runs({
+      workflow: registry.toTickets,
+      status: "paused",
+      keyPrefix,
+      limit: 50,
+    });
+    for (const run of [...running, ...paused]) {
+      const parentNum = parseIssueNumberFromRunKey(run.key, "to-tickets", repo);
+      if (parentNum !== null) parents.add(parentNum);
+    }
+    return parents;
+  });
+}
 
 /**
  * Extended auto-resume schedule for paused workflow runs.
@@ -140,7 +251,14 @@ function waitForAvailableRoute(input: {
   });
 }
 
-export function runAgentWithFallback<A>(input: {
+export interface BeforeAgentLaunchResult {
+  readonly skipReason: string | null;
+  readonly brief?: string;
+  readonly title?: string;
+  readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
+}
+
+export interface RunAgentBaseInput<A> {
   readonly name: string;
   readonly tier: ModelTier;
   readonly seed: string;
@@ -156,9 +274,31 @@ export function runAgentWithFallback<A>(input: {
   readonly title?: string;
   readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
   readonly timeout?: string;
-}): T3WorkflowTypes.Effect<
+}
+
+export function runAgentWithFallback<A>(
+  input: RunAgentBaseInput<A>,
+): T3WorkflowTypes.Effect<
   | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
   | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
+>;
+export function runAgentWithFallback<A>(
+  input: RunAgentBaseInput<A> & {
+    readonly beforeLaunch: (stepPrefix: string) => T3WorkflowTypes.Effect<BeforeAgentLaunchResult>;
+  },
+): T3WorkflowTypes.Effect<
+  | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
+  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
+  | { readonly outcome: "skipped"; readonly reason: string }
+>;
+export function runAgentWithFallback<A>(
+  input: RunAgentBaseInput<A> & {
+    readonly beforeLaunch?: (stepPrefix: string) => T3WorkflowTypes.Effect<BeforeAgentLaunchResult>;
+  },
+): T3WorkflowTypes.Effect<
+  | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
+  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
+  | { readonly outcome: "skipped"; readonly reason: string }
 > {
   return Effect.gen(function* () {
     const { agent } = T3;
@@ -209,7 +349,11 @@ export function runAgentWithFallback<A>(input: {
     const launchFreshAgent = (
       agentStepName: string,
       model: T3WorkflowTypes.AgentModel,
-      title: string | undefined,
+      launch: {
+        readonly brief: string;
+        readonly title: string | undefined;
+        readonly issue: T3WorkflowTypes.IssueAddressByUrl | undefined;
+      },
     ): T3WorkflowTypes.Effect<FreshLaunchAttempt> =>
       Effect.gen(function* () {
         let workspace = input.workspace;
@@ -245,14 +389,14 @@ export function runAgentWithFallback<A>(input: {
 
         const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
-          brief: input.brief,
+          brief: launch.brief,
           returns: input.returns,
           model,
           workspace,
           runtimeMode: input.runtimeMode,
           interactionMode: input.interactionMode,
-          title,
-          issue: input.issue,
+          title: launch.title,
+          issue: launch.issue,
           timeout: input.timeout ?? "45 minutes",
         });
 
@@ -277,7 +421,24 @@ export function runAgentWithFallback<A>(input: {
           minInitialSleepMs,
         });
 
-        const primaryAttempt = yield* launchFreshAgent(stepPrefix, route.primary, input.title);
+        let brief = input.brief;
+        let title = input.title;
+        let issue = input.issue;
+        if (input.beforeLaunch) {
+          const pre = yield* input.beforeLaunch(stepPrefix);
+          if (pre.skipReason !== null) {
+            return { outcome: "skipped" as const, reason: pre.skipReason };
+          }
+          if (pre.brief !== undefined) brief = pre.brief;
+          if (pre.title !== undefined) title = pre.title;
+          if (pre.issue !== undefined) issue = pre.issue;
+        }
+
+        const primaryAttempt = yield* launchFreshAgent(stepPrefix, route.primary, {
+          brief,
+          title,
+          issue,
+        });
         if (
           primaryAttempt.outcome === "done" ||
           primaryAttempt.provisioningFailed ||
@@ -286,17 +447,18 @@ export function runAgentWithFallback<A>(input: {
           return primaryAttempt;
         }
 
-        return yield* launchFreshAgent(
-          `${stepPrefix}-fallback`,
-          route.fallback,
-          input.title ? `${input.title} (fallback)` : undefined,
-        );
+        return yield* launchFreshAgent(`${stepPrefix}-fallback`, route.fallback, {
+          brief,
+          title: title ? `${title} (fallback)` : undefined,
+          issue,
+        });
       });
 
     let attempt = yield* runFreshAttempt(input.name, input.seed);
     for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
       if (
         attempt.outcome === "done" ||
+        attempt.outcome === "skipped" ||
         attempt.provisioningFailed ||
         !isQuotaOrRateLimitError(attempt.reason)
       ) {

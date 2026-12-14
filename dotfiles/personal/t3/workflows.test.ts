@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 
@@ -66,8 +67,20 @@ import {
   type ProviderUsageReading,
   ROUTE_CATALOG,
 } from "./workflows/_lib/routing.ts";
+import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
+import { registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
 import { buildEscalationChoices } from "./workflows/_lib/stages/pr-lifecycle.ts";
-import { runAgentWithFallback } from "./workflows/_lib/stages/shared.ts";
+import { runAgentWithFallback, type WorkflowRegistry } from "./workflows/_lib/stages/shared.ts";
+import { registerSweepWorkflow } from "./workflows/_lib/stages/sweep.ts";
+import {
+  buildChildTicketLabels,
+  extractParentSpecNumber,
+  formatChildTicketBody,
+  orderDraftTickets,
+  registerToTicketsWorkflow,
+  resolveChildTicketBlockers,
+} from "./workflows/_lib/stages/to-tickets.ts";
+import { registerTriageWorkflow } from "./workflows/_lib/stages/triage.ts";
 import {
   findingFingerprint,
   isDismissedActive,
@@ -332,8 +345,37 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), false); // retired label
     assert.equal(isStrongTier(["ready-for-agent"]), false);
     assert.equal(hasTriagedRole(["ready-for-agent", "spec"]), true);
+    assert.equal(hasTriagedRole(["enhancement", "spec", "spec:split"]), true);
     assert.equal(hasTriagedRole(["ready-for-agent", "needs-triage"]), false);
+    assert.equal(hasTriagedRole(["spec", "spec:split", "needs-triage"]), false);
     assert.equal(hasTriagedRole(["bug"]), false);
+
+    // Decomposed parent specs (via spec:split or existing sub-issues) stay out of auto-triage
+    // unless explicitly re-queued with needs-triage.
+    assert.equal(
+      needsAutoTriage({ author: "soodoh", labels: ["enhancement", "spec", "spec:split"] }),
+      false,
+    );
+    assert.equal(
+      needsAutoTriage({ author: "soodoh", labels: ["enhancement", "spec"], subIssueCount: 3 }),
+      false,
+    );
+    assert.equal(
+      needsAutoTriage({
+        author: "soodoh",
+        labels: ["enhancement", "spec", "needs-triage"],
+        subIssueCount: 3,
+      }),
+      true,
+    );
+    assert.equal(
+      needsAutoTriage({
+        author: "soodoh",
+        labels: ["enhancement", "spec", "spec:split", "needs-triage"],
+        subIssueCount: 3,
+      }),
+      true,
+    );
   });
 
   it("finds the merged PR that already delivered an empty-diff PR's linked work", () => {
@@ -490,6 +532,106 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(
       buildEscalationChoices("ci", true).some((c) => c.value === "merge"),
       false,
+    );
+  });
+
+  it("prepares atomic child ticket labels, deduplicates Parent spec footers, and propagates parent blockers to root children", () => {
+    // Atomic labels at issue creation time always include ready-for-agent plus tier/origin tags.
+    assert.deepEqual(buildChildTicketLabels({ strongTier: false }, ["enhancement", "spec"]), [
+      "ready-for-agent",
+    ]);
+    assert.deepEqual(
+      buildChildTicketLabels({ strongTier: true }, ["spec", "arch-review", "retro"]),
+      ["ready-for-agent", "tier:strong", "arch-review", "retro"],
+    );
+
+    // Footer deduplication collapses existing single/duplicate Parent spec footers without touching other references.
+    assert.equal(
+      formatChildTicketBody("## What to build\n\nShip ledger import.", 53),
+      "## What to build\n\nShip ledger import.\n\nParent spec: #53",
+    );
+    assert.equal(
+      formatChildTicketBody("## What to build\n\nShip ledger import.\n\nParent spec: #53\n", 53),
+      "## What to build\n\nShip ledger import.\n\nParent spec: #53",
+    );
+    assert.equal(
+      formatChildTicketBody(
+        "## What to build\n\nShip ledger import.\n\n**Parent spec:** soodoh/openbudget#53\n\nParent spec: #53\n",
+        53,
+      ),
+      "## What to build\n\nShip ledger import.\n\nParent spec: #53",
+    );
+    assert.equal(
+      formatChildTicketBody(
+        "## What to build\n\nShip ledger import.\n\n**Parent spec**: #53\n\n**Parent spec: #53**\n",
+        53,
+      ),
+      "## What to build\n\nShip ledger import.\n\nParent spec: #53",
+    );
+    assert.equal(extractParentSpecNumber("Body\n\n**Parent spec**: #57"), 57);
+    assert.equal(extractParentSpecNumber("Body\n\n**Parent spec: #58**"), 58);
+    assert.equal(
+      formatChildTicketBody("Parent spec: #53\n\n## What to build\n\nShip ledger import.", 53),
+      "Parent spec: #53\n\n## What to build\n\nShip ledger import.",
+    );
+    assert.equal(
+      formatChildTicketBody("## What to build\n\nFollows Parent spec: #12.\n", 53),
+      "## What to build\n\nFollows Parent spec: #12.\n\nParent spec: #53",
+    );
+    assert.equal(
+      extractParentSpecNumber("## What to build\n\nFollows Parent spec: #12.\n\nParent spec: #53"),
+      53,
+    );
+    assert.equal(extractParentSpecNumber("Body\n\nParent spec: #56"), 56);
+    assert.equal(extractParentSpecNumber("No parent"), null);
+
+    // Out-of-order draft tickets sort topologically so intra-plan blockers always resolve.
+    const ordered = orderDraftTickets([
+      { draftId: "T2", blockedBy: ["T1"] },
+      { draftId: "T1", blockedBy: [] },
+      { draftId: "T3", blockedBy: [] },
+    ]);
+    assert.deepEqual(
+      ordered.map((t) => t.draftId),
+      ["T1", "T2", "T3"],
+    );
+
+    // Root child tickets inherit open native blocked_by edges from the parent spec;
+    // dependent child tickets depend on their sibling blockers.
+    const idMap = new Map<string, number>([
+      ["T1", 346],
+      ["T2", 347],
+      ["T3", 348],
+    ]);
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: [],
+        idMap,
+        parentNumber: 56,
+        childNumber: 346,
+        parentOpenBlockers: [52, 55, 52],
+      }),
+      [52, 55],
+    );
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["T1"],
+        idMap,
+        parentNumber: 56,
+        childNumber: 347,
+        parentOpenBlockers: [52, 55],
+      }),
+      [346],
+    );
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["UNKNOWN"],
+        idMap,
+        parentNumber: 56,
+        childNumber: 348,
+        parentOpenBlockers: [52, 55],
+      }),
+      [52, 55],
     );
   });
 });
@@ -2426,6 +2568,7 @@ g.T3 = {
     entry: (key: string) => ({
       get: { [Symbol.iterator]: function* () { return storeMap.has(key) ? { _tag: "Some", value: storeMap.get(key) } : { _tag: "None" }; } },
       set: (val: unknown) => ({ [Symbol.iterator]: function* () { storeMap.set(key, val); return undefined; } }),
+      delete: { [Symbol.iterator]: function* () { storeMap.delete(key); return undefined; } },
     }),
     entries: () => ({ [Symbol.iterator]: function* () { return []; } }),
     transaction: (e: unknown) => e,
@@ -2519,5 +2662,1618 @@ assert.equal(
         },
       });
     });
+  });
+});
+
+interface FakeGhIssueState {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+  author: string;
+  labels: string[];
+  updatedAt: string;
+  createdAt: string;
+}
+
+interface FakeGhState {
+  nextIssueNumber: number;
+  issues: Record<string, FakeGhIssueState>;
+  staleListLabels?: Record<string, string[]>;
+  staleListStates?: Record<string, string>;
+  graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string }>;
+  failBlockedByFor?: number[];
+  linkedSubIssues?: Record<string, number[]>;
+  relations: Record<
+    string,
+    {
+      openBlockers: number[];
+      subIssueCount: number;
+    }
+  >;
+  comments: Array<{ issueNumber: number; body: string }>;
+  calls: Array<{ args: string[] }>;
+}
+
+async function withFakeWorkflowHarness<T>(
+  initialGh: FakeGhState,
+  options: {
+    onAgentTry?: (name: string, agentOpts: Record<string, unknown>, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
+    onEnterWithin?: (pool: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
+    onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>) => void;
+    onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
+    initialUsagePercent?: number;
+    existingRuns?: Array<T3WorkflowTypes.RunSummary>;
+  },
+  fn: (ctx: {
+    readGh: () => FakeGhState;
+    writeGh: (next: FakeGhState) => void;
+    setUsagePercent: (pct: number) => void;
+    storeMap: Map<string, unknown>;
+    startedRuns: Array<{ workflow: string; payload: unknown; key: string; subject?: unknown }>;
+    runWorkflow: <P, R>(
+      def: unknown,
+      payload: P,
+      runId?: string,
+      runOpts?: { journal?: Map<string, unknown>; pauseOnThrow?: boolean },
+    ) => Promise<
+      | { outcome: "completed"; value: R }
+      | { outcome: "skipped" | "stopped"; reason: string }
+    >;
+  }) => Promise<T>,
+): Promise<T> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-wf-harness-"));
+  const statePath = path.join(tmpDir, "gh-state.json");
+  const snapshotPath = path.join(tmpDir, "ai-usage-snapshot.json");
+  const ghBinPath = path.join(tmpDir, "gh");
+
+  const setUsagePercent = (pct: number): void => {
+    fs.writeFileSync(
+      snapshotPath,
+      JSON.stringify({
+        generatedAt: Date.now(),
+        providers: [
+          { id: "anthropic", auth: "ok", usedPercent: pct },
+          { id: "antigravity", auth: "ok", usedPercent: pct },
+        ],
+      }),
+    );
+  };
+
+  fs.writeFileSync(statePath, JSON.stringify(initialGh, null, 2));
+  setUsagePercent(options.initialUsagePercent ?? 10);
+
+  const ghScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const stateFile = ${JSON.stringify(statePath)};
+const args = process.argv.slice(2);
+const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+state.calls.push({ args });
+
+function save() {
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+}
+
+function getFlagValues(flag) {
+  const vals = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag && i + 1 < args.length) {
+      vals.push(args[i + 1]);
+      i++;
+    }
+  }
+  return vals;
+}
+
+function toRawIssue(iss) {
+  return {
+    number: iss.number,
+    title: iss.title,
+    body: iss.body,
+    url: iss.url,
+    state: iss.state,
+    author: { login: iss.author },
+    labels: iss.labels.map((name) => ({ name })),
+    updatedAt: iss.updatedAt,
+    createdAt: iss.createdAt,
+  };
+}
+
+if (args[0] === "issue" && args[1] === "view") {
+  const num = String(args[2]);
+  const iss = state.issues[num];
+  save();
+  if (!iss) {
+    process.stderr.write("issue not found\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(toRawIssue(iss)));
+  process.exit(0);
+}
+
+if (args[0] === "issue" && args[1] === "list") {
+  const repo = getFlagValues("-R")[0] || "";
+  const labelFilter = getFlagValues("--label")[0] || null;
+  const stateFilter = (getFlagValues("--state")[0] || "open").toUpperCase();
+  const list = Object.values(state.issues)
+    .filter((iss) => !repo || iss.url.includes("/" + repo + "/"))
+    .map((iss) => {
+      const labelOverride = state.staleListLabels && state.staleListLabels[String(iss.number)];
+      const stateOverride = state.staleListStates && state.staleListStates[String(iss.number)];
+      return {
+        ...iss,
+        labels: labelOverride ? labelOverride : iss.labels,
+        state: stateOverride ? stateOverride : iss.state,
+      };
+    })
+    .filter((iss) => stateFilter === "ALL" || iss.state === stateFilter)
+    .filter((iss) => !labelFilter || iss.labels.includes(labelFilter))
+    .map(toRawIssue);
+  save();
+  process.stdout.write(JSON.stringify(list));
+  process.exit(0);
+}
+
+if (args[0] === "issue" && args[1] === "create") {
+  const repo = getFlagValues("-R")[0] || "soodoh/openbudget";
+  const title = getFlagValues("--title")[0] || "";
+  const body = getFlagValues("--body")[0] || "";
+  const labels = getFlagValues("--label");
+  const num = state.nextIssueNumber++;
+  const now = new Date().toISOString();
+  const url = "https://github.com/" + repo + "/issues/" + num;
+  state.issues[String(num)] = {
+    number: num,
+    title,
+    body,
+    url,
+    state: "OPEN",
+    author: "soodoh",
+    labels,
+    updatedAt: now,
+    createdAt: now,
+  };
+  state.relations[String(num)] = { openBlockers: [], subIssueCount: 0 };
+  save();
+  process.stdout.write(url + "\\n");
+  process.exit(0);
+}
+
+if (args[0] === "issue" && args[1] === "edit") {
+  const num = String(args[2]);
+  const iss = state.issues[num];
+  if (!iss) {
+    save();
+    process.stderr.write("issue not found\\n");
+    process.exit(1);
+  }
+  const toRemove = new Set(getFlagValues("--remove-label"));
+  const toAdd = getFlagValues("--add-label");
+  iss.labels = iss.labels.filter((l) => !toRemove.has(l));
+  for (const l of toAdd) {
+    if (!iss.labels.includes(l)) iss.labels.push(l);
+  }
+  iss.updatedAt = new Date(Date.now() + state.calls.length * 1000).toISOString();
+  save();
+  process.exit(0);
+}
+
+if (args[0] === "issue" && args[1] === "comment") {
+  const num = Number(args[2]);
+  const body = getFlagValues("--body")[0] || "";
+  state.comments.push({ issueNumber: num, body });
+  save();
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "list") {
+  save();
+  process.stdout.write("[]");
+  process.exit(0);
+}
+
+if (args[0] === "api" && args[1] === "graphql") {
+  const fVals = getFlagValues("-F");
+  const numArg = fVals.find((v) => v.startsWith("number=")) || "number=0";
+  const num = numArg.split("=")[1];
+  const gqlErr = state.graphqlErrors && state.graphqlErrors[num];
+  if (gqlErr) {
+    save();
+    if (gqlErr.partialIssueNullFields) {
+      process.stdout.write(JSON.stringify({
+        data: {
+          repository: {
+            issue: {
+              blockedBy: null,
+              subIssuesSummary: null,
+            },
+          },
+        },
+        errors: [{ message: gqlErr.message }],
+      }));
+      process.exit(0);
+    }
+    process.stderr.write(gqlErr.message + "\\n");
+    process.exit(1);
+  }
+  const rel = state.relations[num] || { openBlockers: [], subIssueCount: 0 };
+  save();
+  process.stdout.write(JSON.stringify({
+    data: {
+      repository: {
+        issue: {
+          blockedBy: {
+            nodes: rel.openBlockers.map((n) => ({ number: n, state: "OPEN" })),
+          },
+          subIssuesSummary: {
+            total: rel.subIssueCount,
+          },
+        },
+      },
+    },
+  }));
+  process.exit(0);
+}
+
+if (args[0] === "api") {
+  const endpoint = args.find((a) => a.startsWith("repos/")) || "";
+  const idMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)$/.exec(endpoint);
+  if (idMatch) {
+    save();
+    process.stdout.write(String(10000 + Number(idMatch[1])) + "\\n");
+    process.exit(0);
+  }
+  const subMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)\\/sub_issues$/.exec(endpoint);
+  if (subMatch) {
+    const parentNum = subMatch[1];
+    const fVal = getFlagValues("-F").find((v) => v.startsWith("sub_issue_id=")) || "sub_issue_id=0";
+    const subId = Number(fVal.split("=")[1]);
+    state.linkedSubIssues = state.linkedSubIssues || {};
+    const linked = state.linkedSubIssues[parentNum] || [];
+    if (subId > 0 && linked.includes(subId)) {
+      save();
+      process.stderr.write("gh: Validation Failed: Sub issue may not be duplicated (HTTP 422)\\n");
+      process.exit(1);
+    }
+    if (subId > 0) linked.push(subId);
+    state.linkedSubIssues[parentNum] = linked;
+    state.relations[parentNum] = state.relations[parentNum] || { openBlockers: [], subIssueCount: 0 };
+    state.relations[parentNum].subIssueCount += 1;
+    save();
+    process.stdout.write("{}\\n");
+    process.exit(0);
+  }
+  const blkMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)\\/dependencies\\/blocked_by$/.exec(endpoint);
+  if (blkMatch) {
+    const childNum = blkMatch[1];
+    if (Array.isArray(state.failBlockedByFor) && state.failBlockedByFor.includes(Number(childNum))) {
+      save();
+      process.stderr.write("HTTP 500: dependency service unavailable\\n");
+      process.exit(1);
+    }
+    const fVal = getFlagValues("-F").find((v) => v.startsWith("issue_id=")) || "issue_id=0";
+    const blockerNum = Number(fVal.split("=")[1]) - 10000;
+    state.relations[childNum] = state.relations[childNum] || { openBlockers: [], subIssueCount: 0 };
+    if (blockerNum > 0 && !state.relations[childNum].openBlockers.includes(blockerNum)) {
+      state.relations[childNum].openBlockers.push(blockerNum);
+    }
+    save();
+    process.stdout.write("{}\\n");
+    process.exit(0);
+  }
+}
+
+save();
+process.stdout.write("{}\\n");
+`;
+  fs.writeFileSync(ghBinPath, ghScript, { mode: 0o755 });
+
+  const readGh = (): FakeGhState => JSON.parse(fs.readFileSync(statePath, "utf8")) as FakeGhState;
+  const writeGh = (next: FakeGhState): void => {
+    fs.writeFileSync(statePath, JSON.stringify(next, null, 2));
+  };
+
+  class ControlSignal extends Error {
+    readonly kind: "skipped" | "stopped";
+    readonly reason: string;
+    constructor(kind: "skipped" | "stopped", reason: string) {
+      super(reason);
+      this.kind = kind;
+      this.reason = reason;
+    }
+  }
+
+  const schemaStub = {
+    String: { kind: "String" },
+    Number: { kind: "Number" },
+    Boolean: { kind: "Boolean" },
+    Void: { kind: "Void" },
+    Null: { kind: "Null" },
+    Unknown: { kind: "Unknown" },
+    Struct: (fields: unknown) => ({ kind: "Struct", fields }),
+    Array: (item: unknown) => ({ kind: "Array", item }),
+    Literals: (values: unknown) => ({ kind: "Literals", values }),
+    NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+    Union: (members: unknown) => ({ kind: "Union", members }),
+    optional: (item: unknown) => ({ kind: "optional", item }),
+    Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
+  };
+
+  const runEffect = async (eff: unknown): Promise<unknown> => {
+    if (!eff || typeof eff !== "object") return eff;
+    const obj = eff as Record<string, unknown>;
+    if (typeof obj.__runAsync === "function") {
+      return await (obj.__runAsync as () => Promise<unknown>)();
+    }
+    if (typeof (eff as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function") {
+      const iter = (eff as Iterable<unknown>)[Symbol.iterator]() as Generator<unknown, unknown, unknown>;
+      let next = iter.next();
+      while (!next.done) {
+        try {
+          const val = await runEffect(next.value);
+          next = iter.next(val);
+        } catch (err) {
+          next = iter.throw(err);
+        }
+      }
+      return next.value;
+    }
+    return eff;
+  };
+
+  const wrapAsync = (thunk: () => Promise<unknown>) => ({
+    __runAsync: thunk,
+    *[Symbol.iterator]() {
+      return (yield { __runAsync: thunk }) as unknown;
+    },
+  });
+
+  const storeMap = new Map<string, unknown>();
+  const startedRuns: Array<{ workflow: string; payload: unknown; key: string; subject?: unknown }> = [];
+  const allRuns: T3WorkflowTypes.RunSummary[] = [...(options.existingRuns ?? [])];
+
+  const g = globalThis as Record<string, unknown>;
+  const prevGlobals = {
+    T3: g.T3,
+    Effect: g.Effect,
+    Schema: g.Schema,
+    Option: g.Option,
+    Duration: g.Duration,
+    Schedule: g.Schedule,
+  };
+  const prevPath = process.env.PATH;
+  const prevSnap = process.env.AI_USAGE_SNAPSHOT;
+  const prevT3Home = process.env.T3CODE_HOME;
+  const prevProjectsDir = process.env.T3_PROJECTS_DIR;
+  const prevDotfilesProject = process.env.T3_DOTFILES_PROJECT;
+
+  // Writable stages provision real git worktrees under each repo's projectPath. Point every
+  // managed repo at a throwaway clone and T3CODE_HOME at tmpDir so tests never touch real
+  // checkouts or ~/.t3, and behave the same on machines with or without ~/Projects/<repo>.
+  const { execFileSync } = await import("node:child_process");
+  const git = (args: ReadonlyArray<string>) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+      stdio: "ignore",
+    });
+  const originDir = path.join(tmpDir, "origin.git");
+  const seedDir = path.join(tmpDir, "seed");
+  const projectDir = path.join(tmpDir, "project");
+  git(["init", "-q", "--bare", "-b", "main", originDir]);
+  git(["init", "-q", "-b", "main", seedDir]);
+  fs.writeFileSync(path.join(seedDir, "README.md"), "fixture\n");
+  git(["-C", seedDir, "add", "README.md"]);
+  git(["-C", seedDir, "commit", "-q", "-m", "init"]);
+  git(["-C", seedDir, "push", "-q", originDir, "main"]);
+  git(["clone", "-q", originDir, projectDir]);
+  const projectsDir = path.join(tmpDir, "projects");
+  fs.mkdirSync(projectsDir);
+  for (const repo of MANAGED_REPOS) git(["clone", "-q", originDir, path.join(projectsDir, repo.id)]);
+  const prevProjectPaths = MANAGED_REPOS.map((repo) => repo.projectPath);
+  for (const repo of MANAGED_REPOS) (repo as { projectPath: string }).projectPath = projectDir;
+  process.env.T3_PROJECTS_DIR = projectsDir;
+  process.env.T3_DOTFILES_PROJECT = path.join(projectsDir, "dotfiles");
+
+  process.env.PATH = `${tmpDir}${path.delimiter}${prevPath ?? ""}`;
+  process.env.AI_USAGE_SNAPSHOT = snapshotPath;
+  process.env.T3CODE_HOME = path.join(tmpDir, "t3home");
+
+  g.Schema = schemaStub;
+  g.Option = {
+    isNone: (opt: { _tag: string }) => opt._tag === "None",
+    isSome: (opt: { _tag: string }) => opt._tag === "Some",
+  };
+  g.Duration = {};
+  g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+  g.Effect = {
+    fn:
+      (body: (...args: unknown[]) => Generator<unknown, unknown, unknown>) =>
+      (...args: unknown[]) => ({
+        [Symbol.iterator]: () => body(...args),
+      }),
+    gen: (body: () => Generator<unknown, unknown, unknown>) => ({
+      [Symbol.iterator]: () => body(),
+    }),
+    succeed: (value: unknown) => wrapAsync(async () => value),
+    fail: (error: unknown) =>
+      wrapAsync(async () => {
+        throw error;
+      }),
+    sync: (thunk: () => unknown) => wrapAsync(async () => thunk()),
+    try: (thunk: () => unknown) => wrapAsync(async () => thunk()),
+    tryPromise: (
+      opts:
+        | (() => Promise<unknown>)
+        | { try: () => Promise<unknown>; catch: (e: unknown) => unknown },
+    ) =>
+      wrapAsync(async () => {
+        if (typeof opts === "function") return await opts();
+        try {
+          return await opts.try();
+        } catch (e) {
+          throw opts.catch(e);
+        }
+      }),
+  };
+
+  let activeJournal: Map<string, unknown> | null = null;
+
+  const stepFn = (name: string, _opts: unknown, effect: unknown) =>
+    wrapAsync(async () => {
+      if (activeJournal && activeJournal.has(`step:${name}`)) {
+        return activeJournal.get(`step:${name}`);
+      }
+      const val = await runEffect(effect);
+      activeJournal?.set(`step:${name}`, val);
+      return val;
+    });
+  const stepTryFn = (name: string, _opts: unknown, effect: unknown) =>
+    wrapAsync(async () => {
+      if (activeJournal && activeJournal.has(`step.try:${name}`)) {
+        return activeJournal.get(`step.try:${name}`);
+      }
+      try {
+        const value = await runEffect(effect);
+        const res = { outcome: "done" as const, value };
+        activeJournal?.set(`step.try:${name}`, res);
+        return res;
+      } catch (err) {
+        if (err instanceof ControlSignal) throw err;
+        const res = {
+          outcome: "failed" as const,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+        activeJournal?.set(`step.try:${name}`, res);
+        return res;
+      }
+    });
+
+  g.T3 = {
+    Tick: { kind: "Tick" },
+    workflow: (name: string, wfOptions: Record<string, unknown>, body: unknown) => ({
+      name,
+      version: wfOptions.version,
+      options: wfOptions,
+      body,
+    }),
+    step: Object.assign(stepFn, { try: stepTryFn }),
+    agent: {
+      try: (name: string, agentOpts: Record<string, unknown>) =>
+        wrapAsync(async () => {
+          if (activeJournal && activeJournal.has(`agent:${name}`)) {
+            return activeJournal.get(`agent:${name}`);
+          }
+          if (!options.onAgentTry) {
+            throw new Error(`Unexpected agent.try(${name})`);
+          }
+          const res = options.onAgentTry(name, agentOpts, readGh, writeGh);
+          activeJournal?.set(`agent:${name}`, res);
+          return res;
+        }),
+    },
+    ask: (name: string) =>
+      wrapAsync(async () => {
+        if (activeJournal && activeJournal.has(`ask:${name}`)) {
+          return activeJournal.get(`ask:${name}`);
+        }
+        const res = options.onAsk
+          ? options.onAsk(name, readGh, writeGh)
+          : { _tag: "None" };
+        activeJournal?.set(`ask:${name}`, res);
+        return res;
+      }),
+    wait: () => wrapAsync(async () => ({ _tag: "None" })),
+    sleep: (name: string) =>
+      wrapAsync(async () => {
+        options.onSleep?.(name, readGh, writeGh, setUsagePercent, storeMap);
+        return undefined;
+      }),
+    within: (pool: string, _opts: unknown, body: unknown) =>
+      wrapAsync(async () => {
+        options.onEnterWithin?.(pool, readGh, writeGh);
+        return await runEffect(body);
+      }),
+    title: () => wrapAsync(async () => undefined),
+    tags: () => wrapAsync(async () => undefined),
+    subject: () => wrapAsync(async () => undefined),
+    stop: (reason: string) =>
+      wrapAsync(async () => {
+        throw new ControlSignal("stopped", reason);
+      }),
+    skip: (reason: string) =>
+      wrapAsync(async () => {
+        throw new ControlSignal("skipped", reason);
+      }),
+    start: (def: { name: string }, payload: unknown, startOpts: { key: string; subject?: unknown }) =>
+      wrapAsync(async () => {
+        startedRuns.push({
+          workflow: def.name,
+          payload,
+          key: startOpts.key,
+          subject: startOpts.subject,
+        });
+        const runId = `run-${startedRuns.length}`;
+        allRuns.push({
+          id: runId,
+          workflow: def.name,
+          key: startOpts.key,
+          title: def.name,
+          status: "running",
+          detail: null,
+          tags: [],
+          subject: startOpts.subject ?? null,
+          startedAt: new Date().toISOString(),
+          endedAt: null,
+        });
+        return { runId };
+      }),
+    runs: (filter?: {
+      workflow?: string | { name: string };
+      status?: string;
+      keyPrefix?: string;
+      limit?: number;
+    }) =>
+      wrapAsync(async () => {
+        const wfName =
+          typeof filter?.workflow === "string"
+            ? filter.workflow
+            : filter?.workflow?.name;
+        const filtered = allRuns.filter((r) => {
+          if (wfName && r.workflow !== wfName) return false;
+          if (filter?.status && r.status !== filter.status) return false;
+          if (filter?.keyPrefix && !r.key.startsWith(filter.keyPrefix)) return false;
+          return true;
+        });
+        return typeof filter?.limit === "number" ? filtered.slice(0, filter.limit) : filtered;
+      }),
+    cancel: () => wrapAsync(async () => undefined),
+    store: {
+      entry: (key: string) => ({
+        get: wrapAsync(async () =>
+          storeMap.has(key)
+            ? { _tag: "Some", value: storeMap.get(key) }
+            : { _tag: "None" },
+        ),
+        set: (val: unknown) =>
+          wrapAsync(async () => {
+            storeMap.set(key, val);
+          }),
+        delete: wrapAsync(async () => {
+          storeMap.delete(key);
+        }),
+      }),
+      entries: (prefix: string) =>
+        wrapAsync(async () =>
+          [...storeMap.entries()]
+            .filter(([k]) => k.startsWith(prefix))
+            .map(([key, value]) => ({ key, value })),
+        ),
+    },
+    every: (interval: string) => ({ kind: "every", interval }),
+    daily: (time: string) => ({ kind: "daily", time }),
+    webhook: (name: string) => ({ kind: "webhook", name }),
+    issues: {},
+    pullRequests: {},
+  };
+
+  const runWorkflow = async <P, R>(
+    def: unknown,
+    payload: P,
+    runId = "run-test-1",
+    runOpts?: { journal?: Map<string, unknown>; pauseOnThrow?: boolean },
+  ): Promise<
+    | { outcome: "completed"; value: R }
+    | { outcome: "skipped" | "stopped"; reason: string }
+  > => {
+    const wf = def as {
+      options: {
+        onEnd?: (payload: P, end: T3WorkflowTypes.WorkflowEndInfo) => unknown;
+      };
+      body: (payload: P, ctx: { id: string }) => unknown;
+    };
+    const prevJournal = activeJournal;
+    activeJournal = runOpts?.journal ?? null;
+    let endInfo: T3WorkflowTypes.WorkflowEndInfo = { id: runId, outcome: "completed" };
+    let paused = false;
+    try {
+      const value = (await runEffect(wf.body(payload, { id: runId }))) as R;
+      return { outcome: "completed", value };
+    } catch (err) {
+      if (err instanceof ControlSignal) {
+        endInfo = { id: runId, outcome: err.kind, reason: err.reason };
+        return { outcome: err.kind, reason: err.reason };
+      }
+      if (runOpts?.pauseOnThrow) {
+        paused = true;
+      }
+      throw err;
+    } finally {
+      activeJournal = prevJournal;
+      if (!paused && wf.options.onEnd) {
+        await runEffect(wf.options.onEnd(payload, endInfo));
+      }
+    }
+  };
+
+  try {
+    return await fn({ readGh, writeGh, setUsagePercent, storeMap, startedRuns, runWorkflow });
+  } finally {
+    Object.assign(g, prevGlobals);
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevSnap === undefined) delete process.env.AI_USAGE_SNAPSHOT;
+    else process.env.AI_USAGE_SNAPSHOT = prevSnap;
+    if (prevT3Home === undefined) delete process.env.T3CODE_HOME;
+    else process.env.T3CODE_HOME = prevT3Home;
+    if (prevProjectsDir === undefined) delete process.env.T3_PROJECTS_DIR;
+    else process.env.T3_PROJECTS_DIR = prevProjectsDir;
+    if (prevDotfilesProject === undefined) delete process.env.T3_DOTFILES_PROJECT;
+    else process.env.T3_DOTFILES_PROJECT = prevDotfilesProject;
+    MANAGED_REPOS.forEach((repo, i) => {
+      (repo as { projectPath: string }).projectPath = prevProjectPaths[i]!;
+    });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+describe("t3 workflow to-tickets & triage loop prevention", () => {
+  // The dispatcher only polls enabled repos; drive the openbudget fixtures whichever repos are paused live.
+  const withOnlyRepoEnabled = async <T>(id: string, fn: () => Promise<T>): Promise<T> => {
+    const saved = MANAGED_REPOS.map((repo) => repo.enabled);
+    for (const repo of MANAGED_REPOS) (repo as { enabled: boolean }).enabled = repo.id === id;
+    try {
+      return await fn();
+    } finally {
+      MANAGED_REPOS.forEach((repo, i) => {
+        (repo as { enabled: boolean }).enabled = saved[i]!;
+      });
+    }
+  };
+
+  it("skips blocked or already-split specs without clearing agent-working, creates children atomically, propagates parent blockers, and applies spec:split", async () => {
+    const initial: FakeGhState = {
+      nextIssueNumber: 357,
+      issues: {
+        "52": {
+          number: 52,
+          title: "Upstream schema contract",
+          body: "Contract.",
+          url: "https://github.com/soodoh/openbudget/issues/52",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: "2026-12-13T10:00:00Z",
+          createdAt: "2026-12-13T10:00:00Z",
+        },
+        "53": {
+          number: 53,
+          title: "Multi-account budget spec",
+          body: "Spec body.",
+          url: "https://github.com/soodoh/openbudget/issues/53",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "ready-for-agent"],
+          updatedAt: "2026-12-13T10:00:00Z",
+          createdAt: "2026-12-13T10:00:00Z",
+        },
+        "56": {
+          number: 56,
+          title: "Blocked downstream spec",
+          body: "Depends on #52.",
+          url: "https://github.com/soodoh/openbudget/issues/56",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "ready-for-agent"],
+          updatedAt: "2026-12-13T10:00:00Z",
+          createdAt: "2026-12-13T10:00:00Z",
+        },
+        "59": {
+          number: 59,
+          title: "In-progress spec",
+          body: "Already running elsewhere.",
+          url: "https://github.com/soodoh/openbudget/issues/59",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "ready-for-agent", "agent-working"],
+          updatedAt: "2026-12-13T10:00:00Z",
+          createdAt: "2026-12-13T10:00:00Z",
+        },
+      },
+      relations: {
+        "53": { openBlockers: [], subIssueCount: 0 },
+        "56": { openBlockers: [52], subIssueCount: 0 },
+        "59": { openBlockers: [], subIssueCount: 2 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    let attachBlockerMidPlan = false;
+
+    await withFakeWorkflowHarness(
+      initial,
+      {
+        onAgentTry: (_name, _opts, readGh, writeGh) => {
+          if (attachBlockerMidPlan) {
+            const st = readGh();
+            st.relations["53"] = { openBlockers: [52], subIssueCount: 0 };
+            writeGh(st);
+          }
+          return {
+            outcome: "done",
+            thread: { threadId: "t-plan" },
+            value: {
+              summary: "Two vertical slices",
+              runNotes: "",
+              tickets: [
+                {
+                  draftId: "T1",
+                  title: "Core slice",
+                  body: "## What to build\n\nCore slice.\n\nParent spec: #53\n\nParent spec: #53",
+                  blockedBy: [],
+                  strongTier: true,
+                },
+                {
+                  draftId: "T2",
+                  title: "UI slice",
+                  body: "## What to build\n\nUI slice.",
+                  blockedBy: ["T1"],
+                  strongTier: false,
+                },
+              ],
+            },
+          };
+        },
+      },
+      async ({ readGh, writeGh, startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          implement: { name: "implement", version: 1 },
+        };
+        const toTickets = registerToTicketsWorkflow(registry);
+
+        // 1. Spec #56 has open native blocker #52 -> skipped before planning.
+        const blockedRes = await runWorkflow(toTickets, {
+          repo: "soodoh/openbudget",
+          issueNumber: 56,
+        });
+        assert.equal(blockedRes.outcome, "skipped");
+
+        // 2. Duplicate/racing run on #59 skips AND preserves #59's active `agent-working` label.
+        const activeRes = await runWorkflow(toTickets, {
+          repo: "soodoh/openbudget",
+          issueNumber: 59,
+        });
+        assert.equal(activeRes.outcome, "skipped");
+        assert.equal(readGh().issues["59"]?.labels.includes("agent-working"), true);
+
+        // 3. Unblocked spec #53 splits atomically:
+        //    - ready-for-agent + tier:strong passed directly to `gh issue create`
+        //    - zero follow-up `gh issue edit <child> --add-label ready-for-agent` calls
+        //    - deduplicated single `Parent spec: #53` footer
+        //    - parent #53 transitions from `ready-for-agent` to `spec:split`
+        //    - only unblocked T1 (#357) starts `implement`
+        const splitRes = await runWorkflow(toTickets, {
+          repo: "soodoh/openbudget",
+          issueNumber: 53,
+        });
+        assert.equal(splitRes.outcome, "completed");
+
+        const afterSplit = readGh();
+        assert.deepEqual(afterSplit.issues["357"]?.labels, ["ready-for-agent", "tier:strong"]);
+        assert.deepEqual(afterSplit.issues["358"]?.labels, ["ready-for-agent"]);
+        assert.equal(
+          (afterSplit.issues["357"]?.body.match(/Parent spec: #53/g) ?? []).length,
+          1,
+        );
+        assert.equal(
+          (afterSplit.issues["358"]?.body.match(/Parent spec: #53/g) ?? []).length,
+          1,
+        );
+        const createCalls = afterSplit.calls.filter(
+          (c) => c.args[0] === "issue" && c.args[1] === "create",
+        );
+        assert.equal(createCalls.length, 2);
+        assert.equal(createCalls[0]?.args.includes("ready-for-agent"), true);
+        assert.equal(createCalls[0]?.args.includes("tier:strong"), true);
+        assert.equal(createCalls[1]?.args.includes("ready-for-agent"), true);
+
+        assert.equal(afterSplit.issues["53"]?.labels.includes("spec:split"), true);
+        assert.equal(afterSplit.issues["53"]?.labels.includes("ready-for-agent"), false);
+        assert.equal(afterSplit.issues["53"]?.labels.includes("agent-working"), false);
+        assert.deepEqual(afterSplit.relations["358"]?.openBlockers, [357]);
+        assert.deepEqual(
+          startedRuns.map((r) => ({ workflow: r.workflow, payload: r.payload })),
+          [
+            {
+              workflow: "implement",
+              payload: { repo: "soodoh/openbudget", issueNumber: 357, reason: "to-tickets" },
+            },
+          ],
+        );
+
+        // 4. If a native blocker (#52) attaches to a spec while planning/approval is in flight,
+        //    root child tickets inherit `blocked_by: #52` and do NOT start `implement` early.
+        startedRuns.length = 0;
+        const resetState = readGh();
+        resetState.issues["53"]!.labels = ["enhancement", "spec", "ready-for-agent"];
+        resetState.relations["53"] = { openBlockers: [], subIssueCount: 0 };
+        writeGh(resetState);
+        attachBlockerMidPlan = true;
+
+        const midBlockedRes = await runWorkflow(toTickets, {
+          repo: "soodoh/openbudget",
+          issueNumber: 53,
+        });
+        assert.equal(midBlockedRes.outcome, "completed");
+        const afterMidBlocked = readGh();
+        assert.deepEqual(afterMidBlocked.relations["359"]?.openBlockers, [52]);
+        assert.deepEqual(afterMidBlocked.relations["360"]?.openBlockers, [359]);
+        assert.equal(startedRuns.length, 0);
+      },
+    );
+  });
+
+  it("excludes split parents and stale-label children from dispatcher triage and re-checks live labels before launching triage-agent", async () => {
+    const nowIso = new Date().toISOString();
+    const initial: FakeGhState = {
+      nextIssueNumber: 400,
+      staleListLabels: {
+        // Simulates `gh issue list` lagging behind live GitHub where #361 already has ready-for-agent.
+        "361": [],
+      },
+      issues: {
+        // Legacy split parent spec without holding role label, but already has sub-issues.
+        "44": {
+          number: 44,
+          title: "Legacy split spec",
+          body: "Already decomposed.",
+          url: "https://github.com/soodoh/openbudget/issues/44",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec"],
+          updatedAt: "2026-12-13T12:00:00Z",
+          createdAt: "2026-12-12T12:00:00Z",
+        },
+        // Newly split parent spec carrying spec:split.
+        "381": {
+          number: 381,
+          title: "Newly split spec",
+          body: "Just finished to-tickets.",
+          url: "https://github.com/soodoh/openbudget/issues/381",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "spec:split"],
+          updatedAt: "2026-12-13T12:04:00Z",
+          createdAt: "2026-12-13T11:00:00Z",
+        },
+        // Parent spec with sub-issues explicitly re-queued by operator with needs-triage.
+        "60": {
+          number: 60,
+          title: "Re-triage requested spec",
+          body: "Operator added needs-triage.",
+          url: "https://github.com/soodoh/openbudget/issues/60",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "needs-triage"],
+          updatedAt: "2026-12-13T12:05:00Z",
+          createdAt: "2026-12-12T10:00:00Z",
+        },
+        // Freshly created child ticket whose list snapshot had stale `labels: []`, while live view has ready-for-agent.
+        "361": {
+          number: 361,
+          title: "Child ticket T1",
+          body: "Slice 1.\n\nParent spec: #381",
+          url: "https://github.com/soodoh/openbudget/issues/361",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: nowIso,
+          createdAt: nowIso,
+        },
+        // Blocked child ticket created moments ago while parent's to-tickets run is still running.
+        "362": {
+          number: 362,
+          title: "Child ticket T2 (wiring blockers)",
+          body: "Slice 2.\n\nParent spec: #99",
+          url: "https://github.com/soodoh/openbudget/issues/362",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: nowIso,
+          createdAt: nowIso,
+        },
+        // Genuinely untriaged new issue.
+        "390": {
+          number: 390,
+          title: "New bug report",
+          body: "Button broken.",
+          url: "https://github.com/soodoh/openbudget/issues/390",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["bug"],
+          updatedAt: "2026-12-13T12:06:00Z",
+          createdAt: "2026-12-13T12:06:00Z",
+        },
+      },
+      relations: {
+        "44": { openBlockers: [], subIssueCount: 3 },
+        "381": { openBlockers: [], subIssueCount: 4 },
+        "60": { openBlockers: [], subIssueCount: 2 },
+        "361": { openBlockers: [], subIssueCount: 0 },
+        "362": { openBlockers: [], subIssueCount: 0 },
+        "390": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(
+      initial,
+      {
+        existingRuns: [
+          {
+            id: "run-tt-99",
+            workflow: "to-tickets",
+            key: "to-tickets/soodoh/openbudget#99/2026-12-13T12:00:00Z",
+            title: "To-Tickets openbudget#99",
+            status: "running",
+            detail: null,
+            tags: [],
+            subject: null,
+            startedAt: nowIso,
+            endedAt: null,
+          },
+        ],
+      },
+      async ({ startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          triage: { name: "triage", version: 1 },
+          toTickets: { name: "to-tickets", version: 1 },
+          implement: { name: "implement", version: 1 },
+        };
+        const dispatcher = registerDispatcherWorkflow(registry);
+
+        const pollRes = await withOnlyRepoEnabled("openbudget", () => runWorkflow(dispatcher, { scheduledAt: nowIso }));
+        assert.equal(pollRes.outcome, "completed");
+
+        const triageTargets = startedRuns
+          .filter((r) => r.workflow === "triage")
+          .map((r) => (r.payload as { issueNumber: number }).issueNumber)
+          .sort((a, b) => a - b);
+        // Only #60 (explicit needs-triage) and #390 (genuinely untriaged, 0 sub-issues) enter triage;
+        // #44 (subIssueCount > 0), #381 (spec:split), and #361 (live ready-for-agent) are excluded.
+        assert.deepEqual(triageTargets, [60, 390]);
+
+        const implTargets = startedRuns
+          .filter((r) => r.workflow === "implement")
+          .map((r) => (r.payload as { issueNumber: number }).issueNumber);
+        // #361 starts implement, while #362 defers to the actively running to-tickets#99 batch creator.
+        assert.deepEqual(implTargets, [361]);
+      },
+    );
+
+    // Next: verify `triage` itself re-checks live GitHub labels/sub-issues right before launching
+    // `triage-agent`, preserves `agent-working` when skipping, and does not chain `to-tickets` on blocked specs.
+    let triageAgentCalls = 0;
+    const triageInitial: FakeGhState = {
+      nextIssueNumber: 400,
+      issues: {
+        // #363 starts unlabeled at `load-issue`, then acquires `ready-for-agent` + `agent-working` while waiting for pool.
+        "363": {
+          number: 363,
+          title: "Child ticket racing pool",
+          body: "Child.",
+          url: "https://github.com/soodoh/openbudget/issues/363",
+          state: "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-13T12:10:00Z",
+          createdAt: "2026-12-13T12:10:00Z",
+        },
+        // #56 is a new spec that already has open native blockers #52 and #55 on GitHub.
+        "56": {
+          number: 56,
+          title: "Downstream spec with pre-existing native blockers",
+          body: "Full spec.",
+          url: "https://github.com/soodoh/openbudget/issues/56",
+          state: "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-13T12:11:00Z",
+          createdAt: "2026-12-13T12:11:00Z",
+        },
+        // #364 hits a quota sleep before triage-agent launches and becomes ready-for-agent during the sleep.
+        "364": {
+          number: 364,
+          title: "Child ticket racing quota sleep",
+          body: "Child.",
+          url: "https://github.com/soodoh/openbudget/issues/364",
+          state: "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-13T12:12:00Z",
+          createdAt: "2026-12-13T12:12:00Z",
+        },
+        // #61 was previously spec:split, sub-issues were removed, and operator added needs-triage.
+        "61": {
+          number: 61,
+          title: "Re-triaged split spec",
+          body: "Re-plan this spec.",
+          url: "https://github.com/soodoh/openbudget/issues/61",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "spec:split", "needs-triage"],
+          updatedAt: "2026-12-13T12:13:00Z",
+          createdAt: "2026-12-13T12:13:00Z",
+        },
+      },
+      relations: {
+        "363": { openBlockers: [], subIssueCount: 0 },
+        "56": { openBlockers: [52, 55], subIssueCount: 0 },
+        "364": { openBlockers: [], subIssueCount: 0 },
+        "61": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    let race363InPool = true;
+    await withFakeWorkflowHarness(
+      triageInitial,
+      {
+        onEnterWithin: (pool, readGh, writeGh) => {
+          if (pool === "agent-pool:triage" && race363InPool) {
+            race363InPool = false;
+            const st = readGh();
+            st.issues["363"]!.labels = ["ready-for-agent", "agent-working"];
+            writeGh(st);
+          }
+        },
+        onSleep: (_name, readGh, writeGh, setUsagePercent) => {
+          const st = readGh();
+          st.issues["364"]!.labels = ["ready-for-agent"];
+          writeGh(st);
+          setUsagePercent(10);
+        },
+        onAgentTry: () => {
+          triageAgentCalls++;
+          return {
+            outcome: "done",
+            thread: { threadId: "t-triage" },
+            value: {
+              nextRole: "ready-for-agent",
+              isSpec: true,
+              needsStrongModel: true,
+              blockerIssueNumbers: [],
+              summary: "Ready spec.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, setUsagePercent, startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          toTickets: { name: "to-tickets", version: 1 },
+          implement: { name: "implement", version: 1 },
+        };
+        const triage = registerTriageWorkflow(registry);
+
+        // #363 transitioned to ready-for-agent + agent-working before triage-agent launched -> skips cleanly!
+        const raced = await runWorkflow(triage, {
+          repo: "soodoh/openbudget",
+          issueNumber: 363,
+        });
+        assert.equal(raced.outcome, "skipped");
+        assert.equal(triageAgentCalls, 0);
+        // Critical: skipped triage run's onEnd must NOT strip `agent-working` owned by `implement`!
+        assert.equal(readGh().issues["363"]?.labels.includes("agent-working"), true);
+
+        // #364 sleeps on exhausted quota (95%), acquires ready-for-agent during sleep, and skips upon wake!
+        setUsagePercent(95);
+        const quotaRaced = await runWorkflow(triage, {
+          repo: "soodoh/openbudget",
+          issueNumber: 364,
+        });
+        assert.equal(quotaRaced.outcome, "skipped");
+        assert.equal(triageAgentCalls, 0);
+
+        // #56 triages as ready-for-agent + spec, but has open native blockers [52, 55] -> must NOT chain to-tickets early!
+        const blockedSpecTriage = await runWorkflow(triage, {
+          repo: "soodoh/openbudget",
+          issueNumber: 56,
+        });
+        assert.equal(blockedSpecTriage.outcome, "completed");
+        assert.equal(triageAgentCalls, 1);
+        assert.equal(readGh().issues["56"]?.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["56"]?.labels.includes("spec"), true);
+        assert.equal(startedRuns.length, 0);
+
+        // #61 explicitly re-triaged with `needs-triage` clears stale `spec:split` and chains `to-tickets`!
+        const retriaged = await runWorkflow(triage, {
+          repo: "soodoh/openbudget",
+          issueNumber: 61,
+        });
+        assert.equal(retriaged.outcome, "completed");
+        assert.equal(triageAgentCalls, 2);
+        assert.equal(readGh().issues["61"]?.labels.includes("spec:split"), false);
+        assert.equal(readGh().issues["61"]?.labels.includes("ready-for-agent"), true);
+        assert.equal(startedRuns.length, 1);
+        assert.equal(startedRuns[0]?.workflow, "to-tickets");
+      },
+    );
+  });
+
+  it("isolates per-issue GraphQL errors in batch loops, ignores closed live issues, filters in-flight to-tickets by status, quarantines failed blocked_by children, and scopes agent-working cleanup to the claiming runId", async () => {
+    const nowIso = new Date().toISOString();
+
+    // 35 historical completed to-tickets runs ahead of a paused to-tickets#99 run (tests status filtering past limit=32).
+    const historicalRuns: T3WorkflowTypes.RunSummary[] = Array.from({ length: 35 }, (_, idx) => ({
+      id: `run-hist-${idx}`,
+      workflow: "to-tickets",
+      key: `to-tickets/soodoh/openbudget#${100 + idx}/2026-12-12T00:00:00Z`,
+      title: `Done #${100 + idx}`,
+      status: "completed" as const,
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: "2026-12-12T00:00:00Z",
+      endedAt: "2026-12-12T00:10:00Z",
+    }));
+    historicalRuns.push({
+      id: "run-tt-99-paused",
+      workflow: "to-tickets",
+      key: "to-tickets/soodoh/openbudget#99/2026-12-13T12:00:00Z",
+      title: "To-Tickets openbudget#99",
+      status: "paused",
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: nowIso,
+      endedAt: null,
+    });
+
+    const batchState: FakeGhState = {
+      nextIssueNumber: 500,
+      staleListLabels: {
+        // #72 appeared OPEN + unlabeled in stale `issue list`, while live `issue view` shows it CLOSED with ready-for-agent.
+        "72": [],
+      },
+      staleListStates: {
+        "72": "OPEN",
+      },
+      graphqlErrors: {
+        // #70 returns partial GraphQL data with null fields + errors[] -> must fail closed for #70 without aborting #71!
+        "70": { partialIssueNullFields: true, message: "GraphQL upstream timeout on blockedBy" },
+      },
+      issues: {
+        "70": {
+          number: 70,
+          title: "Blocked task with transient partial GraphQL error",
+          body: "Should not fail open or abort poll.",
+          url: "https://github.com/soodoh/openbudget/issues/70",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: "2026-12-13T13:00:00Z",
+          createdAt: "2026-12-13T13:00:00Z",
+        },
+        "71": {
+          number: 71,
+          title: "Healthy ready task",
+          body: "Should still dispatch despite #70 failing.",
+          url: "https://github.com/soodoh/openbudget/issues/71",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: "2026-12-13T13:01:00Z",
+          createdAt: "2026-12-13T13:01:00Z",
+        },
+        "72": {
+          number: 72,
+          title: "Recently closed issue",
+          body: "Closed before live view.",
+          url: "https://github.com/soodoh/openbudget/issues/72",
+          state: "CLOSED",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: "2026-12-13T13:02:00Z",
+          createdAt: "2026-12-13T13:02:00Z",
+        },
+        "362": {
+          number: 362,
+          title: "Child of paused to-tickets#99",
+          body: "Child.\n\n**Parent spec**: #99",
+          url: "https://github.com/soodoh/openbudget/issues/362",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: nowIso,
+          createdAt: nowIso,
+        },
+      },
+      relations: {
+        "70": { openBlockers: [52], subIssueCount: 0 },
+        "71": { openBlockers: [], subIssueCount: 0 },
+        "72": { openBlockers: [], subIssueCount: 0 },
+        "362": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(
+      batchState,
+      { existingRuns: historicalRuns },
+      async ({ startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          triage: { name: "triage", version: 1 },
+          toTickets: { name: "to-tickets", version: 1 },
+          implement: { name: "implement", version: 1 },
+        };
+        const dispatcher = registerDispatcherWorkflow(registry);
+        const sweep = registerSweepWorkflow(registry);
+
+        const dispRes = await withOnlyRepoEnabled("openbudget", () => runWorkflow(dispatcher, { scheduledAt: nowIso }));
+        assert.equal(dispRes.outcome, "completed");
+        // Only #71 dispatches: #70 failed closed without aborting the loop, #72 is CLOSED, #362 is deferred by paused #99.
+        assert.deepEqual(
+          startedRuns.map((r) => ({
+            workflow: r.workflow,
+            num: (r.payload as { issueNumber: number }).issueNumber,
+          })),
+          [{ workflow: "implement", num: 71 }],
+        );
+
+        startedRuns.length = 0;
+        const sweepRes = await withOnlyRepoEnabled("openbudget", () => runWorkflow(sweep, { scheduledAt: nowIso }));
+        assert.equal(sweepRes.outcome, "completed");
+        assert.deepEqual(
+          startedRuns.map((r) => ({
+            workflow: r.workflow,
+            num: (r.payload as { issueNumber: number }).issueNumber,
+          })),
+          [{ workflow: "implement", num: 71 }],
+        );
+      },
+    );
+
+    // Next: verify `to-tickets` fails closed and strips `ready-for-agent` if wiring `blocked_by` fails on a child,
+    // AND pre-claim `stopped` runs do NOT strip `agent-working` owned by another runId.
+    const edgeState: FakeGhState = {
+      nextIssueNumber: 357,
+      failBlockedByFor: [358],
+      issues: {
+        "53": {
+          number: 53,
+          title: "Spec with failing child blocked_by POST",
+          body: "Spec.",
+          url: "https://github.com/soodoh/openbudget/issues/53",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "ready-for-agent"],
+          updatedAt: "2026-12-13T14:00:00Z",
+          createdAt: "2026-12-13T14:00:00Z",
+        },
+        "80": {
+          number: 80,
+          title: "Untrusted external issue while another run holds agent-working",
+          body: "External body.",
+          url: "https://github.com/soodoh/openbudget/issues/80",
+          state: "OPEN",
+          author: "external-contributor",
+          labels: [],
+          updatedAt: "2026-12-13T14:01:00Z",
+          createdAt: "2026-12-13T14:01:00Z",
+        },
+        "81": {
+          number: 81,
+          title: "Trusted issue actively implemented by run-owner",
+          body: "Body.",
+          url: "https://github.com/soodoh/openbudget/issues/81",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: "2026-12-13T14:02:00Z",
+          createdAt: "2026-12-13T14:02:00Z",
+        },
+      },
+      relations: {
+        "53": { openBlockers: [], subIssueCount: 0 },
+        "80": { openBlockers: [], subIssueCount: 0 },
+        "81": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(
+      edgeState,
+      {
+        onAgentTry: (name) => {
+          if (name === "plan-tickets") {
+            return {
+              outcome: "done",
+              thread: { threadId: "t-plan" },
+              value: {
+                summary: "Two slices",
+                runNotes: "",
+                tickets: [
+                  { draftId: "T1", title: "Slice 1", body: "S1", blockedBy: [], strongTier: false },
+                  {
+                    draftId: "T2",
+                    title: "Slice 2",
+                    body: "S2",
+                    blockedBy: ["T1"],
+                    strongTier: false,
+                  },
+                ],
+              },
+            };
+          }
+          // Simulate mid-execution crash in `implement-agent` after `mark-working` was claimed by `run-owner`.
+          throw new Error("Simulated cancellation/crash during implement-agent");
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          implement: { name: "implement", version: 1 },
+        };
+        const toTickets = registerToTicketsWorkflow(registry);
+        const triage = registerTriageWorkflow(registry);
+        const implement = registerImplementWorkflow(registry);
+
+        // 1. POST .../issues/358/dependencies/blocked_by fails -> throws AND strips `ready-for-agent` from #358!
+        await assert.rejects(
+          () => runWorkflow(toTickets, { repo: "soodoh/openbudget", issueNumber: 53 }, "run-tt-53"),
+          /blocked_by|dependency/i,
+        );
+        assert.equal(readGh().issues["358"]?.labels.includes("ready-for-agent"), false);
+        assert.equal(readGh().issues["358"]?.labels.includes("ready-for-human"), true);
+
+        // 2. Active `run-owner` claims #81 via `mark-working` and crashes -> `run-owner`'s `onEnd` DOES clear `agent-working` on #81.
+        await assert.rejects(
+          () => runWorkflow(implement, { repo: "soodoh/openbudget", issueNumber: 81 }, "run-owner"),
+          /Simulated cancellation/,
+        );
+        assert.equal(readGh().issues["81"]?.labels.includes("agent-working"), false);
+
+        // 3. External triage on #80 declines `ask` -> `stopped` BEFORE `mark-working`.
+        //    While `ask` was pending, another active run placed `agent-working` on #80;
+        //    because `run-unclaimed-stop` never claimed `mark-working`, its `onEnd` preserves `agent-working`!
+        const st3 = readGh();
+        st3.staleListLabels = undefined;
+        st3.issues["80"]!.labels = [];
+        writeGh(st3);
+        const origT3 = (globalThis as Record<string, unknown>).T3 as Record<string, unknown>;
+        origT3.ask = () => {
+          const cur = readGh();
+          cur.issues["80"]!.labels = ["agent-working"];
+          writeGh(cur);
+          return {
+            __runAsync: async () => ({ _tag: "None" }),
+            *[Symbol.iterator]() {
+              return (yield { __runAsync: async () => ({ _tag: "None" }) }) as unknown;
+            },
+          };
+        };
+        const triageWithConcurrentClaim = registerTriageWorkflow(registry);
+        const stoppedTriage = await runWorkflow(
+          triageWithConcurrentClaim,
+          { repo: "soodoh/openbudget", issueNumber: 80 },
+          "run-unclaimed-stop",
+        );
+        assert.equal(stoppedTriage.outcome, "stopped");
+        assert.equal(readGh().issues["80"]?.labels.includes("agent-working"), true);
+      },
+    );
+  });
+
+  it("replays to-tickets after transient blocked_by failure without duplicating children, rechecks parent after approval, and respects working-claim ownership across triage retries", async () => {
+    const replayInitial: FakeGhState = {
+      nextIssueNumber: 357,
+      failBlockedByFor: [358],
+      issues: {
+        "53": {
+          number: 53,
+          title: "Spec pausing mid-split and resuming via resumeAfter",
+          body: "Spec.",
+          url: "https://github.com/soodoh/openbudget/issues/53",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "ready-for-agent"],
+          updatedAt: "2026-12-13T15:00:00Z",
+          createdAt: "2026-12-13T15:00:00Z",
+        },
+        "54": {
+          number: 54,
+          title: "Spec split externally while waiting 7 days on approve-tickets",
+          body: "Needs confirmation.",
+          url: "https://github.com/soodoh/openbudget/issues/54",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["enhancement", "spec", "spec:confirm", "ready-for-agent"],
+          updatedAt: "2026-12-13T15:01:00Z",
+          createdAt: "2026-12-13T15:01:00Z",
+        },
+        "82": {
+          number: 82,
+          title: "Triage issue claimed by another run during 429 cooldown",
+          body: "Issue body.",
+          url: "https://github.com/soodoh/openbudget/issues/82",
+          state: "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-13T15:02:00Z",
+          createdAt: "2026-12-13T15:02:00Z",
+        },
+      },
+      relations: {
+        "53": { openBlockers: [], subIssueCount: 0 },
+        "54": { openBlockers: [], subIssueCount: 0 },
+        "82": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    let triageAttempts = 0;
+
+    await withFakeWorkflowHarness(
+      replayInitial,
+      {
+        onAgentTry: (name) => {
+          if (name === "plan-tickets") {
+            return {
+              outcome: "done",
+              thread: { threadId: "t-plan" },
+              value: {
+                summary: "Two slices",
+                runNotes: "",
+                tickets: [
+                  { draftId: "T1", title: "Slice 1", body: "S1", blockedBy: [], strongTier: false },
+                  {
+                    draftId: "T2",
+                    title: "Slice 2",
+                    body: "S2",
+                    blockedBy: ["T1"],
+                    strongTier: false,
+                  },
+                ],
+              },
+            };
+          }
+          triageAttempts++;
+          if (name === "triage-agent" || name === "triage-agent-fallback") {
+            return { outcome: "failed", reason: "429 rate limit exceeded" };
+          }
+          return {
+            outcome: "done",
+            thread: { threadId: "t-triage-retry" },
+            value: {
+              nextRole: "ready-for-agent",
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Should not run after ownership lost.",
+              runNotes: "",
+            },
+          };
+        },
+        onAsk: (name, readGh, writeGh) => {
+          if (name === "approve-tickets") {
+            // Simulate #54 acquiring sub-issues externally during the 7-day approval wait!
+            const st = readGh();
+            st.relations["54"] = { openBlockers: [], subIssueCount: 2 };
+            writeGh(st);
+            return { _tag: "Some", value: { choice: "create" } };
+          }
+          return { _tag: "None" };
+        },
+        onSleep: (_name, readGh, writeGh, _setUsage, storeMap) => {
+          // During triage's 15m rate-limit cooldown sleep, another run takes ownership of #82!
+          const st = readGh();
+          st.issues["82"]!.labels = ["agent-working"];
+          writeGh(st);
+          storeMap.set("working-claim/soodoh/openbudget#82", { runId: "run-other-active" });
+        },
+      },
+      async ({ readGh, writeGh, storeMap, startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          implement: { name: "implement", version: 1 },
+        };
+        const toTickets = registerToTicketsWorkflow(registry);
+        const triage = registerTriageWorkflow(registry);
+
+        // 1. Durable per-ticket replay on #53:
+        //    Attempt 1 creates #357 & #358, fails transiently wiring `blocked_by` on #358 (pausing run),
+        //    quarantining #358 (`ready-for-human`, no `ready-for-agent`).
+        const journal53 = new Map<string, unknown>();
+        await assert.rejects(
+          () =>
+            runWorkflow(
+              toTickets,
+              { repo: "soodoh/openbudget", issueNumber: 53 },
+              "run-tt-replay",
+              { journal: journal53, pauseOnThrow: true },
+            ),
+          /blocked_by/i,
+        );
+        assert.equal(readGh().nextIssueNumber, 359);
+        assert.equal(readGh().issues["358"]?.labels.includes("ready-for-agent"), false);
+
+        // Clear transient outage and replay with the same journal (Note: `POST .../sub_issues` for #358
+        // now returns HTTP 422 "Sub issue may not be duplicated"!).
+        const cleared = readGh();
+        cleared.failBlockedByFor = [];
+        writeGh(cleared);
+
+        const resumed = await runWorkflow(
+          toTickets,
+          { repo: "soodoh/openbudget", issueNumber: 53 },
+          "run-tt-replay",
+          { journal: journal53 },
+        );
+        assert.equal(resumed.outcome, "completed");
+        const afterResume = readGh();
+        // Zero duplicate child issues created (`nextIssueNumber` stayed 359)!
+        assert.equal(afterResume.nextIssueNumber, 359);
+        assert.deepEqual(afterResume.relations["358"]?.openBlockers, [357]);
+        // #358 quarantine was lifted once `blocked_by` wiring succeeded!
+        assert.equal(afterResume.issues["358"]?.labels.includes("ready-for-agent"), true);
+        assert.equal(afterResume.issues["358"]?.labels.includes("ready-for-human"), false);
+        assert.equal(afterResume.issues["53"]?.labels.includes("spec:split"), true);
+        assert.equal(startedRuns.length, 1);
+        assert.equal((startedRuns[0]?.payload as { issueNumber: number }).issueNumber, 357);
+
+        // 2. Post-approval parent re-check on #54:
+        //    #54 gained 2 sub-issues while waiting on `approve-tickets` -> skips without creating duplicates
+        //    and clears `agent-waiting`!
+        startedRuns.length = 0;
+        const postApprovalRes = await runWorkflow(
+          toTickets,
+          { repo: "soodoh/openbudget", issueNumber: 54 },
+          "run-tt-54",
+        );
+        assert.equal(postApprovalRes.outcome, "skipped");
+        assert.equal(readGh().nextIssueNumber, 359);
+        assert.equal(readGh().issues["54"]?.labels.includes("agent-waiting"), false);
+
+        // 3. Triage rate-limit retry on #82 after losing `working-claim` to `run-other-active`:
+        //    `run-triage-1` must NOT treat `agent-working` as self-owned, must skip before launching
+        //    `triage-agent-retry-1`, and must NOT strip `agent-working` or delete `run-other-active`'s claim!
+        const retryLostClaim = await runWorkflow(
+          triage,
+          { repo: "soodoh/openbudget", issueNumber: 82 },
+          "run-triage-1",
+        );
+        assert.equal(retryLostClaim.outcome, "skipped");
+        // Primary + fallback ran on attempt 1 (2 calls), retry-1 never launched!
+        assert.equal(triageAttempts, 2);
+        assert.equal(readGh().issues["82"]?.labels.includes("agent-working"), true);
+        assert.deepEqual(storeMap.get("working-claim/soodoh/openbudget#82"), {
+          runId: "run-other-active",
+        });
+      },
+    );
   });
 });

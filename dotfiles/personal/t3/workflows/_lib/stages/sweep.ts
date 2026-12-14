@@ -7,11 +7,16 @@ import {
 } from "../config.ts";
 import {
   findOpenPrForIssue,
-  getIssueRelations,
   listOpenIssues,
   listOpenPrs,
+  tryGetIssueRelations,
 } from "../github.ts";
-import { WORKFLOW_RESUME_AFTER, type WorkflowRegistry } from "./shared.ts";
+import {
+  findInFlightToTicketsParents,
+  WORKFLOW_RESUME_AFTER,
+  type WorkflowRegistry,
+} from "./shared.ts";
+import { extractParentSpecNumber } from "./to-tickets.ts";
 
 export function registerSweepWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, start, Tick } = T3;
@@ -52,17 +57,23 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
             let queuedIssues = 0;
             let queuedPrs = 0;
 
+            const inFlightParentSpecs = yield* findInFlightToTicketsParents(policy.repo, registry);
             const readyIssues = yield* listOpenIssues(
               policy.repo,
               WORKFLOW_LABELS.readyForAgent,
               30,
             );
             for (const issue of readyIssues) {
+              if (issue.state !== "OPEN") continue;
               if (!isTrustedIssueAuthor(issue, policy)) continue;
+              if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
+              const parentSpecNum = extractParentSpecNumber(issue.body);
+              if (parentSpecNum !== null && inFlightParentSpecs.has(parentSpecNum)) continue;
 
-              const relations = yield* getIssueRelations(policy.repo, issue.number);
+              const relations = yield* tryGetIssueRelations(policy.repo, issue.number);
+              if (!relations) continue;
               if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
               const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
               if (existingPr) continue;

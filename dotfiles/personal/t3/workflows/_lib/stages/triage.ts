@@ -1,16 +1,22 @@
-import { getRepoPolicy, hasTriagedRole, isTrustedOperator, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isTrustedOperator, needsAutoTriage, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
-  clearWorkingLabel,
   commentOnIssue,
   editIssueLabels,
+  getIssueRelations,
+  loadLiveTriageState,
   viewIssue,
 } from "../github.ts";
 import { buildTriageBrief } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
+  claimWorkingLabel,
+  clearWorkingLabelIfOwned,
+  clearWorkingLabelOnEnd,
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
+  ownsWorkingClaim,
+  releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
@@ -50,7 +56,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       asks: {
         external: "Untrusted external issue",
       },
-      onEnd: (payload) => clearWorkingLabel(payload.repo, payload.issueNumber),
+      onEnd: clearWorkingLabelOnEnd,
     },
     Effect.fn(function* (payload: IssueTargetPayload, run) {
       const policy = getRepoPolicy(payload.repo);
@@ -59,43 +65,60 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       yield* title(`Triage ${policy.id}#${payload.issueNumber}`);
       yield* tags(["triage", policy.id]);
 
-      const issue = yield* step(
+      const initialIssue = yield* step(
         "load-issue",
         { returns: IssueSnapshotSchema, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
         viewIssue(policy.repo, payload.issueNumber),
       );
 
-      yield* subject(issue.url);
+      yield* subject(initialIssue.url);
 
-      if (issue.state !== "OPEN") {
-        return yield* skip(`issue #${issue.number} is ${issue.state}`);
+      if (initialIssue.state !== "OPEN") {
+        return yield* skip(`issue #${initialIssue.number} is ${initialIssue.state}`);
       }
-      if (hasTriagedRole(issue.labels)) {
-        return yield* skip(`issue #${issue.number} is already triaged (${issue.labels.join(", ")})`);
+      if (!needsAutoTriage(initialIssue)) {
+        return yield* skip(
+          `issue #${initialIssue.number} does not need triage (${initialIssue.labels.join(", ") || "excluded"})`,
+        );
       }
 
-      const authorTrusted = isTrustedOperator(issue.author, policy);
-      if (!authorTrusted) {
+      if (!initialIssue.labels.includes(WORKFLOW_LABELS.needsTriage)) {
+        const initialRelations = yield* step(
+          "check-issue-relations",
+          {
+            returns: Schema.Struct({
+              openBlockers: Schema.Array(Schema.Number),
+              subIssueCount: Schema.Number,
+            }),
+          },
+          getIssueRelations(policy.repo, initialIssue.number),
+        );
+        if (initialRelations.subIssueCount > 0) {
+          return yield* skip(
+            `issue #${initialIssue.number} already has ${initialRelations.subIssueCount} sub-issues`,
+          );
+        }
+      }
+
+      const initialAuthorTrusted = isTrustedOperator(initialIssue.author, policy);
+      if (!initialAuthorTrusted) {
         const decision = yield* ask("approve-external-triage", {
           kind: "external",
-          title: `External issue ${policy.id}#${issue.number} by @${issue.author}: run read-only triage?`,
+          title: `External issue ${policy.id}#${initialIssue.number} by @${initialIssue.author}: run read-only triage?`,
           choices: [
             { value: "triage", description: "Run read-only triage (will never mark ready-for-agent)" },
             { value: "skip", description: "Skip and leave for manual review" },
           ],
-          links: [{ label: `${policy.repo}#${issue.number}`, url: issue.url }],
+          links: [{ label: `${policy.repo}#${initialIssue.number}`, url: initialIssue.url }],
           timeout: "7 days",
         });
         if (Option.isNone(decision) || decision.value.choice !== "triage") {
-          return yield* stop(`external issue #${issue.number} skipped`);
+          return yield* stop(`external issue #${initialIssue.number} skipped`);
         }
       }
 
-      yield* step(
-        "mark-working",
-        { returns: Schema.Void },
-        editIssueLabels(policy.repo, issue.number, { add: [WORKFLOW_LABELS.agentWorking] }),
-      );
+      let latestIssue = initialIssue;
+      let everClaimedWorking = false;
 
       const attempt = yield* within(
         "agent-pool:triage",
@@ -103,11 +126,11 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         runAgentWithFallback({
           name: "triage-agent",
           tier: "standard",
-          seed: `${policy.repo}#${issue.number}:triage`,
+          seed: `${policy.repo}#${initialIssue.number}:triage`,
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
-          issue: { project: policy.projectPath, url: issue.url },
-          brief: buildTriageBrief(policy, issue, authorTrusted),
+          issue: { project: policy.projectPath, url: initialIssue.url },
+          brief: buildTriageBrief(policy, initialIssue, initialAuthorTrusted),
           returns: TriageResultSchema,
           workspace: {
             type: "worktree",
@@ -116,18 +139,118 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           },
           interactionMode: "default",
           runtimeMode: "full-access",
-          title: `Triage ${policy.id}#${issue.number}: ${issue.title}`,
+          title: `Triage ${policy.id}#${initialIssue.number}: ${initialIssue.title}`,
           timeout: "20 minutes",
+          beforeLaunch: (stepPrefix: string) =>
+            Effect.gen(function* () {
+              // Re-check live GitHub labels, sub-issues, and `working-claim` ownership immediately
+              // before launching `triage-agent` (after pool queuing, quota sleep, or 429 cooldown).
+              const liveCheck = yield* step(
+                `${stepPrefix}-recheck-live`,
+                {
+                  returns: Schema.Struct({
+                    issue: IssueSnapshotSchema,
+                    subIssueCount: Schema.Number,
+                    ownsClaim: Schema.Boolean,
+                  }),
+                },
+                Effect.gen(function* () {
+                  const ownsClaim = yield* ownsWorkingClaim(
+                    policy.repo,
+                    payload.issueNumber,
+                    run.id,
+                  );
+                  if (!ownsClaim) {
+                    const state = yield* loadLiveTriageState(policy.repo, payload.issueNumber);
+                    return {
+                      issue: state.issue,
+                      subIssueCount: state.subIssueCount,
+                      ownsClaim: false,
+                    };
+                  }
+                  const live = yield* viewIssue(policy.repo, payload.issueNumber);
+                  if (live.state !== "OPEN" || live.labels.includes(WORKFLOW_LABELS.needsTriage)) {
+                    return { issue: live, subIssueCount: 0, ownsClaim: true };
+                  }
+                  const rel = yield* getIssueRelations(policy.repo, live.number);
+                  return { issue: live, subIssueCount: rel.subIssueCount, ownsClaim: true };
+                }),
+              );
+
+              const liveIssue = liveCheck.issue;
+              latestIssue = liveIssue;
+              const labelsWithoutSelfClaim = liveCheck.ownsClaim
+                ? liveIssue.labels.filter((l) => l !== WORKFLOW_LABELS.agentWorking)
+                : liveIssue.labels;
+
+              if (liveIssue.state !== "OPEN") {
+                return { skipReason: `issue #${liveIssue.number} is ${liveIssue.state}` };
+              }
+              if (
+                !needsAutoTriage({
+                  author: liveIssue.author,
+                  labels: labelsWithoutSelfClaim,
+                  subIssueCount: liveCheck.subIssueCount,
+                })
+              ) {
+                return {
+                  skipReason: `issue #${liveIssue.number} no longer needs triage (${labelsWithoutSelfClaim.join(", ") || `${liveCheck.subIssueCount} sub-issues`})`,
+                };
+              }
+
+              if (
+                !liveCheck.ownsClaim ||
+                !liveIssue.labels.includes(WORKFLOW_LABELS.agentWorking)
+              ) {
+                const markStepName =
+                  stepPrefix === "triage-agent" ? "mark-working" : `${stepPrefix}-mark-working`;
+                yield* step(
+                  markStepName,
+                  { returns: Schema.Void },
+                  claimWorkingLabel(policy.repo, liveIssue.number, run.id),
+                );
+              }
+              everClaimedWorking = true;
+
+              const liveAuthorTrusted = isTrustedOperator(liveIssue.author, policy);
+              return {
+                skipReason: null,
+                brief: buildTriageBrief(policy, liveIssue, liveAuthorTrusted),
+                title: `Triage ${policy.id}#${liveIssue.number}: ${liveIssue.title}`,
+                issue: { project: policy.projectPath, url: liveIssue.url },
+              };
+            }),
         }),
       );
+
+      if (attempt.outcome === "skipped") {
+        if (everClaimedWorking) {
+          yield* step(
+            "release-working-on-skip",
+            { returns: Schema.Void },
+            clearWorkingLabelIfOwned(policy.repo, payload.issueNumber, run.id),
+          );
+        }
+        return yield* skip(attempt.reason);
+      }
+
+      const issue = latestIssue;
+      const authorTrusted = isTrustedOperator(issue.author, policy);
 
       if (attempt.outcome === "failed") {
         yield* step(
           "escalate-triage-failure",
           { returns: Schema.Void },
-          editIssueLabels(policy.repo, issue.number, {
-            add: [WORKFLOW_LABELS.readyForHuman],
-            remove: [WORKFLOW_LABELS.needsTriage, WORKFLOW_LABELS.agentWorking],
+          Effect.gen(function* () {
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [
+                WORKFLOW_LABELS.needsTriage,
+                WORKFLOW_LABELS.agentWorking,
+                WORKFLOW_LABELS.specSplit,
+              ],
+            });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
         return yield* stop(`triage failed: ${attempt.reason}`);
@@ -153,8 +276,13 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           }
           yield* editIssueLabels(policy.repo, issue.number, {
             add: addLabels,
-            remove: [WORKFLOW_LABELS.needsTriage, WORKFLOW_LABELS.agentWorking],
+            remove: [
+              WORKFLOW_LABELS.needsTriage,
+              WORKFLOW_LABELS.agentWorking,
+              WORKFLOW_LABELS.specSplit,
+            ],
           });
+          yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
         }),
       );
 
@@ -182,24 +310,37 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         }),
       );
 
-      // Chain immediately into to-tickets or implement when ready-for-agent and unblocked.
+      // Chain immediately into to-tickets or implement when ready-for-agent and unblocked
+      // (checking both newly discovered blockers and any pre-existing native GitHub blockers/sub-issues).
       if (effectiveRole === "ready-for-agent" && result.blockerIssueNumbers.length === 0) {
         const nextWorkflow = result.isSpec ? registry.toTickets : registry.implement;
         if (nextWorkflow) {
-          yield* step(
-            "chain-next-stage",
-            { returns: Schema.Void },
-            Effect.gen(function* () {
-              yield* start(
-                nextWorkflow,
-                { repo: policy.repo, issueNumber: issue.number, reason: "triage" },
-                {
-                  key: `${result.isSpec ? "to-tickets" : "implement"}/${policy.repo}#${issue.number}/${issue.updatedAt}`,
-                  subject: issue.url,
-                },
-              );
-            }),
+          const postRelations = yield* step(
+            "check-post-triage-relations",
+            {
+              returns: Schema.Struct({
+                openBlockers: Schema.Array(Schema.Number),
+                subIssueCount: Schema.Number,
+              }),
+            },
+            getIssueRelations(policy.repo, issue.number),
           );
+          if (postRelations.openBlockers.length === 0 && postRelations.subIssueCount === 0) {
+            yield* step(
+              "chain-next-stage",
+              { returns: Schema.Void },
+              Effect.gen(function* () {
+                yield* start(
+                  nextWorkflow,
+                  { repo: policy.repo, issueNumber: issue.number, reason: "triage" },
+                  {
+                    key: `${result.isSpec ? "to-tickets" : "implement"}/${policy.repo}#${issue.number}/${issue.updatedAt}`,
+                    subject: issue.url,
+                  },
+                );
+              }),
+            );
+          }
         }
       }
 

@@ -2,7 +2,6 @@ import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS } fr
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
-  clearWorkingLabel,
   commentOnIssue,
   editIssueLabels,
   findOpenPrForIssue,
@@ -13,8 +12,11 @@ import {
 import { buildImplementBrief } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
+  claimWorkingLabel,
+  clearWorkingLabelOnEnd,
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
+  releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
@@ -66,7 +68,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         clarify: "Agent needs clarification",
         publish: "Approve protected-path PR",
       },
-      onEnd: (payload) => clearWorkingLabel(payload.repo, payload.issueNumber),
+      onEnd: clearWorkingLabelOnEnd,
     },
     Effect.fn(function* (payload: IssueTargetPayload, run) {
       const policy = getRepoPolicy(payload.repo);
@@ -85,7 +87,10 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       if (issue.state !== "OPEN") {
         return yield* skip(`issue #${issue.number} is ${issue.state}`);
       }
-      if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
+      if (
+        issue.labels.includes(WORKFLOW_LABELS.spec) ||
+        issue.labels.includes(WORKFLOW_LABELS.specSplit)
+      ) {
         return yield* skip(`issue #${issue.number} is labeled spec (must go through to-tickets)`);
       }
       if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
@@ -127,7 +132,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       yield* step(
         "mark-working",
         { returns: Schema.Void },
-        editIssueLabels(policy.repo, issue.number, { add: [WORKFLOW_LABELS.agentWorking] }),
+        claimWorkingLabel(policy.repo, issue.number, run.id),
       );
 
       const tier = isStrongTier(issue.labels) ? "strong" : "standard";
@@ -166,6 +171,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
               add: [WORKFLOW_LABELS.readyForHuman],
               remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
             });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
             yield* commentOnIssue(
               policy.repo,
               issue.number,
@@ -184,9 +190,12 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         yield* step(
           "mark-waiting-info",
           { returns: Schema.Void },
-          editIssueLabels(policy.repo, issue.number, {
-            add: [WORKFLOW_LABELS.agentWaiting],
-            remove: [WORKFLOW_LABELS.agentWorking],
+          Effect.gen(function* () {
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.agentWaiting],
+              remove: [WORKFLOW_LABELS.agentWorking],
+            });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
 
@@ -255,6 +264,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             yield* editIssueLabels(policy.repo, issue.number, {
               remove: [WORKFLOW_LABELS.agentWorking],
             });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
         return yield* stop(`self-blocked: ${result.summary}`);
@@ -274,6 +284,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
               add: [WORKFLOW_LABELS.readyForHuman],
               remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
             });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
         return yield* stop(`no output: ${result.summary}`);
@@ -300,6 +311,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
               add: [WORKFLOW_LABELS.readyForHuman],
               remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
             });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
         return yield* stop(`pre-publish guard failed: ${guards.reason}`);
@@ -330,6 +342,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           yield* editIssueLabels(policy.repo, issue.number, {
             remove: [WORKFLOW_LABELS.agentWorking, WORKFLOW_LABELS.agentWaiting],
           });
+          yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           yield* recordRunNote(policy.id, {
             runId: run.id,
             repo: policy.repo,

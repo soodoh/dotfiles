@@ -63,6 +63,7 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Number draft tickets \`T1\`, \`T2\`, etc. so they never collide with real GitHub issue numbers.
 - Identify logical dependencies and shared-file/one-way-decision chains; express dependencies using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles.
 - Mark complex architectural tickets with \`strongTier: true\`.
+- Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.
 - Return the full structured ticket plan so the operator can approve it before issues are created.
 
 ### Spec Issue #${issue.number}: ${issue.title}
