@@ -58,7 +58,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:FiloSottile/age" = "1.4.0"
 "aqua:getsops/sops" = "3.13.3"
 "aqua:BurntSushi/ripgrep" = "16.0.0"
-"aqua:junegunn/fzf" = "0.75.0"
+"aqua:junegunn/fzf" = "0.76.0"
 "aqua:jdx/usage" = "7.6.0"
 "aqua:atuinsh/atuin" = "18.28.0"
 "aqua:jesseduffield/lazygit" = "0.68.0"
@@ -84,7 +84,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "cargo:taplo-cli" = "0.10.0"
 "go:golang.org/x/tools/gopls" = "v0.25.0"
 "pipx:yamllint" = "1.38.0"
-"aqua:anthropics/claude-code" = "2.1.346"
+"aqua:anthropics/claude-code" = "2.1.347"
 "npm:@earendil-works/pi-coding-agent" = "1.10.0"
 # agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
 "npm:@upstash/context7-mcp" = "4.9.9"
@@ -93,8 +93,8 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:@biomejs/biome" = "2.6.11"
 "npm:eslint_d" = "15.1.1"
 "npm:graphql-language-service-cli" = { version = "5.0.0", trust_policy_excludes = ["fastq@1.20.2"] }
-"npm:oxfmt" = "0.82.0"
-"npm:oxlint" = "1.97.0"
+"npm:oxfmt" = "0.83.0"
+"npm:oxlint" = "1.98.0"
 "npm:prettier" = "3.10.3"
 "npm:pyright" = "1.1.414"
 "npm:t3" = "0.1.16"
