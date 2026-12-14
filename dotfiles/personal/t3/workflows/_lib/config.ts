@@ -175,8 +175,8 @@ function projectPath(name: string): string {
  *
  * `openfit`, `openbudget`, and `openstudy` are temporarily paused
  * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
- * to resume. `t3-tui` stays `mergePolicy: "manual"` until it has CI to gate
- * agent PRs, and has no verification checks until it has code.
+ * to resume. `t3-tui` stays `mergePolicy: "manual"` until its CI runs
+ * typecheck and tests, not just lint.
  *
  * `dotfiles` stays `mergePolicy: "manual"` and serves as the `retro` target for
  * cross-repo workflow/prompt/skill improvements.
@@ -261,7 +261,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     mergePolicy: "manual",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
-    verificationChecks: [],
+    verificationChecks: ["bun run lint"],
     extraProtectedPaths: [],
   },
   {

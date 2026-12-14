@@ -91,7 +91,7 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(t3Tui.repo, "soodoh/t3-tui");
     assert.equal(t3Tui.autoTriage, true);
     assert.equal(t3Tui.mergePolicy, "manual");
-    assert.deepEqual(t3Tui.verificationChecks, []);
+    assert.deepEqual(t3Tui.verificationChecks, ["bun run lint"]);
 
     for (const id of ["openfit", "openbudget", "openstudy", "t3-tui", "dotfiles"]) {
       assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
