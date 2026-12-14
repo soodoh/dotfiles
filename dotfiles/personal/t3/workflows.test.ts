@@ -144,7 +144,7 @@ describe("t3 workflows config & guardrails", () => {
 
     // Retired GitHub App (`app/`) issues are trusted ONLY when carrying repo-write-gated `ready-for-agent`.
     assert.equal(
-      isTrustedIssueAuthor({ author: "app/", labels: ["ready-for-agent", "model:opus"] }, openfit),
+      isTrustedIssueAuthor({ author: "app/", labels: ["ready-for-agent", "tier:strong"] }, openfit),
       true,
     );
     assert.equal(
@@ -235,7 +235,7 @@ describe("t3 workflows config & guardrails", () => {
       false,
     );
     assert.equal(isStrongTier(["tier:strong"]), true);
-    assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), true);
+    assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), false); // retired label
     assert.equal(isStrongTier(["ready-for-agent"]), false);
     assert.equal(hasTriagedRole(["ready-for-agent", "spec"]), true);
     assert.equal(hasTriagedRole(["ready-for-agent", "needs-triage"]), false);
