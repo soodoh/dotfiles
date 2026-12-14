@@ -23,7 +23,7 @@ import {
 } from "../github.ts";
 import { buildArchScanBrief, buildArchSpecBrief } from "../prompts.ts";
 import { findingFingerprint } from "../run-notes.ts";
-import { runAgentWithFallback, type WorkflowRegistry } from "./shared.ts";
+import { runAgentWithFallback, WORKFLOW_RESUME_AFTER, type WorkflowRegistry } from "./shared.ts";
 
 export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, skip, start, runs, Tick } = T3;
@@ -105,6 +105,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
       version: 1,
       payload: Tick,
       triggers: [daily("09:11")],
+      resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 1,
     },
     Effect.fn(function* (tick) {

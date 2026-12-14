@@ -11,7 +11,7 @@ import {
   listOpenIssues,
   listOpenPrs,
 } from "../github.ts";
-import type { WorkflowRegistry } from "./shared.ts";
+import { WORKFLOW_RESUME_AFTER, type WorkflowRegistry } from "./shared.ts";
 
 export function registerSweepWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, start, Tick } = T3;
@@ -22,6 +22,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
       version: 1,
       payload: Tick,
       triggers: [daily("07:17")],
+      resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 1,
     },
     Effect.fn(function* (tick) {

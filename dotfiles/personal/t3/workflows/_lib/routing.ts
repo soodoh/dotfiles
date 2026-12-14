@@ -20,6 +20,7 @@ export interface ProviderUsageReading {
   readonly status: "ok" | "exhausted" | "reauth_required" | "unknown";
   readonly usedPercent: number | null;
   readonly source: string;
+  readonly resetAtMs?: number | null;
 }
 
 export interface RouteDecision {
@@ -28,8 +29,25 @@ export interface RouteDecision {
   readonly readings: ReadonlyArray<ProviderUsageReading>;
 }
 
+export interface RouteCheckResult {
+  readonly primary: T3WorkflowTypes.AgentModel | null;
+  readonly fallback: T3WorkflowTypes.AgentModel | null;
+  readonly readings: ReadonlyArray<ProviderUsageReading>;
+  readonly waitMs?: number;
+  readonly resetAt?: string | null;
+  readonly waitReason?: string;
+}
+
 export const MAX_USAGE_PERCENT = 90;
 export const MAX_SNAPSHOT_AGE_MS = 30 * 60_000;
+export const QUOTA_RESET_BUFFER_MS = 60_000;
+export const QUOTA_MIN_WAIT_MS = 60_000;
+export const QUOTA_MID_POLL_MS = 30 * 60_000;
+export const QUOTA_LONG_POLL_MS = 60 * 60_000;
+export const QUOTA_LONG_HORIZON_MS = 6 * 60 * 60_000;
+export const QUOTA_UNKNOWN_RESET_WAIT_MS = 15 * 60_000;
+export const QUOTA_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
+export const MAX_QUOTA_WAIT_ROUNDS = 200;
 
 /**
  * Two configured personal subscriptions:
@@ -174,7 +192,10 @@ export function chooseRoute(
   };
 }
 
-export function parseAgyUsageJson(raw: string): ProviderUsageReading {
+export function parseAgyUsageJson(
+  raw: string,
+  nowMs: number = Date.now(),
+): ProviderUsageReading {
   try {
     const parsed = JSON.parse(raw) as {
       readonly status?: string;
@@ -182,31 +203,56 @@ export function parseAgyUsageJson(raw: string): ProviderUsageReading {
         readonly data?: {
           readonly groups?: ReadonlyArray<{
             readonly name?: string;
-            readonly buckets?: ReadonlyArray<{ readonly remaining_fraction?: number }>;
+            readonly displayName?: string;
+            readonly display_name?: string;
+            readonly buckets?: ReadonlyArray<{
+              readonly disabled?: boolean;
+              readonly remaining_fraction?: number | string;
+              readonly remainingFraction?: number | string;
+              readonly reset_time?: number | string | null;
+              readonly resetTime?: number | string | null;
+            }>;
           }>;
         };
       };
     };
     const groups = parsed.command?.data?.groups ?? [];
     const geminiGroup =
-      groups.find((g) => (g.name ?? "").toLowerCase().includes("gemini")) ?? groups[0];
-    const fractions = (geminiGroup?.buckets ?? [])
-      .map((b) => b.remaining_fraction)
-      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
-    if (fractions.length === 0) {
+      groups.find((g) =>
+        (g.name ?? g.displayName ?? g.display_name ?? "").toLowerCase().includes("gemini"),
+      ) ?? groups[0];
+    const windows: SnapshotUsageWindow[] = [];
+    for (const bucket of geminiGroup?.buckets ?? []) {
+      if (bucket.disabled === true) continue;
+      const rawRemaining = bucket.remaining_fraction ?? bucket.remainingFraction;
+      const remaining =
+        typeof rawRemaining === "number"
+          ? rawRemaining
+          : typeof rawRemaining === "string" && rawRemaining.trim().length > 0
+            ? Number(rawRemaining)
+            : Number.NaN;
+      if (!Number.isFinite(remaining)) continue;
+      windows.push({
+        scoped: false,
+        usedPercent: Math.max(0, Math.min(100, (1 - remaining) * 100)),
+        resetAt: bucket.reset_time ?? bucket.resetTime ?? null,
+      });
+    }
+    const summary = summarizeWindows(windows, nowMs);
+    if (!summary) {
       return {
         providerKey: "antigravity",
         status: "unknown",
         usedPercent: null,
+        resetAtMs: null,
         source: "agy usage --json (no buckets)",
       };
     }
-    const minRemaining = Math.min(...fractions);
-    const usedPercent = Math.max(0, Math.min(100, (1 - minRemaining) * 100));
     return {
       providerKey: "antigravity",
-      status: usedPercent >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
-      usedPercent: Math.round(usedPercent * 10) / 10,
+      status: summary.usedPercent >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
+      usedPercent: summary.usedPercent,
+      resetAtMs: summary.resetAtMs,
       source: "agy usage --json",
     };
   } catch {
@@ -214,6 +260,7 @@ export function parseAgyUsageJson(raw: string): ProviderUsageReading {
       providerKey: "antigravity",
       status: "unknown",
       usedPercent: null,
+      resetAtMs: null,
       source: "agy usage --json (parse error)",
     };
   }
@@ -236,47 +283,101 @@ interface SnapshotProviderEntry {
   }>;
 }
 
+interface UsageSummary {
+  readonly usedPercent: number;
+  readonly resetAtMs: number | null;
+}
+
 function parseTimestampMs(value: number | string | null | undefined): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value <= 0) return null;
+    return value < 1e12 ? value * 1000 : value;
+  }
   if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) {
+      if (numeric <= 0) return null;
+      return numeric < 1e12 ? numeric * 1000 : numeric;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
   return null;
 }
 
-function maxWindowUsedPercent(
+function summarizeWindows(
   windows: ReadonlyArray<SnapshotUsageWindow> | undefined,
   nowMs: number,
-): number | null {
+  maxPercent: number = MAX_USAGE_PERCENT,
+): UsageSummary | null {
   if (!Array.isArray(windows) || windows.length === 0) return null;
-  const active = windows.filter((w) => {
-    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) return false;
+  const active: Array<{
+    readonly scoped: boolean;
+    readonly usedPercent: number;
+    readonly resetAtMs: number | null;
+  }> = [];
+  for (const w of windows) {
+    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
     const resetMs = parseTimestampMs(w.resetAt);
-    if (resetMs !== null && resetMs > 0 && resetMs <= nowMs) return false;
-    return true;
-  });
+    if (resetMs !== null && resetMs <= nowMs) continue;
+    active.push({
+      scoped: w.scoped === true,
+      usedPercent: w.usedPercent,
+      resetAtMs: resetMs,
+    });
+  }
   if (active.length === 0) return null;
-  const primary = active.filter((w) => w.scoped !== true);
+  const primary = active.filter((w) => !w.scoped);
   const chosen = primary.length > 0 ? primary : active;
-  const maxUsed = Math.max(...chosen.map((w) => w.usedPercent as number));
-  return Math.max(0, Math.min(100, Math.round(maxUsed * 10) / 10));
+  const maxUsed = Math.max(...chosen.map((w) => w.usedPercent));
+  const usedPercent = Math.max(0, Math.min(100, Math.round(maxUsed * 10) / 10));
+
+  // An exhausted account/pool regains capacity only once ALL blocking (>= maxPercent) windows reset.
+  const blocking = chosen.filter((w) => w.usedPercent >= maxPercent);
+  let resetAtMs: number | null = null;
+  if (blocking.length > 0 && blocking.every((w) => w.resetAtMs !== null && w.resetAtMs > nowMs)) {
+    resetAtMs = Math.max(...blocking.map((w) => w.resetAtMs as number));
+  }
+  return { usedPercent, resetAtMs };
 }
 
-function extractEntryUsedPercent(entry: SnapshotProviderEntry, nowMs: number): number | null {
-  if (typeof entry.usedPercent === "number" && Number.isFinite(entry.usedPercent)) {
-    return Math.max(0, Math.min(100, Math.round(entry.usedPercent * 10) / 10));
-  }
-  if (Array.isArray(entry.accounts) && entry.accounts.length > 0) {
+function extractEntryUsage(
+  entry: SnapshotProviderEntry,
+  nowMs: number,
+  maxPercent: number = MAX_USAGE_PERCENT,
+): UsageSummary | null {
+  if (
+    Array.isArray(entry.accounts) &&
+    entry.accounts.some((acct) => Array.isArray(acct.windows) && acct.windows.length > 0)
+  ) {
     const perAccount = entry.accounts
-      .map((acct) => maxWindowUsedPercent(acct.windows, nowMs))
-      .filter((v): v is number => v !== null);
+      .map((acct) => summarizeWindows(acct.windows, nowMs, maxPercent))
+      .filter((v): v is UsageSummary => v !== null);
     if (perAccount.length > 0) {
-      // Across multiple accounts in a pool, effective headroom is governed by the least-used account.
-      return Math.min(...perAccount);
+      // Across multiple accounts in a pool, effective headroom is governed by the least-used account,
+      // and capacity returns as soon as the earliest exhausted account resets.
+      const usedPercent = Math.min(...perAccount.map((acct) => acct.usedPercent));
+      const knownResets = perAccount
+        .filter((acct) => acct.usedPercent >= maxPercent && acct.resetAtMs !== null)
+        .map((acct) => acct.resetAtMs as number);
+      const resetAtMs =
+        usedPercent >= maxPercent && knownResets.length > 0 ? Math.min(...knownResets) : null;
+      return { usedPercent, resetAtMs };
     }
+    return null;
   }
-  return maxWindowUsedPercent(entry.windows, nowMs);
+  if (Array.isArray(entry.windows) && entry.windows.length > 0) {
+    return summarizeWindows(entry.windows, nowMs, maxPercent);
+  }
+  if (typeof entry.usedPercent === "number" && Number.isFinite(entry.usedPercent)) {
+    return {
+      usedPercent: Math.max(0, Math.min(100, Math.round(entry.usedPercent * 10) / 10)),
+      resetAtMs: null,
+    };
+  }
+  return null;
 }
 
 export function parseAiUsageSnapshot(
@@ -297,27 +398,30 @@ export function parseAiUsageSnapshot(
     const all = [...(parsed.providers ?? []), ...(parsed.hidden ?? [])];
     const entry = all.find((p) => p.id === providerKey);
     if (!entry) return null;
-    const used = extractEntryUsedPercent(entry, nowMs);
+    const summary = extractEntryUsage(entry, nowMs);
     if (entry.auth === "reauth_required" || entry.auth === "signed_out") {
       return {
         providerKey,
         status: "reauth_required",
-        usedPercent: used,
+        usedPercent: summary?.usedPercent ?? null,
+        resetAtMs: null,
         source: "ai-usage snapshot",
       };
     }
-    if (used === null) {
+    if (!summary) {
       return {
         providerKey,
         status: "unknown",
         usedPercent: null,
+        resetAtMs: null,
         source: "ai-usage snapshot (no windows)",
       };
     }
     return {
       providerKey,
-      status: used >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
-      usedPercent: used,
+      status: summary.usedPercent >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
+      usedPercent: summary.usedPercent,
+      resetAtMs: summary.resetAtMs,
       source: "ai-usage snapshot",
     };
   } catch {
@@ -447,7 +551,7 @@ async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageRe
       allowFailure: true,
     });
     if (res.exitCode === 0 && res.stdout.trim().length > 0) {
-      return parseAgyUsageJson(res.stdout);
+      return parseAgyUsageJson(res.stdout, nowMs);
     }
     const detail = `${res.stderr}\n${res.stdout}`;
     if (/please sign in|not logged in/i.test(detail)) {
@@ -474,6 +578,131 @@ async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageRe
   };
 }
 
+/**
+ * Computes how long a workflow should durably sleep before re-checking model quota:
+ * - If a blocking window resets within 30 minutes, wakes ~1 minute after the reset.
+ * - If a reset is within 6 hours (e.g. a 5-hour window), wakes every 30 minutes so early
+ *   recovery (reset credits, alternate provider recovery) is picked up promptly, then lands
+ *   on the exact reset time on the final segment.
+ * - If a reset is more than 6 hours away (e.g. weekly limit), wakes hourly.
+ * - If no reset timestamp is available, polls every 15 minutes.
+ */
+export function computeQuotaWaitMs(earliestResetAtMs: number | null, nowMs: number): number {
+  if (earliestResetAtMs === null || !Number.isFinite(earliestResetAtMs)) {
+    return QUOTA_UNKNOWN_RESET_WAIT_MS;
+  }
+  const remainingMs = earliestResetAtMs - nowMs;
+  if (remainingMs <= 0) {
+    return QUOTA_MIN_WAIT_MS;
+  }
+  const withBufferMs = remainingMs + QUOTA_RESET_BUFFER_MS;
+  if (withBufferMs <= QUOTA_MID_POLL_MS) {
+    return Math.max(QUOTA_MIN_WAIT_MS, Math.ceil(withBufferMs / 1000) * 1000);
+  }
+  if (remainingMs <= QUOTA_LONG_HORIZON_MS) {
+    return QUOTA_MID_POLL_MS;
+  }
+  return QUOTA_LONG_POLL_MS;
+}
+
+export function formatSleepDuration(ms: number): string {
+  const totalSeconds = Math.max(1, Math.ceil(ms / 1000));
+  if (totalSeconds % 3600 === 0) {
+    const hours = totalSeconds / 3600;
+    return hours === 1 ? "1 hour" : `${hours} hours`;
+  }
+  if (totalSeconds % 60 === 0) {
+    const minutes = totalSeconds / 60;
+    return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+  }
+  return totalSeconds === 1 ? "1 second" : `${totalSeconds} seconds`;
+}
+
+export function isQuotaOrRateLimitError(reason: string): boolean {
+  return /\b(?:429|rate[\s_-]*limit(?:ed|s)?|usage[\s_-]*limit|quota(?:\s+exceeded|\s+exhausted)?|over\s+budget|too\s+many\s+requests|hit\s+your\s+limit|5[\s-]*hour\s+(?:window|limit))\b/i.test(
+    reason,
+  );
+}
+
+export function formatUsageReadings(readings: ReadonlyArray<ProviderUsageReading>): string {
+  return readings
+    .map((r) => {
+      const resetSuffix =
+        r.resetAtMs !== null && r.resetAtMs !== undefined
+          ? `, resets ${new Date(r.resetAtMs).toISOString()}`
+          : "";
+      return `${r.providerKey}=${r.status}(${r.usedPercent ?? "?"}%${resetSuffix})`;
+    })
+    .join(", ");
+}
+
+/**
+ * Pure route availability check for durable workflows:
+ * - Returns an immediate route when any configured provider has headroom.
+ * - Throws immediately when NO provider is quota-exhausted (e.g. all require re-auth),
+ *   so operator attention is surfaced right away instead of sleeping indefinitely.
+ * - Otherwise returns a wait decision with the next sleep interval derived from the
+ *   earliest exhausted provider reset timestamp.
+ */
+export function evaluateRouteAvailability(
+  tier: ModelTier,
+  readings: ReadonlyArray<ProviderUsageReading>,
+  seed: string,
+  nowMs: number,
+  preferredProvider?: ProviderRouteId,
+  maxPercent: number = MAX_USAGE_PERCENT,
+): RouteCheckResult {
+  const decision = chooseRoute(tier, readings, seed, preferredProvider, maxPercent);
+  if (decision) {
+    return {
+      primary: decision.primary,
+      fallback: decision.fallback,
+      readings: decision.readings,
+    };
+  }
+
+  const exhaustedReadings = readings.filter(
+    (r) => r.status === "exhausted" || (r.usedPercent !== null && r.usedPercent >= maxPercent),
+  );
+  const detail = formatUsageReadings(readings);
+  if (exhaustedReadings.length === 0) {
+    throw new Error(`All configured model routes require attention: ${detail}`);
+  }
+
+  const futureResets = exhaustedReadings
+    .map((r) => r.resetAtMs ?? null)
+    .filter((ms): ms is number => ms !== null && Number.isFinite(ms) && ms > nowMs);
+  const earliestResetAtMs = futureResets.length > 0 ? Math.min(...futureResets) : null;
+  const waitMs = computeQuotaWaitMs(earliestResetAtMs, nowMs);
+
+  return {
+    primary: null,
+    fallback: null,
+    readings,
+    waitMs,
+    resetAt: earliestResetAtMs !== null ? new Date(earliestResetAtMs).toISOString() : null,
+    waitReason: `All configured model routes are over budget (${detail}); waiting ${formatSleepDuration(waitMs)}`,
+  };
+}
+
+export function checkRouteForStage(
+  tier: ModelTier,
+  seed: string,
+  preferredProvider?: ProviderRouteId,
+): T3WorkflowTypes.Effect<RouteCheckResult> {
+  return Effect.tryPromise({
+    try: async () => {
+      const nowMs = Date.now();
+      const readings = await Promise.all([
+        readAnthropicUsageAsync(nowMs),
+        readAntigravityUsageAsync(nowMs),
+      ]);
+      return evaluateRouteAvailability(tier, readings, seed, nowMs, preferredProvider);
+    },
+    catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+  });
+}
+
 export function selectModelForStage(
   tier: ModelTier,
   seed: string,
@@ -488,9 +717,7 @@ export function selectModelForStage(
       ]);
       const decision = chooseRoute(tier, readings, seed, preferredProvider);
       if (!decision) {
-        const detail = readings
-          .map((r) => `${r.providerKey}=${r.status}(${r.usedPercent ?? "?"}%)`)
-          .join(", ");
+        const detail = formatUsageReadings(readings);
         throw new Error(`All configured model routes are over budget or unavailable: ${detail}`);
       }
       return decision;
@@ -499,40 +726,42 @@ export function selectModelForStage(
   });
 }
 
+const AgentModelSchema = () =>
+  Schema.Struct({
+    instanceId: Schema.String,
+    model: Schema.String,
+    options: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          value: Schema.String,
+        }),
+      ),
+    ),
+  });
+
+const ProviderUsageReadingSchema = () =>
+  Schema.Struct({
+    providerKey: Schema.Literals(["anthropic", "antigravity"]),
+    status: Schema.Literals(["ok", "exhausted", "reauth_required", "unknown"]),
+    usedPercent: Schema.NullOr(Schema.Number),
+    source: Schema.String,
+    resetAtMs: Schema.optional(Schema.NullOr(Schema.Number)),
+  });
+
 export const RouteDecisionSchema = () =>
   Schema.Struct({
-    primary: Schema.Struct({
-      instanceId: Schema.String,
-      model: Schema.String,
-      options: Schema.optional(
-        Schema.Array(
-          Schema.Struct({
-            id: Schema.String,
-            value: Schema.String,
-          }),
-        ),
-      ),
-    }),
-    fallback: Schema.NullOr(
-      Schema.Struct({
-        instanceId: Schema.String,
-        model: Schema.String,
-        options: Schema.optional(
-          Schema.Array(
-            Schema.Struct({
-              id: Schema.String,
-              value: Schema.String,
-            }),
-          ),
-        ),
-      }),
-    ),
-    readings: Schema.Array(
-      Schema.Struct({
-        providerKey: Schema.Literals(["anthropic", "antigravity"]),
-        status: Schema.Literals(["ok", "exhausted", "reauth_required", "unknown"]),
-        usedPercent: Schema.NullOr(Schema.Number),
-        source: Schema.String,
-      }),
-    ),
+    primary: AgentModelSchema(),
+    fallback: Schema.NullOr(AgentModelSchema()),
+    readings: Schema.Array(ProviderUsageReadingSchema()),
+  });
+
+export const RouteCheckSchema = () =>
+  Schema.Struct({
+    primary: Schema.NullOr(AgentModelSchema()),
+    fallback: Schema.NullOr(AgentModelSchema()),
+    readings: Schema.Array(ProviderUsageReadingSchema()),
+    waitMs: Schema.optional(Schema.Number),
+    resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+    waitReason: Schema.optional(Schema.String),
   });

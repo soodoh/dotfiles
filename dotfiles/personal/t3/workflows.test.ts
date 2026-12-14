@@ -41,11 +41,16 @@ import {
 } from "./workflows/_lib/github.ts";
 import {
   chooseRoute,
+  computeQuotaWaitMs,
+  evaluateRouteAvailability,
+  formatSleepDuration,
+  isQuotaOrRateLimitError,
   parseAgyUsageJson,
   parseAiUsageSnapshot,
   type ProviderUsageReading,
   ROUTE_CATALOG,
 } from "./workflows/_lib/routing.ts";
+import { runAgentWithFallback } from "./workflows/_lib/stages/shared.ts";
 import {
   findingFingerprint,
   isDismissedActive,
@@ -392,6 +397,370 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(oneKnown.primary.instanceId, "antigravity");
     assert.equal(oneKnown.fallback?.instanceId, "claudeAgent");
   });
+
+  it("extracts blocking window reset times and schedules quota sleeps across 5-hour resets", () => {
+    const nowMs = Date.parse("2026-12-13T12:00:00Z");
+    const fiveHourReset = nowMs + 12 * 60_000;
+    const weeklyReset = nowMs + 3 * 86_400_000;
+
+    // Only the 5-hour window is >= 90%, so resetAtMs tracks the 5-hour reset (not the 3-day weekly reset).
+    const fiveHourExhausted = JSON.stringify({
+      generatedAt: nowMs - 5_000,
+      providers: [
+        {
+          id: "anthropic",
+          auth: "ok",
+          accounts: [
+            {
+              id: "acct-1",
+              windows: [
+                { id: "five_hour", scoped: false, usedPercent: 95, resetAt: fiveHourReset },
+                { id: "seven_day", scoped: false, usedPercent: 40, resetAt: weeklyReset },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const parsed5h = parseAiUsageSnapshot(fiveHourExhausted, nowMs, "anthropic")!;
+    assert.equal(parsed5h.status, "exhausted");
+    assert.equal(parsed5h.resetAtMs, fiveHourReset);
+
+    // When both 5-hour and weekly are >= 90%, account remains blocked until BOTH reset (max).
+    // Across multiple accounts, capacity returns as soon as the earliest account resets (min).
+    const multiAccount = JSON.stringify({
+      generatedAt: nowMs - 5_000,
+      providers: [
+        {
+          id: "anthropic",
+          auth: "ok",
+          accounts: [
+            {
+              id: "acct-1",
+              windows: [
+                { id: "five_hour", scoped: false, usedPercent: 95, resetAt: fiveHourReset },
+                { id: "seven_day", scoped: false, usedPercent: 93, resetAt: weeklyReset },
+              ],
+            },
+            {
+              id: "acct-2",
+              windows: [
+                {
+                  id: "five_hour",
+                  scoped: false,
+                  usedPercent: 92,
+                  resetAt: Math.floor((nowMs + 45 * 60_000) / 1000), // epoch seconds
+                },
+                { id: "seven_day", scoped: false, usedPercent: 30, resetAt: weeklyReset },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const parsedMulti = parseAiUsageSnapshot(multiAccount, nowMs, "anthropic")!;
+    assert.equal(parsedMulti.status, "exhausted");
+    assert.equal(parsedMulti.resetAtMs, nowMs + 45 * 60_000);
+
+    // Antigravity agy usage --json extracts reset_time and ignores disabled / expired buckets.
+    const agyExhausted = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              displayName: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-5h",
+                  remaining_fraction: 0.05,
+                  reset_time: new Date(nowMs + 20 * 60_000).toISOString(),
+                },
+                {
+                  id: "gemini-weekly",
+                  remaining_fraction: 0.6,
+                  reset_time: new Date(weeklyReset).toISOString(),
+                },
+                {
+                  id: "disabled-bucket",
+                  disabled: true,
+                  remaining_fraction: 0,
+                  reset_time: new Date(weeklyReset).toISOString(),
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const agyParsed = parseAgyUsageJson(agyExhausted, nowMs);
+    assert.equal(agyParsed.status, "exhausted");
+    assert.equal(agyParsed.usedPercent, 95);
+    assert.equal(agyParsed.resetAtMs, nowMs + 20 * 60_000);
+
+    // Wait interval policy: exact reset + 60s buffer when <= 30m, 30m cap <= 6h, 60m cap > 6h, 15m unknown.
+    assert.equal(computeQuotaWaitMs(nowMs + 12 * 60_000, nowMs), 13 * 60_000);
+    assert.equal(formatSleepDuration(13 * 60_000), "13 minutes");
+    assert.equal(computeQuotaWaitMs(nowMs + 2 * 60 * 60_000, nowMs), 30 * 60_000);
+    assert.equal(computeQuotaWaitMs(nowMs + 12 * 60 * 60_000, nowMs), 60 * 60_000);
+    assert.equal(formatSleepDuration(60 * 60_000), "1 hour");
+    assert.equal(computeQuotaWaitMs(null, nowMs), 15 * 60_000);
+
+    // evaluateRouteAvailability returns a wait decision when exhausted (picks earliest provider reset).
+    const waiting = evaluateRouteAvailability(
+      "strong",
+      [parsed5h, agyParsed],
+      "seed-1",
+      nowMs,
+    );
+    assert.equal(waiting.primary, null);
+    assert.equal(waiting.waitMs, 13 * 60_000);
+    assert.equal(waiting.resetAt, new Date(fiveHourReset).toISOString());
+
+    // When NO provider is exhausted (all require re-auth), throws immediately so human sees auth failure.
+    assert.throws(
+      () =>
+        evaluateRouteAvailability(
+          "strong",
+          [
+            { providerKey: "anthropic", status: "reauth_required", usedPercent: null, source: "test" },
+            { providerKey: "antigravity", status: "reauth_required", usedPercent: null, source: "test" },
+          ],
+          "seed-1",
+          nowMs,
+        ),
+      /require attention/,
+    );
+
+    assert.equal(isQuotaOrRateLimitError("API Error: 429 rate limit exceeded"), true);
+    assert.equal(isQuotaOrRateLimitError("You've hit your 5-hour usage limit"), true);
+    assert.equal(isQuotaOrRateLimitError("SyntaxError: unexpected token"), false);
+  });
+
+  it("durably sleeps on quota exhaustion and retries mid-turn rate limits without pausing", () => {
+    const schemaStub = {
+      String: { kind: "String" },
+      Number: { kind: "Number" },
+      Boolean: { kind: "Boolean" },
+      Void: { kind: "Void" },
+      Null: { kind: "Null" },
+      Unknown: { kind: "Unknown" },
+      Struct: (fields: unknown) => ({ kind: "Struct", fields }),
+      Array: (item: unknown) => ({ kind: "Array", item }),
+      Literals: (values: unknown) => ({ kind: "Literals", values }),
+      NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+      optional: (item: unknown) => ({ kind: "optional", item }),
+      Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const previous = { T3: g.T3, Effect: g.Effect, Schema: g.Schema };
+
+    const runSyncGen = <A>(effect: T3WorkflowTypes.Effect<A>): A => {
+      const iter = effect[Symbol.iterator]();
+      let step = iter.next();
+      while (!step.done) {
+        step = iter.next(step.value);
+      }
+      return step.value;
+    };
+
+    g.Schema = schemaStub;
+    g.Effect = {
+      gen: (fn: () => Generator<unknown, unknown, unknown>) => ({
+        [Symbol.iterator]: () => fn(),
+      }),
+      tryPromise: () => ({}),
+      fail: (err: unknown) => {
+        throw err;
+      },
+    };
+
+    try {
+      // Scenario 1: exhausted on check 1 -> sleeps -> recovers on check 2 -> runs agent once.
+      const events: string[] = [];
+      const claimed = new Set<string>();
+      const claimName = (name: string) => {
+        assert.equal(claimed.has(name), false, `duplicate step name: ${name}`);
+        claimed.add(name);
+      };
+      let routeCalls = 0;
+      g.T3 = {
+        step: (name: string) => {
+          claimName(name);
+          events.push(`step:${name}`);
+          routeCalls++;
+          const value =
+            routeCalls === 1
+              ? { primary: null, fallback: null, readings: [], waitMs: 13 * 60_000 }
+              : {
+                  primary: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+                  fallback: null,
+                  readings: [],
+                };
+          return {
+            [Symbol.iterator]: function* () {
+              return value;
+            },
+          };
+        },
+        sleep: (name: string, duration: string) => {
+          claimName(name);
+          events.push(`sleep:${name}:${duration}`);
+          return {
+            [Symbol.iterator]: function* () {
+              return undefined;
+            },
+          };
+        },
+        agent: {
+          try: (name: string) => {
+            claimName(name);
+            events.push(`agent:${name}`);
+            return {
+              [Symbol.iterator]: function* () {
+                return { outcome: "done", value: "ok", thread: { threadId: "t1" } };
+              },
+            };
+          },
+        },
+      };
+
+      const res = runSyncGen(
+        runAgentWithFallback({
+          name: "implement-agent",
+          tier: "strong",
+          seed: "openfit#1",
+          brief: "test",
+          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+        }),
+      );
+      assert.equal(res.outcome, "done");
+      assert.deepEqual(events, [
+        "step:implement-agent-route",
+        "sleep:implement-agent-quota-wait-1:13 minutes",
+        "step:implement-agent-route-2",
+        "agent:implement-agent",
+      ]);
+
+      // Scenario 2: mid-turn rate limit with no fallback -> cools down & retries with unique names.
+      const retryEvents: string[] = [];
+      const retryClaimed = new Set<string>();
+      let agentCalls = 0;
+      g.T3 = {
+        step: (name: string) => {
+          assert.equal(retryClaimed.has(name), false, `duplicate step name: ${name}`);
+          retryClaimed.add(name);
+          retryEvents.push(`step:${name}`);
+          return {
+            [Symbol.iterator]: function* () {
+              return {
+                primary: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+                fallback: null,
+                readings: [],
+              };
+            },
+          };
+        },
+        sleep: (name: string, duration: string) => {
+          assert.equal(retryClaimed.has(name), false, `duplicate step name: ${name}`);
+          retryClaimed.add(name);
+          retryEvents.push(`sleep:${name}:${duration}`);
+          return {
+            [Symbol.iterator]: function* () {
+              return undefined;
+            },
+          };
+        },
+        agent: {
+          try: (name: string) => {
+            assert.equal(retryClaimed.has(name), false, `duplicate step name: ${name}`);
+            retryClaimed.add(name);
+            retryEvents.push(`agent:${name}`);
+            agentCalls++;
+            const outcome =
+              agentCalls === 1
+                ? { outcome: "failed", reason: "Hit your 5-hour usage limit" }
+                : { outcome: "done", value: "ok", thread: { threadId: "t2" } };
+            return {
+              [Symbol.iterator]: function* () {
+                return outcome;
+              },
+            };
+          },
+        },
+      };
+
+      const retryRes = runSyncGen(
+        runAgentWithFallback({
+          name: "review-1",
+          tier: "strong",
+          seed: "openfit#2",
+          brief: "test",
+          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+        }),
+      );
+      assert.equal(retryRes.outcome, "done");
+      assert.deepEqual(retryEvents, [
+        "step:review-1-route",
+        "agent:review-1",
+        "step:review-1-retry-1-route",
+        "sleep:review-1-retry-1-quota-wait-1:15 minutes",
+        "step:review-1-retry-1-route-2",
+        "agent:review-1-retry-1",
+      ]);
+
+      // Scenario 3: non-quota agent failure returns immediately without sleeping or retrying.
+      const nonQuotaEvents: string[] = [];
+      g.T3 = {
+        step: (name: string) => {
+          nonQuotaEvents.push(`step:${name}`);
+          return {
+            [Symbol.iterator]: function* () {
+              return {
+                primary: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+                fallback: null,
+                readings: [],
+              };
+            },
+          };
+        },
+        sleep: (name: string, duration: string) => {
+          nonQuotaEvents.push(`sleep:${name}:${duration}`);
+          return {
+            [Symbol.iterator]: function* () {
+              return undefined;
+            },
+          };
+        },
+        agent: {
+          try: (name: string) => {
+            nonQuotaEvents.push(`agent:${name}`);
+            return {
+              [Symbol.iterator]: function* () {
+                return { outcome: "failed", reason: "TypeScript compilation failed" };
+              },
+            };
+          },
+        },
+      };
+
+      const nonQuotaRes = runSyncGen(
+        runAgentWithFallback({
+          name: "triage-agent",
+          tier: "standard",
+          seed: "openfit#3",
+          brief: "test",
+          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+        }),
+      );
+      assert.equal(nonQuotaRes.outcome, "failed");
+      assert.deepEqual(nonQuotaEvents, ["step:triage-agent-route", "agent:triage-agent"]);
+    } finally {
+      Object.assign(g, previous);
+    }
+  });
 });
 
 describe("t3 workflows retro cadence & cooldowns", () => {
@@ -588,7 +957,12 @@ describe("t3 workflows arch-review change signals & serialization", () => {
 
 describe("t3 workflow loader contract", () => {
   it("loads agent-workflows.ts under Node type-stripping and registers all 9 unique workflows", async () => {
-    const registered: Array<{ readonly name: string; readonly version: number; readonly triggers: unknown[] }> = [];
+    const registered: Array<{
+      readonly name: string;
+      readonly version: number;
+      readonly triggers: unknown[];
+      readonly resumeAfter: ReadonlyArray<string>;
+    }> = [];
 
     const schemaStub = {
       String: { kind: "String" },
@@ -622,12 +996,16 @@ describe("t3 workflow loader contract", () => {
     g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
     g.T3 = {
       Tick: { kind: "Tick" },
-      workflow: (name: string, options: { version: number; triggers?: unknown[] }, body: unknown) => {
+      workflow: (
+        name: string,
+        options: { version: number; triggers?: unknown[]; resumeAfter?: ReadonlyArray<string> },
+        body: unknown,
+      ) => {
         const def = {
           name,
           version: options.version,
           triggers: options.triggers ?? [],
-          resumeAfter: [],
+          resumeAfter: options.resumeAfter ?? [],
           asks: {},
           body,
         };
@@ -685,6 +1063,31 @@ describe("t3 workflow loader contract", () => {
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "arch-review")?.triggers.length, 1);
+
+      // Durable workflows must configure resumeAfter beyond a 5-hour quota window (> 300 minutes).
+      const durationMinutes = (text: string): number => {
+        const match = /^(\d+)\s+(minute|minutes|hour|hours)$/.exec(text);
+        assert.ok(match, `unexpected resumeAfter duration: ${text}`);
+        const value = Number(match[1]);
+        return match[2].startsWith("hour") ? value * 60 : value;
+      };
+      for (const wfName of [
+        "triage",
+        "to-tickets",
+        "implement",
+        "pr-lifecycle",
+        "sweep",
+        "retro",
+        "arch-review",
+      ]) {
+        const wf = registered.find((w) => w.name === wfName);
+        assert.ok(wf, `expected workflow ${wfName}`);
+        const totalMinutes = wf.resumeAfter.reduce((sum, entry) => sum + durationMinutes(entry), 0);
+        assert.ok(
+          totalMinutes > 300,
+          `expected ${wfName} resumeAfter (${totalMinutes}m) to exceed a 5-hour window`,
+        );
+      }
     } finally {
       Object.assign(g, previous);
     }

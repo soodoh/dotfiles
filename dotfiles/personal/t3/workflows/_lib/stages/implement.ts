@@ -16,6 +16,7 @@ import {
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
   runAgentWithFallback,
+  WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
 
@@ -59,6 +60,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
+      resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 32,
       asks: {
         clarify: "Agent needs clarification",

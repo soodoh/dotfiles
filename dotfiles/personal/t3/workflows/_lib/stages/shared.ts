@@ -1,4 +1,35 @@
-import { type ModelTier, type ProviderRouteId, RouteDecisionSchema, selectModelForStage } from "../routing.ts";
+import {
+  checkRouteForStage,
+  formatSleepDuration,
+  isQuotaOrRateLimitError,
+  MAX_QUOTA_WAIT_ROUNDS,
+  type ModelTier,
+  type ProviderRouteId,
+  QUOTA_RATE_LIMIT_COOLDOWN_MS,
+  QUOTA_UNKNOWN_RESET_WAIT_MS,
+  RouteCheckSchema,
+  type RouteDecision,
+} from "../routing.ts";
+
+/**
+ * Extended auto-resume schedule for paused workflow runs.
+ * Covers > 7 hours (well beyond a 5-hour quota window or transient outage, unlike T3's
+ * 105-minute default) and automatically wakes already-paused runs that hit the 3-pause cap.
+ */
+export const WORKFLOW_RESUME_AFTER: ReadonlyArray<string> = [
+  "5 minutes",
+  "15 minutes",
+  "30 minutes",
+  "30 minutes",
+  "1 hour",
+  "1 hour",
+  "1 hour",
+  "1 hour",
+  "1 hour",
+  "1 hour",
+];
+
+const MAX_RATE_LIMIT_AGENT_RETRIES = 2;
 
 export interface IssueTargetPayload {
   readonly repo: string;
@@ -49,6 +80,58 @@ export function PrTargetPayloadSchema() {
   });
 }
 
+function waitForAvailableRoute(input: {
+  readonly stepPrefix: string;
+  readonly tier: ModelTier;
+  readonly seed: string;
+  readonly preferredProvider?: ProviderRouteId;
+  readonly minInitialSleepMs?: number;
+}): T3WorkflowTypes.Effect<RouteDecision> {
+  return Effect.gen(function* () {
+    const { step, sleep } = T3;
+    let cooledDown = false;
+
+    for (let attempt = 1; attempt <= MAX_QUOTA_WAIT_ROUNDS; attempt++) {
+      const stepName = attempt === 1 ? `${input.stepPrefix}-route` : `${input.stepPrefix}-route-${attempt}`;
+      const check = yield* step(
+        stepName,
+        { returns: RouteCheckSchema() },
+        checkRouteForStage(input.tier, input.seed, input.preferredProvider),
+      );
+
+      if (check.primary !== null) {
+        if (input.minInitialSleepMs && !cooledDown) {
+          cooledDown = true;
+          yield* sleep(
+            `${input.stepPrefix}-quota-wait-${attempt}`,
+            formatSleepDuration(input.minInitialSleepMs),
+          );
+          continue;
+        }
+        return {
+          primary: check.primary,
+          fallback: check.fallback,
+          readings: check.readings,
+        };
+      }
+
+      if (attempt >= MAX_QUOTA_WAIT_ROUNDS) {
+        return yield* Effect.fail(
+          new Error(check.waitReason ?? "Timed out waiting for available model quota"),
+        );
+      }
+
+      cooledDown = true;
+      yield* sleep(
+        `${input.stepPrefix}-quota-wait-${attempt}`,
+        formatSleepDuration(check.waitMs ?? QUOTA_UNKNOWN_RESET_WAIT_MS),
+      );
+    }
+
+    return yield* Effect.fail(new Error("Timed out waiting for available model quota"));
+  });
+}
+
 export function runAgentWithFallback<A>(input: {
   readonly name: string;
   readonly tier: ModelTier;
@@ -69,52 +152,90 @@ export function runAgentWithFallback<A>(input: {
   | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
 > {
   return Effect.gen(function* () {
-    const { step, agent } = T3;
+    const { agent } = T3;
 
     // Continued threads keep their original model/project/modes; don't pass new-thread options.
     if (input.thread) {
-      return yield* agent.try(input.name, {
+      let attempt = yield* agent.try(input.name, {
         thread: input.thread,
         brief: input.brief,
         returns: input.returns,
         timeout: input.timeout ?? "45 minutes",
       });
+
+      for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
+        if (attempt.outcome === "done" || !isQuotaOrRateLimitError(attempt.reason)) {
+          return attempt;
+        }
+        yield* waitForAvailableRoute({
+          stepPrefix: `${input.name}-retry-${retry}`,
+          tier: input.tier,
+          seed: `${input.seed}:retry:${retry}`,
+          preferredProvider: input.preferredProvider,
+          minInitialSleepMs: QUOTA_RATE_LIMIT_COOLDOWN_MS,
+        });
+        attempt = yield* agent.try(`${input.name}-retry-${retry}`, {
+          thread: input.thread,
+          brief: input.brief,
+          returns: input.returns,
+          timeout: input.timeout ?? "45 minutes",
+        });
+      }
+      return attempt;
     }
 
-    const route = yield* step(
-      `${input.name}-route`,
-      { returns: RouteDecisionSchema() },
-      selectModelForStage(input.tier, input.seed, input.preferredProvider),
-    );
+    const runFreshAttempt = (stepPrefix: string, seed: string, minInitialSleepMs?: number) =>
+      Effect.gen(function* () {
+        const route = yield* waitForAvailableRoute({
+          stepPrefix,
+          tier: input.tier,
+          seed,
+          preferredProvider: input.preferredProvider,
+          minInitialSleepMs,
+        });
 
-    const primaryAttempt = yield* agent.try(input.name, {
-      project: input.project,
-      brief: input.brief,
-      returns: input.returns,
-      model: route.primary,
-      workspace: input.workspace,
-      runtimeMode: input.runtimeMode,
-      interactionMode: input.interactionMode,
-      title: input.title,
-      issue: input.issue,
-      timeout: input.timeout ?? "45 minutes",
-    });
+        const primaryAttempt = yield* agent.try(stepPrefix, {
+          project: input.project,
+          brief: input.brief,
+          returns: input.returns,
+          model: route.primary,
+          workspace: input.workspace,
+          runtimeMode: input.runtimeMode,
+          interactionMode: input.interactionMode,
+          title: input.title,
+          issue: input.issue,
+          timeout: input.timeout ?? "45 minutes",
+        });
 
-    if (primaryAttempt.outcome === "done" || !route.fallback) {
-      return primaryAttempt;
+        if (primaryAttempt.outcome === "done" || !route.fallback) {
+          return primaryAttempt;
+        }
+
+        return yield* agent.try(`${stepPrefix}-fallback`, {
+          project: input.project,
+          brief: input.brief,
+          returns: input.returns,
+          model: route.fallback,
+          workspace: input.workspace,
+          runtimeMode: input.runtimeMode,
+          interactionMode: input.interactionMode,
+          title: input.title ? `${input.title} (fallback)` : undefined,
+          issue: input.issue,
+          timeout: input.timeout ?? "45 minutes",
+        });
+      });
+
+    let attempt = yield* runFreshAttempt(input.name, input.seed);
+    for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
+      if (attempt.outcome === "done" || !isQuotaOrRateLimitError(attempt.reason)) {
+        return attempt;
+      }
+      attempt = yield* runFreshAttempt(
+        `${input.name}-retry-${retry}`,
+        `${input.seed}:retry:${retry}`,
+        QUOTA_RATE_LIMIT_COOLDOWN_MS,
+      );
     }
-
-    return yield* agent.try(`${input.name}-fallback`, {
-      project: input.project,
-      brief: input.brief,
-      returns: input.returns,
-      model: route.fallback,
-      workspace: input.workspace,
-      runtimeMode: input.runtimeMode,
-      interactionMode: input.interactionMode,
-      title: input.title ? `${input.title} (fallback)` : undefined,
-      issue: input.issue,
-      timeout: input.timeout ?? "45 minutes",
-    });
+    return attempt;
   });
 }

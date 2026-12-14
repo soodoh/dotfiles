@@ -18,7 +18,7 @@ import {
   RunNoteSchema,
   sliceRetroBatch,
 } from "../run-notes.ts";
-import { runAgentWithFallback, type WorkflowRegistry } from "./shared.ts";
+import { runAgentWithFallback, WORKFLOW_RESUME_AFTER, type WorkflowRegistry } from "./shared.ts";
 
 export function registerRetroWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, skip, store, start, Tick } = T3;
@@ -50,6 +50,7 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
       version: 1,
       payload: Tick,
       triggers: [daily("08:41")],
+      resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 1,
       asks: {
         retro: "Retro improvement for dotfiles",

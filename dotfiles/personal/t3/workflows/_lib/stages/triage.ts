@@ -12,6 +12,7 @@ import {
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
   runAgentWithFallback,
+  WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
 
@@ -44,6 +45,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: IssueTargetPayloadSchema(),
+      resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 32,
       asks: {
         external: "Untrusted external issue",
