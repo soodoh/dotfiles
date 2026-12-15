@@ -163,13 +163,31 @@ export interface ClosedPrSummary {
   readonly closedAt: string;
 }
 
-/** Issues a PR claims: closing keywords in its body, `issue-N` anywhere in its branch, or a trailing `/N` branch. */
+/**
+ * Issues a PR may claim: closing keywords in its body, `issue-N` anywhere in its branch, or a
+ * trailing `/N` branch. Deliberately loose, for checks that only hold an issue back.
+ */
 export function extractLinkedIssueNumbers(pr: {
   readonly body: string;
   readonly headRefName: string;
 }): ReadonlyArray<number> {
-  const numbers = new Set(extractClosingIssueNumbers(pr.body));
+  const numbers = new Set(extractWorkflowPrIssueNumbers(pr));
   for (const match of pr.headRefName.matchAll(/issue-(\d+)/g)) numbers.add(Number(match[1]));
+  return [...numbers];
+}
+
+/**
+ * Issues a workflow PR was opened for: closing keywords in its body, the `t3/issue-N-…` prefix of
+ * an implement branch, or a trailing `/N` branch. Strict enough to change those issues' labels: the
+ * rest of an implement branch is the issue's title, which can mention other issues.
+ */
+export function extractWorkflowPrIssueNumbers(pr: {
+  readonly body: string;
+  readonly headRefName: string;
+}): ReadonlyArray<number> {
+  const numbers = new Set(extractClosingIssueNumbers(pr.body));
+  const implemented = /^t3\/issue-(\d+)(?!\d)/.exec(pr.headRefName);
+  if (implemented) numbers.add(Number(implemented[1]));
   const trailing = /\/(\d+)$/.exec(pr.headRefName);
   if (trailing) numbers.add(Number(trailing[1]));
   return [...numbers];

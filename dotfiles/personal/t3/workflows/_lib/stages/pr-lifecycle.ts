@@ -35,6 +35,7 @@ import {
   prepareReviewWorktree,
   pushAndCreatePr,
   tryGetIssueRelations,
+  tryViewPr,
   viewIssue,
   viewIssueWithComments,
   viewPr,
@@ -202,6 +203,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           if (!policy) return;
           yield* cleanupRunReviewWorktrees(policy, payload.prNumber, end.id);
           if (end.outcome !== "stopped") return;
+          // The dispatcher leaves an executing run's issues alone, and by the time the run stops (often
+          // after a long agent step) its closed PR may have aged out of the dispatcher's window. So any
+          // stop with the PR closed hands its issues to a human here, best-effort like the dispatcher.
+          const endedPr = yield* tryViewPr(policy.repo, payload.prNumber);
+          if (endedPr?.state === "CLOSED") {
+            yield* releaseLinkedIssuesOfEndedPr(policy, endedPr, "CLOSED");
+          }
           yield* recordRunNote(policy.id, {
             runId: end.id,
             repo: policy.repo,
@@ -307,21 +315,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         1;
 
       const prRef = { project: policy.projectPath, url: pr.url };
-      // The dispatcher leaves a running PR alone, and by the time this run stops the PR may have aged
-      // out of its closed-PR window. A PR closed under this run hands its issues to a human here, so
-      // they are not implemented again; it is the same best-effort hand-off the dispatcher performs.
-      const handOffClosedPr = (round: number) =>
-        step(
-          `hand-off-closed-pr-${round}`,
-          { returns: Schema.Void },
-          Effect.gen(function* () {
-            yield* releaseLinkedIssuesOfEndedPr(
-              policy,
-              { ...pr, isCrossRepository: pr.isCrossRepository ?? true },
-              "CLOSED",
-            );
-          }),
-        );
       const passStoreKey = `pr-pass/${policy.id}/${pr.number}`;
       const activeShaKey = `pr-active-sha/${policy.id}/${pr.number}`;
 
@@ -342,7 +335,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             viewPr(policy.repo, payload.prNumber),
           );
           if (pr.state !== "OPEN") {
-            if (pr.state === "CLOSED") yield* handOffClosedPr(round);
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }
           linkedNumbers = extractClosingIssueNumbers(pr.body);
@@ -452,7 +444,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
         const standing = standingOpt.value;
         if (standing.state !== "open") {
-          if (standing.state === "closed") yield* handOffClosedPr(round);
           return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
         }
 
@@ -856,9 +847,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             getPrState(policy.repo, payload.prNumber),
           );
           if (stateBeforeApproval && stateBeforeApproval !== "OPEN") {
-            if (stateBeforeApproval === "CLOSED") {
-              yield* handOffClosedPr(round);
-            }
             return yield* stop(`PR #${pr.number} is already ${stateBeforeApproval}`);
           }
 
@@ -945,7 +933,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           }),
         );
         if (beforeMerge.state === "CLOSED") {
-          yield* handOffClosedPr(round);
           return yield* stop(`PR #${pr.number} was closed externally`);
         }
 
@@ -972,8 +959,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               viewPr(policy.repo, payload.prNumber),
             );
             if (afterMergeErr.state === "CLOSED") {
-              yield* handOffClosedPr(round);
-              return yield* stop(`PR #${pr.number} was closed externally`);
+                  return yield* stop(`PR #${pr.number} was closed externally`);
             }
             if (afterMergeErr.state !== "MERGED") {
               // --match-head-commit refuses a head that moved after the check above.

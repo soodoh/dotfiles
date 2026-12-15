@@ -45,6 +45,7 @@ import {
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
   extractLinkedIssueNumbers,
+  extractWorkflowPrIssueNumbers,
   findBlockedPublishArtifacts,
   findRecentMergeClosingIssue,
   findSupersedingMergedPr,
@@ -3486,6 +3487,8 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
+  /** Issues whose label removals fail while additions still land. */
+  failLabelRemovalFor?: number[];
   linkedSubIssues?: Record<string, number[]>;
   relations: Record<
     string,
@@ -3659,6 +3662,12 @@ if (args[0] === "issue" && args[1] === "create") {
 if (args[0] === "issue" && (args[1] === "edit" || args[1] === "comment") && (state.lockedIssues || []).includes(Number(args[2]))) {
   save();
   process.stderr.write("issue is locked\\n");
+  process.exit(1);
+}
+
+if (args[0] === "issue" && args[1] === "edit" && args.includes("--remove-label") && (state.failLabelRemovalFor || []).includes(Number(args[2]))) {
+  save();
+  process.stderr.write("HTTP 502\\n");
   process.exit(1);
 }
 
@@ -5918,6 +5927,11 @@ describe("t3 workflows merge races and ended PRs", () => {
     assert.deepEqual([...extractLinkedIssueNumbers(followup)].sort(), [5, 7]);
     // `issue-1` must not match `issue-12`.
     assert.equal(prLinksIssue({ body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
+    // An implement branch carries its issue's title, which may name another issue. That other issue
+    // still holds back dispatch, but the workflow only changes labels on the issue it implemented.
+    const titled = { body: "", headRefName: "t3/issue-482-revisit-issue-461-a1b2c3" };
+    assert.equal(prLinksIssue(titled, 461), true);
+    assert.deepEqual(extractWorkflowPrIssueNumbers(titled), [482]);
   });
 
   it("settles a workflow PR's issues when it ends outside its run and never redoes just-merged work", async () => {
@@ -6037,9 +6051,23 @@ describe("t3 workflows merge races and ended PRs", () => {
       );
     const initial: FakeGhState = {
       nextIssueNumber: 100,
-      issues: { "70": issueFixture(70, ["ready-for-agent"]) },
-      prs: { "610": prFixture(610, "CLOSED", 70, { closedAt: justNow }) },
-      relations: { "70": { openBlockers: [], subIssueCount: 0 } },
+      issues: {
+        "70": issueFixture(70, ["ready-for-agent"]),
+        "71": issueFixture(71, ["ready-for-agent"]),
+        "72": issueFixture(72, ["ready-for-agent"]),
+      },
+      prs: {
+        // #70's title mentions #72, which is not the issue the PR implements.
+        "610": prFixture(610, "CLOSED", 70, { closedAt: justNow, headRefName: "t3/issue-70-revisit-issue-72-a1b2c3" }),
+        "611": prFixture(611, "CLOSED", 71, { closedAt: justNow }),
+      },
+      relations: {
+        "70": { openBlockers: [], subIssueCount: 0 },
+        "71": { openBlockers: [], subIssueCount: 0 },
+        "72": { openBlockers: [], subIssueCount: 0 },
+      },
+      // ready-for-human lands on #71, but removing ready-for-agent fails.
+      failLabelRemovalFor: [71],
       comments: [],
       calls: [],
     };
@@ -6064,19 +6092,29 @@ describe("t3 workflows merge races and ended PRs", () => {
         const implementedIssues = () =>
           startedRuns
             .filter((r) => r.workflow === "implement")
-            .map((r) => (r.payload as { issueNumber: number }).issueNumber);
+            .map((r) => (r.payload as { issueNumber: number }).issueNumber)
+            .filter((n) => n !== 72);
 
         await poll();
         let state = readGh();
         assert.deepEqual(state.issues["70"]!.labels, ["ready-for-human"]);
         assert.equal(handoffNotes(state.comments, 70).length, 1);
+        assert.deepEqual(state.issues["72"]!.labels, ["ready-for-agent"]);
+        assert.equal(handoffNotes(state.comments, 72).length, 0);
+        // Without the comment, both labels on #71 are an unfinished hand-off, not a retry.
+        assert.deepEqual(state.issues["71"]!.labels.sort(), ["ready-for-agent", "ready-for-human"]);
+        assert.equal(handoffNotes(state.comments, 71).length, 0);
         assert.deepEqual(implementedIssues(), []);
 
-        // Polling again changes nothing.
+        // The next poll finishes #71 and otherwise changes nothing.
+        state.failLabelRemovalFor = [];
+        writeGh(state);
         await poll();
         state = readGh();
         assert.deepEqual(state.issues["70"]!.labels, ["ready-for-human"]);
         assert.equal(handoffNotes(state.comments, 70).length, 1);
+        assert.deepEqual(state.issues["71"]!.labels, ["ready-for-human"]);
+        assert.equal(handoffNotes(state.comments, 71).length, 1);
         assert.deepEqual(implementedIssues(), []);
 
         // A person follows the hand-off comment and adds ready-for-agent next to ready-for-human.
@@ -6129,7 +6167,7 @@ describe("t3 workflows merge races and ended PRs", () => {
     });
   });
 
-  it("hands the issue to a human when a running lifecycle finds its PR closed", async () => {
+  it("hands the issue to a human whenever a lifecycle run stops with its PR closed", async () => {
     const initial: FakeGhState = {
       nextIssueNumber: 100,
       issues: { "76": issueFixture(76, ["ready-for-agent"]) },
@@ -6159,6 +6197,27 @@ describe("t3 workflows merge races and ended PRs", () => {
           state.comments.filter((c) => c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged)).length,
           1,
         );
+      },
+    );
+
+    // The operator closes the PR just after CI fails, and the run stops on its failed CI fix without
+    // looking at the PR again.
+    await withFakeWorkflowHarness(
+      initial,
+      {
+        onPrWait: (readGh, writeGh) => {
+          const state = readGh();
+          state.prs!["616"]!.state = "CLOSED";
+          writeGh(state);
+          return { state: "open", checks: "failing", mergeability: "mergeable" };
+        },
+        onAgentTry: () => ({ outcome: "failed", reason: "gave up" }),
+      },
+      async ({ readGh, runWorkflow }) => {
+        const lifecycle = registerPrLifecycleWorkflow({});
+        const res = await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 616 });
+        assert.deepEqual(res, { outcome: "stopped", reason: "CI fix failed on round 1" });
+        assert.deepEqual(readGh().issues["76"]!.labels, ["ready-for-human"]);
       },
     );
   });

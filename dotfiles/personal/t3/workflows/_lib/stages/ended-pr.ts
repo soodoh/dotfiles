@@ -9,7 +9,7 @@ import {
   commentOnIssue,
   editIssueLabels,
   type ClosedPrSummary,
-  extractLinkedIssueNumbers,
+  extractWorkflowPrIssueNumbers,
   isWorkflowOwnedBranch,
   tryListIssueComments,
   tryViewIssue,
@@ -46,13 +46,13 @@ export function releaseLinkedIssuesOfEndedPr(
     // Only PRs the workflow opened, from this repo: anyone can open and close a fork PR named t3/*.
     if (!isWorkflowOwnedBranch(pr.headRefName)) return held;
     if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return held;
-    for (const issueNumber of extractLinkedIssueNumbers(pr).slice(0, MAX_LINKED_ISSUES_PER_PR)) {
+    for (const issueNumber of extractWorkflowPrIssueNumbers(pr).slice(0, MAX_LINKED_ISSUES_PER_PR)) {
       const issue = yield* tryViewIssue(repo, issueNumber);
       if (!issue || issue.state !== "OPEN") continue;
       const claimed = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
       if (outcome === "MERGED") {
         if (claimed.length > 0) {
-          yield* editIssueLabels(repo, issueNumber, { remove: claimed }, { bestEffort: true });
+          yield* editIssueLabels(repo, issueNumber, { remove: claimed });
         }
         held.push(issueNumber);
         continue;
@@ -66,8 +66,8 @@ export function releaseLinkedIssuesOfEndedPr(
         continue;
       }
       // One hand-off per PR, recorded by a comment from a trusted account (anyone can comment, and a
-      // forged marker must not suppress the hand-off). Once that comment exists, a `ready-for-agent` on the issue is the retry
-      // that comment offers, so the issue is dispatched as usual.
+      // forged marker must not suppress the hand-off). Once that comment exists, a `ready-for-agent`
+      // on the issue is the retry that comment offers, so the issue is dispatched as usual.
       if (
         comments.some(
           (comment) => isTrustedOperator(comment.author, policy) && comment.body.startsWith(marker),
@@ -85,7 +85,11 @@ export function releaseLinkedIssuesOfEndedPr(
         { bestEffort: true },
       );
       if (!handedOff) continue;
-      yield* editIssueLabels(repo, issueNumber, { remove: claimed }, { bestEffort: true });
+      yield* editIssueLabels(repo, issueNumber, { remove: claimed });
+      // The comment turns a later `ready-for-agent` into a retry, so post it only once the claim
+      // labels are confirmed gone (removals never report failure); otherwise retry next poll.
+      const after = yield* tryViewIssue(repo, issueNumber);
+      if (!after || ISSUE_CLAIM_LABELS.some((label) => after.labels.includes(label))) continue;
       yield* commentOnIssue(
         repo,
         issueNumber,
