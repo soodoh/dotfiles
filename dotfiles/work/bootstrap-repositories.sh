@@ -29,6 +29,7 @@ while IFS='|' read -r name url; do
   cloned="${cloned:+$cloned, }${target##*/}"
 done <<'REPOSITORIES'
 1ds-app|git@github.docusignhq.com:Core/1ds-app.git
+1ds-app-infra|git@github.docusignhq.com:Microservices/1ds-app-infra.git
 1ds-docs|git@github.docusignhq.com:Core/1ds-docs.git
 1ds-qe|git@github.docusignhq.com:Core/1ds-qe.git
 1ds|git@github.docusignhq.com:Core/1ds.git
