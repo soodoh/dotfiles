@@ -2598,7 +2598,7 @@ g.T3 = {
           return yield {
             __runPromise: async () => {
               if (name === "triage-agent") {
-                return { outcome: "done", value: { nextRole: "ready-for-human", isSpec: false, needsStrongModel: false, blockerIssueNumbers: [], summary: "ok", runNotes: "" }, thread: { threadId: "t-triage" } };
+                return { outcome: "done", value: { nextRole: "ready-for-human", isSpec: false, needsStrongModel: false, blockerIssueNumbers: [], likelyDuplicateOf: [], summary: "ok", runNotes: "" }, thread: { threadId: "t-triage" } };
               }
               if (name === "plan-tickets") {
                 return { outcome: "done", value: { summary: "ok", tickets: [], runNotes: "" }, thread: { threadId: "t-plan" } };

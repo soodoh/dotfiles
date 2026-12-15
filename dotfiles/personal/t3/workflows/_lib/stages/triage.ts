@@ -298,13 +298,14 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
 
       const result = attempt.value;
       // Enforce trust boundary and duplicate hold in deterministic code.
-      const effectiveRole = resolveTriageRole(
-        result.nextRole,
-        authorTrusted,
-        result.likelyDuplicateOf,
+      // Only numbers actually offered as overlap count, never this issue or its parent spec.
+      const offeredNumbers = new Set([...overlap.siblings, ...overlap.openPrs].map((t) => t.number));
+      const likelyDuplicateOf = result.likelyDuplicateOf.filter(
+        (n) => offeredNumbers.has(n) && n !== initialIssue.number && n !== overlap.parentSpec,
       );
+      const effectiveRole = resolveTriageRole(result.nextRole, authorTrusted, likelyDuplicateOf);
       // Name the duplicate whether the workflow overrode ready-for-agent or the agent chose needs-info.
-      const heldAsDuplicate = effectiveRole === "needs-info" && result.likelyDuplicateOf.length > 0;
+      const heldAsDuplicate = effectiveRole === "needs-info" && likelyDuplicateOf.length > 0;
 
       const addLabels: string[] = [effectiveRole];
       if (result.isSpec) addLabels.push(WORKFLOW_LABELS.spec);
@@ -335,7 +336,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         commentOnIssue(
           policy.repo,
           issue.number,
-          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${result.needsStrongModel ? "\n- **Tier:** `strong`" : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${result.likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
+          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${result.needsStrongModel ? "\n- **Tier:** `strong`" : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
         ),
       );
 

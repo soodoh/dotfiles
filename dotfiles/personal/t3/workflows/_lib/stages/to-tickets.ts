@@ -462,7 +462,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             );
             yield* editIssueLabels(policy.repo, issue.number, {
               add: [WORKFLOW_LABELS.readyForHuman],
-              remove: [WORKFLOW_LABELS.agentWorking, WORKFLOW_LABELS.agentWaiting],
+              // ready-for-agent must go, or the dispatcher re-runs to-tickets on every poll.
+              remove: [
+                WORKFLOW_LABELS.readyForAgent,
+                WORKFLOW_LABELS.agentWorking,
+                WORKFLOW_LABELS.agentWaiting,
+              ],
             });
             yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
