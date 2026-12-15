@@ -48,6 +48,11 @@ export interface GhComment {
   readonly body: string;
   readonly createdAt: string;
   readonly url: string;
+  readonly isMinimized?: boolean;
+}
+
+export interface GhIssueWithComments extends GhIssueSummary {
+  readonly comments: ReadonlyArray<GhComment>;
 }
 
 export interface PrePublishCheckResult {
@@ -251,6 +256,8 @@ function normalizePr(raw: RawGhPr): GhPrSummary {
   };
 }
 
+const ISSUE_JSON_FIELDS = "number,title,body,url,state,author,labels,updatedAt,createdAt";
+
 export function listOpenIssues(
   repo: string,
   label?: string,
@@ -267,7 +274,7 @@ export function listOpenIssues(
       "--limit",
       String(limit),
       "--json",
-      "number,title,body,url,state,author,labels,updatedAt,createdAt",
+      ISSUE_JSON_FIELDS,
     ];
     if (label) args.push("--label", label);
     const raw = yield* runGhJson<ReadonlyArray<RawGhIssue>>(args);
@@ -291,12 +298,32 @@ export function listRecentClosedIssues(
       "--limit",
       String(limit),
       "--json",
-      "number,title,body,url,state,author,labels,updatedAt,createdAt",
+      ISSUE_JSON_FIELDS,
     ];
     if (label) args.push("--label", label);
     const raw = yield* runGhJson<ReadonlyArray<RawGhIssue>>(args);
     return raw.map(normalizeIssue);
   });
+}
+
+interface RawGhComment {
+  readonly id: string;
+  readonly author?: { readonly login?: string } | null;
+  readonly body?: string | null;
+  readonly createdAt: string;
+  readonly url: string;
+  readonly isMinimized?: boolean;
+}
+
+function normalizeComments(raw: ReadonlyArray<RawGhComment> | undefined): ReadonlyArray<GhComment> {
+  return (raw ?? []).map((c) => ({
+    id: c.id,
+    author: c.author?.login ?? "",
+    body: c.body ?? "",
+    createdAt: c.createdAt,
+    url: c.url,
+    isMinimized: Boolean(c.isMinimized),
+  }));
 }
 
 export function viewIssue(
@@ -311,9 +338,30 @@ export function viewIssue(
       "-R",
       repo,
       "--json",
-      "number,title,body,url,state,author,labels,updatedAt,createdAt",
+      ISSUE_JSON_FIELDS,
     ]);
     return normalizeIssue(raw);
+  });
+}
+
+export function viewIssueWithComments(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<GhIssueWithComments> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<RawGhIssue & { readonly comments?: ReadonlyArray<RawGhComment> }>([
+      "issue",
+      "view",
+      String(number),
+      "-R",
+      repo,
+      "--json",
+      `${ISSUE_JSON_FIELDS},comments`,
+    ]);
+    return {
+      ...normalizeIssue(raw),
+      comments: normalizeComments(raw.comments),
+    };
   });
 }
 
@@ -322,22 +370,16 @@ export function listIssueComments(
   number: number,
 ): T3WorkflowTypes.Effect<ReadonlyArray<GhComment>> {
   return Effect.gen(function* () {
-    const raw = yield* runGhJson<{
-      readonly comments?: ReadonlyArray<{
-        readonly id: string;
-        readonly author?: { readonly login?: string } | null;
-        readonly body?: string;
-        readonly createdAt: string;
-        readonly url: string;
-      }>;
-    }>(["issue", "view", String(number), "-R", repo, "--json", "comments"]);
-    return (raw.comments ?? []).map((c) => ({
-      id: c.id,
-      author: c.author?.login ?? "",
-      body: c.body ?? "",
-      createdAt: c.createdAt,
-      url: c.url,
-    }));
+    const raw = yield* runGhJson<{ readonly comments?: ReadonlyArray<RawGhComment> }>([
+      "issue",
+      "view",
+      String(number),
+      "-R",
+      repo,
+      "--json",
+      "comments",
+    ]);
+    return normalizeComments(raw.comments);
   });
 }
 
@@ -1094,22 +1136,16 @@ export function listPrComments(
   number: number,
 ): T3WorkflowTypes.Effect<ReadonlyArray<GhComment>> {
   return Effect.gen(function* () {
-    const raw = yield* runGhJson<{
-      readonly comments?: ReadonlyArray<{
-        readonly id: string;
-        readonly author?: { readonly login?: string } | null;
-        readonly body?: string;
-        readonly createdAt: string;
-        readonly url: string;
-      }>;
-    }>(["pr", "view", String(number), "-R", repo, "--json", "comments"]);
-    return (raw.comments ?? []).map((c) => ({
-      id: c.id,
-      author: c.author?.login ?? "",
-      body: c.body ?? "",
-      createdAt: c.createdAt,
-      url: c.url,
-    }));
+    const raw = yield* runGhJson<{ readonly comments?: ReadonlyArray<RawGhComment> }>([
+      "pr",
+      "view",
+      String(number),
+      "-R",
+      repo,
+      "--json",
+      "comments",
+    ]);
+    return normalizeComments(raw.comments);
   });
 }
 

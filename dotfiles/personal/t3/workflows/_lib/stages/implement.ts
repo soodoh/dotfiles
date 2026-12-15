@@ -9,7 +9,7 @@ import {
   pushAndCreatePr,
   viewIssue,
 } from "../github.ts";
-import { buildImplementBrief } from "../prompts.ts";
+import { buildImplementBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
   claimWorkingLabel,
@@ -175,7 +175,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             yield* commentOnIssue(
               policy.repo,
               issue.number,
-              `Automated implementation failed and needs human attention:\n\n> ${implAttempt.reason}`,
+              `${WORKFLOW_COMMENT_PREFIXES.implementFailed}\n\n> ${implAttempt.reason}`,
             );
           }),
         );
@@ -262,7 +262,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             yield* commentOnIssue(
               policy.repo,
               issue.number,
-              `Implementation paused (blocked): ${result.summary}`,
+              `${WORKFLOW_COMMENT_PREFIXES.implementPausedBlocked} ${result.summary}`,
             );
             yield* editIssueLabels(policy.repo, issue.number, {
               remove: [WORKFLOW_LABELS.agentWorking],
@@ -281,7 +281,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             yield* commentOnIssue(
               policy.repo,
               issue.number,
-              `Automated implementation produced no publishable changes:\n\n${result.summary}`,
+              `${WORKFLOW_COMMENT_PREFIXES.implementNoOutput}\n\n${result.summary}`,
             );
             yield* editIssueLabels(policy.repo, issue.number, {
               add: [WORKFLOW_LABELS.readyForHuman],
@@ -308,7 +308,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             yield* commentOnIssue(
               policy.repo,
               issue.number,
-              `Pre-publish guard blocked pushing branch \`${result.branch}\`:\n\n> ${guards.reason}`,
+              `${WORKFLOW_COMMENT_PREFIXES.prePublishGuardBlocked} \`${result.branch}\`:\n\n> ${guards.reason}`,
             );
             yield* editIssueLabels(policy.repo, issue.number, {
               add: [WORKFLOW_LABELS.readyForHuman],

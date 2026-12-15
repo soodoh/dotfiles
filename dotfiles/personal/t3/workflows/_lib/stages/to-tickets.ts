@@ -10,7 +10,7 @@ import {
   listOpenIssues,
   viewIssue,
 } from "../github.ts";
-import { buildToTicketsPlanBrief } from "../prompts.ts";
+import { buildToTicketsPlanBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
   claimWorkingLabel,
@@ -564,7 +564,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           yield* commentOnIssue(
             policy.repo,
             issue.number,
-            `### Sub-issues Created\n\n${[...lines, ...duplicateLines].join("\n")}`,
+            `${WORKFLOW_COMMENT_PREFIXES.subIssuesCreatedHeading}\n\n${[...lines, ...duplicateLines].join("\n")}`,
           );
           yield* editIssueLabels(policy.repo, issue.number, {
             add: [WORKFLOW_LABELS.specSplit],
