@@ -171,6 +171,35 @@ export function findSupersedingMergedPr(
   return best;
 }
 
+/**
+ * How long after a merge an issue that the merged PR closes is still treated as delivered.
+ * GitHub and post-merge cleanup close such issues within seconds, so this only has to outlast that.
+ */
+export const RECENT_MERGE_WINDOW_MS = 15 * 60_000;
+
+/**
+ * A PR merged within `windowMs` whose body closes `issueNumber`. Between a merge and the issue
+ * closing, the issue still looks open and ready while no open PR claims it; callers use this to
+ * avoid re-implementing work that was just merged.
+ */
+export function findRecentMergeClosingIssue(
+  candidates: ReadonlyArray<MergedPrSummary>,
+  issueNumber: number,
+  nowMs: number,
+  windowMs = RECENT_MERGE_WINDOW_MS,
+): MergedPrSummary | null {
+  const recent = candidates.filter((candidate) => {
+    const mergedMs = Date.parse(candidate.mergedAt);
+    return Number.isFinite(mergedMs) && nowMs - mergedMs <= windowMs;
+  });
+  return findSupersedingMergedPr(recent, [issueNumber], 0);
+}
+
+/** Branches the workflows create and own (implement PRs, fix worktrees). */
+export function isWorkflowOwnedBranch(branch: string): boolean {
+  return branch.startsWith("t3/");
+}
+
 function normalizeTicketTitle(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
@@ -1049,6 +1078,48 @@ export function listOpenPrs(
   });
 }
 
+/** Like `viewPr`/`viewIssue`, but a failed or empty lookup yields null instead of failing the caller. */
+export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      [
+        "pr",
+        "view",
+        String(number),
+        "-R",
+        repo,
+        "--json",
+        "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      ],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      return normalizePr(JSON.parse(res.stdout) as RawGhPr);
+    } catch {
+      return null;
+    }
+  });
+}
+
+export function tryViewIssue(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<GhIssueSummary | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["issue", "view", String(number), "-R", repo, "--json", ISSUE_JSON_FIELDS],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      return normalizeIssue(JSON.parse(res.stdout) as RawGhIssue);
+    } catch {
+      return null;
+    }
+  });
+}
+
 export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary> {
   return Effect.gen(function* () {
     const raw = yield* runGhJson<RawGhPr>([
@@ -1128,6 +1199,29 @@ export function getPrState(repo: string, number: number): T3WorkflowTypes.Effect
       { allowFailure: true },
     );
     return res.exitCode === 0 ? res.stdout.trim().toUpperCase() : "";
+  });
+}
+
+/**
+ * Squash-merge a PR only if its head is still `headSha`, so a push that lands after review
+ * (or while the PR was a draft the dispatcher ignores) is never merged unreviewed.
+ */
+export function mergePrAtHead(
+  repo: string,
+  number: number,
+  headSha: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* runGh([
+      "pr",
+      "merge",
+      String(number),
+      "-R",
+      repo,
+      "--squash",
+      "--match-head-commit",
+      headSha,
+    ]);
   });
 }
 
@@ -1384,6 +1478,11 @@ export function pushAndCreatePr(
     readonly body: string;
     readonly existingPrNumber?: number;
     readonly targetBranch?: string;
+    /**
+     * PR head the fix started from. On workflow-owned branches the push may replace history
+     * (an agent that rebased or amended), but only while the remote still points here.
+     */
+    readonly expectedRemoteSha?: string;
   },
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string; readonly headSha: string }> {
   return Effect.gen(function* () {
@@ -1398,8 +1497,25 @@ export function pushAndCreatePr(
           new Error(`Refusing to push PR #${input.existingPrNumber} to protected branch '${remoteBranch}'`),
         );
       }
-      // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
-      yield* runGit(policy.projectPath, ["push", "origin", `${input.branch}:refs/heads/${remoteBranch}`]);
+      const remoteRef = `refs/heads/${remoteBranch}`;
+      const remoteHead = yield* runGit(policy.projectPath, ["ls-remote", "origin", remoteRef], {
+        allowFailure: true,
+      });
+      const remoteSha = remoteHead.exitCode === 0 ? (remoteHead.stdout.split(/\s+/)[0] ?? "") : "";
+      // A retried step whose earlier attempt already pushed has nothing left to do.
+      if (remoteSha !== headSha) {
+        // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
+        const lease =
+          input.expectedRemoteSha && isWorkflowOwnedBranch(remoteBranch)
+            ? [`--force-with-lease=${remoteRef}:${input.expectedRemoteSha}`]
+            : [];
+        yield* runGit(policy.projectPath, [
+          "push",
+          ...lease,
+          "origin",
+          `${input.branch}:${remoteRef}`,
+        ]);
+      }
       const pr = yield* viewPr(policy.repo, input.existingPrNumber);
       return { number: pr.number, url: pr.url, headSha };
     }

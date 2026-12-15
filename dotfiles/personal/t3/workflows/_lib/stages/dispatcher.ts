@@ -6,16 +6,66 @@ import {
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
+  commentOnIssue,
+  editIssueLabels,
+  extractClosingIssueNumbers,
   findOpenPrForIssue,
+  findRecentMergeClosingIssue,
   type GhIssueSummary,
-  getPrState,
+  type GhPrSummary,
+  isWorkflowOwnedBranch,
   listOpenIssues,
   listOpenPrs,
+  listRecentMergedPrs,
+  type MergedPrSummary,
   tryGetIssueRelations,
   tryLoadLiveTriageState,
+  tryViewIssue,
+  tryViewPr,
 } from "../github.ts";
+import { WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
+
+const ISSUE_CLAIM_LABELS = [
+  WORKFLOW_LABELS.readyForAgent,
+  WORKFLOW_LABELS.agentWorking,
+  WORKFLOW_LABELS.agentWaiting,
+] as const;
+
+/**
+ * Settle the issues a workflow PR closes once that PR has ended outside its lifecycle run.
+ * Merged: drop the claim labels (GitHub closes the issues). Closed unmerged: hand the issue to a
+ * human, since closing the PR means "not this" rather than "try again"; otherwise the dispatcher
+ * would implement it again straight away.
+ */
+function releaseLinkedIssuesOfEndedPr(
+  repo: string,
+  pr: GhPrSummary,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    if (!isWorkflowOwnedBranch(pr.headRefName)) return;
+    for (const issueNumber of extractClosingIssueNumbers(pr.body).slice(0, 5)) {
+      const issue = yield* tryViewIssue(repo, issueNumber);
+      if (!issue || issue.state !== "OPEN") continue;
+      const held = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
+      if (pr.state === "MERGED") {
+        if (held.length > 0) yield* editIssueLabels(repo, issueNumber, { remove: held });
+        continue;
+      }
+      if (!issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) continue;
+      yield* editIssueLabels(repo, issueNumber, {
+        add: [WORKFLOW_LABELS.readyForHuman],
+        remove: held,
+      });
+      yield* commentOnIssue(
+        repo,
+        issueNumber,
+        `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #${pr.number} was closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
+      );
+    }
+  });
+}
 
 export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, every, skip, start, runs, cancel, store, Tick } = T3;
@@ -109,6 +159,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               (issue) =>
                 issue.state === "OPEN" && issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
             );
+            let recentMergedPrs: ReadonlyArray<MergedPrSummary> | undefined;
             for (const issue of readyIssues) {
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
@@ -128,6 +179,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
               const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
               if (existingPr) continue;
+              // Between a merge and the linked issue closing, no open PR claims the issue.
+              if (!recentMergedPrs) recentMergedPrs = yield* listRecentMergedPrs(policy.repo, 50);
+              if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
 
               if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
                 if (registry.toTickets) {
@@ -228,19 +282,26 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 keyPrefix: `pr/${policy.repo}#`,
                 limit: 50,
               });
-              const prStateCache = new Map<number, string>();
+              const endedPrs = new Map<number, GhPrSummary | null>();
               for (const activeRun of repoPrRuns) {
                 if (!isActiveStatus(activeRun.status)) continue;
+                // A run that is executing steps right now is usually merging, closing as superseded, or
+                // doing its own post-merge cleanup. It re-checks the PR state itself; cancelling it here
+                // would cut that cleanup short.
+                if (activeRun.status === "running") continue;
                 const prNum = parsePrNumberFromRunKey(activeRun.key, policy.repo);
                 if (!prNum || openPrNumbers.has(prNum)) continue;
 
-                let state = prStateCache.get(prNum);
-                if (state === undefined) {
-                  state = yield* getPrState(policy.repo, prNum);
-                  prStateCache.set(prNum, state);
+                let endedPr = endedPrs.get(prNum);
+                if (endedPr === undefined) {
+                  endedPr = yield* tryViewPr(policy.repo, prNum);
+                  endedPrs.set(prNum, endedPr);
+                  if (endedPr && endedPr.state !== "OPEN") {
+                    yield* releaseLinkedIssuesOfEndedPr(policy.repo, endedPr);
+                  }
                 }
-                if (state && state !== "OPEN") {
-                  yield* cancel(activeRun.id, `PR #${prNum} is ${state}`);
+                if (endedPr && endedPr.state !== "OPEN") {
+                  yield* cancel(activeRun.id, `PR #${prNum} is ${endedPr.state}`);
                   stalePrCancelled++;
                 }
               }

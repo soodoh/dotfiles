@@ -45,12 +45,14 @@ import {
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
   findBlockedPublishArtifacts,
+  findRecentMergeClosingIssue,
   findSupersedingMergedPr,
   findTicketWithSameTitle,
   inspectPrDiff,
   isCoreDumpPath,
   parseGitLsTreeSizes,
   prepareReviewWorktree,
+  pushAndCreatePr,
   scanConflictMarkers,
 } from "./workflows/_lib/github.ts";
 import {
@@ -3384,6 +3386,12 @@ assert.deepEqual(launches[1]?.workspace, { type: "worktree", baseRef: "origin/ma
 launches.length = 0;
 const prOut = await runEff(workflows.get("pr-lifecycle").body({ repo: "soodoh/openbudget", prNumber: 500 }, { id: "r-pr" }));
 assert.equal(prOut.merged, true);
+// The merge is pinned to the head the final review passed (after both fix pushes), not whatever is on the branch later.
+const reviewedHead = JSON.parse(fs.readFileSync(${JSON.stringify(ghStatePath)}, "utf8")).prHeadOid;
+const mergeCalls = fs.readFileSync(${JSON.stringify(ghLogPath)}, "utf8").trim().split("\\n").map((l) => JSON.parse(l)).filter((c: string[]) => c[0] === "pr" && c[1] === "merge");
+assert.equal(mergeCalls.length, 1);
+assert.equal(mergeCalls[0][mergeCalls[0].indexOf("--match-head-commit") + 1], reviewedHead);
+assert.notEqual(reviewedHead, ${JSON.stringify(driftedPrSha)});
 assert.equal(countWorktrees(), 1);
 assert.equal(launches.find((l) => l.name === "fix-ci-1")?.workspace?.type, "existing_worktree");
 const review2Workspace = launches.find((l) => l.name === "review-2")?.workspace;
@@ -3451,9 +3459,23 @@ interface FakeGhIssueState {
   createdAt: string;
 }
 
+interface FakeGhPrState {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: "OPEN" | "MERGED" | "CLOSED";
+  headRefName: string;
+  headRefOid: string;
+  baseRefName: string;
+  author: string;
+  mergedAt?: string;
+}
+
 interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
+  prs?: Record<string, FakeGhPrState>;
   staleListLabels?: Record<string, string[]>;
   staleListStates?: Record<string, string>;
   graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string }>;
@@ -3486,6 +3508,8 @@ async function withFakeWorkflowHarness<T>(
     setUsagePercent: (pct: number) => void;
     storeMap: Map<string, unknown>;
     startedRuns: Array<{ workflow: string; payload: unknown; key: string; subject?: unknown }>;
+    cancelledRuns: Array<{ runId: string; reason: string }>;
+    originDir: string;
     runWorkflow: <P, R>(
       def: unknown,
       payload: P,
@@ -3641,9 +3665,60 @@ if (args[0] === "issue" && args[1] === "comment") {
   process.exit(0);
 }
 
+function toRawPr(pr) {
+  return {
+    number: pr.number,
+    title: pr.title,
+    body: pr.body,
+    url: pr.url,
+    state: pr.state,
+    isDraft: false,
+    author: { login: pr.author },
+    isCrossRepository: false,
+    headRefName: pr.headRefName,
+    headRefOid: pr.headRefOid,
+    baseRefName: pr.baseRefName,
+    mergeable: "MERGEABLE",
+    updatedAt: pr.mergedAt || "2026-12-13T12:00:00Z",
+    mergedAt: pr.mergedAt || null,
+    labels: [],
+  };
+}
+
 if (args[0] === "pr" && args[1] === "list") {
+  const repo = getFlagValues("-R")[0] || "";
+  const stateFilter = (getFlagValues("--state")[0] || "open").toUpperCase();
+  const list = Object.values(state.prs || {})
+    .filter((pr) => !repo || pr.url.includes("/" + repo + "/"))
+    .filter((pr) => stateFilter === "ALL" || pr.state === stateFilter)
+    .map(toRawPr);
   save();
-  process.stdout.write("[]");
+  process.stdout.write(JSON.stringify(list));
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "view") {
+  const pr = (state.prs || {})[String(args[2])];
+  save();
+  if (!pr) {
+    process.stderr.write("no pull requests found\\n");
+    process.exit(1);
+  }
+  process.stdout.write(args.includes("--jq") ? pr.state + "\\n" : JSON.stringify(toRawPr(pr)));
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "merge") {
+  const pr = (state.prs || {})[String(args[2])];
+  const expected = getFlagValues("--match-head-commit")[0];
+  if (!pr || pr.state !== "OPEN" || (expected && expected !== pr.headRefOid)) {
+    save();
+    process.stderr.write("Head branch was modified. Review and try the merge again.\\n");
+    process.exit(1);
+  }
+  pr.state = "MERGED";
+  pr.mergedAt = new Date().toISOString();
+  save();
   process.exit(0);
 }
 
@@ -3806,6 +3881,7 @@ process.stdout.write("{}\\n");
   const storeMap = new Map<string, unknown>();
   const startedRuns: Array<{ workflow: string; payload: unknown; key: string; subject?: unknown }> = [];
   const allRuns: T3WorkflowTypes.RunSummary[] = [...(options.existingRuns ?? [])];
+  const cancelledRuns: Array<{ runId: string; reason: string }> = [];
 
   const g = globalThis as Record<string, unknown>;
   const prevGlobals = {
@@ -4020,7 +4096,12 @@ process.stdout.write("{}\\n");
         });
         return typeof filter?.limit === "number" ? filtered.slice(0, filter.limit) : filtered;
       }),
-    cancel: () => wrapAsync(async () => undefined),
+    cancel: (runId: string, reason: string) =>
+      wrapAsync(async () => {
+        cancelledRuns.push({ runId, reason });
+        const run = allRuns.find((r) => r.id === runId);
+        if (run) (run as { status: string }).status = "cancelled";
+      }),
     store: {
       entry: (key: string) => ({
         get: wrapAsync(async () =>
@@ -4090,7 +4171,7 @@ process.stdout.write("{}\\n");
   };
 
   try {
-    return await fn({ readGh, writeGh, setUsagePercent, storeMap, startedRuns, runWorkflow });
+    return await fn({ readGh, writeGh, setUsagePercent, storeMap, startedRuns, cancelledRuns, originDir, runWorkflow });
   } finally {
     Object.assign(g, prevGlobals);
     if (prevPath === undefined) delete process.env.PATH;
@@ -4110,19 +4191,20 @@ process.stdout.write("{}\\n");
   }
 }
 
+// The dispatcher only polls enabled repos; drive the openbudget fixtures whichever repos are paused live.
+async function withOnlyRepoEnabled<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const saved = MANAGED_REPOS.map((repo) => repo.enabled);
+  for (const repo of MANAGED_REPOS) (repo as { enabled: boolean }).enabled = repo.id === id;
+  try {
+    return await fn();
+  } finally {
+    MANAGED_REPOS.forEach((repo, i) => {
+      (repo as { enabled: boolean }).enabled = saved[i]!;
+    });
+  }
+}
+
 describe("t3 workflow to-tickets & triage loop prevention", () => {
-  // The dispatcher only polls enabled repos; drive the openbudget fixtures whichever repos are paused live.
-  const withOnlyRepoEnabled = async <T>(id: string, fn: () => Promise<T>): Promise<T> => {
-    const saved = MANAGED_REPOS.map((repo) => repo.enabled);
-    for (const repo of MANAGED_REPOS) (repo as { enabled: boolean }).enabled = repo.id === id;
-    try {
-      return await fn();
-    } finally {
-      MANAGED_REPOS.forEach((repo, i) => {
-        (repo as { enabled: boolean }).enabled = saved[i]!;
-      });
-    }
-  };
 
   it("skips blocked or already-split specs without clearing agent-working, creates children atomically, propagates parent blockers, and applies spec:split", async () => {
     const initial: FakeGhState = {
@@ -5630,5 +5712,200 @@ describe("t3 workflows detached PR head review worktrees", () => {
       else process.env.T3CODE_HOME = prevT3Home;
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("t3 workflows merge races and ended PRs", () => {
+  const issueFixture = (number: number, labels: string[]): FakeGhIssueState => ({
+    number,
+    title: `Issue ${number}`,
+    body: "Details.",
+    url: `https://github.com/soodoh/openbudget/issues/${number}`,
+    state: "OPEN",
+    author: "soodoh",
+    labels,
+    updatedAt: "2026-12-13T12:00:00Z",
+    createdAt: "2026-12-13T11:00:00Z",
+  });
+  const prFixture = (
+    number: number,
+    state: FakeGhPrState["state"],
+    closes: number,
+    extra: Partial<FakeGhPrState> = {},
+  ): FakeGhPrState => ({
+    number,
+    title: `PR ${number}`,
+    body: `Closes #${closes}`,
+    url: `https://github.com/soodoh/openbudget/pull/${number}`,
+    state,
+    headRefName: `t3/issue-${closes}-work`,
+    headRefOid: `sha-${number}`,
+    baseRefName: "main",
+    author: "soodoh",
+    ...extra,
+  });
+  const lifecycleRun = (number: number, status: string): T3WorkflowTypes.RunSummary => ({
+    id: `run-pr-${number}`,
+    workflow: "pr-lifecycle",
+    key: `pr/soodoh/openbudget#${number}/sha-${number}`,
+    title: `PR openbudget#${number}`,
+    status: status as T3WorkflowTypes.RunSummary["status"],
+    detail: null,
+    tags: [],
+    subject: null,
+    startedAt: "2026-12-13T12:00:00Z",
+    endedAt: null,
+  });
+
+  it("treats an issue as delivered only while a PR closing it was merged moments ago", () => {
+    const now = Date.parse("2026-12-14T12:00:00Z");
+    const merged = [
+      { number: 10, url: "u10", body: "Closes #5", mergedAt: "2026-12-14T11:59:30Z" },
+      { number: 11, url: "u11", body: "Fixes #6", mergedAt: "2026-12-14T09:00:00Z" },
+      { number: 12, url: "u12", body: "Refs #7", mergedAt: "2026-12-14T11:59:30Z" },
+    ];
+    assert.equal(findRecentMergeClosingIssue(merged, 5, now)?.number, 10);
+    // A reopened issue whose PR merged hours ago is ready for new work.
+    assert.equal(findRecentMergeClosingIssue(merged, 6, now), null);
+    // Mentioning an issue without a closing keyword does not deliver it.
+    assert.equal(findRecentMergeClosingIssue(merged, 7, now), null);
+  });
+
+  it("lets workflow fix pushes replace rewritten history only while the PR head is unchanged", async () => {
+    const initial: FakeGhState = { nextIssueNumber: 1, issues: {}, prs: {}, relations: {}, comments: [], calls: [] };
+    await withFakeWorkflowHarness(initial, {}, async ({ originDir, readGh, writeGh, runWorkflow }) => {
+      const policy = getRepoPolicy("openbudget")!;
+      // The checkout the workflow pushes from: a throwaway clone of originDir.
+      const projectDir = policy.projectPath;
+      const git = (...args: string[]) =>
+        execFileSync("git", ["-C", projectDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+          encoding: "utf8",
+        }).trim();
+      const remoteHead = (branch: string) =>
+        execFileSync("git", ["-C", originDir, "rev-parse", `refs/heads/${branch}`], { encoding: "utf8" }).trim();
+      const commit = (file: string) => {
+        fs.writeFileSync(path.join(projectDir, file), `${file}\n`);
+        git("add", file);
+        git("commit", "-q", "-m", `add ${file}`);
+        return git("rev-parse", "HEAD");
+      };
+      const openPr = (number: number, branch: string, headSha: string) => {
+        const state = readGh();
+        state.prs![String(number)] = prFixture(number, "OPEN", 1, { headRefName: branch, headRefOid: headSha });
+        writeGh(state);
+      };
+      const push = (branch: string, number: number, target: string, expectedRemoteSha: string) =>
+        runWorkflow<undefined, { headSha: string }>(
+          {
+            options: {},
+            body: () =>
+              pushAndCreatePr(policy, { branch, title: "t", body: "b", existingPrNumber: number, targetBranch: target, expectedRemoteSha }),
+          },
+          undefined,
+        );
+
+      // A workflow branch whose fix agent amended the PR's only commit.
+      git("checkout", "-q", "-b", "t3/issue-1-work", "origin/main");
+      const original = commit("a.txt");
+      git("push", "-q", "origin", "t3/issue-1-work");
+      openPr(700, "t3/issue-1-work", original);
+      git("checkout", "-q", "-b", "t3/fix-700", "t3/issue-1-work");
+      git("commit", "-q", "--amend", "-m", "add a.txt (amended)");
+      const amended = git("rev-parse", "HEAD");
+      await push("t3/fix-700", 700, "t3/issue-1-work", original);
+      assert.equal(remoteHead("t3/issue-1-work"), amended);
+      // A retried push step is a no-op rather than a lease failure.
+      await push("t3/fix-700", 700, "t3/issue-1-work", original);
+      assert.equal(remoteHead("t3/issue-1-work"), amended);
+
+      // Someone else pushes before the next rewritten fix lands: their commit must survive.
+      git("checkout", "-q", "-b", "t3/other", "t3/fix-700");
+      const theirs = commit("theirs.txt");
+      git("push", "-q", "origin", "t3/other:t3/issue-1-work");
+      git("checkout", "-q", "t3/fix-700");
+      git("commit", "-q", "--amend", "-m", "add a.txt (amended twice)");
+      await assert.rejects(push("t3/fix-700", 700, "t3/issue-1-work", amended), /stale info|rejected/);
+      assert.equal(remoteHead("t3/issue-1-work"), theirs);
+
+      // Branches the workflow does not own are never force-pushed.
+      git("checkout", "-q", "-b", "feature/manual", "origin/main");
+      const manual = commit("m.txt");
+      git("push", "-q", "origin", "feature/manual");
+      openPr(701, "feature/manual", manual);
+      git("checkout", "-q", "-b", "t3/fix-701", "feature/manual");
+      git("commit", "-q", "--amend", "-m", "add m.txt (amended)");
+      await assert.rejects(push("t3/fix-701", 701, "feature/manual", manual), /rejected/);
+      assert.equal(remoteHead("feature/manual"), manual);
+    });
+  });
+
+  it("settles a workflow PR's issues when it ends outside its run and never redoes just-merged work", async () => {
+    const justNow = new Date(Date.now() - 60_000).toISOString();
+    const hoursAgo = new Date(Date.now() - 6 * 3_600_000).toISOString();
+    const initial: FakeGhState = {
+      nextIssueNumber: 100,
+      issues: {
+        "61": issueFixture(61, ["ready-for-agent", "agent-working"]),
+        "62": issueFixture(62, ["ready-for-agent"]),
+        "63": issueFixture(63, ["ready-for-agent"]),
+        "64": issueFixture(64, ["ready-for-agent"]),
+      },
+      prs: {
+        // Closed by the operator while its run waited for merge approval.
+        "600": prFixture(600, "CLOSED", 61),
+        // Merged moments ago; GitHub has not closed #62 yet.
+        "601": prFixture(601, "MERGED", 62, { mergedAt: justNow }),
+        // Merged long ago; #63 was reopened for more work.
+        "602": prFixture(602, "MERGED", 63, { mergedAt: hoursAgo }),
+        // Its run is still executing its own post-merge cleanup.
+        "603": prFixture(603, "MERGED", 64, { mergedAt: justNow }),
+      },
+      relations: {
+        "61": { openBlockers: [], subIssueCount: 0 },
+        "62": { openBlockers: [], subIssueCount: 0 },
+        "63": { openBlockers: [], subIssueCount: 0 },
+        "64": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(
+      initial,
+      { existingRuns: [lifecycleRun(600, "waiting"), lifecycleRun(601, "waiting"), lifecycleRun(603, "running")] },
+      async ({ readGh, startedRuns, cancelledRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          implement: { name: "implement", version: 1 },
+          prLifecycle: { name: "pr-lifecycle", version: 1 },
+        };
+        const dispatcher = registerDispatcherWorkflow(registry);
+        const res = await withOnlyRepoEnabled("openbudget", () =>
+          runWorkflow(dispatcher, { scheduledAt: new Date().toISOString() }),
+        );
+        assert.equal(res.outcome, "completed");
+
+        const implemented = startedRuns
+          .filter((r) => r.workflow === "implement")
+          .map((r) => (r.payload as { issueNumber: number }).issueNumber);
+        // #62 and #64 were just delivered; only the reopened #63 is new work.
+        assert.deepEqual(implemented, [63]);
+
+        const issues = readGh().issues;
+        // Closing a workflow PR hands its issue to a human instead of re-implementing it.
+        assert.deepEqual([...issues["61"]!.labels].sort(), ["ready-for-human"]);
+        assert.ok(
+          readGh().comments.some(
+            (c) => c.issueNumber === 61 && c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged),
+          ),
+        );
+        // A merge that bypassed the run's cleanup still clears the claim labels.
+        assert.deepEqual(issues["62"]!.labels, []);
+
+        assert.deepEqual(
+          cancelledRuns.map((c) => c.runId).sort(),
+          ["run-pr-600", "run-pr-601"],
+        );
+      },
+    );
   });
 });

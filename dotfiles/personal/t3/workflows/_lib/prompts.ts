@@ -177,6 +177,7 @@ export const WORKFLOW_COMMENT_PREFIXES = {
   prePublishGuardBlocked: "Pre-publish guard blocked pushing branch",
   subIssuesCreatedHeading: "### Sub-issues Created",
   supersededPrClosed: "Superseded PR closed:",
+  workflowPrClosedUnmerged: "Workflow PR closed without merging:",
 } as const;
 
 function isWorkflowStatusComment(body: string): boolean {
@@ -399,7 +400,8 @@ export function buildFixBrief(
 Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in this worktree.
 
 ### Critical Publishing Contract
-- Commit fixes locally on \`${pr.headRefName}\` ONLY. **NEVER run \`git push\` or merge directly.** The workflow runs pre-publish guards and pushes after you finish.
+- Commit fixes locally on \`${pr.headRefName}\` ONLY. **NEVER run \`git push\` or merge the PR yourself.** The workflow runs pre-publish guards and pushes after you finish.
+- Add new commits on top of the PR head. To bring in \`${pr.baseRefName}\` changes, run \`git merge origin/${pr.baseRefName}\`; don't rebase, amend, or squash commits that are already on the PR.
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}

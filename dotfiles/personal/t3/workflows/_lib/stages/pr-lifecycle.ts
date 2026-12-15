@@ -30,6 +30,7 @@ import {
   isPrDiffEmpty,
   listOpenIssues,
   listRecentMergedPrs,
+  mergePrAtHead,
   prepareReviewWorktree,
   pushAndCreatePr,
   tryGetIssueRelations,
@@ -509,6 +510,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 body: pr.body,
                 existingPrNumber: pr.number,
                 targetBranch: pr.headRefName,
+                expectedRemoteSha: pr.headRefOid,
               });
               yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                 runId: run.id,
@@ -594,6 +596,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 body: pr.body,
                 existingPrNumber: pr.number,
                 targetBranch: pr.headRefName,
+                expectedRemoteSha: pr.headRefOid,
               });
               yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                 runId: run.id,
@@ -795,6 +798,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   body: pr.body,
                   existingPrNumber: pr.number,
                   targetBranch: pr.headRefName,
+                  expectedRemoteSha: pr.headRefOid,
                 });
                 yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                   runId: run.id,
@@ -898,6 +902,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   body: pr.body,
                   existingPrNumber: pr.number,
                   targetBranch: pr.headRefName,
+                  expectedRemoteSha: pr.headRefOid,
                 });
                 yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                   runId: run.id,
@@ -923,10 +928,25 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         if (stateBeforeMerge !== "MERGED") {
+          // Merge only the head this round reviewed: a push after review (or while the PR was a draft,
+          // which the dispatcher ignores) gets its own review instead of riding along on this approval.
+          const headBeforeMerge = yield* step(
+            `verify-head-before-merge-${round}`,
+            { returns: Schema.String },
+            Effect.gen(function* () {
+              const latest = yield* viewPr(policy.repo, payload.prNumber);
+              return latest.headRefOid;
+            }),
+          );
+          if (headBeforeMerge !== pr.headRefOid) {
+            return yield* stop(
+              `PR #${pr.number} head moved from ${pr.headRefOid.slice(0, 8)} to ${headBeforeMerge.slice(0, 8)} after review; not merging unreviewed changes`,
+            );
+          }
           const mergeAttempt = yield* step.try(
             `merge-pr-${round}`,
             { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-            pullRequests.act(prRef, "merge", { mergeMethod: "squash" }),
+            mergePrAtHead(policy.repo, pr.number, pr.headRefOid),
           );
 
           if (mergeAttempt.outcome === "failed") {

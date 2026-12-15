@@ -5,7 +5,9 @@ import {
   commentOnIssue,
   editIssueLabels,
   findOpenPrForIssue,
+  findRecentMergeClosingIssue,
   getIssueRelations,
+  listRecentMergedPrs,
   pushAndCreatePr,
   viewIssue,
 } from "../github.ts";
@@ -127,6 +129,21 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       );
       if (existingPr) {
         return yield* skip(`open PR #${existingPr.number} already exists for #${issue.number}`);
+      }
+
+      // Right after a merge the issue is still open and ready but no open PR claims it, until
+      // GitHub or post-merge cleanup closes it. Don't redo work that was just merged.
+      const recentMerge = yield* step(
+        "check-recently-merged-pr",
+        { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
+        Effect.gen(function* () {
+          const merged = yield* listRecentMergedPrs(policy.repo, 50);
+          const found = findRecentMergeClosingIssue(merged, issue.number, Date.now());
+          return found ? { number: found.number, url: found.url } : null;
+        }),
+      );
+      if (recentMerge) {
+        return yield* skip(`#${issue.number} was just delivered by merged PR #${recentMerge.number}`);
       }
 
       yield* step(
