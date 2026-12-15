@@ -3469,6 +3469,7 @@ interface FakeGhPrState {
   headRefOid: string;
   baseRefName: string;
   author: string;
+  isCrossRepository?: boolean;
   mergedAt?: string;
   closedAt?: string;
 }
@@ -3684,7 +3685,7 @@ function toRawPr(pr) {
     state: pr.state,
     isDraft: false,
     author: { login: pr.author },
-    isCrossRepository: false,
+    isCrossRepository: Boolean(pr.isCrossRepository),
     headRefName: pr.headRefName,
     headRefOid: pr.headRefOid,
     baseRefName: pr.baseRefName,
@@ -5862,6 +5863,16 @@ describe("t3 workflows merge races and ended PRs", () => {
       git("commit", "-q", "--amend", "-m", "add a.txt (amended twice)");
       await assert.rejects(push("t3/fix-700", 700, "t3/issue-1-work", amended), /stale info|rejected/);
       assert.equal(remoteHead("t3/issue-1-work"), theirs);
+      // Even when the run loaded their commit as the PR head, a fix from a worktree that never had it
+      // (a reused, stale thread) must not replace it.
+      await assert.rejects(push("t3/fix-700", 700, "t3/issue-1-work", theirs), /rejected/);
+      assert.equal(remoteHead("t3/issue-1-work"), theirs);
+      // Once the fix branch catches up to the PR head, rewriting from there publishes.
+      git("checkout", "-q", "-B", "t3/fix-700", theirs);
+      git("commit", "-q", "--amend", "-m", "add theirs.txt (amended)");
+      const caughtUp = git("rev-parse", "HEAD");
+      await push("t3/fix-700", 700, "t3/issue-1-work", theirs);
+      assert.equal(remoteHead("t3/issue-1-work"), caughtUp);
 
       // Branches the workflow does not own are never force-pushed.
       git("checkout", "-q", "-b", "feature/manual", "origin/main");
@@ -5890,6 +5901,7 @@ describe("t3 workflows merge races and ended PRs", () => {
         "66": issueFixture(66, ["ready-for-agent"]),
         "67": issueFixture(67, ["ready-for-agent"]),
         "68": issueFixture(68, ["ready-for-agent"]),
+        "69": issueFixture(69, ["ready-for-agent"]),
       },
       prs: {
         // Closed by the operator while its run waited for merge approval.
@@ -5908,6 +5920,8 @@ describe("t3 workflows merge races and ended PRs", () => {
         "606": prFixture(606, "MERGED", 67, { body: "", mergedAt: justNow }),
         // Merged moments ago with no run left to clean up; #68 closes in a moment, so it is not "closed".
         "607": prFixture(607, "MERGED", 68, { mergedAt: justNow }),
+        // A stranger's fork PR from a t3/* branch, opened and closed to push #69 off the queue.
+        "608": prFixture(608, "CLOSED", 69, { author: "outsider", isCrossRepository: true, closedAt: justNow }),
       },
       relations: {
         "61": { openBlockers: [], subIssueCount: 0 },
@@ -5918,6 +5932,7 @@ describe("t3 workflows merge races and ended PRs", () => {
         "66": { openBlockers: [], subIssueCount: 0 },
         "67": { openBlockers: [], subIssueCount: 0 },
         "68": { openBlockers: [], subIssueCount: 0 },
+        "69": { openBlockers: [], subIssueCount: 0 },
       },
       comments: [],
       calls: [],
@@ -5940,9 +5955,12 @@ describe("t3 workflows merge races and ended PRs", () => {
         const implemented = startedRuns
           .filter((r) => r.workflow === "implement")
           .map((r) => (r.payload as { issueNumber: number }).issueNumber);
-        // #62, #64 and #67 were just delivered and #61 and #65 were handed to a human; only #63 (reopened
-        // long after its merge) and #66 (re-added long after its PR closed) are new work.
-        assert.deepEqual(implemented.sort(), [63, 66]);
+        // #62, #64 and #67 were just delivered and #61 and #65 were handed to a human; #63 (reopened
+        // long after its merge), #66 (re-added long after its PR closed) and #69 (only a stranger's
+        // fork PR closed) are new work.
+        assert.deepEqual(implemented.sort(), [63, 66, 69]);
+        assert.deepEqual(readGh().issues["69"]!.labels, ["ready-for-agent"]);
+        assert.deepEqual(readGh().comments.filter((c) => c.issueNumber === 69), []);
 
         const issues = readGh().issues;
         // Closing a workflow PR hands its issue to a human instead of re-implementing it.

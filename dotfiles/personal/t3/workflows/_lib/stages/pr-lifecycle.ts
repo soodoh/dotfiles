@@ -951,6 +951,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               return yield* stop(`PR #${pr.number} was closed externally`);
             }
             if (afterMergeErr.state !== "MERGED") {
+              // --match-head-commit refuses a head that moved after the check above.
+              if (afterMergeErr.headRefOid !== inspection.headSha) {
+                return yield* stop(
+                  `PR #${pr.number} head moved from ${inspection.headSha.slice(0, 8)} to ${afterMergeErr.headRefOid.slice(0, 8)} during merge; not merging unreviewed changes`,
+                );
+              }
               if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
                 continue;
               }

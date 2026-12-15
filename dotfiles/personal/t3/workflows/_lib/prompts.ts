@@ -401,6 +401,7 @@ Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in thi
 
 ### Critical Publishing Contract
 - Commit fixes locally on \`${pr.headRefName}\` ONLY. **NEVER run \`git push\` or merge the PR yourself.** The workflow runs pre-publish guards and pushes after you finish.
+- Start from the current PR head before changing anything: \`git fetch origin ${pr.headRefName}\` then \`git merge --ff-only FETCH_HEAD\` (a reused worktree may be behind). If that fails, stop and say so.
 - Add new commits on top of the PR head. To bring in \`${pr.baseRefName}\` changes, run \`git merge origin/${pr.baseRefName}\`; don't rebase, amend, or squash commits that are already on the PR.
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:

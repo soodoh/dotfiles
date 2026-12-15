@@ -2,14 +2,16 @@ import {
   getEnabledRepos,
   ISSUE_CLAIM_LABELS,
   isTrustedIssueAuthor,
+  isTrustedPrAuthor,
   needsAutoTriage,
   parsePrNumberFromRunKey,
+  type RepoPolicy,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
   commentOnIssue,
   editIssueLabels,
-  extractClosingIssueNumbers,
+  extractLinkedIssueNumbers,
   findOpenPrForIssue,
   findRecentMergeClosingIssue,
   type GhIssueSummary,
@@ -45,14 +47,23 @@ const HANDOFF_SETTLE_MS = 60_000;
  * left alone.
  */
 function releaseLinkedIssuesOfEndedPr(
-  repo: string,
-  pr: { readonly number: number; readonly body: string; readonly headRefName: string },
+  policy: RepoPolicy,
+  pr: {
+    readonly number: number;
+    readonly body: string;
+    readonly headRefName: string;
+    readonly author: string;
+    readonly isCrossRepository: boolean;
+  },
   outcome: "MERGED" | "CLOSED",
 ): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
   return Effect.gen(function* () {
+    const repo = policy.repo;
     const settled: Array<number> = [];
+    // Only PRs the workflow opened, from this repo: anyone can open and close a fork PR named t3/*.
     if (!isWorkflowOwnedBranch(pr.headRefName)) return settled;
-    for (const issueNumber of extractClosingIssueNumbers(pr.body).slice(0, 5)) {
+    if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return settled;
+    for (const issueNumber of extractLinkedIssueNumbers(pr).slice(0, 5)) {
       const issue = yield* tryViewIssue(repo, issueNumber);
       if (!issue || issue.state !== "OPEN") continue;
       const held = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
@@ -75,7 +86,7 @@ function releaseLinkedIssuesOfEndedPr(
         yield* commentOnIssue(
           repo,
           issueNumber,
-          `${marker}was closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
+          `${marker}is closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
         );
       }
       yield* editIssueLabels(repo, issueNumber, {
@@ -176,11 +187,11 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             // lifecycle run, because the run may have stopped, finished, or never existed.
             const settledIssues = new Set<number>();
             for (const closedPr of filterRecentlyClosedPrs(
-              yield* listClosedUnmergedPrs(policy.repo, 30),
+              yield* listClosedUnmergedPrs(policy.repo, 50),
               Date.now(),
             )) {
               for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
-                policy.repo,
+                policy,
                 closedPr,
                 "CLOSED",
               )) {
@@ -213,7 +224,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                   endedPrs.set(prNum, endedPr);
                   if (endedPr && endedPr.state !== "OPEN") {
                     for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
-                      policy.repo,
+                      policy,
                       endedPr,
                       endedPr.state === "MERGED" ? "MERGED" : "CLOSED",
                     )) {

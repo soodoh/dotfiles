@@ -158,7 +158,20 @@ export interface ClosedPrSummary {
   readonly url: string;
   readonly body: string;
   readonly headRefName: string;
+  readonly author: string;
+  readonly isCrossRepository: boolean;
   readonly closedAt: string;
+}
+
+/** Issues a PR claims, by the same rules as `prLinksIssue`: closing keywords, `issue-N` or a trailing `/N` branch. */
+export function extractLinkedIssueNumbers(pr: {
+  readonly body: string;
+  readonly headRefName: string;
+}): ReadonlyArray<number> {
+  const numbers = new Set(extractClosingIssueNumbers(pr.body));
+  const fromBranch = /issue-(\d+)(?!\d)/.exec(pr.headRefName) ?? /\/(\d+)$/.exec(pr.headRefName);
+  if (fromBranch) numbers.add(Number(fromBranch[1]));
+  return [...numbers];
 }
 
 /**
@@ -1174,8 +1187,9 @@ export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhP
   });
 }
 
-/** Most recently updated first, so a long-lived PR merged just now is not pushed out by newer PRs. */
-const RECENTLY_UPDATED_FIRST = "sort:updated-desc";
+// These listings back race guards, so they use `gh pr list` without `--search`: the search index lags
+// behind merges and closes by seconds to minutes (longer than the races) and is rate-limited per minute.
+// The list API orders by creation, newest first, which covers PRs from the current stretch of work.
 
 export function listRecentMergedPrs(
   repo: string,
@@ -1197,8 +1211,6 @@ export function listRecentMergedPrs(
       repo,
       "--state",
       "merged",
-      "--search",
-      RECENTLY_UPDATED_FIRST,
       "--limit",
       String(limit),
       "--json",
@@ -1232,6 +1244,8 @@ export function listClosedUnmergedPrs(
         readonly url: string;
         readonly body?: string | null;
         readonly headRefName?: string | null;
+        readonly author?: { readonly login?: string } | null;
+        readonly isCrossRepository?: boolean | null;
         readonly closedAt?: string | null;
         readonly mergedAt?: string | null;
       }>
@@ -1242,12 +1256,10 @@ export function listClosedUnmergedPrs(
       repo,
       "--state",
       "closed",
-      "--search",
-      `${RECENTLY_UPDATED_FIRST} is:unmerged`,
       "--limit",
       String(limit),
       "--json",
-      "number,url,body,headRefName,closedAt,mergedAt",
+      "number,url,body,headRefName,author,isCrossRepository,closedAt,mergedAt",
     ]);
     return raw
       .filter((p) => !p.mergedAt)
@@ -1256,6 +1268,8 @@ export function listClosedUnmergedPrs(
         url: p.url,
         body: p.body ?? "",
         headRefName: p.headRefName ?? "",
+        author: p.author?.login ?? "",
+        isCrossRepository: p.isCrossRepository ?? true,
         closedAt: p.closedAt ?? "",
       }));
   });
@@ -1558,6 +1572,28 @@ export function waitForChecksRegistration(ms = 20_000): T3WorkflowTypes.Effect<v
   return Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 }
 
+/**
+ * Whether local `branch` was ever at `sha`: it still contains it, or its reflog shows it was there
+ * before a rebase or amend. A fix that ran in a stale worktree never saw `sha`, so replacing the
+ * remote with it would drop whatever `sha` added; such pushes stay fast-forward only.
+ */
+function branchStartedFrom(
+  projectPath: string,
+  branch: string,
+  sha: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const ancestor = yield* runGit(projectPath, ["merge-base", "--is-ancestor", sha, branch], {
+      allowFailure: true,
+    });
+    if (ancestor.exitCode === 0) return true;
+    const reflog = yield* runGit(projectPath, ["reflog", "show", "--format=%H", `refs/heads/${branch}`], {
+      allowFailure: true,
+    });
+    return reflog.exitCode === 0 && reflog.stdout.split("\n").some((line) => line.trim() === sha);
+  });
+}
+
 export function pushAndCreatePr(
   policy: RepoPolicy,
   input: {
@@ -1594,7 +1630,9 @@ export function pushAndCreatePr(
       if (remoteSha !== headSha) {
         // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
         const lease =
-          input.expectedRemoteSha && isWorkflowOwnedBranch(remoteBranch)
+          input.expectedRemoteSha &&
+          isWorkflowOwnedBranch(remoteBranch) &&
+          (yield* branchStartedFrom(policy.projectPath, input.branch, input.expectedRemoteSha))
             ? [`--force-with-lease=${remoteRef}:${input.expectedRemoteSha}`]
             : [];
         yield* runGit(policy.projectPath, [
