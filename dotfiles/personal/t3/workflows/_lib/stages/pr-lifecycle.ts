@@ -9,6 +9,7 @@ import {
   isRenovateBot,
   isTrustedIssueAuthor,
   isTrustedPrAuthor,
+  ISSUE_CLAIM_LABELS,
   type RepoPolicy,
   WORKFLOW_LABELS,
 } from "../config.ts";
@@ -30,9 +31,11 @@ import {
   isPrDiffEmpty,
   listOpenIssues,
   listRecentMergedPrs,
+  mergePrAtHead,
   prepareReviewWorktree,
   pushAndCreatePr,
   tryGetIssueRelations,
+  tryViewPr,
   viewIssue,
   viewIssueWithComments,
   viewPr,
@@ -46,6 +49,7 @@ import {
 } from "../prompts.ts";
 import type { ProviderRouteId } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
+import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
   isActiveStatus,
@@ -199,6 +203,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           if (!policy) return;
           yield* cleanupRunReviewWorktrees(policy, payload.prNumber, end.id);
           if (end.outcome !== "stopped") return;
+          // The dispatcher leaves an executing run's issues alone, and by the time the run stops (often
+          // after a long agent step) its closed PR may have aged out of the dispatcher's window. So any
+          // stop with the PR closed hands its issues to a human here, best-effort like the dispatcher.
+          const endedPr = yield* tryViewPr(policy.repo, payload.prNumber);
+          if (endedPr?.state === "CLOSED") {
+            yield* releaseLinkedIssuesOfEndedPr(policy, endedPr, "CLOSED");
+          }
           yield* recordRunNote(policy.id, {
             runId: end.id,
             repo: policy.repo,
@@ -381,11 +392,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   if (issue.state !== "OPEN") continue;
                   if (supersededBy) {
                     yield* editIssueLabels(policy.repo, issueNum, {
-                      remove: [
-                        WORKFLOW_LABELS.readyForAgent,
-                        WORKFLOW_LABELS.agentWorking,
-                        WORKFLOW_LABELS.agentWaiting,
-                      ],
+                      remove: ISSUE_CLAIM_LABELS,
                     });
                     yield* closeIssue(
                       policy.repo,
@@ -509,6 +516,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 body: pr.body,
                 existingPrNumber: pr.number,
                 targetBranch: pr.headRefName,
+                expectedRemoteSha: pr.headRefOid,
               });
               yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                 runId: run.id,
@@ -594,6 +602,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 body: pr.body,
                 existingPrNumber: pr.number,
                 targetBranch: pr.headRefName,
+                expectedRemoteSha: pr.headRefOid,
               });
               yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                 runId: run.id,
@@ -795,6 +804,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   body: pr.body,
                   existingPrNumber: pr.number,
                   targetBranch: pr.headRefName,
+                  expectedRemoteSha: pr.headRefOid,
                 });
                 yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                   runId: run.id,
@@ -898,6 +908,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   body: pr.body,
                   existingPrNumber: pr.number,
                   targetBranch: pr.headRefName,
+                  expectedRemoteSha: pr.headRefOid,
                 });
                 yield* store.entry(activeShaKey, ActivePrShaSchema).set({
                   runId: run.id,
@@ -913,20 +924,35 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         // 7. Squash-merge PR and trigger post-merge cleanup + unblock!
-        const stateBeforeMerge = yield* step(
-          `verify-open-before-merge-${round}`,
-          { returns: Schema.String },
-          getPrState(policy.repo, payload.prNumber),
+        const beforeMerge = yield* step(
+          `verify-before-merge-${round}`,
+          {
+            returns: Schema.Struct({ state: Schema.String, headSha: Schema.String }),
+            retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
+          },
+          Effect.gen(function* () {
+            const latest = yield* viewPr(policy.repo, payload.prNumber);
+            return { state: latest.state, headSha: latest.headRefOid };
+          }),
         );
-        if (stateBeforeMerge === "CLOSED") {
+        if (beforeMerge.state === "CLOSED") {
           return yield* stop(`PR #${pr.number} was closed externally`);
         }
 
-        if (stateBeforeMerge !== "MERGED") {
+        if (beforeMerge.state !== "MERGED") {
+          // Merge only the head this round reviewed: a push after review (or while the PR was a draft,
+          // which the dispatcher ignores) gets its own review instead of riding along on this approval.
+          const stopHeadMoved = (headSha: string, when: string) =>
+            stop(
+              `PR #${pr.number} head moved from ${inspection.headSha.slice(0, 8)} to ${headSha.slice(0, 8)} ${when}; not merging unreviewed changes`,
+            );
+          if (beforeMerge.headSha !== inspection.headSha) {
+            return yield* stopHeadMoved(beforeMerge.headSha, "after review");
+          }
           const mergeAttempt = yield* step.try(
             `merge-pr-${round}`,
             { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-            pullRequests.act(prRef, "merge", { mergeMethod: "squash" }),
+            mergePrAtHead(policy.repo, pr.number, inspection.headSha),
           );
 
           if (mergeAttempt.outcome === "failed") {
@@ -939,6 +965,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               return yield* stop(`PR #${pr.number} was closed externally`);
             }
             if (afterMergeErr.state !== "MERGED") {
+              // --match-head-commit refuses a head that moved after the check above.
+              if (afterMergeErr.headRefOid !== inspection.headSha) {
+                return yield* stopHeadMoved(afterMergeErr.headRefOid, "during merge");
+              }
               if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
                 continue;
               }
@@ -961,11 +991,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
             for (const issueNum of linkedNumbers) {
               yield* editIssueLabels(policy.repo, issueNum, {
-                remove: [
-                  WORKFLOW_LABELS.readyForAgent,
-                  WORKFLOW_LABELS.agentWorking,
-                  WORKFLOW_LABELS.agentWaiting,
-                ],
+                remove: ISSUE_CLAIM_LABELS,
               });
               yield* closeIssue(policy.repo, issueNum, "completed");
 
@@ -986,11 +1012,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 parent.allSubIssuesClosed
               ) {
                 yield* editIssueLabels(policy.repo, parent.number, {
-                  remove: [
-                    WORKFLOW_LABELS.readyForAgent,
-                    WORKFLOW_LABELS.agentWorking,
-                    WORKFLOW_LABELS.agentWaiting,
-                  ],
+                  remove: ISSUE_CLAIM_LABELS,
                 });
                 yield* closeIssue(
                   policy.repo,

@@ -56,6 +56,13 @@ export const WORKFLOW_LABELS = {
   tierStrong: "tier:strong",
 } as const;
 
+/** Labels that mark an issue as claimed for (or being worked by) an agent run; cleared when its work ends. */
+export const ISSUE_CLAIM_LABELS = [
+  WORKFLOW_LABELS.readyForAgent,
+  WORKFLOW_LABELS.agentWorking,
+  WORKFLOW_LABELS.agentWaiting,
+] as const;
+
 export function isStrongTier(labels: ReadonlyArray<string>): boolean {
   return labels.includes(WORKFLOW_LABELS.tierStrong);
 }

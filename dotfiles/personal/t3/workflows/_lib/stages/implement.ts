@@ -5,7 +5,9 @@ import {
   commentOnIssue,
   editIssueLabels,
   findOpenPrForIssue,
+  findRecentMergeClosingIssue,
   getIssueRelations,
+  listRecentMergedPrs,
   pushAndCreatePr,
   viewIssue,
 } from "../github.ts";
@@ -96,6 +98,11 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
         return yield* skip(`issue #${issue.number} already has agent-working label`);
       }
+      // A run can start after the issue was handed to a human (e.g. its PR was closed) or released.
+      // Only `ready-for-agent` makes it agent work; `ready-for-human` next to it is an operator's retry.
+      if (!issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
+        return yield* skip(`issue #${issue.number} is not labeled ${WORKFLOW_LABELS.readyForAgent}`);
+      }
       if (!isTrustedIssueAuthor(issue, policy)) {
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);
       }
@@ -127,6 +134,21 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       );
       if (existingPr) {
         return yield* skip(`open PR #${existingPr.number} already exists for #${issue.number}`);
+      }
+
+      // Right after a merge the issue is still open and ready but no open PR claims it, until
+      // GitHub or post-merge cleanup closes it. Don't redo work that was just merged.
+      const recentMerge = yield* step(
+        "check-recently-merged-pr",
+        { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
+        Effect.gen(function* () {
+          const merged = yield* listRecentMergedPrs(policy.repo, 50);
+          const found = findRecentMergeClosingIssue(merged, issue.number, Date.now());
+          return found ? { number: found.number, url: found.url } : null;
+        }),
+      );
+      if (recentMerge) {
+        return yield* skip(`#${issue.number} was just delivered by merged PR #${recentMerge.number}`);
       }
 
       yield* step(

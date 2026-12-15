@@ -6,14 +6,22 @@ import {
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
+  extractLinkedIssueNumbers,
   findOpenPrForIssue,
+  findRecentMergeClosingIssue,
   type GhIssueSummary,
-  getPrState,
+  type GhPrSummary,
+  filterRecentlyClosedPrs,
+  listClosedUnmergedPrs,
   listOpenIssues,
   listOpenPrs,
+  listRecentMergedPrs,
+  type MergedPrSummary,
   tryGetIssueRelations,
   tryLoadLiveTriageState,
+  tryViewPr,
 } from "../github.ts";
+import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
 
@@ -99,6 +107,102 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
             }
 
+            const repoPrRuns = registry.prLifecycle
+              ? yield* runs({
+                  workflow: registry.prLifecycle,
+                  keyPrefix: `pr/${policy.repo}#`,
+                  limit: 50,
+                })
+              : [];
+
+            // Settle ended PRs before any issue is dispatched below. A closed workflow PR still leaves
+            // its issue labeled ready-for-agent until this hands it to a human, and dispatching first
+            // would implement it again. Closed PRs are found by scanning recent closures, not via a
+            // lifecycle run, because the run may have stopped, finished, or never existed.
+            const heldIssues = new Set<number>();
+            const executingPrNumbers = new Set<number>();
+            for (const run of repoPrRuns) {
+              if (run.status !== "running") continue;
+              const prNum = parsePrNumberFromRunKey(run.key, policy.repo);
+              if (prNum) executingPrNumbers.add(prNum);
+            }
+            const openPrs = registry.prLifecycle ? yield* listOpenPrs(policy.repo, 50) : [];
+            for (const closedPr of filterRecentlyClosedPrs(
+              yield* listClosedUnmergedPrs(policy.repo, 50),
+              Date.now(),
+            )) {
+              // A run that is still executing may have closed its own PR as superseded and be about to
+              // close the issue as completed. Leave the issue alone, and keep it from being dispatched.
+              if (executingPrNumbers.has(closedPr.number)) {
+                // The listing already carries the body and branch, so this hold survives a failed
+                // `tryViewPr` below.
+                for (const issueNumber of extractLinkedIssueNumbers(closedPr)) {
+                  heldIssues.add(issueNumber);
+                }
+                continue;
+              }
+              for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
+                policy,
+                closedPr,
+                "CLOSED",
+              )) {
+                heldIssues.add(issueNumber);
+              }
+            }
+            // A run executing a long agent step only notices its PR ended afterwards, and that PR can
+            // age out of the closed-PR window first. Hold the issues of every executing run whose PR is
+            // no longer open until the run hands them off itself, however long that takes.
+            let holdAllReadyIssues = false;
+            const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
+            for (const prNum of executingPrNumbers) {
+              if (openPrNumbers.has(prNum)) continue;
+              const executingPr = yield* tryViewPr(policy.repo, prNum);
+              // Past the closed-PR window this lookup is the only hold, and a run key names no issue.
+              // Fail closed: dispatch nothing for this repo until a later poll can see the PR.
+              if (!executingPr) {
+                holdAllReadyIssues = true;
+                continue;
+              }
+              if (executingPr.state === "OPEN") continue;
+              for (const issueNumber of extractLinkedIssueNumbers(executingPr)) {
+                heldIssues.add(issueNumber);
+              }
+            }
+
+            if (registry.prLifecycle) {
+              // Cancel active/paused pr-lifecycle runs whose PR is no longer open (e.g. manually merged/closed).
+              const endedPrs = new Map<number, GhPrSummary | null>();
+              for (const activeRun of repoPrRuns) {
+                if (!isActiveStatus(activeRun.status)) continue;
+                // A run that is executing steps right now is usually merging, closing as superseded, or
+                // doing its own post-merge cleanup. It re-checks the PR state itself; cancelling it here
+                // would cut that cleanup short.
+                if (activeRun.status === "running") continue;
+                const prNum = parsePrNumberFromRunKey(activeRun.key, policy.repo);
+                if (!prNum || openPrNumbers.has(prNum)) continue;
+
+                let endedPr = endedPrs.get(prNum);
+                if (endedPr === undefined) {
+                  endedPr = yield* tryViewPr(policy.repo, prNum);
+                  endedPrs.set(prNum, endedPr);
+                  if (endedPr && endedPr.state !== "OPEN") {
+                    for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
+                      policy,
+                      endedPr,
+                      endedPr.state === "MERGED" ? "MERGED" : "CLOSED",
+                    )) {
+                      heldIssues.add(issueNumber);
+                    }
+                  }
+                }
+                if (endedPr && endedPr.state !== "OPEN") {
+                  yield* cancel(activeRun.id, `PR #${prNum} is ${endedPr.state}`);
+                  stalePrCancelled++;
+                }
+              }
+
+            }
+
             // 2. Issues ready for agent (`ready-for-agent`): specs -> to-tickets, tasks -> implement.
             const inFlightParentSpecs = yield* findInFlightToTicketsParents(policy.repo, registry);
 
@@ -109,7 +213,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               (issue) =>
                 issue.state === "OPEN" && issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
             );
+            let recentMergedPrs: ReadonlyArray<MergedPrSummary> | undefined;
             for (const issue of readyIssues) {
+              if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
@@ -128,6 +234,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
               const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
               if (existingPr) continue;
+              // Between a merge and the linked issue closing, no open PR claims the issue.
+              if (!recentMergedPrs) recentMergedPrs = yield* listRecentMergedPrs(policy.repo, 50);
+              if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
 
               if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
                 if (registry.toTickets) {
@@ -169,11 +278,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
             }
 
-            // 3. Open PRs: start per-head-SHA lifecycle, cancel superseded runs (respecting self-pushes!),
-            //    and cancel stale active/paused runs whose PR was externally merged or closed.
+            // 3. Open PRs: start per-head-SHA lifecycle and cancel superseded runs (respecting self-pushes!).
+            //    Stale runs of ended PRs were reconciled before step 2.
             if (registry.prLifecycle) {
-              const openPrs = yield* listOpenPrs(policy.repo, 50);
-              const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
               for (const pr of openPrs) {
                 if (pr.isDraft) continue;
 
@@ -220,29 +327,6 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                   },
                 );
                 prStarted++;
-              }
-
-              // Reconcile active/paused pr-lifecycle runs whose PR is no longer open (e.g. manually merged/closed).
-              const repoPrRuns = yield* runs({
-                workflow: registry.prLifecycle,
-                keyPrefix: `pr/${policy.repo}#`,
-                limit: 50,
-              });
-              const prStateCache = new Map<number, string>();
-              for (const activeRun of repoPrRuns) {
-                if (!isActiveStatus(activeRun.status)) continue;
-                const prNum = parsePrNumberFromRunKey(activeRun.key, policy.repo);
-                if (!prNum || openPrNumbers.has(prNum)) continue;
-
-                let state = prStateCache.get(prNum);
-                if (state === undefined) {
-                  state = yield* getPrState(policy.repo, prNum);
-                  prStateCache.set(prNum, state);
-                }
-                if (state && state !== "OPEN") {
-                  yield* cancel(activeRun.id, `PR #${prNum} is ${state}`);
-                  stalePrCancelled++;
-                }
               }
             }
           }

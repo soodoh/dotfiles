@@ -33,7 +33,7 @@ export interface GhPrSummary {
   readonly state: string;
   readonly isDraft: boolean;
   readonly author: string;
-  readonly isCrossRepository?: boolean;
+  readonly isCrossRepository: boolean;
   readonly headRefName: string;
   readonly headRefOid: string;
   readonly baseRefName: string;
@@ -148,7 +148,67 @@ export interface MergedPrSummary {
   readonly number: number;
   readonly url: string;
   readonly body: string;
+  readonly headRefName: string;
   readonly mergedAt: string;
+}
+
+/** A PR closed without merging. */
+export interface ClosedPrSummary {
+  readonly number: number;
+  readonly url: string;
+  readonly body: string;
+  readonly headRefName: string;
+  readonly author: string;
+  readonly isCrossRepository: boolean;
+  readonly closedAt: string;
+}
+
+/**
+ * Issues a PR may claim: closing keywords in its body, `issue-N` anywhere in its branch, or a
+ * trailing `/N` branch. Deliberately loose, for checks that only hold an issue back.
+ */
+export function extractLinkedIssueNumbers(pr: {
+  readonly body: string;
+  readonly headRefName: string;
+}): ReadonlyArray<number> {
+  const numbers = new Set(extractWorkflowPrIssueNumbers(pr));
+  for (const match of pr.headRefName.matchAll(/issue-(\d+)/g)) numbers.add(Number(match[1]));
+  return [...numbers];
+}
+
+/**
+ * Issues a workflow PR was opened for: closing keywords in its body, the `t3/issue-N-…` prefix of
+ * an implement branch, or a trailing `/N` branch. Strict enough to change those issues' labels: the
+ * rest of an implement branch is the issue's title, which can mention other issues.
+ */
+export function extractWorkflowPrIssueNumbers(pr: {
+  readonly body: string;
+  readonly headRefName: string;
+}): ReadonlyArray<number> {
+  const numbers = new Set(extractClosingIssueNumbers(pr.body));
+  const implemented = /^t3\/issue-(\d+)(?!\d)/.exec(pr.headRefName);
+  if (implemented) numbers.add(Number(implemented[1]));
+  const trailing = /\/(\d+)$/.exec(pr.headRefName);
+  if (trailing) numbers.add(Number(trailing[1]));
+  return [...numbers];
+}
+
+/**
+ * Whether a PR claims `issueNumber` by closing keyword in its body or by its branch name. Shared by
+ * the dispatcher's open, recently merged and recently closed PR lookups. Post-merge cleanup and
+ * `findSupersedingMergedPr` read closing keywords in the body only.
+ */
+export function prLinksIssue(
+  pr: { readonly body: string; readonly headRefName: string },
+  issueNumber: number,
+): boolean {
+  return extractLinkedIssueNumbers(pr).includes(issueNumber);
+}
+
+/** Whether `timestamp` is a valid ISO time within `windowMs` before `nowMs`. */
+function isWithinWindow(timestamp: string, nowMs: number, windowMs: number): boolean {
+  const ms = Date.parse(timestamp);
+  return Number.isFinite(ms) && nowMs - ms <= windowMs;
 }
 
 /**
@@ -169,6 +229,48 @@ export function findSupersedingMergedPr(
     if (best === null || candidate.mergedAt > best.mergedAt) best = candidate;
   }
   return best;
+}
+
+/**
+ * How long after a PR ends (merged or closed unmerged) the dispatcher still acts on it. For a merge,
+ * GitHub and post-merge cleanup close the issue within seconds, so this only has to outlast that.
+ */
+export const RECENT_PR_END_WINDOW_MS = 15 * 60_000;
+
+/**
+ * A PR merged within `windowMs` that claims `issueNumber` (see `prLinksIssue`). Between a merge and the issue
+ * closing, the issue still looks open and ready while no open PR claims it; callers use this to
+ * avoid re-implementing work that was just merged.
+ */
+export function findRecentMergeClosingIssue(
+  candidates: ReadonlyArray<MergedPrSummary>,
+  issueNumber: number,
+  nowMs: number,
+  windowMs = RECENT_PR_END_WINDOW_MS,
+): MergedPrSummary | null {
+  let best: MergedPrSummary | null = null;
+  for (const candidate of candidates) {
+    if (!isWithinWindow(candidate.mergedAt, nowMs, windowMs)) continue;
+    if (!prLinksIssue(candidate, issueNumber)) continue;
+    if (best === null || candidate.mergedAt > best.mergedAt) best = candidate;
+  }
+  return best;
+}
+
+/** PRs closed unmerged within `windowMs` of `nowMs`, newest first. */
+export function filterRecentlyClosedPrs(
+  candidates: ReadonlyArray<ClosedPrSummary>,
+  nowMs: number,
+  windowMs = RECENT_PR_END_WINDOW_MS,
+): ReadonlyArray<ClosedPrSummary> {
+  return candidates
+    .filter((candidate) => isWithinWindow(candidate.closedAt, nowMs, windowMs))
+    .sort((a, b) => b.closedAt.localeCompare(a.closedAt));
+}
+
+/** Branches the workflows create and own (implement PRs, fix worktrees). */
+export function isWorkflowOwnedBranch(branch: string): boolean {
+  return branch.startsWith("t3/");
 }
 
 function normalizeTicketTitle(title: string): string {
@@ -255,6 +357,9 @@ function normalizePr(raw: RawGhPr): GhPrSummary {
     labels: (raw.labels ?? []).map((l) => l.name),
   };
 }
+
+const PR_JSON_FIELDS =
+  "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels";
 
 const ISSUE_JSON_FIELDS = "number,title,body,url,state,author,labels,updatedAt,createdAt";
 
@@ -383,15 +488,30 @@ export function listIssueComments(
   });
 }
 
+/** Like `listIssueComments`, but a failed lookup yields null instead of failing the caller. */
+export function tryListIssueComments(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhComment> | null> {
+  return tryViewJson<{ readonly comments?: ReadonlyArray<RawGhComment> }, ReadonlyArray<GhComment>>(
+    "issue",
+    repo,
+    number,
+    "comments",
+    (raw) => normalizeComments(raw.comments),
+  );
+}
+
 function runGhWithMissingLabelCreation(
   repo: string,
   args: ReadonlyArray<string>,
   labels: ReadonlyArray<string>,
   errorContext: string,
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<ExecResult> {
   return Effect.gen(function* () {
     if (labels.length === 0) {
-      return yield* runGh(args);
+      return yield* runGh(args, { allowFailure: bestEffort });
     }
     const first = yield* runGh(args, { allowFailure: true });
     if (first.exitCode === 0) {
@@ -405,8 +525,9 @@ function runGhWithMissingLabelCreation(
           { allowFailure: true },
         );
       }
-      return yield* runGh(args);
+      return yield* runGh(args, { allowFailure: bestEffort });
     }
+    if (bestEffort) return first;
     return yield* Effect.fail(new Error(`${errorContext}: ${detail.trim()}`));
   });
 }
@@ -418,7 +539,9 @@ export function editIssueLabels(
     readonly add?: ReadonlyArray<string>;
     readonly remove?: ReadonlyArray<string>;
   },
-): T3WorkflowTypes.Effect<void> {
+  /** With `bestEffort`, a failed addition yields `false` instead of failing the caller. */
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
+): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
     const toRemove = [...new Set(options.remove ?? [])].filter((l) => l.length > 0);
     const toAdd = [...new Set(options.add ?? [])].filter((l) => l.length > 0);
@@ -433,23 +556,31 @@ export function editIssueLabels(
     if (toAdd.length > 0) {
       const addArgs = ["issue", "edit", String(number), "-R", repo];
       for (const label of toAdd) addArgs.push("--add-label", label);
-      yield* runGhWithMissingLabelCreation(
+      const added = yield* runGhWithMissingLabelCreation(
         repo,
         addArgs,
         toAdd,
         `Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}`,
+        { bestEffort },
       );
+      return added.exitCode === 0;
     }
+    return true;
   });
 }
 
+/** Comment on an issue. With `bestEffort`, a failed comment yields `false` instead of failing the caller. */
 export function commentOnIssue(
   repo: string,
   number: number,
   body: string,
-): T3WorkflowTypes.Effect<void> {
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
+): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
-    yield* runGh(["issue", "comment", String(number), "-R", repo, "--body", body]);
+    const res = yield* runGh(["issue", "comment", String(number), "-R", repo, "--body", body], {
+      allowFailure: bestEffort,
+    });
+    return res.exitCode === 0;
   });
 }
 
@@ -1043,10 +1174,48 @@ export function listOpenPrs(
       "--limit",
       String(limit),
       "--json",
-      "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      PR_JSON_FIELDS,
     ]);
     return raw.map(normalizePr);
   });
+}
+
+/** Run `gh <kind> view` and parse the result; a failed or empty lookup yields null instead of failing the caller. */
+function tryViewJson<Raw, T>(
+  kind: "pr" | "issue",
+  repo: string,
+  number: number,
+  fields: string,
+  normalize: (raw: Raw) => T,
+): T3WorkflowTypes.Effect<T | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh([kind, "view", String(number), "-R", repo, "--json", fields], {
+      allowFailure: true,
+    });
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      return normalize(JSON.parse(res.stdout) as Raw);
+    } catch {
+      return null;
+    }
+  });
+}
+
+export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
+  return tryViewJson<RawGhPr, GhPrSummary>("pr", repo, number, PR_JSON_FIELDS, normalizePr);
+}
+
+export function tryViewIssue(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<GhIssueSummary | null> {
+  return tryViewJson<RawGhIssue, GhIssueSummary>(
+    "issue",
+    repo,
+    number,
+    ISSUE_JSON_FIELDS,
+    normalizeIssue,
+  );
 }
 
 export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary> {
@@ -1058,11 +1227,15 @@ export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhP
       "-R",
       repo,
       "--json",
-      "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      PR_JSON_FIELDS,
     ]);
     return normalizePr(raw);
   });
 }
+
+// These listings back race guards, so they use `gh pr list` without `--search`: the search index lags
+// behind merges and closes by seconds to minutes (longer than the races) and is rate-limited per minute.
+// The list API orders by creation, newest first, which covers PRs from the current stretch of work.
 
 export function listRecentMergedPrs(
   repo: string,
@@ -1074,6 +1247,7 @@ export function listRecentMergedPrs(
         readonly number: number;
         readonly url: string;
         readonly body?: string | null;
+        readonly headRefName?: string | null;
         readonly mergedAt?: string | null;
       }>
     >([
@@ -1086,14 +1260,65 @@ export function listRecentMergedPrs(
       "--limit",
       String(limit),
       "--json",
-      "number,url,body,mergedAt",
+      "number,url,body,headRefName,mergedAt",
     ]);
-    return raw.map((p) => ({
-      number: p.number,
-      url: p.url,
-      body: p.body ?? "",
-      mergedAt: p.mergedAt ?? "",
-    }));
+    return raw
+      .map((p) => ({
+        number: p.number,
+        url: p.url,
+        body: p.body ?? "",
+        headRefName: p.headRefName ?? "",
+        mergedAt: p.mergedAt ?? "",
+      }))
+      .sort((a, b) => b.mergedAt.localeCompare(a.mergedAt));
+  });
+}
+
+/**
+ * PRs closed without merging, in the list API's order: by creation, newest first (a PR created long
+ * ago but closed just now can fall outside `limit`). `gh pr list --state closed` also returns
+ * merged PRs, so those are dropped here: a just-merged PR's issue is about to close and must not be
+ * handed to a human.
+ */
+export function listClosedUnmergedPrs(
+  repo: string,
+  limit: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<ClosedPrSummary>> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<
+      ReadonlyArray<{
+        readonly number: number;
+        readonly url: string;
+        readonly body?: string | null;
+        readonly headRefName?: string | null;
+        readonly author?: { readonly login?: string } | null;
+        readonly isCrossRepository?: boolean | null;
+        readonly closedAt?: string | null;
+        readonly mergedAt?: string | null;
+      }>
+    >([
+      "pr",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "closed",
+      "--limit",
+      String(limit),
+      "--json",
+      "number,url,body,headRefName,author,isCrossRepository,closedAt,mergedAt",
+    ]);
+    return raw
+      .filter((p) => !p.mergedAt)
+      .map((p) => ({
+        number: p.number,
+        url: p.url,
+        body: p.body ?? "",
+        headRefName: p.headRefName ?? "",
+        author: p.author?.login ?? "",
+        isCrossRepository: p.isCrossRepository ?? true,
+        closedAt: p.closedAt ?? "",
+      }));
   });
 }
 
@@ -1131,6 +1356,29 @@ export function getPrState(repo: string, number: number): T3WorkflowTypes.Effect
   });
 }
 
+/**
+ * Squash-merge a PR only if its head is still `headSha`, so a push that lands after review
+ * (or while the PR was a draft the dispatcher ignores) is never merged unreviewed.
+ */
+export function mergePrAtHead(
+  repo: string,
+  number: number,
+  headSha: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* runGh([
+      "pr",
+      "merge",
+      String(number),
+      "-R",
+      repo,
+      "--squash",
+      "--match-head-commit",
+      headSha,
+    ]);
+  });
+}
+
 export function listPrComments(
   repo: string,
   number: number,
@@ -1155,12 +1403,7 @@ export function findOpenPrForIssue(
 ): T3WorkflowTypes.Effect<GhPrSummary | null> {
   return Effect.gen(function* () {
     const prs = yield* listOpenPrs(repo, 50);
-    const match = prs.find(
-      (pr) =>
-        extractClosingIssueNumbers(pr.body).includes(issueNumber) ||
-        pr.headRefName.includes(`issue-${issueNumber}`) ||
-        pr.headRefName.endsWith(`/${issueNumber}`),
-    );
+    const match = prs.find((pr) => prLinksIssue(pr, issueNumber));
     return match ?? null;
   });
 }
@@ -1376,6 +1619,28 @@ export function waitForChecksRegistration(ms = 20_000): T3WorkflowTypes.Effect<v
   return Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 }
 
+/**
+ * Whether local `branch` rewrote history it once had at `sha`: it no longer contains `sha`, but its
+ * reflog shows it was there before a rebase or amend. A branch that still contains `sha` needs no
+ * force, and a fix from a stale worktree that never had `sha` must not replace it.
+ */
+function branchRewroteFrom(
+  projectPath: string,
+  branch: string,
+  sha: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const ancestor = yield* runGit(projectPath, ["merge-base", "--is-ancestor", sha, branch], {
+      allowFailure: true,
+    });
+    if (ancestor.exitCode === 0) return false;
+    const reflog = yield* runGit(projectPath, ["reflog", "show", "--format=%H", `refs/heads/${branch}`], {
+      allowFailure: true,
+    });
+    return reflog.exitCode === 0 && reflog.stdout.split("\n").some((line) => line.trim() === sha);
+  });
+}
+
 export function pushAndCreatePr(
   policy: RepoPolicy,
   input: {
@@ -1384,6 +1649,11 @@ export function pushAndCreatePr(
     readonly body: string;
     readonly existingPrNumber?: number;
     readonly targetBranch?: string;
+    /**
+     * PR head the fix started from. On workflow-owned branches the push may replace history
+     * (an agent that rebased or amended), but only while the remote still points here.
+     */
+    readonly expectedRemoteSha?: string;
   },
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string; readonly headSha: string }> {
   return Effect.gen(function* () {
@@ -1398,8 +1668,31 @@ export function pushAndCreatePr(
           new Error(`Refusing to push PR #${input.existingPrNumber} to protected branch '${remoteBranch}'`),
         );
       }
-      // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
-      yield* runGit(policy.projectPath, ["push", "origin", `${input.branch}:refs/heads/${remoteBranch}`]);
+      const remoteRef = `refs/heads/${remoteBranch}`;
+      const remoteHead = yield* runGit(policy.projectPath, ["ls-remote", "origin", remoteRef], {
+        allowFailure: true,
+      });
+      const remoteSha = remoteHead.exitCode === 0 ? (remoteHead.stdout.split(/\s+/)[0] ?? "") : "";
+      // A retried step whose earlier attempt already pushed has nothing left to do.
+      if (remoteSha !== headSha) {
+        // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
+        // A fast-forward needs no lease and lands on any newer head it builds on. Replacing history is
+        // allowed only on the workflow's own same-repo branches, and only while the remote is still
+        // the head the fix rewrote.
+        const lease =
+          input.expectedRemoteSha &&
+          !prBefore.isCrossRepository &&
+          isWorkflowOwnedBranch(remoteBranch) &&
+          (yield* branchRewroteFrom(policy.projectPath, input.branch, input.expectedRemoteSha))
+            ? [`--force-with-lease=${remoteRef}:${input.expectedRemoteSha}`]
+            : [];
+        yield* runGit(policy.projectPath, [
+          "push",
+          ...lease,
+          "origin",
+          `${input.branch}:${remoteRef}`,
+        ]);
+      }
       const pr = yield* viewPr(policy.repo, input.existingPrNumber);
       return { number: pr.number, url: pr.url, headSha };
     }
@@ -1678,5 +1971,7 @@ export function prepareReviewWorktree(
 }
 
 export function clearWorkingLabel(repo: string, issueNumber: number): T3WorkflowTypes.Effect<void> {
-  return editIssueLabels(repo, issueNumber, { remove: [WORKFLOW_LABELS.agentWorking] });
+  return Effect.gen(function* () {
+    yield* editIssueLabels(repo, issueNumber, { remove: [WORKFLOW_LABELS.agentWorking] });
+  });
 }
