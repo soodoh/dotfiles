@@ -45,6 +45,3 @@ mise.*.local.lock
 
 # Local git worktrees
 .worktrees/
-
-# Swift package manager build cache
-.build/

@@ -98,15 +98,10 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
         return yield* skip(`issue #${issue.number} already has agent-working label`);
       }
-      // A run can start after the issue was handed to a human (e.g. its PR was closed) or released;
-      // only an issue that is still ready for an agent may be implemented.
-      if (
-        !issue.labels.includes(WORKFLOW_LABELS.readyForAgent) ||
-        issue.labels.includes(WORKFLOW_LABELS.readyForHuman)
-      ) {
-        return yield* skip(
-          `issue #${issue.number} is not ready for an agent (needs ${WORKFLOW_LABELS.readyForAgent} without ${WORKFLOW_LABELS.readyForHuman})`,
-        );
+      // A run can start after the issue was handed to a human (e.g. its PR was closed) or released.
+      // Only `ready-for-agent` makes it agent work; `ready-for-human` next to it is an operator's retry.
+      if (!issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
+        return yield* skip(`issue #${issue.number} is not labeled ${WORKFLOW_LABELS.readyForAgent}`);
       }
       if (!isTrustedIssueAuthor(issue, policy)) {
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);

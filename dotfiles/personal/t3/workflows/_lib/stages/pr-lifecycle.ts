@@ -930,10 +930,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         if (beforeMerge.state !== "MERGED") {
           // Merge only the head this round reviewed: a push after review (or while the PR was a draft,
           // which the dispatcher ignores) gets its own review instead of riding along on this approval.
-          if (beforeMerge.headSha !== inspection.headSha) {
-            return yield* stop(
-              `PR #${pr.number} head moved from ${inspection.headSha.slice(0, 8)} to ${beforeMerge.headSha.slice(0, 8)} after review; not merging unreviewed changes`,
+          const stopHeadMoved = (headSha: string, when: string) =>
+            stop(
+              `PR #${pr.number} head moved from ${inspection.headSha.slice(0, 8)} to ${headSha.slice(0, 8)} ${when}; not merging unreviewed changes`,
             );
+          if (beforeMerge.headSha !== inspection.headSha) {
+            return yield* stopHeadMoved(beforeMerge.headSha, "after review");
           }
           const mergeAttempt = yield* step.try(
             `merge-pr-${round}`,
@@ -953,9 +955,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             if (afterMergeErr.state !== "MERGED") {
               // --match-head-commit refuses a head that moved after the check above.
               if (afterMergeErr.headRefOid !== inspection.headSha) {
-                return yield* stop(
-                  `PR #${pr.number} head moved from ${inspection.headSha.slice(0, 8)} to ${afterMergeErr.headRefOid.slice(0, 8)} during merge; not merging unreviewed changes`,
-                );
+                return yield* stopHeadMoved(afterMergeErr.headRefOid, "during merge");
               }
               if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
                 continue;

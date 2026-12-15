@@ -469,34 +469,6 @@ export function listIssueComments(
   });
 }
 
-/**
- * When `label` was added to an issue, as ISO times; null when the timeline could not be read.
- * Unlike `updatedAt`, this only moves when the label itself is added.
- */
-export function tryListLabelAddedTimes(
-  repo: string,
-  number: number,
-  label: string,
-): T3WorkflowTypes.Effect<ReadonlyArray<string> | null> {
-  return Effect.gen(function* () {
-    const res = yield* runGh(
-      [
-        "api",
-        `repos/${repo}/issues/${number}/events`,
-        "--paginate",
-        "--jq",
-        `.[] | select(.event == "labeled" and .label.name == ${JSON.stringify(label)}) | .created_at`,
-      ],
-      { allowFailure: true },
-    );
-    if (res.exitCode !== 0) return null;
-    return res.stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-  });
-}
-
 /** Like `listIssueComments`, but a failed lookup yields null instead of failing the caller. */
 export function tryListIssueComments(
   repo: string,
@@ -1628,11 +1600,11 @@ export function waitForChecksRegistration(ms = 20_000): T3WorkflowTypes.Effect<v
 }
 
 /**
- * Whether local `branch` was ever at `sha`: it still contains it, or its reflog shows it was there
- * before a rebase or amend. A fix that ran in a stale worktree never saw `sha`, so replacing the
- * remote with it would drop whatever `sha` added; such pushes stay fast-forward only.
+ * Whether local `branch` rewrote history it once had at `sha`: it no longer contains `sha`, but its
+ * reflog shows it was there before a rebase or amend. A branch that still contains `sha` needs no
+ * force, and a fix from a stale worktree that never had `sha` must not replace it.
  */
-function branchStartedFrom(
+function branchRewroteFrom(
   projectPath: string,
   branch: string,
   sha: string,
@@ -1641,7 +1613,7 @@ function branchStartedFrom(
     const ancestor = yield* runGit(projectPath, ["merge-base", "--is-ancestor", sha, branch], {
       allowFailure: true,
     });
-    if (ancestor.exitCode === 0) return true;
+    if (ancestor.exitCode === 0) return false;
     const reflog = yield* runGit(projectPath, ["reflog", "show", "--format=%H", `refs/heads/${branch}`], {
       allowFailure: true,
     });
@@ -1684,11 +1656,14 @@ export function pushAndCreatePr(
       // A retried step whose earlier attempt already pushed has nothing left to do.
       if (remoteSha !== headSha) {
         // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
+        // A fast-forward needs no lease and lands on any newer head it builds on. Replacing history is
+        // allowed only on the workflow's own same-repo branches, and only while the remote is still
+        // the head the fix rewrote.
         const lease =
           input.expectedRemoteSha &&
           !prBefore.isCrossRepository &&
           isWorkflowOwnedBranch(remoteBranch) &&
-          (yield* branchStartedFrom(policy.projectPath, input.branch, input.expectedRemoteSha))
+          (yield* branchRewroteFrom(policy.projectPath, input.branch, input.expectedRemoteSha))
             ? [`--force-with-lease=${remoteRef}:${input.expectedRemoteSha}`]
             : [];
         yield* runGit(policy.projectPath, [

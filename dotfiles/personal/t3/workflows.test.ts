@@ -3486,10 +3486,6 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
-  /** Issues whose timeline lookup fails. */
-  failEventsFor?: number[];
-  /** `labeled` timeline events per issue number. */
-  labelEvents?: Record<string, Array<{ label: string; createdAt: string }>>;
   linkedSubIssues?: Record<string, number[]>;
   relations: Record<
     string,
@@ -3794,19 +3790,6 @@ if (args[0] === "api" && args[1] === "graphql") {
 
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
-  const eventsMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)\\/events$/.exec(endpoint);
-  if (eventsMatch && (state.failEventsFor || []).includes(Number(eventsMatch[1]))) {
-    save();
-    process.stderr.write("timeline unavailable\\n");
-    process.exit(1);
-  }
-  if (eventsMatch) {
-    const events = (state.labelEvents || {})[eventsMatch[1]] || [];
-    const wanted = (getFlagValues("--jq")[0] || "").match(/label\\.name == "([^"]+)"/)?.[1];
-    save();
-    process.stdout.write(events.filter((e) => e.label === wanted).map((e) => e.createdAt + "\\n").join(""));
-    process.exit(0);
-  }
   const idMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)$/.exec(endpoint);
   if (idMatch) {
     save();
@@ -5900,6 +5883,14 @@ describe("t3 workflows merge races and ended PRs", () => {
       const caughtUp = git("rev-parse", "HEAD");
       await push("t3/fix-700", 700, "t3/issue-1-work", theirs);
       assert.equal(remoteHead("t3/issue-1-work"), caughtUp);
+      // A fix that merged a commit pushed after the run loaded the PR only adds history, so it lands.
+      git("checkout", "-q", "-b", "t3/other2", caughtUp);
+      const later = commit("later.txt");
+      git("push", "-q", "origin", "t3/other2:t3/issue-1-work");
+      git("checkout", "-q", "-B", "t3/fix-700", later);
+      const onTop = commit("fix.txt");
+      await push("t3/fix-700", 700, "t3/issue-1-work", caughtUp);
+      assert.equal(remoteHead("t3/issue-1-work"), onTop);
 
       // Branches the workflow does not own are never force-pushed.
       git("checkout", "-q", "-b", "feature/manual", "origin/main");
@@ -6028,7 +6019,7 @@ describe("t3 workflows merge races and ended PRs", () => {
     );
   });
 
-  it("hands a closed PR's issue to a human once, retries a half-finished hand-off, and respects a later retry", async () => {
+  it("hands a closed PR's issue to a human once, then treats ready-for-agent as a retry", async () => {
     const justNow = new Date(Date.now() - 60_000).toISOString();
     const handoffNotes = (comments: FakeGhState["comments"], issueNumber: number) =>
       comments.filter(
@@ -6038,100 +6029,65 @@ describe("t3 workflows merge races and ended PRs", () => {
       );
     const initial: FakeGhState = {
       nextIssueNumber: 100,
-      issues: {
-        "70": issueFixture(70, ["ready-for-agent"]),
-        // The comment landed but the label edit did not, so the issue still looks ready.
-        "71": { ...issueFixture(71, ["ready-for-agent"]), updatedAt: justNow },
-        // The comment landed but the label edit did not, and an unrelated change touched the issue
-        // well after that. It is still unfinished, not a person's retry.
-        "72": { ...issueFixture(72, ["ready-for-agent", "bug"]), updatedAt: new Date(Date.now() + 10 * 60_000).toISOString() },
-        // Handed off, but the timeline cannot be read right now, so a retry cannot be ruled out.
-        "73": issueFixture(73, ["ready-for-agent"]),
-      },
-      failEventsFor: [73],
-      prs: {
-        "610": prFixture(610, "CLOSED", 70, { closedAt: justNow }),
-        "611": prFixture(611, "CLOSED", 71, { closedAt: justNow }),
-        "612": prFixture(612, "CLOSED", 72, { closedAt: justNow }),
-        "613": prFixture(613, "CLOSED", 73, { closedAt: justNow }),
-      },
-      relations: {
-        "70": { openBlockers: [], subIssueCount: 0 },
-        "71": { openBlockers: [], subIssueCount: 0 },
-        "72": { openBlockers: [], subIssueCount: 0 },
-        "73": { openBlockers: [], subIssueCount: 0 },
-      },
-      comments: [
-        {
-          issueNumber: 71,
-          body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #611 was closed, so this issue moved on.`,
-          createdAt: justNow,
-        },
-        {
-          issueNumber: 72,
-          body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #612 was closed, so this issue moved on.`,
-          createdAt: justNow,
-        },
-        {
-          issueNumber: 73,
-          body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #613 was closed, so this issue moved on.`,
-          createdAt: justNow,
-        },
-      ],
+      issues: { "70": issueFixture(70, ["ready-for-agent"]) },
+      prs: { "610": prFixture(610, "CLOSED", 70, { closedAt: justNow }) },
+      relations: { "70": { openBlockers: [], subIssueCount: 0 } },
+      comments: [],
       calls: [],
     };
 
-    await withFakeWorkflowHarness(initial, {}, async ({ readGh, writeGh, startedRuns, runWorkflow }) => {
-      const registry: WorkflowRegistry = {
-        implement: { name: "implement", version: 1 },
-        prLifecycle: { name: "pr-lifecycle", version: 1 },
-      };
-      const dispatcher = registerDispatcherWorkflow(registry);
-      const poll = () =>
-        withOnlyRepoEnabled("openbudget", () =>
-          runWorkflow(dispatcher, { scheduledAt: new Date().toISOString() }),
+    await withFakeWorkflowHarness(
+      initial,
+      {
+        onAgentTry: () => {
+          throw new Error("implement agent reached");
+        },
+      },
+      async ({ readGh, writeGh, startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = {
+          implement: { name: "implement", version: 1 },
+          prLifecycle: { name: "pr-lifecycle", version: 1 },
+        };
+        const dispatcher = registerDispatcherWorkflow(registry);
+        const poll = () =>
+          withOnlyRepoEnabled("openbudget", () =>
+            runWorkflow(dispatcher, { scheduledAt: new Date().toISOString() }),
+          );
+        const implementedIssues = () =>
+          startedRuns
+            .filter((r) => r.workflow === "implement")
+            .map((r) => (r.payload as { issueNumber: number }).issueNumber);
+
+        await poll();
+        let state = readGh();
+        assert.deepEqual(state.issues["70"]!.labels, ["ready-for-human"]);
+        assert.equal(handoffNotes(state.comments, 70).length, 1);
+        assert.deepEqual(implementedIssues(), []);
+
+        // Polling again changes nothing.
+        await poll();
+        state = readGh();
+        assert.deepEqual(state.issues["70"]!.labels, ["ready-for-human"]);
+        assert.equal(handoffNotes(state.comments, 70).length, 1);
+        assert.deepEqual(implementedIssues(), []);
+
+        // A person follows the hand-off comment and adds ready-for-agent next to ready-for-human.
+        state.issues["70"]!.labels = ["ready-for-human", "ready-for-agent"];
+        writeGh(state);
+        await poll();
+        state = readGh();
+        assert.deepEqual(state.issues["70"]!.labels.sort(), ["ready-for-agent", "ready-for-human"]);
+        assert.equal(handoffNotes(state.comments, 70).length, 1);
+        assert.deepEqual(implementedIssues(), [70]);
+
+        // The dispatched run gets past preflight and starts implementing.
+        const implement = registerImplementWorkflow(registry);
+        await assert.rejects(
+          () => runWorkflow(implement, { repo: "soodoh/openbudget", issueNumber: 70, reason: "retry" }),
+          /implement agent reached/,
         );
-
-      await poll();
-      let state = readGh();
-      assert.deepEqual(state.issues["70"]!.labels, ["ready-for-human"]);
-      assert.equal(handoffNotes(state.comments, 70).length, 1);
-      // The retry finishes the label change without commenting a second time.
-      assert.deepEqual(state.issues["71"]!.labels, ["ready-for-human"]);
-      assert.equal(handoffNotes(state.comments, 71).length, 1);
-      assert.deepEqual(state.issues["72"]!.labels.sort(), ["bug", "ready-for-human"]);
-      assert.equal(handoffNotes(state.comments, 72).length, 1);
-      // An unreadable timeline changes nothing and dispatches nothing; it is retried next poll.
-      assert.deepEqual(state.issues["73"]!.labels, ["ready-for-agent"]);
-      assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
-
-      // Polling again changes nothing.
-      await poll();
-      state = readGh();
-      assert.equal(handoffNotes(state.comments, 70).length, 1);
-      assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
-
-      // A person follows the hand-off comment and adds ready-for-agent next to ready-for-human.
-      state.issues["70"]!.labels = ["ready-for-human", "ready-for-agent"];
-      state.issues["70"]!.updatedAt = new Date(Date.now() + 10 * 60_000).toISOString();
-      state.labelEvents = {
-        "70": [{ label: "ready-for-agent", createdAt: new Date(Date.now() + 10 * 60_000).toISOString() }],
-      };
-      writeGh(state);
-      const implementedIssues = () =>
-        startedRuns
-          .filter((r) => r.workflow === "implement")
-          .map((r) => (r.payload as { issueNumber: number }).issueNumber);
-      await poll();
-      state = readGh();
-      // ready-for-human is what implement refuses, so it is cleared before anything dispatches.
-      assert.deepEqual(state.issues["70"]!.labels, ["ready-for-agent"]);
-      assert.equal(handoffNotes(state.comments, 70).length, 1);
-      assert.deepEqual(implementedIssues(), []);
-      await poll();
-      assert.deepEqual(readGh().issues["70"]!.labels, ["ready-for-agent"]);
-      assert.deepEqual(implementedIssues(), [70]);
-    });
+      },
+    );
   });
 
   it("leaves a closed PR's issue to its still-executing run and keeps one bad issue from failing the poll", async () => {
@@ -6191,12 +6147,11 @@ describe("t3 workflows merge races and ended PRs", () => {
     );
   });
 
-  it("makes implement skip issues a human owns or that a PR just delivered", async () => {
+  it("makes implement skip issues only a human owns or that a PR just delivered", async () => {
     const justNow = new Date(Date.now() - 60_000).toISOString();
     const initial: FakeGhState = {
       nextIssueNumber: 100,
       issues: {
-        "80": issueFixture(80, ["ready-for-agent", "ready-for-human"]),
         "81": issueFixture(81, ["ready-for-human"]),
         "82": issueFixture(82, ["ready-for-agent"]),
       },
@@ -6205,7 +6160,6 @@ describe("t3 workflows merge races and ended PRs", () => {
         "620": prFixture(620, "MERGED", 82, { body: "", mergedAt: justNow }),
       },
       relations: {
-        "80": { openBlockers: [], subIssueCount: 0 },
         "81": { openBlockers: [], subIssueCount: 0 },
         "82": { openBlockers: [], subIssueCount: 0 },
       },
@@ -6215,7 +6169,7 @@ describe("t3 workflows merge races and ended PRs", () => {
 
     await withFakeWorkflowHarness(initial, {}, async ({ readGh, runWorkflow }) => {
       const implement = registerImplementWorkflow({ implement: { name: "implement", version: 1 } });
-      for (const issueNumber of [80, 81, 82]) {
+      for (const issueNumber of [81, 82]) {
         const res = await runWorkflow(implement, { repo: "soodoh/openbudget", issueNumber, reason: "test" });
         assert.equal(res.outcome, "skipped", `issue ${issueNumber}`);
       }

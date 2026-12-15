@@ -25,7 +25,6 @@ import {
   type MergedPrSummary,
   tryGetIssueRelations,
   tryListIssueComments,
-  tryListLabelAddedTimes,
   tryLoadLiveTriageState,
   tryViewIssue,
   tryViewPr,
@@ -47,9 +46,8 @@ const MAX_LINKED_ISSUES_PER_PR = 5;
  * Every GitHub call is best-effort, so one issue that cannot be updated (locked, deleted, rate
  * limited) never fails the poll that also dispatches every other repo's work.
  *
- * The comment goes first and is posted once per PR: a failed label edit is retried on the next
- * poll without a second comment, and a person re-adding `ready-for-agent` after the hand-off is
- * respected: `ready-for-human` is cleared and the issue is dispatched normally.
+ * The hand-off happens once per PR: after its comment exists, a person re-adding `ready-for-agent`
+ * is a retry, and the issue is dispatched like any other retried escalation.
  */
 function releaseLinkedIssuesOfEndedPr(
   policy: RepoPolicy,
@@ -87,56 +85,26 @@ function releaseLinkedIssuesOfEndedPr(
         held.push(issueNumber);
         continue;
       }
-      const handoffComment = comments.find((comment) => comment.body.startsWith(marker));
-      if (handoffComment) {
-        // A `ready-for-agent` added after the hand-off is the retry its comment offered. Only that
-        // label event counts: `updatedAt` also moves on unrelated comments and label changes.
-        const readdedTimes = yield* tryListLabelAddedTimes(
-          repo,
-          issueNumber,
-          WORKFLOW_LABELS.readyForAgent,
-        );
-        // Without the timeline a retry cannot be told from an unfinished hand-off, and guessing
-        // wrong would undo the operator's retry, so wait for the next poll.
-        if (readdedTimes === null) {
-          held.push(issueNumber);
-          continue;
-        }
-        const commentedMs = Date.parse(handoffComment.createdAt);
-        if (readdedTimes.some((time) => Date.parse(time) > commentedMs)) {
-          // The operator retried as the comment asked, but the hand-off's own `ready-for-human` is
-          // still there and implement refuses issues that carry it. Clear it, and let the next poll
-          // dispatch once the issue is plainly ready for an agent.
-          if (issue.labels.includes(WORKFLOW_LABELS.readyForHuman)) {
-            yield* editIssueLabels(
-              repo,
-              issueNumber,
-              { remove: [WORKFLOW_LABELS.readyForHuman] },
-              { bestEffort: true },
-            );
-            held.push(issueNumber);
-          }
-          continue;
-        }
-      } else {
-        const commented = yield* commentOnIssue(
-          repo,
-          issueNumber,
-          `${marker}is closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
-          { bestEffort: true },
-        );
-        if (!commented) {
-          held.push(issueNumber);
-          continue;
-        }
-      }
-      yield* editIssueLabels(
+      // One hand-off per PR. Once its comment exists, a `ready-for-agent` on the issue is the retry
+      // that comment offers, so the issue is dispatched as usual.
+      if (comments.some((comment) => comment.body.startsWith(marker))) continue;
+
+      // Add before removing, so a failure part-way leaves the issue held rather than re-implemented.
+      held.push(issueNumber);
+      const handedOff = yield* editIssueLabels(
         repo,
         issueNumber,
-        { add: [WORKFLOW_LABELS.readyForHuman], remove: claimed },
+        { add: [WORKFLOW_LABELS.readyForHuman] },
         { bestEffort: true },
       );
-      held.push(issueNumber);
+      if (!handedOff) continue;
+      yield* editIssueLabels(repo, issueNumber, { remove: claimed }, { bestEffort: true });
+      yield* commentOnIssue(
+        repo,
+        issueNumber,
+        `${marker}is closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
+        { bestEffort: true },
+      );
     }
     return held;
   });
