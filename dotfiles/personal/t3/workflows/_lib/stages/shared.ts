@@ -149,6 +149,65 @@ export const WORKFLOW_RESUME_AFTER: ReadonlyArray<string> = [
 ];
 
 const MAX_RATE_LIMIT_AGENT_RETRIES = 2;
+const DEFAULT_AGENT_TIMEOUT = "45 minutes";
+const DEFAULT_ANTIGRAVITY_QUIET_MS = 5 * 60_000;
+
+function parseDurationMs(duration: string): number | null {
+  const match =
+    /^(\d+(?:\.\d+)?)\s*(ms|millis|millisecond|milliseconds|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks)$/i.exec(
+      duration.trim(),
+    );
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = match[2].toLowerCase();
+  if (unit === "w" || unit.startsWith("week")) return Math.round(amount * 7 * 86_400_000);
+  if (unit === "d" || unit.startsWith("day")) return Math.round(amount * 86_400_000);
+  if (unit === "h" || unit.startsWith("hr") || unit.startsWith("hour")) {
+    return Math.round(amount * 3_600_000);
+  }
+  if (unit === "m" || unit.startsWith("min")) return Math.round(amount * 60_000);
+  if (unit === "ms" || unit.startsWith("milli")) return Math.round(amount);
+  return Math.round(amount * 1_000);
+}
+
+function providerRouteIdOf(model: T3WorkflowTypes.AgentModel): ProviderRouteId | undefined {
+  if (model.instanceId === "claudeAgent" || model.instanceId === "antigravity") {
+    return model.instanceId;
+  }
+  return undefined;
+}
+
+/**
+ * Antigravity ACP caps `run_command` synchronous wait at 10s (`WaitMsBeforeAsync <= 10000`),
+ * waking the session across turns when backgrounded commands finish. Passing `quiet` tells
+ * T3 Code's `WorkflowAgentThreads.result` to wait for `run.output-submitted` across reactive
+ * wakeup turns (resetting on each wakeup turn and completing immediately once `t3_submit_output`
+ * is called) instead of firing an immediate `t3_submit_output` correction prompt on turn end.
+ *
+ * `Claude` runs omit `quiet` (both on fresh threads and continued threads tagged `claudeAgent`)
+ * so genuinely idle Claude turns receive immediate correction prompts. Clamp `quiet <= timeout / 4`
+ * so both correction retries still fit comfortably inside cumulative step `timeout`.
+ */
+export function resolveAgentQuiet(options: {
+  readonly timeout?: string;
+  readonly model?: T3WorkflowTypes.AgentModel;
+  readonly isContinuedThread?: boolean;
+  readonly threadProvider?: ProviderRouteId;
+}): string | undefined {
+  const needsBackgroundWakeGrace = options.isContinuedThread
+    ? options.threadProvider !== "claudeAgent"
+    : options.model?.instanceId === "antigravity";
+  if (!needsBackgroundWakeGrace) {
+    return undefined;
+  }
+  const timeoutMs = parseDurationMs(options.timeout ?? DEFAULT_AGENT_TIMEOUT);
+  const quietMs =
+    timeoutMs !== null
+      ? Math.max(1_000, Math.min(DEFAULT_ANTIGRAVITY_QUIET_MS, Math.floor(timeoutMs / 4)))
+      : DEFAULT_ANTIGRAVITY_QUIET_MS;
+  return formatSleepDuration(quietMs);
+}
 
 export interface IssueTargetPayload {
   readonly repo: string;
@@ -162,6 +221,7 @@ export interface PrTargetPayload {
   readonly prNumber: number;
   readonly headSha?: string;
   readonly implementThreadId?: string;
+  readonly implementProvider?: ProviderRouteId;
   readonly reason?: string;
 }
 
@@ -195,6 +255,7 @@ export function PrTargetPayloadSchema() {
     prNumber: Schema.Number,
     headSha: Schema.optional(Schema.String),
     implementThreadId: Schema.optional(Schema.String),
+    implementProvider: Schema.optional(Schema.Literals(["claudeAgent", "antigravity"])),
     reason: Schema.optional(Schema.String),
   });
 }
@@ -258,6 +319,19 @@ export interface BeforeAgentLaunchResult {
   readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
 }
 
+export type RunAgentResult<A> =
+  | {
+      readonly outcome: "done";
+      readonly value: A;
+      readonly thread: T3WorkflowTypes.AgentThread;
+      readonly provider?: ProviderRouteId;
+    }
+  | {
+      readonly outcome: "failed";
+      readonly reason: string;
+      readonly thread?: T3WorkflowTypes.AgentThread;
+    };
+
 export interface RunAgentBaseInput<A> {
   readonly name: string;
   readonly tier: ModelTier;
@@ -265,6 +339,7 @@ export interface RunAgentBaseInput<A> {
   readonly preferredProvider?: ProviderRouteId;
   readonly project?: string;
   readonly thread?: T3WorkflowTypes.AgentThread;
+  readonly threadProvider?: ProviderRouteId;
   readonly brief: string;
   readonly returns: T3WorkflowTypes.SchemaCodec<A>;
   readonly workspace?: T3WorkflowTypes.WorkspaceStrategy;
@@ -276,45 +351,58 @@ export interface RunAgentBaseInput<A> {
   readonly timeout?: string;
 }
 
+type SkippedAgentLaunch = { readonly outcome: "skipped"; readonly reason: string };
+
 export function runAgentWithFallback<A>(
   input: RunAgentBaseInput<A>,
-): T3WorkflowTypes.Effect<
-  | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
-  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
->;
+): T3WorkflowTypes.Effect<RunAgentResult<A>>;
 export function runAgentWithFallback<A>(
   input: RunAgentBaseInput<A> & {
     readonly beforeLaunch: (stepPrefix: string) => T3WorkflowTypes.Effect<BeforeAgentLaunchResult>;
   },
-): T3WorkflowTypes.Effect<
-  | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
-  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
-  | { readonly outcome: "skipped"; readonly reason: string }
->;
+): T3WorkflowTypes.Effect<RunAgentResult<A> | SkippedAgentLaunch>;
 export function runAgentWithFallback<A>(
   input: RunAgentBaseInput<A> & {
     readonly beforeLaunch?: (stepPrefix: string) => T3WorkflowTypes.Effect<BeforeAgentLaunchResult>;
   },
-): T3WorkflowTypes.Effect<
-  | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
-  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: T3WorkflowTypes.AgentThread }
-  | { readonly outcome: "skipped"; readonly reason: string }
-> {
+): T3WorkflowTypes.Effect<RunAgentResult<A> | SkippedAgentLaunch> {
   return Effect.gen(function* () {
     const { agent } = T3;
+    const timeout = input.timeout ?? DEFAULT_AGENT_TIMEOUT;
+
+    type ProviderTaggedAttempt = RunAgentResult<A> & { readonly provisioningFailed?: boolean };
+    const attachProvider = (
+      attempt:
+        | { readonly outcome: "done"; readonly value: A; readonly thread: T3WorkflowTypes.AgentThread }
+        | {
+            readonly outcome: "failed";
+            readonly reason: string;
+            readonly thread?: T3WorkflowTypes.AgentThread;
+            readonly provisioningFailed?: boolean;
+          },
+      provider: ProviderRouteId | undefined,
+    ): ProviderTaggedAttempt =>
+      attempt.outcome === "done" && provider !== undefined ? { ...attempt, provider } : attempt;
 
     // Continued threads keep their original model/project/modes; don't pass new-thread options.
     if (input.thread) {
-      let attempt = yield* agent.try(input.name, {
+      const continuedQuiet = resolveAgentQuiet({
+        timeout,
+        isContinuedThread: true,
+        threadProvider: input.threadProvider,
+      });
+      const continuedOptions = {
         thread: input.thread,
         brief: input.brief,
         returns: input.returns,
-        timeout: input.timeout ?? "45 minutes",
-      });
+        timeout,
+        ...(continuedQuiet !== undefined ? { quiet: continuedQuiet } : {}),
+      };
 
+      let attempt = yield* agent.try(input.name, continuedOptions);
       for (let retry = 1; retry <= MAX_RATE_LIMIT_AGENT_RETRIES; retry++) {
         if (attempt.outcome === "done" || !isQuotaOrRateLimitError(attempt.reason)) {
-          return attempt;
+          return attachProvider(attempt, input.threadProvider);
         }
         yield* waitForAvailableRoute({
           stepPrefix: `${input.name}-retry-${retry}`,
@@ -323,14 +411,9 @@ export function runAgentWithFallback<A>(
           preferredProvider: input.preferredProvider,
           minInitialSleepMs: QUOTA_RATE_LIMIT_COOLDOWN_MS,
         });
-        attempt = yield* agent.try(`${input.name}-retry-${retry}`, {
-          thread: input.thread,
-          brief: input.brief,
-          returns: input.returns,
-          timeout: input.timeout ?? "45 minutes",
-        });
+        attempt = yield* agent.try(`${input.name}-retry-${retry}`, continuedOptions);
       }
-      return attempt;
+      return attachProvider(attempt, input.threadProvider);
     }
 
     type FreshLaunchAttempt =
@@ -387,6 +470,7 @@ export function runAgentWithFallback<A>(
           };
         }
 
+        const quiet = resolveAgentQuiet({ timeout, model });
         const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
           brief: launch.brief,
@@ -397,7 +481,8 @@ export function runAgentWithFallback<A>(
           interactionMode: input.interactionMode,
           title: launch.title,
           issue: launch.issue,
-          timeout: input.timeout ?? "45 minutes",
+          timeout,
+          ...(quiet !== undefined ? { quiet } : {}),
         });
 
         // Clean up immediately when an attempt fails so rate-limit sleeps or quota timeouts never leak worktrees.
@@ -412,7 +497,11 @@ export function runAgentWithFallback<A>(
       });
 
     const runFreshAttempt = (stepPrefix: string, seed: string, minInitialSleepMs?: number) =>
-      Effect.gen(function* () {
+      Effect.gen(function* (): Generator<
+        T3WorkflowTypes.Effect<any, any, any>,
+        ProviderTaggedAttempt | SkippedAgentLaunch,
+        any
+      > {
         const route = yield* waitForAvailableRoute({
           stepPrefix,
           tier: input.tier,
@@ -444,14 +533,15 @@ export function runAgentWithFallback<A>(
           primaryAttempt.provisioningFailed ||
           !route.fallback
         ) {
-          return primaryAttempt;
+          return attachProvider(primaryAttempt, providerRouteIdOf(route.primary));
         }
 
-        return yield* launchFreshAgent(`${stepPrefix}-fallback`, route.fallback, {
+        const fallbackAttempt = yield* launchFreshAgent(`${stepPrefix}-fallback`, route.fallback, {
           brief,
           title: title ? `${title} (fallback)` : undefined,
           issue,
         });
+        return attachProvider(fallbackAttempt, providerRouteIdOf(route.fallback));
       });
 
     let attempt = yield* runFreshAttempt(input.name, input.seed);

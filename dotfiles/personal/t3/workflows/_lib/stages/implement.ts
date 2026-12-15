@@ -184,6 +184,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
 
       let result = implAttempt.value;
       let thread = implAttempt.thread;
+      let threadProvider = implAttempt.provider;
 
       // Handle interactive NeedsInfo directly in T3's Needs You inbox, then resume the same thread!
       if (result.outcome === "needs_info") {
@@ -230,7 +231,8 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             tier,
             seed: `${policy.repo}#${issue.number}:implement-resume`,
             thread,
-            brief: `Operator answered your question:\n\n> ${answer.value.reason}\n\nProceed with implementation on your current worktree branch, run verification checks, commit locally (do NOT push), and return the structured outcome.`,
+            threadProvider,
+            brief: `Operator answered your question:\n\n> ${answer.value.reason}\n\nProceed with implementation on your current worktree branch, run verification checks to completion (awaiting any background task wakeups before calling \`t3_submit_output\`), commit locally (do NOT push), and return the structured outcome.`,
             returns: ImplementOutcomeSchema,
             timeout: "60 minutes",
           }),
@@ -241,6 +243,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         }
         result = resumed.value;
         thread = resumed.thread;
+        threadProvider = resumed.provider ?? threadProvider;
       }
 
       if (result.outcome === "self_blocked") {
@@ -369,6 +372,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
                 prNumber: pr.number,
                 headSha: pr.headSha,
                 implementThreadId: thread.threadId,
+                ...(threadProvider !== undefined ? { implementProvider: threadProvider } : {}),
                 reason: "implement",
               },
               {

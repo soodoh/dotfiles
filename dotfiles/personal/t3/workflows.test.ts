@@ -36,6 +36,7 @@ import {
   needsAutoTriage,
   parsePrNumberFromRunKey,
   type RepoPolicy,
+  resolveTriageRole,
 } from "./workflows/_lib/config.ts";
 import {
   cleanupReviewWorktree,
@@ -45,6 +46,7 @@ import {
   extractGitHubActionsJobId,
   findBlockedPublishArtifacts,
   findSupersedingMergedPr,
+  findTicketWithSameTitle,
   inspectPrDiff,
   isCoreDumpPath,
   parseGitLsTreeSizes,
@@ -86,6 +88,8 @@ import { registerSweepWorkflow } from "./workflows/_lib/stages/sweep.ts";
 import {
   buildChildTicketLabels,
   extractParentSpecNumber,
+  findDuplicateDrafts,
+  findOpenSpecChildren,
   formatChildTicketBody,
   orderDraftTickets,
   registerToTicketsWorkflow,
@@ -522,6 +526,36 @@ describe("t3 workflows config & guardrails", () => {
     assert.match(reviewBrief, /`run_in_background: false`/);
     assert.match(reviewBrief, /Never end the turn while a sub-agent is running/);
     assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
+  });
+
+  it("gives shell-less review sub-agents the PR-head diff and spec, adding lockfile changes only for Renovate PRs", () => {
+    const pr = {
+      number: 177,
+      title: "chore(deps): update dependencies",
+      body: "Updates dependencies.",
+      url: "https://github.com/soodoh/openbudget/pull/177",
+      state: "OPEN",
+      isDraft: false,
+      author: "renovate[bot]",
+      isCrossRepository: false,
+      headRefName: "renovate/all",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const subAgentInputs = (isRenovate: boolean) => {
+      const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["bun.lock"], "", isRenovate);
+      return brief.slice(brief.indexOf("### Sub-agent Review Inputs"), brief.indexOf("### Visual & Snapshot Diffs"));
+    };
+    for (const section of [subAgentInputs(false), subAgentInputs(true)]) {
+      // The worktree is the PR head, so the diff must compare the base against HEAD.
+      assert.match(section, /scripts\/review-diff\.sh origin\/main HEAD/);
+      assert.match(section, /git diff origin\/main\.\.\.HEAD/);
+    }
+    assert.match(subAgentInputs(true), /lockfiles\.diff/);
+    assert.doesNotMatch(subAgentInputs(false), /lockfiles\.diff/);
   });
 
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
@@ -1250,6 +1284,84 @@ describe("t3 workflow prompt skill references", () => {
   }
 });
 
+describe("t3 workflows duplicate-ticket guards", () => {
+  const issue = (number: number, title: string, body: string, state = "OPEN") => ({
+    number,
+    title,
+    body,
+    url: `https://github.com/soodoh/openbudget/issues/${number}`,
+    state,
+    author: "soodoh",
+    labels: [],
+    updatedAt: "2026-12-14T00:00:00Z",
+    createdAt: "2026-12-14T00:00:00Z",
+  });
+
+  it("finds only open children of the same parent spec", () => {
+    const all = [
+      issue(421, "Slice 1: editable payee", "Body\n\nParent spec: #419"),
+      issue(426, "Slice 1: edit payee inline", "Body\n\nParent spec: #419"),
+      issue(430, "Other spec slice", "Body\n\nParent spec: #400"),
+      issue(431, "Closed slice", "Body\n\nParent spec: #419", "CLOSED"),
+      issue(419, "Spec", "mentions Parent spec: #419 inline"),
+      issue(440, "No footer", "see #419"),
+    ];
+    assert.equal(extractParentSpecNumber("x\n\nParent spec: #419\n"), 419);
+    assert.equal(extractParentSpecNumber("see #419"), null);
+    assert.deepEqual(
+      findOpenSpecChildren(all, 419).map((i) => i.number),
+      [421, 426],
+    );
+    assert.deepEqual(
+      findOpenSpecChildren(all, 419, 426).map((i) => i.number),
+      [421],
+    );
+  });
+
+  it("matches draft titles to existing tickets ignoring case and punctuation only", () => {
+    const existing = [{ number: 421, title: "Slice 1: Editable payee" }];
+    assert.equal(findTicketWithSameTitle("slice 1 - editable payee!", existing)?.number, 421);
+    assert.equal(findTicketWithSameTitle("Slice 2: Editable payee", existing), undefined);
+    assert.equal(findTicketWithSameTitle("!!!", existing), undefined);
+  });
+
+  it("reports which drafts duplicate an existing child so they can be surfaced", () => {
+    const existing = [{ number: 421, title: "Slice 1: Editable payee" }];
+    const dupes = findDuplicateDrafts(
+      [
+        { draftId: "D1", title: "slice 1 - editable payee" },
+        { draftId: "D2", title: "Slice 2: Delete payee" },
+      ],
+      existing,
+    );
+    assert.deepEqual([...dupes.keys()], ["D1"]);
+    assert.equal(dupes.get("D1")?.number, 421);
+  });
+
+  it("holds likely duplicates in needs-info without weakening the trust boundary", () => {
+    assert.equal(resolveTriageRole("ready-for-agent", true, []), "ready-for-agent");
+    assert.equal(resolveTriageRole("ready-for-agent", true, [421]), "needs-info");
+    assert.equal(resolveTriageRole("ready-for-agent", false, [421]), "ready-for-human");
+    assert.equal(resolveTriageRole("ready-for-human", true, [421]), "ready-for-human");
+    assert.equal(resolveTriageRole("wontfix", true, [421]), "wontfix");
+  });
+
+  it("surfaces existing tickets and PRs to the to-tickets and triage briefs", () => {
+    const policy = getRepoPolicy("openbudget")!;
+    const spec = issue(419, "Spec", "body");
+    const planBrief = buildToTicketsPlanBrief(policy, spec, [{ number: 421, title: "Slice 1" }]);
+    assert.match(planBrief, /- #421: Slice 1/);
+
+    const triageBrief = buildTriageBrief(policy, issue(426, "Slice 1 dup", "x"), true, {
+      siblings: [{ number: 421, title: "Slice 1" }],
+      openPrs: [{ number: 435, title: "feat: slice 1" }],
+      parentSpec: 419,
+    });
+    assert.match(triageBrief, /- #421: Slice 1/);
+    assert.match(triageBrief, /- #435: feat: slice 1/);
+  });
+});
+
 describe("t3 workflows routing & usage caps", () => {
   it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Carbon/Neon), and agy Claude", () => {
     const claude = ROUTE_CATALOG.find((r) => r.id === "claudeAgent")!;
@@ -1658,7 +1770,13 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(isQuotaOrRateLimitError("SyntaxError: unexpected token"), false);
   });
 
-  it("durably sleeps on quota exhaustion and retries mid-turn rate limits without pausing", () => {
+  const withMockT3Effect = (
+    fn: (ctx: {
+      readonly g: Record<string, unknown>;
+      readonly stringCodec: T3WorkflowTypes.SchemaCodec<string>;
+      readonly runSyncGen: <A>(effect: T3WorkflowTypes.Effect<A>) => A;
+    }) => void,
+  ) => {
     const schemaStub = createWorkflowSchemaStub();
     const g = globalThis as Record<string, unknown>;
     const previous = { T3: g.T3, Effect: g.Effect, Schema: g.Schema };
@@ -1666,8 +1784,8 @@ describe("t3 workflows routing & usage caps", () => {
 
     g.Schema = schemaStub;
     g.Effect = {
-      gen: (fn: () => Generator<unknown, unknown, unknown>) => ({
-        [Symbol.iterator]: () => fn(),
+      gen: (body: () => Generator<unknown, unknown, unknown>) => ({
+        [Symbol.iterator]: () => body(),
       }),
       tryPromise: () => ({}),
       fail: (err: unknown) => {
@@ -1676,6 +1794,18 @@ describe("t3 workflows routing & usage caps", () => {
     };
 
     try {
+      fn({
+        g,
+        stringCodec: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+        runSyncGen,
+      });
+    } finally {
+      Object.assign(g, previous);
+    }
+  };
+
+  it("durably sleeps on quota exhaustion and retries mid-turn rate limits without pausing", () => {
+    withMockT3Effect(({ g, stringCodec, runSyncGen }) => {
       // Scenario 1: exhausted on check 1 -> sleeps -> recovers on check 2 -> runs agent once.
       const events: string[] = [];
       const claimed = new Set<string>();
@@ -1731,7 +1861,7 @@ describe("t3 workflows routing & usage caps", () => {
           tier: "strong",
           seed: "openfit#1",
           brief: "test",
-          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+          returns: stringCodec,
         }),
       );
       assert.equal(res.outcome, "done");
@@ -1796,7 +1926,7 @@ describe("t3 workflows routing & usage caps", () => {
           tier: "strong",
           seed: "openfit#2",
           brief: "test",
-          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+          returns: stringCodec,
         }),
       );
       assert.equal(retryRes.outcome, "done");
@@ -1850,14 +1980,143 @@ describe("t3 workflows routing & usage caps", () => {
           tier: "standard",
           seed: "openfit#3",
           brief: "test",
-          returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+          returns: stringCodec,
         }),
       );
       assert.equal(nonQuotaRes.outcome, "failed");
       assert.deepEqual(nonQuotaEvents, ["step:triage-agent-route", "agent:triage-agent"]);
-    } finally {
-      Object.assign(g, previous);
-    }
+    });
+  });
+
+  it("defers t3_submit_output reminders via bounded quiet grace on Antigravity threads only", () => {
+    withMockT3Effect(({ g, stringCodec, runSyncGen }) => {
+      const recordedCalls: Array<{
+        readonly name: string;
+        readonly options: Record<string, unknown>;
+      }> = [];
+      let nextRoute: {
+        readonly primary: T3WorkflowTypes.AgentModel;
+        readonly fallback: T3WorkflowTypes.AgentModel | null;
+        readonly readings: ReadonlyArray<ProviderUsageReading>;
+      } = {
+        primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+        fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+        readings: [],
+      };
+
+      g.T3 = {
+        step: () => ({
+          [Symbol.iterator]: function* () {
+            return nextRoute;
+          },
+        }),
+        sleep: () => ({
+          [Symbol.iterator]: function* () {
+            return undefined;
+          },
+        }),
+        agent: {
+          try: (name: string, options: Record<string, unknown>) => {
+            recordedCalls.push({ name, options });
+            const shouldFailPrimary = name === "implement-agent";
+            return {
+              [Symbol.iterator]: function* () {
+                return shouldFailPrimary
+                  ? { outcome: "failed", reason: "primary provider error" }
+                  : { outcome: "done", value: "ok", thread: { threadId: "agy-thread-1" } };
+              },
+            };
+          },
+        },
+      };
+
+      // 1. Fresh Claude primary omits `quiet`, while Antigravity fallback gets 5-minute `quiet` and reports winning provider.
+      const fallbackRes = runSyncGen(
+        runAgentWithFallback({
+          name: "implement-agent",
+          tier: "standard",
+          seed: "openbudget#465",
+          project: "/repo/openbudget",
+          brief: "implement",
+          returns: stringCodec,
+          timeout: "60 minutes",
+        }),
+      );
+      assert.equal(fallbackRes.outcome, "done");
+      if (fallbackRes.outcome === "done") {
+        assert.equal(fallbackRes.provider, "antigravity");
+      }
+      assert.equal(recordedCalls.length, 2);
+      assert.equal(recordedCalls[0]?.name, "implement-agent");
+      assert.equal(recordedCalls[0]?.options.quiet, undefined);
+      assert.equal(recordedCalls[1]?.name, "implement-agent-fallback");
+      assert.equal(recordedCalls[1]?.options.quiet, "5 minutes");
+
+      // 2. Short timeouts clamp `quiet <= timeout / 4` across Effect duration units so 2 correction retries still fit.
+      nextRoute = {
+        primary: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+        fallback: null,
+        readings: [],
+      };
+      for (const [timeout, expectedQuiet] of [
+        ["20 minutes", "5 minutes"],
+        ["12 minutes", "3 minutes"],
+        ["5 minutes", "75 seconds"],
+        ["8m", "2 minutes"],
+      ] as const) {
+        recordedCalls.length = 0;
+        const res = runSyncGen(
+          runAgentWithFallback({
+            name: "short-stage",
+            tier: "standard",
+            seed: `openbudget#${timeout}`,
+            project: "/repo/openbudget",
+            brief: "check",
+            returns: stringCodec,
+            timeout,
+          }),
+        );
+        assert.equal(res.outcome, "done");
+        assert.equal(recordedCalls[0]?.options.quiet, expectedQuiet);
+      }
+
+      // 3. Continued Claude threads omit `quiet`; continued Antigravity (and legacy unrecorded) threads keep 5m `quiet`.
+      recordedCalls.length = 0;
+      const claudeResume = runSyncGen(
+        runAgentWithFallback({
+          name: "fix-ci-claude",
+          tier: "standard",
+          seed: "openbudget#465:ci:claude",
+          thread: { threadId: "claude-thread-1" },
+          threadProvider: "claudeAgent",
+          brief: "fix ci",
+          returns: stringCodec,
+          timeout: "45 minutes",
+        }),
+      );
+      assert.equal(claudeResume.outcome, "done");
+      assert.equal(recordedCalls[0]?.options.quiet, undefined);
+
+      for (const threadProvider of ["antigravity", undefined] as const) {
+        recordedCalls.length = 0;
+        const agyResume = runSyncGen(
+          runAgentWithFallback({
+            name: "fix-ci-agy",
+            tier: "standard",
+            seed: "openbudget#465:ci:agy",
+            thread: { threadId: "agy-thread-1" },
+            threadProvider,
+            brief: "fix ci",
+            returns: stringCodec,
+            timeout: "45 minutes",
+          }),
+        );
+        assert.equal(agyResume.outcome, "done");
+        assert.equal(recordedCalls[0]?.options.quiet, "5 minutes");
+        assert.equal(recordedCalls[0]?.options.model, undefined);
+        assert.equal(recordedCalls[0]?.options.project, undefined);
+      }
+    });
   });
 });
 
@@ -3023,7 +3282,7 @@ g.T3 = {
           return yield {
             __runPromise: async () => {
               if (name === "triage-agent") {
-                return { outcome: "done", value: { nextRole: "ready-for-human", isSpec: false, needsStrongModel: false, blockerIssueNumbers: [], summary: "ok", runNotes: "" }, thread: { threadId: "t-triage" } };
+                return { outcome: "done", value: { nextRole: "ready-for-human", isSpec: false, needsStrongModel: false, blockerIssueNumbers: [], likelyDuplicateOf: [], summary: "ok", runNotes: "" }, thread: { threadId: "t-triage" } };
               }
               if (name === "plan-tickets") {
                 return { outcome: "done", value: { summary: "ok", tickets: [], runNotes: "" }, thread: { threadId: "t-plan" } };
@@ -4030,6 +4289,9 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
         //    root child tickets inherit `blocked_by: #52` and do NOT start `implement` early.
         startedRuns.length = 0;
         const resetState = readGh();
+        // Close the first run's children; otherwise the rerun reuses them as duplicate slices.
+        resetState.issues["357"]!.state = "CLOSED";
+        resetState.issues["358"]!.state = "CLOSED";
         resetState.issues["53"]!.labels = ["enhancement", "spec", "ready-for-agent"];
         resetState.relations["53"] = { openBlockers: [], subIssueCount: 0 };
         writeGh(resetState);
@@ -4277,6 +4539,7 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
             thread: { threadId: "t-triage" },
             value: {
               nextRole: "ready-for-agent",
+              likelyDuplicateOf: [],
               isSpec: true,
               needsStrongModel: true,
               blockerIssueNumbers: [],
@@ -4686,6 +4949,7 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
             thread: { threadId: "t-triage-retry" },
             value: {
               nextRole: "ready-for-agent",
+              likelyDuplicateOf: [],
               isSpec: false,
               needsStrongModel: false,
               blockerIssueNumbers: [],
