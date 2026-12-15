@@ -9,6 +9,7 @@ import {
   isRenovateBot,
   isTrustedIssueAuthor,
   isTrustedPrAuthor,
+  ISSUE_CLAIM_LABELS,
   type RepoPolicy,
   WORKFLOW_LABELS,
 } from "../config.ts";
@@ -382,11 +383,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   if (issue.state !== "OPEN") continue;
                   if (supersededBy) {
                     yield* editIssueLabels(policy.repo, issueNum, {
-                      remove: [
-                        WORKFLOW_LABELS.readyForAgent,
-                        WORKFLOW_LABELS.agentWorking,
-                        WORKFLOW_LABELS.agentWaiting,
-                      ],
+                      remove: ISSUE_CLAIM_LABELS,
                     });
                     yield* closeIssue(
                       policy.repo,
@@ -918,35 +915,30 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         // 7. Squash-merge PR and trigger post-merge cleanup + unblock!
-        const stateBeforeMerge = yield* step(
-          `verify-open-before-merge-${round}`,
-          { returns: Schema.String },
-          getPrState(policy.repo, payload.prNumber),
+        const beforeMerge = yield* step(
+          `verify-before-merge-${round}`,
+          { returns: Schema.Struct({ state: Schema.String, headSha: Schema.String }) },
+          Effect.gen(function* () {
+            const latest = yield* viewPr(policy.repo, payload.prNumber);
+            return { state: latest.state, headSha: latest.headRefOid };
+          }),
         );
-        if (stateBeforeMerge === "CLOSED") {
+        if (beforeMerge.state === "CLOSED") {
           return yield* stop(`PR #${pr.number} was closed externally`);
         }
 
-        if (stateBeforeMerge !== "MERGED") {
+        if (beforeMerge.state !== "MERGED") {
           // Merge only the head this round reviewed: a push after review (or while the PR was a draft,
           // which the dispatcher ignores) gets its own review instead of riding along on this approval.
-          const headBeforeMerge = yield* step(
-            `verify-head-before-merge-${round}`,
-            { returns: Schema.String },
-            Effect.gen(function* () {
-              const latest = yield* viewPr(policy.repo, payload.prNumber);
-              return latest.headRefOid;
-            }),
-          );
-          if (headBeforeMerge !== pr.headRefOid) {
+          if (beforeMerge.headSha !== inspection.headSha) {
             return yield* stop(
-              `PR #${pr.number} head moved from ${pr.headRefOid.slice(0, 8)} to ${headBeforeMerge.slice(0, 8)} after review; not merging unreviewed changes`,
+              `PR #${pr.number} head moved from ${inspection.headSha.slice(0, 8)} to ${beforeMerge.headSha.slice(0, 8)} after review; not merging unreviewed changes`,
             );
           }
           const mergeAttempt = yield* step.try(
             `merge-pr-${round}`,
             { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-            mergePrAtHead(policy.repo, pr.number, pr.headRefOid),
+            mergePrAtHead(policy.repo, pr.number, inspection.headSha),
           );
 
           if (mergeAttempt.outcome === "failed") {
@@ -981,11 +973,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
             for (const issueNum of linkedNumbers) {
               yield* editIssueLabels(policy.repo, issueNum, {
-                remove: [
-                  WORKFLOW_LABELS.readyForAgent,
-                  WORKFLOW_LABELS.agentWorking,
-                  WORKFLOW_LABELS.agentWaiting,
-                ],
+                remove: ISSUE_CLAIM_LABELS,
               });
               yield* closeIssue(policy.repo, issueNum, "completed");
 
@@ -1006,11 +994,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 parent.allSubIssuesClosed
               ) {
                 yield* editIssueLabels(policy.repo, parent.number, {
-                  remove: [
-                    WORKFLOW_LABELS.readyForAgent,
-                    WORKFLOW_LABELS.agentWorking,
-                    WORKFLOW_LABELS.agentWaiting,
-                  ],
+                  remove: ISSUE_CLAIM_LABELS,
                 });
                 yield* closeIssue(
                   policy.repo,

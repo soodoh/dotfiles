@@ -3470,6 +3470,7 @@ interface FakeGhPrState {
   baseRefName: string;
   author: string;
   mergedAt?: string;
+  closedAt?: string;
 }
 
 interface FakeGhState {
@@ -3488,7 +3489,7 @@ interface FakeGhState {
       subIssueCount: number;
     }
   >;
-  comments: Array<{ issueNumber: number; body: string }>;
+  comments: Array<{ issueNumber: number; body: string; createdAt?: string }>;
   calls: Array<{ args: string[] }>;
 }
 
@@ -3586,7 +3587,16 @@ if (args[0] === "issue" && args[1] === "view") {
     process.stderr.write("issue not found\\n");
     process.exit(1);
   }
-  process.stdout.write(JSON.stringify(toRawIssue(iss)));
+  const comments = state.comments
+    .filter((c) => c.issueNumber === iss.number)
+    .map((c, i) => ({
+      id: "c" + i,
+      author: { login: "workflow" },
+      body: c.body,
+      createdAt: c.createdAt || iss.updatedAt,
+      url: iss.url + "#c" + i,
+    }));
+  process.stdout.write(JSON.stringify({ ...toRawIssue(iss), comments }));
   process.exit(0);
 }
 
@@ -3660,7 +3670,7 @@ if (args[0] === "issue" && args[1] === "edit") {
 if (args[0] === "issue" && args[1] === "comment") {
   const num = Number(args[2]);
   const body = getFlagValues("--body")[0] || "";
-  state.comments.push({ issueNumber: num, body });
+  state.comments.push({ issueNumber: num, body, createdAt: new Date().toISOString() });
   save();
   process.exit(0);
 }
@@ -3681,6 +3691,7 @@ function toRawPr(pr) {
     mergeable: "MERGEABLE",
     updatedAt: pr.mergedAt || "2026-12-13T12:00:00Z",
     mergedAt: pr.mergedAt || null,
+    closedAt: pr.closedAt || pr.mergedAt || null,
     labels: [],
   };
 }
@@ -5446,7 +5457,7 @@ describe("t3 workflows detached PR head review worktrees", () => {
         labels: [] as string[],
       };
 
-      const runPrReviewScenario = async (agentOutcome: "pass" | "failed") => {
+      const runPrReviewScenario = async (agentOutcome: "pass" | "failed" | "head-moved") => {
         const g = globalThis as Record<string, unknown>;
         const previousGlobals = {
           T3: g.T3,
@@ -5525,7 +5536,13 @@ describe("t3 workflows detached PR head review worktrees", () => {
               step: Object.assign(
                 (name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) => {
                   if (name === "load-pr-initial") return Eff.succeed(samplePr);
-                  if (name === "verify-open-before-merge-1") return Eff.succeed("MERGED");
+                  if (name === "verify-before-merge-1") {
+                    return Eff.succeed(
+                      agentOutcome === "head-moved"
+                        ? { state: "OPEN", headSha: "f".repeat(40) }
+                        : { state: "MERGED", headSha: prHeadSha },
+                    );
+                  }
                   if (name.endsWith("-route")) {
                     return Eff.succeed({
                       primary: { instanceId: "antigravity", model: "gemini-4-neon-high" },
@@ -5678,6 +5695,10 @@ describe("t3 workflows detached PR head review worktrees", () => {
       // Detached review worktree is cleaned up after passing review.
       assert.equal(fs.existsSync(passWorktreePath), false);
 
+      // A push that lands after review is never merged on the strength of that review.
+      const movedRun = await runPrReviewScenario("head-moved");
+      assert.match(movedRun.stoppedReason ?? "", /head moved .* after review/);
+
       // Even when review agent fails, the detached review worktree is cleaned up before stopping.
       const failedRun = await runPrReviewScenario("failed");
       assert.match(failedRun.stoppedReason ?? "", /review failed/);
@@ -5760,11 +5781,20 @@ describe("t3 workflows merge races and ended PRs", () => {
   it("treats an issue as delivered only while a PR closing it was merged moments ago", () => {
     const now = Date.parse("2026-12-14T12:00:00Z");
     const merged = [
-      { number: 10, url: "u10", body: "Closes #5", mergedAt: "2026-12-14T11:59:30Z" },
-      { number: 11, url: "u11", body: "Fixes #6", mergedAt: "2026-12-14T09:00:00Z" },
-      { number: 12, url: "u12", body: "Refs #7", mergedAt: "2026-12-14T11:59:30Z" },
+      { number: 10, url: "u10", body: "Closes #5", headRefName: "t3/a", mergedAt: "2026-12-14T11:59:30Z" },
+      { number: 11, url: "u11", body: "Fixes #6", headRefName: "t3/b", mergedAt: "2026-12-14T09:00:00Z" },
+      { number: 12, url: "u12", body: "Refs #7", headRefName: "t3/c", mergedAt: "2026-12-14T11:59:30Z" },
+      // Linked to #8 by branch name alone, the way findOpenPrForIssue links it while the PR is open.
+      { number: 13, url: "u13", body: "", headRefName: "t3/issue-8-work", mergedAt: "2026-12-14T11:59:00Z" },
     ];
     assert.equal(findRecentMergeClosingIssue(merged, 5, now)?.number, 10);
+    assert.equal(findRecentMergeClosingIssue(merged, 8, now)?.number, 13);
+    // The newest merge wins whatever order the list arrives in.
+    const twice = [
+      { ...merged[3]!, number: 14, mergedAt: "2026-12-14T11:58:00Z" },
+      merged[3]!,
+    ];
+    assert.equal(findRecentMergeClosingIssue(twice, 8, now)?.number, 13);
     // A reopened issue whose PR merged hours ago is ready for new work.
     assert.equal(findRecentMergeClosingIssue(merged, 6, now), null);
     // Mentioning an issue without a closing keyword does not deliver it.
@@ -5845,26 +5875,39 @@ describe("t3 workflows merge races and ended PRs", () => {
     const initial: FakeGhState = {
       nextIssueNumber: 100,
       issues: {
-        "61": issueFixture(61, ["ready-for-agent", "agent-working"]),
+        // implement leaves only ready-for-agent behind once its PR is open.
+        "61": issueFixture(61, ["ready-for-agent"]),
         "62": issueFixture(62, ["ready-for-agent"]),
         "63": issueFixture(63, ["ready-for-agent"]),
         "64": issueFixture(64, ["ready-for-agent"]),
+        "65": issueFixture(65, ["ready-for-agent"]),
+        "66": issueFixture(66, ["ready-for-agent"]),
+        "67": issueFixture(67, ["ready-for-agent"]),
       },
       prs: {
         // Closed by the operator while its run waited for merge approval.
-        "600": prFixture(600, "CLOSED", 61),
+        "600": prFixture(600, "CLOSED", 61, { closedAt: justNow }),
         // Merged moments ago; GitHub has not closed #62 yet.
         "601": prFixture(601, "MERGED", 62, { mergedAt: justNow }),
         // Merged long ago; #63 was reopened for more work.
         "602": prFixture(602, "MERGED", 63, { mergedAt: hoursAgo }),
         // Its run is still executing its own post-merge cleanup.
         "603": prFixture(603, "MERGED", 64, { mergedAt: justNow }),
+        // Closed with no run left to notice (it stopped or finished earlier).
+        "604": prFixture(604, "CLOSED", 65, { closedAt: justNow }),
+        // Closed hours ago; a person has since re-added ready-for-agent to #66.
+        "605": prFixture(605, "CLOSED", 66, { closedAt: hoursAgo }),
+        // Merged moments ago and linked to #67 only by its branch name.
+        "606": prFixture(606, "MERGED", 67, { body: "", mergedAt: justNow }),
       },
       relations: {
         "61": { openBlockers: [], subIssueCount: 0 },
         "62": { openBlockers: [], subIssueCount: 0 },
         "63": { openBlockers: [], subIssueCount: 0 },
         "64": { openBlockers: [], subIssueCount: 0 },
+        "65": { openBlockers: [], subIssueCount: 0 },
+        "66": { openBlockers: [], subIssueCount: 0 },
+        "67": { openBlockers: [], subIssueCount: 0 },
       },
       comments: [],
       calls: [],
@@ -5887,17 +5930,24 @@ describe("t3 workflows merge races and ended PRs", () => {
         const implemented = startedRuns
           .filter((r) => r.workflow === "implement")
           .map((r) => (r.payload as { issueNumber: number }).issueNumber);
-        // #62 and #64 were just delivered; only the reopened #63 is new work.
-        assert.deepEqual(implemented, [63]);
+        // #62, #64 and #67 were just delivered and #61 and #65 were handed to a human; only #63 (reopened
+        // long after its merge) and #66 (re-added long after its PR closed) are new work.
+        assert.deepEqual(implemented.sort(), [63, 66]);
 
         const issues = readGh().issues;
         // Closing a workflow PR hands its issue to a human instead of re-implementing it.
-        assert.deepEqual([...issues["61"]!.labels].sort(), ["ready-for-human"]);
-        assert.ok(
-          readGh().comments.some(
-            (c) => c.issueNumber === 61 && c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged),
-          ),
-        );
+        // That holds whether the lifecycle run was still waiting (#61) or had already ended (#65).
+        for (const issueNumber of [61, 65]) {
+          assert.deepEqual([...issues[String(issueNumber)]!.labels].sort(), ["ready-for-human"]);
+          assert.ok(
+            readGh().comments.some(
+              (c) =>
+                c.issueNumber === issueNumber &&
+                c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged),
+            ),
+          );
+        }
+        assert.deepEqual(issues["66"]!.labels, ["ready-for-agent"]);
         // A merge that bypassed the run's cleanup still clears the claim labels.
         assert.deepEqual(issues["62"]!.labels, []);
 
@@ -5907,5 +5957,115 @@ describe("t3 workflows merge races and ended PRs", () => {
         );
       },
     );
+  });
+
+  it("hands a closed PR's issue to a human once, retries a half-finished hand-off, and respects a later retry", async () => {
+    const justNow = new Date(Date.now() - 60_000).toISOString();
+    const handoffNotes = (comments: FakeGhState["comments"], issueNumber: number) =>
+      comments.filter(
+        (c) =>
+          c.issueNumber === issueNumber &&
+          c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged),
+      );
+    const initial: FakeGhState = {
+      nextIssueNumber: 100,
+      issues: {
+        "70": issueFixture(70, ["ready-for-agent"]),
+        // The comment landed but the label edit did not, so the issue still looks ready.
+        "71": { ...issueFixture(71, ["ready-for-agent"]), updatedAt: justNow },
+      },
+      prs: {
+        "610": prFixture(610, "CLOSED", 70, { closedAt: justNow }),
+        "611": prFixture(611, "CLOSED", 71, { closedAt: justNow }),
+      },
+      relations: {
+        "70": { openBlockers: [], subIssueCount: 0 },
+        "71": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [
+        {
+          issueNumber: 71,
+          body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #611 was closed, so this issue moved on.`,
+          createdAt: justNow,
+        },
+      ],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(initial, {}, async ({ readGh, writeGh, startedRuns, runWorkflow }) => {
+      const registry: WorkflowRegistry = {
+        implement: { name: "implement", version: 1 },
+        prLifecycle: { name: "pr-lifecycle", version: 1 },
+      };
+      const dispatcher = registerDispatcherWorkflow(registry);
+      const poll = () =>
+        withOnlyRepoEnabled("openbudget", () =>
+          runWorkflow(dispatcher, { scheduledAt: new Date().toISOString() }),
+        );
+
+      await poll();
+      let state = readGh();
+      assert.deepEqual(state.issues["70"]!.labels, ["ready-for-human"]);
+      assert.equal(handoffNotes(state.comments, 70).length, 1);
+      // The retry finishes the label change without commenting a second time.
+      assert.deepEqual(state.issues["71"]!.labels, ["ready-for-human"]);
+      assert.equal(handoffNotes(state.comments, 71).length, 1);
+      assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
+
+      // Polling again changes nothing.
+      await poll();
+      state = readGh();
+      assert.equal(handoffNotes(state.comments, 70).length, 1);
+      assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
+
+      // A person re-adds ready-for-agent after the hand-off: that is the retry the comment offered.
+      state.issues["70"]!.labels = ["ready-for-agent"];
+      state.issues["70"]!.updatedAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      writeGh(state);
+      await poll();
+      state = readGh();
+      assert.deepEqual(state.issues["70"]!.labels, ["ready-for-agent"]);
+      assert.equal(handoffNotes(state.comments, 70).length, 1);
+      assert.deepEqual(
+        startedRuns.filter((r) => r.workflow === "implement").map((r) => (r.payload as { issueNumber: number }).issueNumber),
+        [70],
+      );
+    });
+  });
+
+  it("makes implement skip issues a human owns or that a PR just delivered", async () => {
+    const justNow = new Date(Date.now() - 60_000).toISOString();
+    const initial: FakeGhState = {
+      nextIssueNumber: 100,
+      issues: {
+        "80": issueFixture(80, ["ready-for-agent", "ready-for-human"]),
+        "81": issueFixture(81, ["ready-for-human"]),
+        "82": issueFixture(82, ["ready-for-agent"]),
+      },
+      prs: {
+        // Linked to #82 by branch name alone.
+        "620": prFixture(620, "MERGED", 82, { body: "", mergedAt: justNow }),
+      },
+      relations: {
+        "80": { openBlockers: [], subIssueCount: 0 },
+        "81": { openBlockers: [], subIssueCount: 0 },
+        "82": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(initial, {}, async ({ readGh, runWorkflow }) => {
+      const implement = registerImplementWorkflow({ implement: { name: "implement", version: 1 } });
+      for (const issueNumber of [80, 81, 82]) {
+        const res = await runWorkflow(implement, { repo: "soodoh/openbudget", issueNumber, reason: "test" });
+        assert.equal(res.outcome, "skipped", `issue ${issueNumber}`);
+      }
+      // Skipping never claims the issue.
+      assert.equal(
+        readGh().issues["82"]!.labels.includes("agent-working"),
+        false,
+      );
+    });
   });
 });

@@ -148,7 +148,39 @@ export interface MergedPrSummary {
   readonly number: number;
   readonly url: string;
   readonly body: string;
+  readonly headRefName: string;
   readonly mergedAt: string;
+}
+
+/** A PR closed without merging. */
+export interface ClosedPrSummary {
+  readonly number: number;
+  readonly url: string;
+  readonly body: string;
+  readonly headRefName: string;
+  readonly closedAt: string;
+}
+
+/**
+ * Whether a PR claims `issueNumber`: a closing keyword in its body or an `issue-N` / `.../N` branch
+ * name. Shared by open, merged and closed PR lookups so a PR is attributed the same way throughout
+ * its life.
+ */
+export function prLinksIssue(
+  pr: { readonly body: string; readonly headRefName: string },
+  issueNumber: number,
+): boolean {
+  return (
+    extractClosingIssueNumbers(pr.body).includes(issueNumber) ||
+    pr.headRefName.includes(`issue-${issueNumber}`) ||
+    pr.headRefName.endsWith(`/${issueNumber}`)
+  );
+}
+
+/** Whether `timestamp` is a valid ISO time within `windowMs` before `nowMs`. */
+function isWithinWindow(timestamp: string, nowMs: number, windowMs: number): boolean {
+  const ms = Date.parse(timestamp);
+  return Number.isFinite(ms) && nowMs - ms <= windowMs;
 }
 
 /**
@@ -188,11 +220,24 @@ export function findRecentMergeClosingIssue(
   nowMs: number,
   windowMs = RECENT_MERGE_WINDOW_MS,
 ): MergedPrSummary | null {
-  const recent = candidates.filter((candidate) => {
-    const mergedMs = Date.parse(candidate.mergedAt);
-    return Number.isFinite(mergedMs) && nowMs - mergedMs <= windowMs;
-  });
-  return findSupersedingMergedPr(recent, [issueNumber], 0);
+  let best: MergedPrSummary | null = null;
+  for (const candidate of candidates) {
+    if (!isWithinWindow(candidate.mergedAt, nowMs, windowMs)) continue;
+    if (!prLinksIssue(candidate, issueNumber)) continue;
+    if (best === null || candidate.mergedAt > best.mergedAt) best = candidate;
+  }
+  return best;
+}
+
+/** PRs closed unmerged within `windowMs` of `nowMs`, newest first. */
+export function filterRecentlyClosedPrs(
+  candidates: ReadonlyArray<ClosedPrSummary>,
+  nowMs: number,
+  windowMs = RECENT_MERGE_WINDOW_MS,
+): ReadonlyArray<ClosedPrSummary> {
+  return candidates
+    .filter((candidate) => isWithinWindow(candidate.closedAt, nowMs, windowMs))
+    .sort((a, b) => b.closedAt.localeCompare(a.closedAt));
 }
 
 /** Branches the workflows create and own (implement PRs, fix worktrees). */
@@ -284,6 +329,9 @@ function normalizePr(raw: RawGhPr): GhPrSummary {
     labels: (raw.labels ?? []).map((l) => l.name),
   };
 }
+
+const PR_JSON_FIELDS =
+  "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels";
 
 const ISSUE_JSON_FIELDS = "number,title,body,url,state,author,labels,updatedAt,createdAt";
 
@@ -1072,7 +1120,7 @@ export function listOpenPrs(
       "--limit",
       String(limit),
       "--json",
-      "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      PR_JSON_FIELDS,
     ]);
     return raw.map(normalizePr);
   });
@@ -1081,18 +1129,9 @@ export function listOpenPrs(
 /** Like `viewPr`/`viewIssue`, but a failed or empty lookup yields null instead of failing the caller. */
 export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
   return Effect.gen(function* () {
-    const res = yield* runGh(
-      [
-        "pr",
-        "view",
-        String(number),
-        "-R",
-        repo,
-        "--json",
-        "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
-      ],
-      { allowFailure: true },
-    );
+    const res = yield* runGh(["pr", "view", String(number), "-R", repo, "--json", PR_JSON_FIELDS], {
+      allowFailure: true,
+    });
     if (res.exitCode !== 0 || !res.stdout.trim()) return null;
     try {
       return normalizePr(JSON.parse(res.stdout) as RawGhPr);
@@ -1129,11 +1168,14 @@ export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhP
       "-R",
       repo,
       "--json",
-      "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels",
+      PR_JSON_FIELDS,
     ]);
     return normalizePr(raw);
   });
 }
+
+/** Most recently updated first, so a long-lived PR merged just now is not pushed out by newer PRs. */
+const RECENTLY_UPDATED_FIRST = "sort:updated-desc";
 
 export function listRecentMergedPrs(
   repo: string,
@@ -1145,6 +1187,7 @@ export function listRecentMergedPrs(
         readonly number: number;
         readonly url: string;
         readonly body?: string | null;
+        readonly headRefName?: string | null;
         readonly mergedAt?: string | null;
       }>
     >([
@@ -1154,16 +1197,59 @@ export function listRecentMergedPrs(
       repo,
       "--state",
       "merged",
+      "--search",
+      RECENTLY_UPDATED_FIRST,
       "--limit",
       String(limit),
       "--json",
-      "number,url,body,mergedAt",
+      "number,url,body,headRefName,mergedAt",
+    ]);
+    return raw
+      .map((p) => ({
+        number: p.number,
+        url: p.url,
+        body: p.body ?? "",
+        headRefName: p.headRefName ?? "",
+        mergedAt: p.mergedAt ?? "",
+      }))
+      .sort((a, b) => b.mergedAt.localeCompare(a.mergedAt));
+  });
+}
+
+/** PRs closed without merging, most recently updated first. */
+export function listClosedUnmergedPrs(
+  repo: string,
+  limit = 30,
+): T3WorkflowTypes.Effect<ReadonlyArray<ClosedPrSummary>> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<
+      ReadonlyArray<{
+        readonly number: number;
+        readonly url: string;
+        readonly body?: string | null;
+        readonly headRefName?: string | null;
+        readonly closedAt?: string | null;
+      }>
+    >([
+      "pr",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "closed",
+      "--search",
+      RECENTLY_UPDATED_FIRST,
+      "--limit",
+      String(limit),
+      "--json",
+      "number,url,body,headRefName,closedAt",
     ]);
     return raw.map((p) => ({
       number: p.number,
       url: p.url,
       body: p.body ?? "",
-      mergedAt: p.mergedAt ?? "",
+      headRefName: p.headRefName ?? "",
+      closedAt: p.closedAt ?? "",
     }));
   });
 }
@@ -1249,12 +1335,7 @@ export function findOpenPrForIssue(
 ): T3WorkflowTypes.Effect<GhPrSummary | null> {
   return Effect.gen(function* () {
     const prs = yield* listOpenPrs(repo, 50);
-    const match = prs.find(
-      (pr) =>
-        extractClosingIssueNumbers(pr.body).includes(issueNumber) ||
-        pr.headRefName.includes(`issue-${issueNumber}`) ||
-        pr.headRefName.endsWith(`/${issueNumber}`),
-    );
+    const match = prs.find((pr) => prLinksIssue(pr, issueNumber));
     return match ?? null;
   });
 }
