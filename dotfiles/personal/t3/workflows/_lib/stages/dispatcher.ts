@@ -19,12 +19,13 @@ import {
   filterRecentlyClosedPrs,
   isWorkflowOwnedBranch,
   listClosedUnmergedPrs,
-  listIssueComments,
   listOpenIssues,
   listOpenPrs,
   listRecentMergedPrs,
   type MergedPrSummary,
   tryGetIssueRelations,
+  tryListIssueComments,
+  tryListLabelAddedTimes,
   tryLoadLiveTriageState,
   tryViewIssue,
   tryViewPr,
@@ -33,14 +34,15 @@ import { WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
 
-/** An issue touched after its hand-off comment by more than this was changed by a person, not the hand-off itself. */
-const HANDOFF_SETTLE_MS = 60_000;
-
 /**
  * Settle the issues a workflow PR closes once that PR has ended outside its lifecycle run.
  * Merged: drop the claim labels (GitHub closes the issues). Closed unmerged: hand the issue to a
  * human, since closing the PR means "not this" rather than "try again"; otherwise the dispatcher
- * would implement it again straight away. Returns the issues it settled.
+ * would implement it again straight away. Returns the issues the dispatcher must hold back this
+ * poll: the ones it settled, plus the ones whose hand-off failed and will be retried.
+ *
+ * Every GitHub call is best-effort, so one issue that cannot be updated (locked, deleted, rate
+ * limited) never fails the poll that also dispatches every other repo's work.
  *
  * The comment goes first and is posted once per PR: a failed label edit is retried on the next
  * poll without a second comment, and a person re-adding `ready-for-agent` after the hand-off is
@@ -59,43 +61,61 @@ function releaseLinkedIssuesOfEndedPr(
 ): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
   return Effect.gen(function* () {
     const repo = policy.repo;
-    const settled: Array<number> = [];
+    const held: Array<number> = [];
     // Only PRs the workflow opened, from this repo: anyone can open and close a fork PR named t3/*.
-    if (!isWorkflowOwnedBranch(pr.headRefName)) return settled;
-    if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return settled;
+    if (!isWorkflowOwnedBranch(pr.headRefName)) return held;
+    if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return held;
     for (const issueNumber of extractLinkedIssueNumbers(pr).slice(0, 5)) {
       const issue = yield* tryViewIssue(repo, issueNumber);
       if (!issue || issue.state !== "OPEN") continue;
-      const held = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
+      const claimed = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
       if (outcome === "MERGED") {
-        if (held.length > 0) yield* editIssueLabels(repo, issueNumber, { remove: held });
-        settled.push(issueNumber);
+        if (claimed.length > 0) {
+          yield* editIssueLabels(repo, issueNumber, { remove: claimed }, true);
+        }
+        held.push(issueNumber);
         continue;
       }
       if (!issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) continue;
 
       const marker = `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #${pr.number} `;
-      const handoffComment = (yield* listIssueComments(repo, issueNumber)).find((comment) =>
-        comment.body.startsWith(marker),
-      );
+      const comments = yield* tryListIssueComments(repo, issueNumber);
+      if (comments === null) {
+        held.push(issueNumber);
+        continue;
+      }
+      const handoffComment = comments.find((comment) => comment.body.startsWith(marker));
       if (handoffComment) {
-        const touchedMs = Date.parse(issue.updatedAt);
+        // A `ready-for-agent` added after the hand-off is the retry its comment offered. Only that
+        // label event counts: `updatedAt` also moves on unrelated comments and label changes.
+        const readdedTimes = yield* tryListLabelAddedTimes(
+          repo,
+          issueNumber,
+          WORKFLOW_LABELS.readyForAgent,
+        );
         const commentedMs = Date.parse(handoffComment.createdAt);
-        if (touchedMs - commentedMs > HANDOFF_SETTLE_MS) continue;
+        if (readdedTimes?.some((time) => Date.parse(time) > commentedMs)) continue;
       } else {
-        yield* commentOnIssue(
+        const commented = yield* commentOnIssue(
           repo,
           issueNumber,
           `${marker}is closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
+          true,
         );
+        if (!commented) {
+          held.push(issueNumber);
+          continue;
+        }
       }
-      yield* editIssueLabels(repo, issueNumber, {
-        add: [WORKFLOW_LABELS.readyForHuman],
-        remove: held,
-      });
-      settled.push(issueNumber);
+      yield* editIssueLabels(
+        repo,
+        issueNumber,
+        { add: [WORKFLOW_LABELS.readyForHuman], remove: claimed },
+        true,
+      );
+      held.push(issueNumber);
     }
-    return settled;
+    return held;
   });
 }
 
@@ -181,15 +201,37 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
             }
 
+            const repoPrRuns = registry.prLifecycle
+              ? yield* runs({
+                  workflow: registry.prLifecycle,
+                  keyPrefix: `pr/${policy.repo}#`,
+                  limit: 50,
+                })
+              : [];
+
             // Settle ended PRs before any issue is dispatched below. A closed workflow PR still leaves
             // its issue labeled ready-for-agent until this hands it to a human, and dispatching first
             // would implement it again. Closed PRs are found by scanning recent closures, not via a
             // lifecycle run, because the run may have stopped, finished, or never existed.
             const settledIssues = new Set<number>();
+            const executingPrNumbers = new Set<number>();
+            for (const run of repoPrRuns) {
+              if (run.status !== "running") continue;
+              const prNum = parsePrNumberFromRunKey(run.key, policy.repo);
+              if (prNum) executingPrNumbers.add(prNum);
+            }
             for (const closedPr of filterRecentlyClosedPrs(
               yield* listClosedUnmergedPrs(policy.repo, 50),
               Date.now(),
             )) {
+              // A run that is still executing may have closed its own PR as superseded and be about to
+              // close the issue as completed. Leave the issue alone, and keep it from being dispatched.
+              if (executingPrNumbers.has(closedPr.number)) {
+                for (const issueNumber of extractLinkedIssueNumbers(closedPr)) {
+                  settledIssues.add(issueNumber);
+                }
+                continue;
+              }
               for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
                 policy,
                 closedPr,
@@ -203,11 +245,6 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             if (registry.prLifecycle) {
               const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
               // Cancel active/paused pr-lifecycle runs whose PR is no longer open (e.g. manually merged/closed).
-              const repoPrRuns = yield* runs({
-                workflow: registry.prLifecycle,
-                keyPrefix: `pr/${policy.repo}#`,
-                limit: 50,
-              });
               const endedPrs = new Map<number, GhPrSummary | null>();
               for (const activeRun of repoPrRuns) {
                 if (!isActiveStatus(activeRun.status)) continue;

@@ -163,31 +163,27 @@ export interface ClosedPrSummary {
   readonly closedAt: string;
 }
 
-/** Issues a PR claims, by the same rules as `prLinksIssue`: closing keywords, `issue-N` or a trailing `/N` branch. */
+/** Issues a PR claims: closing keywords in its body, `issue-N` anywhere in its branch, or a trailing `/N` branch. */
 export function extractLinkedIssueNumbers(pr: {
   readonly body: string;
   readonly headRefName: string;
 }): ReadonlyArray<number> {
   const numbers = new Set(extractClosingIssueNumbers(pr.body));
-  const fromBranch = /issue-(\d+)(?!\d)/.exec(pr.headRefName) ?? /\/(\d+)$/.exec(pr.headRefName);
-  if (fromBranch) numbers.add(Number(fromBranch[1]));
+  for (const match of pr.headRefName.matchAll(/issue-(\d+)/g)) numbers.add(Number(match[1]));
+  const trailing = /\/(\d+)$/.exec(pr.headRefName);
+  if (trailing) numbers.add(Number(trailing[1]));
   return [...numbers];
 }
 
 /**
- * Whether a PR claims `issueNumber`: a closing keyword in its body or an `issue-N` / `.../N` branch
- * name. Shared by open, merged and closed PR lookups so a PR is attributed the same way throughout
- * its life.
+ * Whether a PR claims `issueNumber`. Shared by open, merged and closed PR lookups so a PR is
+ * attributed the same way throughout its life.
  */
 export function prLinksIssue(
   pr: { readonly body: string; readonly headRefName: string },
   issueNumber: number,
 ): boolean {
-  return (
-    extractClosingIssueNumbers(pr.body).includes(issueNumber) ||
-    new RegExp(`issue-${issueNumber}(?!\\d)`).test(pr.headRefName) ||
-    pr.headRefName.endsWith(`/${issueNumber}`)
-  );
+  return extractLinkedIssueNumbers(pr).includes(issueNumber);
 }
 
 /** Whether `timestamp` is a valid ISO time within `windowMs` before `nowMs`. */
@@ -473,15 +469,65 @@ export function listIssueComments(
   });
 }
 
+/**
+ * When `label` was added to an issue, as ISO times; null when the timeline could not be read.
+ * Unlike `updatedAt`, this only moves when the label itself is added.
+ */
+export function tryListLabelAddedTimes(
+  repo: string,
+  number: number,
+  label: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<string> | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      [
+        "api",
+        `repos/${repo}/issues/${number}/events`,
+        "--paginate",
+        "--jq",
+        `.[] | select(.event == "labeled" and .label.name == ${JSON.stringify(label)}) | .created_at`,
+      ],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0) return null;
+    return res.stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  });
+}
+
+/** Like `listIssueComments`, but a failed lookup yields null instead of failing the caller. */
+export function tryListIssueComments(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<GhComment> | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["issue", "view", String(number), "-R", repo, "--json", "comments"],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      return normalizeComments(
+        (JSON.parse(res.stdout) as { readonly comments?: ReadonlyArray<RawGhComment> }).comments,
+      );
+    } catch {
+      return null;
+    }
+  });
+}
+
 function runGhWithMissingLabelCreation(
   repo: string,
   args: ReadonlyArray<string>,
   labels: ReadonlyArray<string>,
   errorContext: string,
+  bestEffort = false,
 ): T3WorkflowTypes.Effect<ExecResult> {
   return Effect.gen(function* () {
     if (labels.length === 0) {
-      return yield* runGh(args);
+      return yield* runGh(args, { allowFailure: bestEffort });
     }
     const first = yield* runGh(args, { allowFailure: true });
     if (first.exitCode === 0) {
@@ -495,8 +541,9 @@ function runGhWithMissingLabelCreation(
           { allowFailure: true },
         );
       }
-      return yield* runGh(args);
+      return yield* runGh(args, { allowFailure: bestEffort });
     }
+    if (bestEffort) return first;
     return yield* Effect.fail(new Error(`${errorContext}: ${detail.trim()}`));
   });
 }
@@ -508,7 +555,9 @@ export function editIssueLabels(
     readonly add?: ReadonlyArray<string>;
     readonly remove?: ReadonlyArray<string>;
   },
-): T3WorkflowTypes.Effect<void> {
+  /** Report a failed addition as `false` instead of failing the caller. */
+  bestEffort = false,
+): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
     const toRemove = [...new Set(options.remove ?? [])].filter((l) => l.length > 0);
     const toAdd = [...new Set(options.add ?? [])].filter((l) => l.length > 0);
@@ -523,23 +572,31 @@ export function editIssueLabels(
     if (toAdd.length > 0) {
       const addArgs = ["issue", "edit", String(number), "-R", repo];
       for (const label of toAdd) addArgs.push("--add-label", label);
-      yield* runGhWithMissingLabelCreation(
+      const added = yield* runGhWithMissingLabelCreation(
         repo,
         addArgs,
         toAdd,
         `Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}`,
+        bestEffort,
       );
+      return added.exitCode === 0;
     }
+    return true;
   });
 }
 
+/** Comment on an issue. With `bestEffort`, a failed comment yields `false` instead of failing the caller. */
 export function commentOnIssue(
   repo: string,
   number: number,
   body: string,
-): T3WorkflowTypes.Effect<void> {
+  bestEffort = false,
+): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
-    yield* runGh(["issue", "comment", String(number), "-R", repo, "--body", body]);
+    const res = yield* runGh(["issue", "comment", String(number), "-R", repo, "--body", body], {
+      allowFailure: bestEffort,
+    });
+    return res.exitCode === 0;
   });
 }
 
@@ -1139,37 +1196,42 @@ export function listOpenPrs(
   });
 }
 
-/** Like `viewPr`/`viewIssue`, but a failed or empty lookup yields null instead of failing the caller. */
-export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
+/** Run `gh <kind> view` and parse the result; a failed or empty lookup yields null instead of failing the caller. */
+function tryViewJson<Raw, T>(
+  kind: "pr" | "issue",
+  repo: string,
+  number: number,
+  fields: string,
+  normalize: (raw: Raw) => T,
+): T3WorkflowTypes.Effect<T | null> {
   return Effect.gen(function* () {
-    const res = yield* runGh(["pr", "view", String(number), "-R", repo, "--json", PR_JSON_FIELDS], {
+    const res = yield* runGh([kind, "view", String(number), "-R", repo, "--json", fields], {
       allowFailure: true,
     });
     if (res.exitCode !== 0 || !res.stdout.trim()) return null;
     try {
-      return normalizePr(JSON.parse(res.stdout) as RawGhPr);
+      return normalize(JSON.parse(res.stdout) as Raw);
     } catch {
       return null;
     }
   });
 }
 
+export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
+  return tryViewJson<RawGhPr, GhPrSummary>("pr", repo, number, PR_JSON_FIELDS, normalizePr);
+}
+
 export function tryViewIssue(
   repo: string,
   number: number,
 ): T3WorkflowTypes.Effect<GhIssueSummary | null> {
-  return Effect.gen(function* () {
-    const res = yield* runGh(
-      ["issue", "view", String(number), "-R", repo, "--json", ISSUE_JSON_FIELDS],
-      { allowFailure: true },
-    );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
-    try {
-      return normalizeIssue(JSON.parse(res.stdout) as RawGhIssue);
-    } catch {
-      return null;
-    }
-  });
+  return tryViewJson<RawGhIssue, GhIssueSummary>(
+    "issue",
+    repo,
+    number,
+    ISSUE_JSON_FIELDS,
+    normalizeIssue,
+  );
 }
 
 export function viewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary> {
@@ -1920,5 +1982,7 @@ export function prepareReviewWorktree(
 }
 
 export function clearWorkingLabel(repo: string, issueNumber: number): T3WorkflowTypes.Effect<void> {
-  return editIssueLabels(repo, issueNumber, { remove: [WORKFLOW_LABELS.agentWorking] });
+  return Effect.gen(function* () {
+    yield* editIssueLabels(repo, issueNumber, { remove: [WORKFLOW_LABELS.agentWorking] });
+  });
 }
