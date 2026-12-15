@@ -4,7 +4,10 @@ import {
   commentOnIssue,
   createIssue,
   editIssueLabels,
+  findTicketWithSameTitle,
+  type GhIssueSummary,
   getIssueRelations,
+  listOpenIssues,
   viewIssue,
 } from "../github.ts";
 import { buildToTicketsPlanBrief } from "../prompts.ts";
@@ -70,6 +73,34 @@ export function extractParentSpecNumber(body: string): number | null {
   }
   const inline = extractAllInlineParentSpecNumbers(body);
   return inline.length > 0 ? (inline[inline.length - 1] ?? null) : null;
+}
+
+/** Open tickets already created for a spec (children carry its `Parent spec: #N` reference). */
+export function findOpenSpecChildren(
+  issues: ReadonlyArray<GhIssueSummary>,
+  specNumber: number,
+  excludeNumber?: number,
+): ReadonlyArray<GhIssueSummary> {
+  return issues.filter(
+    (i) =>
+      i.state === "OPEN" &&
+      i.number !== excludeNumber &&
+      i.number !== specNumber &&
+      extractParentSpecNumber(i.body) === specNumber,
+  );
+}
+
+/** Maps each draft whose title matches an existing child ticket to that ticket. */
+export function findDuplicateDrafts(
+  drafts: ReadonlyArray<{ readonly draftId: string; readonly title: string }>,
+  existing: ReadonlyArray<{ readonly number: number; readonly title: string }>,
+): ReadonlyMap<string, { readonly number: number; readonly title: string }> {
+  const duplicates = new Map<string, { readonly number: number; readonly title: string }>();
+  for (const draft of drafts) {
+    const match = findTicketWithSameTitle(draft.title, existing);
+    if (match) duplicates.set(draft.draftId, match);
+  }
+  return duplicates;
 }
 
 export function formatChildTicketBody(body: string, parentIssueNumber: number): string {
@@ -180,6 +211,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     runNotes: Schema.String,
   });
 
+  const ExistingChildSchema = Schema.Struct({ number: Schema.Number, title: Schema.String });
+
   const IssueSnapshotSchema = Schema.Struct({
     number: Schema.Number,
     title: Schema.String,
@@ -253,6 +286,19 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         claimWorkingLabel(policy.repo, issue.number, run.id),
       );
 
+      // Slices already ticketed for this spec (open children) must not be ticketed again.
+      const existingChildren = yield* step(
+        "load-existing-children",
+        { returns: Schema.Array(ExistingChildSchema) },
+        Effect.gen(function* () {
+          const open = yield* listOpenIssues(policy.repo, undefined, 200);
+          return findOpenSpecChildren(open, issue.number).map((i) => ({
+            number: i.number,
+            title: i.title,
+          }));
+        }),
+      );
+
       // Pass 1: Draft vertical-slice tickets read-only (strong model).
       const draftAttempt = yield* within(
         "agent-pool:to-tickets",
@@ -264,7 +310,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: issue.url },
-          brief: buildToTicketsPlanBrief(policy, issue),
+          brief: buildToTicketsPlanBrief(policy, issue, existingChildren),
           returns: TicketPlanSchema,
           workspace: {
             type: "worktree",
@@ -294,16 +340,22 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       }
 
       const plan = draftAttempt.value;
+      // Drafts that repeat an open child are skipped deterministically; surface that up front.
+      const duplicateDrafts = findDuplicateDrafts(plan.tickets, existingChildren);
+      const newTicketCount = plan.tickets.length - duplicateDrafts.size;
       const needsHumanApproval =
         plan.tickets.length > MAX_AUTO_TICKETS ||
         issue.labels.includes(WORKFLOW_LABELS.specConfirm);
 
       if (needsHumanApproval) {
         const preview = plan.tickets
-          .map(
-            (t) =>
-              `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`,
-          )
+          .map((t) => {
+            const dup = duplicateDrafts.get(t.draftId);
+            if (dup) {
+              return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
+            }
+            return `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`;
+          })
           .join("\n");
 
         yield* step(
@@ -320,7 +372,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
 
         const approval = yield* ask("approve-tickets", {
           kind: "tickets",
-          title: `Create ${plan.tickets.length} sub-issues for ${policy.id}#${issue.number}?`,
+          title: `Create ${newTicketCount} sub-issues for ${policy.id}#${issue.number}${duplicateDrafts.size > 0 ? ` (${duplicateDrafts.size} duplicate drafts skipped)` : ""}?`,
           choices: [
             { value: "create", description: "Create all sub-issues, attach blockers, and queue unblocked work" },
             { value: "cancel", description: "Do not create sub-issues" },
@@ -390,6 +442,39 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         return yield* skip(reason);
       }
 
+      const duplicateLines = plan.tickets
+        .filter((t) => duplicateDrafts.has(t.draftId))
+        .map(
+          (t) =>
+            `- ${t.draftId} -> existing #${duplicateDrafts.get(t.draftId)!.number} (skipped duplicate)`,
+        );
+
+      if (newTicketCount === 0) {
+        // Every slice is already ticketed: splitting would record an empty breakdown.
+        yield* step(
+          "post-all-duplicates",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `### No Sub-issues Created\n\nEvery drafted slice already has an open ticket:\n\n${duplicateLines.join("\n")}\n\nLink them to this spec or adjust the spec, then re-run \`to-tickets\`.`,
+            );
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              // ready-for-agent must go, or the dispatcher re-runs to-tickets on every poll.
+              remove: [
+                WORKFLOW_LABELS.readyForAgent,
+                WORKFLOW_LABELS.agentWorking,
+                WORKFLOW_LABELS.agentWaiting,
+              ],
+            });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+          }),
+        );
+        return yield* stop(`every drafted slice for spec #${issue.number} already has a ticket`);
+      }
+
       const orderedTickets = orderDraftTickets(plan.tickets);
       const idMap = new Map<string, number>();
       const created: Array<{
@@ -401,6 +486,13 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
 
       for (let idx = 0; idx < orderedTickets.length; idx++) {
         const ticket = orderedTickets[idx]!;
+        // Deterministic backstop: skip a draft that duplicates an open child, and let later
+        // drafts that depend on it block on the existing ticket instead.
+        const duplicate = duplicateDrafts.get(ticket.draftId);
+        if (duplicate) {
+          idMap.set(ticket.draftId, duplicate.number);
+          continue;
+        }
         const labels = buildChildTicketLabels(ticket, parentBeforeCreate.labels);
         const createdIssue = yield* step(
           `create-sub-issue-${idx}`,
@@ -472,7 +564,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           yield* commentOnIssue(
             policy.repo,
             issue.number,
-            `### Sub-issues Created\n\n${lines.join("\n")}`,
+            `### Sub-issues Created\n\n${[...lines, ...duplicateLines].join("\n")}`,
           );
           yield* editIssueLabels(policy.repo, issue.number, {
             add: [WORKFLOW_LABELS.specSplit],
@@ -494,7 +586,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           repo: policy.repo,
           stage: "to-tickets",
           targetRef: `#${issue.number}`,
-          outcome: `created:${created.length}`,
+          outcome: `created:${created.length}${duplicateLines.length > 0 ? `,skipped-duplicate:${duplicateLines.length}` : ""}`,
           notes: plan.runNotes || plan.summary.slice(0, 400),
           fixRounds: 0,
         }),

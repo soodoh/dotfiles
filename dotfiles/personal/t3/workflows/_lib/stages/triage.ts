@@ -1,9 +1,17 @@
-import { getRepoPolicy, isTrustedOperator, needsAutoTriage, WORKFLOW_LABELS } from "../config.ts";
+import {
+  getRepoPolicy,
+  isTrustedOperator,
+  needsAutoTriage,
+  resolveTriageRole,
+  WORKFLOW_LABELS,
+} from "../config.ts";
 import {
   addSubIssueAndBlockers,
   commentOnIssue,
   editIssueLabels,
   getIssueRelations,
+  listOpenIssues,
+  listOpenPrs,
   loadLiveTriageState,
   viewIssue,
 } from "../github.ts";
@@ -21,6 +29,7 @@ import {
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
+import { extractParentSpecNumber, findOpenSpecChildren } from "./to-tickets.ts";
 
 export function registerTriageWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
@@ -30,8 +39,17 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     isSpec: Schema.Boolean,
     needsStrongModel: Schema.Boolean,
     blockerIssueNumbers: Schema.Array(Schema.Number),
+    likelyDuplicateOf: Schema.Array(Schema.Number),
     summary: Schema.String,
     runNotes: Schema.String,
+  });
+
+  const TicketRefSchema = Schema.Struct({ number: Schema.Number, title: Schema.String });
+
+  const OverlapContextSchema = Schema.Struct({
+    siblings: Schema.Array(TicketRefSchema),
+    openPrs: Schema.Array(TicketRefSchema),
+    parentSpec: Schema.NullOr(Schema.Number),
   });
 
   const IssueSnapshotSchema = Schema.Struct({
@@ -120,6 +138,28 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       let latestIssue = initialIssue;
       let everClaimedWorking = false;
 
+      // Gather open siblings (same parent spec) and open PRs so triage can catch duplicate slices.
+      const overlap = yield* step(
+        "load-overlap-context",
+        { returns: OverlapContextSchema },
+        Effect.gen(function* () {
+          const parentSpec = extractParentSpecNumber(initialIssue.body);
+          const siblings =
+            parentSpec === null
+              ? []
+              : findOpenSpecChildren(
+                  yield* listOpenIssues(policy.repo, undefined, 200),
+                  parentSpec,
+                  initialIssue.number,
+                ).map((i) => ({ number: i.number, title: i.title }));
+          const openPrs = (yield* listOpenPrs(policy.repo, 100)).map((p) => ({
+            number: p.number,
+            title: p.title,
+          }));
+          return { siblings, openPrs, parentSpec };
+        }),
+      );
+
       const attempt = yield* within(
         "agent-pool:triage",
         { limit: 2 },
@@ -130,7 +170,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: initialIssue.url },
-          brief: buildTriageBrief(policy, initialIssue, initialAuthorTrusted),
+          brief: buildTriageBrief(policy, initialIssue, initialAuthorTrusted, overlap),
           returns: TriageResultSchema,
           workspace: {
             type: "worktree",
@@ -215,7 +255,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
               const liveAuthorTrusted = isTrustedOperator(liveIssue.author, policy);
               return {
                 skipReason: null,
-                brief: buildTriageBrief(policy, liveIssue, liveAuthorTrusted),
+                brief: buildTriageBrief(policy, liveIssue, liveAuthorTrusted, overlap),
                 title: `Triage ${policy.id}#${liveIssue.number}: ${liveIssue.title}`,
                 issue: { project: policy.projectPath, url: liveIssue.url },
               };
@@ -257,11 +297,15 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       }
 
       const result = attempt.value;
-      // Enforce trust boundary in deterministic code: untrusted authors can never become ready-for-agent.
-      const effectiveRole =
-        !authorTrusted && result.nextRole === "ready-for-agent"
-          ? "ready-for-human"
-          : result.nextRole;
+      // Enforce trust boundary and duplicate hold in deterministic code.
+      // Only numbers actually offered as overlap count, never this issue or its parent spec.
+      const offeredNumbers = new Set([...overlap.siblings, ...overlap.openPrs].map((t) => t.number));
+      const likelyDuplicateOf = result.likelyDuplicateOf.filter(
+        (n) => offeredNumbers.has(n) && n !== initialIssue.number && n !== overlap.parentSpec,
+      );
+      const effectiveRole = resolveTriageRole(result.nextRole, authorTrusted, likelyDuplicateOf);
+      // Name the duplicate whether the workflow overrode ready-for-agent or the agent chose needs-info.
+      const heldAsDuplicate = effectiveRole === "needs-info" && likelyDuplicateOf.length > 0;
 
       const addLabels: string[] = [effectiveRole];
       if (result.isSpec) addLabels.push(WORKFLOW_LABELS.spec);
@@ -292,7 +336,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         commentOnIssue(
           policy.repo,
           issue.number,
-          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${result.needsStrongModel ? "\n- **Tier:** `strong`" : ""}\n\n${result.summary}`,
+          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${result.needsStrongModel ? "\n- **Tier:** `strong`" : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
         ),
       );
 
