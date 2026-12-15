@@ -522,6 +522,36 @@ describe("t3 workflows config & guardrails", () => {
     assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
   });
 
+  it("gives shell-less review sub-agents the PR-head diff and spec, adding lockfile changes only for Renovate PRs", () => {
+    const pr = {
+      number: 177,
+      title: "chore(deps): update dependencies",
+      body: "Updates dependencies.",
+      url: "https://github.com/soodoh/openbudget/pull/177",
+      state: "OPEN",
+      isDraft: false,
+      author: "renovate[bot]",
+      isCrossRepository: false,
+      headRefName: "renovate/all",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const subAgentInputs = (isRenovate: boolean) => {
+      const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["bun.lock"], "", isRenovate);
+      return brief.slice(brief.indexOf("### Sub-agent Review Inputs"), brief.indexOf("### Visual & Snapshot Diffs"));
+    };
+    for (const section of [subAgentInputs(false), subAgentInputs(true)]) {
+      // The worktree is the PR head, so the diff must compare the base against HEAD.
+      assert.match(section, /scripts\/review-diff\.sh origin\/main HEAD/);
+      assert.match(section, /git diff origin\/main\.\.\.HEAD/);
+    }
+    assert.match(subAgentInputs(true), /lockfiles\.diff/);
+    assert.doesNotMatch(subAgentInputs(false), /lockfiles\.diff/);
+  });
+
   it("exposes one-click grant_round on trusted PR escalations and omits it for untrusted PRs", () => {
     for (const kind of ["conflict", "ci", "review"] as const) {
       const trustedChoices = buildEscalationChoices(kind, true);

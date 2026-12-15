@@ -195,6 +195,13 @@ Follow the \`code-review\` skill to review this PR read-only (do NOT modify file
   - \`verdict: "human"\` when a genuine human decision, irreversible/policy exception, or breaking dependency change requires operator review.
 - Keep findings concrete (file paths, behavior, edge cases) rather than stylistic nitpicks.
 
+### Sub-agent Review Inputs
+Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or \`gh\`). They can still read files in this worktree, which is the PR head, but they cannot produce the diff or fetch the spec. Before starting any sub-agent, write those into one directory, \`REVIEW_DIR\`:
+1. **Diff.** If the repo has \`scripts/review-diff.sh\`, run \`scripts/review-diff.sh origin/${pr.baseRefName} HEAD\` and use the \`OUT_DIR\` it prints as \`REVIEW_DIR\`. It splits the diff into \`prod.diff\` and \`tests.diff\` (with \`index.txt\` line ranges and \`stat.txt\`) and leaves out the generated paths it prints as \`EXCLUDED\`; tell sub-agents what was excluded. Without the script, set \`REVIEW_DIR=$(mktemp -d /tmp/code-review.XXXXXX)\` and write \`git diff origin/${pr.baseRefName}...HEAD\` to \`REVIEW_DIR/pr.diff\`.${isRenovate ? ` This is a Renovate PR: also write the lockfile changes (\`git diff origin/${pr.baseRefName}...HEAD -- <lockfile>\`) to \`REVIEW_DIR/lockfiles.diff\`, since \`review-diff.sh\` excludes them.` : ""}
+2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.
+3. **Hand-off.** Give every sub-agent (standards and spec) the \`REVIEW_DIR\` path and the list of files in it. Tell them to read changed files directly from this worktree (deleted files appear only in the diff) and to read files only, without a shell.
+Do not accept sub-agent claims that depend on a shell they lacked; re-check any claim you cannot trace to a file they could read. Remove \`REVIEW_DIR\` after aggregating the reports.
+
 ### Visual & Snapshot Diffs
 - When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show origin/${pr.baseRefName}:<path>\` against the PR file) rather than treating binary image diffs as opaque.
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
