@@ -176,8 +176,9 @@ export function extractLinkedIssueNumbers(pr: {
 }
 
 /**
- * Whether a PR claims `issueNumber`. Shared by open, merged and closed PR lookups so a PR is
- * attributed the same way throughout its life.
+ * Whether a PR claims `issueNumber` by closing keyword in its body or by its branch name. Shared by
+ * the dispatcher's open, recently merged and recently closed PR lookups. Post-merge cleanup and
+ * `findSupersedingMergedPr` read closing keywords in the body only.
  */
 export function prLinksIssue(
   pr: { readonly body: string; readonly headRefName: string },
@@ -213,13 +214,13 @@ export function findSupersedingMergedPr(
 }
 
 /**
- * How long after a merge an issue that the merged PR closes is still treated as delivered.
- * GitHub and post-merge cleanup close such issues within seconds, so this only has to outlast that.
+ * How long after a PR ends (merged or closed unmerged) the dispatcher still acts on it. For a merge,
+ * GitHub and post-merge cleanup close the issue within seconds, so this only has to outlast that.
  */
-export const RECENT_MERGE_WINDOW_MS = 15 * 60_000;
+export const RECENT_PR_END_WINDOW_MS = 15 * 60_000;
 
 /**
- * A PR merged within `windowMs` whose body closes `issueNumber`. Between a merge and the issue
+ * A PR merged within `windowMs` that claims `issueNumber` (see `prLinksIssue`). Between a merge and the issue
  * closing, the issue still looks open and ready while no open PR claims it; callers use this to
  * avoid re-implementing work that was just merged.
  */
@@ -227,7 +228,7 @@ export function findRecentMergeClosingIssue(
   candidates: ReadonlyArray<MergedPrSummary>,
   issueNumber: number,
   nowMs: number,
-  windowMs = RECENT_MERGE_WINDOW_MS,
+  windowMs = RECENT_PR_END_WINDOW_MS,
 ): MergedPrSummary | null {
   let best: MergedPrSummary | null = null;
   for (const candidate of candidates) {
@@ -242,7 +243,7 @@ export function findRecentMergeClosingIssue(
 export function filterRecentlyClosedPrs(
   candidates: ReadonlyArray<ClosedPrSummary>,
   nowMs: number,
-  windowMs = RECENT_MERGE_WINDOW_MS,
+  windowMs = RECENT_PR_END_WINDOW_MS,
 ): ReadonlyArray<ClosedPrSummary> {
   return candidates
     .filter((candidate) => isWithinWindow(candidate.closedAt, nowMs, windowMs))

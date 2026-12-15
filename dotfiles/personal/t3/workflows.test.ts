@@ -3494,7 +3494,8 @@ interface FakeGhState {
       subIssueCount: number;
     }
   >;
-  comments: Array<{ issueNumber: number; body: string; createdAt?: string }>;
+  /** `author` defaults to a trusted operator, the account the workflows post as. */
+  comments: Array<{ issueNumber: number; body: string; createdAt?: string; author?: string }>;
   calls: Array<{ args: string[] }>;
 }
 
@@ -3507,6 +3508,8 @@ async function withFakeWorkflowHarness<T>(
     onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
     initialUsagePercent?: number;
     existingRuns?: Array<T3WorkflowTypes.RunSummary>;
+    /** What `pullRequests.wait` yields: the PR's standing, or null for a timeout. */
+    onPrWait?: (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
   },
   fn: (ctx: {
     readGh: () => FakeGhState;
@@ -3596,7 +3599,7 @@ if (args[0] === "issue" && args[1] === "view") {
     .filter((c) => c.issueNumber === iss.number)
     .map((c, i) => ({
       id: "c" + i,
-      author: { login: "workflow" },
+      author: { login: c.author || "soodoh" },
       body: c.body,
       createdAt: c.createdAt || iss.updatedAt,
       url: iss.url + "#c" + i,
@@ -4151,7 +4154,13 @@ process.stdout.write("{}\\n");
     daily: (time: string) => ({ kind: "daily", time }),
     webhook: (name: string) => ({ kind: "webhook", name }),
     issues: {},
-    pullRequests: {},
+    pullRequests: {
+      wait: () =>
+        wrapAsync(async () => {
+          const standing = options.onPrWait?.(readGh, writeGh);
+          return standing ? { _tag: "Some", value: standing } : { _tag: "None" };
+        }),
+    },
   };
 
   const runWorkflow = async <P, R>(
@@ -6085,6 +6094,71 @@ describe("t3 workflows merge races and ended PRs", () => {
         await assert.rejects(
           () => runWorkflow(implement, { repo: "soodoh/openbudget", issueNumber: 70, reason: "retry" }),
           /implement agent reached/,
+        );
+      },
+    );
+  });
+
+  it("does not let an untrusted comment that copies the hand-off marker suppress the hand-off", async () => {
+    const justNow = new Date(Date.now() - 60_000).toISOString();
+    const initial: FakeGhState = {
+      nextIssueNumber: 100,
+      issues: { "75": issueFixture(75, ["ready-for-agent"]) },
+      prs: { "615": prFixture(615, "CLOSED", 75, { closedAt: justNow }) },
+      relations: { "75": { openBlockers: [], subIssueCount: 0 } },
+      comments: [
+        {
+          issueNumber: 75,
+          author: "outsider",
+          body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #615 is closed.`,
+        },
+      ],
+      calls: [],
+    };
+    await withFakeWorkflowHarness(initial, {}, async ({ readGh, startedRuns, runWorkflow }) => {
+      const registry: WorkflowRegistry = {
+        implement: { name: "implement", version: 1 },
+        prLifecycle: { name: "pr-lifecycle", version: 1 },
+      };
+      await withOnlyRepoEnabled("openbudget", () =>
+        runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+      );
+      const state = readGh();
+      assert.deepEqual(state.issues["75"]!.labels, ["ready-for-human"]);
+      assert.equal(state.comments.filter((c) => c.author === undefined).length, 1);
+      assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
+    });
+  });
+
+  it("hands the issue to a human when a running lifecycle finds its PR closed", async () => {
+    const initial: FakeGhState = {
+      nextIssueNumber: 100,
+      issues: { "76": issueFixture(76, ["ready-for-agent"]) },
+      prs: { "616": prFixture(616, "OPEN", 76) },
+      relations: { "76": { openBlockers: [], subIssueCount: 0 } },
+      comments: [],
+      calls: [],
+    };
+    await withFakeWorkflowHarness(
+      initial,
+      {
+        // The operator closes the PR while the run waits on CI, outliving the dispatcher's window.
+        onPrWait: (readGh, writeGh) => {
+          const state = readGh();
+          state.prs!["616"]!.state = "CLOSED";
+          writeGh(state);
+          return { state: "closed", checks: "passing", mergeability: "mergeable" };
+        },
+      },
+      async ({ readGh, runWorkflow }) => {
+        const lifecycle = registerPrLifecycleWorkflow({});
+        const res = await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 616 });
+        assert.equal(res.outcome, "stopped");
+        const state = readGh();
+        assert.deepEqual(state.issues["76"]!.labels, ["ready-for-human"]);
+        assert.equal(
+          state.comments.filter((c) => c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged)).length,
+          1,
         );
       },
     );
