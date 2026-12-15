@@ -278,6 +278,10 @@ backend = "npm:@azure/mcp"
 version = "0.13.2"
 backend = "npm:figma-developer-mcp"
 
+[[tools."npm:mcp-remote"]]
+version = "0.18.3"
+backend = "npm:mcp-remote"
+
 [[tools."pipx:azure-cli"]]
 version = "2.94.1"
 backend = "pipx:azure-cli"

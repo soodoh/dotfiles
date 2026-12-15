@@ -57,6 +57,13 @@
     "slack": {
       "serverUrl": "https://llm-hub.docusignhq.com/slack/mcp"
     },
+    "krew": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec mcp-remote https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp --transport http-only --header 'Authorization:Bearer ${KREW_DEVELOPER_KEY}'"
+      ]
+    },
     "heimdall": {
       "serverUrl": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall/mcp",
       "enabledTools": [

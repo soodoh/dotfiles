@@ -19,6 +19,13 @@
         "callbackPort": 3881
       }
     },
+    "krew": {
+      "type": "http",
+      "url": "https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${KREW_DEVELOPER_KEY}"
+      }
+    },
     "azure": {
       "type": "stdio",
       "command": "azmcp",

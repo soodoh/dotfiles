@@ -98,6 +98,14 @@
         "callbackPort": 8080
       }
     },
+    "krew": {
+      "description": "Manage and run Krew Krewmates, workflows, Kody tasks, epics, docklets, skills, and teams as yourself; writes require per-call approval.",
+      "url": "https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${KREW_DEVELOPER_KEY}"
+      },
+      "exposure": "deferred"
+    },
     "heimdall": {
       "description": "Search Docusign 1DS framework documentation and implementation guidance.",
       "url": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall/mcp",

@@ -12,4 +12,5 @@ Use the designated MCP connector for Azure, Kusto, Mixpanel, Slack, and Azure De
 - Treat Kusto and Mixpanel as read-only. Query shared Kusto clusters by URI even if subscription discovery does not list them.
 - Shell `az` and `kubectl` use the isolated development profile. Direct production Azure queries to the `azure` connector.
 - Prefer the Azure DevOps connector over the CLI; it uses its own PAT.
+- Use the `krew` connector for Krewmates, workflows, Kody tasks, and docklets; it acts as the user. When a write returns `Approval required. NOTHING WAS EXECUTED YET.`, show the user the summary and repeat the call with the confirmation token only after they agree.
 - For enterprise research, use the designated search connectors and skills. For 1DS or `@1ds/qe`, follow ACM’s `1ds-heimdall-usage` skill.
