@@ -14,7 +14,14 @@ printf '%s %s\n' "$profile" "$*" >>"$FAKE_DIR/az.log"
 case "$1 $2" in
   "account get-access-token")
     if [[ -n ${FAKE_OFFLINE:-} ]]; then
-      printf 'ERROR: HTTPSConnectionPool: Max retries exceeded\n' >&2
+      cat >&2 <<'TRACE'
+ERROR: The command failed with an unexpected error. Here is the traceback:
+ERROR: HTTPSConnectionPool: Max retries exceeded (Caused by ProxyError('Tunnel connection failed: 503'))
+Traceback (most recent call last):
+  File "urllib3/connectionpool.py", line 779, in urlopen
+OSError: Tunnel connection failed: 503 Service Unavailable
+To check existing issues, please visit: https://github.com/Azure/azure-cli/issues
+TRACE
       exit 1
     fi
     if [[ " ${FAKE_EXPIRED:-} " == *" $profile "* ]]; then
@@ -56,9 +63,18 @@ fail() {
 script=$root/dotfiles/work/azure-auth.sh
 
 # A network failure is not an expired sign-in and must not interrupt the user.
-run offline env FAKE_OFFLINE=1 FAKE_ANSWER="Sign in" bash "$script" prompt 2>/dev/null
+run offline env FAKE_OFFLINE=1 FAKE_ANSWER="Sign in" bash "$script" prompt 2>"$work/offline.err"
 [[ ! -s $FAKE_DIR/dialogs.log ]] || fail "offline check showed a dialog"
 ! grep -q ' login ' "$FAKE_DIR/az.log" || fail "offline check started a sign-in"
+
+# launchd appends every run's stderr to one log, so each outage must cost one
+# dated line per profile that names the cause, not a whole traceback.
+[[ $(wc -l <"$work/offline.err") -eq 2 ]] ||
+  fail "offline check logged more than one line per profile: $(cat "$work/offline.err")"
+for profile in dev prod; do
+  grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[-+][0-9]{4} $profile: token check failed: .*503" \
+    "$work/offline.err" || fail "offline log line for $profile lacks a timestamp or cause"
+done
 
 # Accepting signs in to only the expired profile, in its own tenant and
 # config, and keeps the default subscription the MCP servers use.

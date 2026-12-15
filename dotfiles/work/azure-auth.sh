@@ -33,6 +33,12 @@ tenant_for() {
   esac
 }
 
+# launchd appends stderr to a log file without timestamps; one dated line per
+# event keeps that log readable and small.
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >&2
+}
+
 az_profile() {
   local profile=$1
   shift
@@ -42,13 +48,16 @@ az_profile() {
 # Returns 0 when signed in, 1 when Azure CLI asks for `az login`, and 2 for
 # anything else (such as a network failure), which must not trigger a prompt.
 probe() {
-  local profile=$1 error
+  local profile=$1 error summary
   if error=$(az_profile "$profile" account get-access-token \
     --tenant "$(tenant_for "$profile")" --output none 2>&1); then
     return 0
   fi
   [[ $error == *"az login"* ]] && return 1
-  printf '%s: token check failed: %s\n' "$profile" "$error" >&2
+  # Unexpected failures dump a full traceback; its last ERROR line names the
+  # cause (for example, the proxy or DNS failure).
+  summary=$(grep '^ERROR: ' <<<"$error" | tail -n 1 || true)
+  log "$profile: token check failed: ${summary:-$(head -n 1 <<<"$error")}"
   return 2
 }
 
@@ -97,7 +106,7 @@ login_profile() {
   local profile=$1 subscription
   # Signing in can change the default subscription the MCP servers rely on.
   subscription=$(az_profile "$profile" account show --query id --output tsv 2>/dev/null || true)
-  printf 'Signing in to the %s Azure profile in the browser...\n' "$profile" >&2
+  log "Signing in to the $profile Azure profile in the browser..."
   # Run az as the timed process itself so a timeout stops it. Without a
   # terminal on stdin, az also skips its interactive subscription picker.
   with_timeout "$login_seconds" env AZURE_CONFIG_DIR="$HOME/.azure/$profile/.azure" \

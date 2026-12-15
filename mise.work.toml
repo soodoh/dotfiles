@@ -107,6 +107,20 @@ environment = { PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr
 stdout_path = "~/Library/Logs/azure-auth.log"
 stderr_path = "~/Library/Logs/azure-auth.error.log"
 
+# launchd reopens these logs on every azure-auth run, so newsyslog can rotate
+# them by renaming. Long-running agents keep the old file open; they need
+# rotation in-process instead (see gost-tailscale-control.sh).
+[bootstrap.files."/etc/newsyslog.d/dev.mise.azure-auth.conf"]
+template = true
+content = """
+# logfilename                                   owner:group  mode count size(KB) when flags
+{{ env.HOME }}/Library/Logs/azure-auth.log        {{ env.USER }}:staff 644 3 1024 * NZ
+{{ env.HOME }}/Library/Logs/azure-auth.error.log  {{ env.USER }}:staff 644 3 1024 * NZ
+"""
+owner = "root"
+group = "wheel"
+mode = "0644"
+
 [bootstrap.hooks]
 final = '''
 cd "{{ vars.dotfiles_root }}"

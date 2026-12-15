@@ -39,6 +39,19 @@ EOF
 
 render_config() {
   cat <<EOF
+# At info, GOST logs every proxied connection, gigabytes a month. It keeps
+# running, so launchd's stderr file cannot be rotated under it; GOST writes and
+# rotates its own log instead.
+log:
+  level: warn
+  format: json
+  output: "${HOME}/Library/Logs/tailscale-control-proxy.gost.log"
+  rotation:
+    maxSize: 10
+    maxBackups: 3
+    localTime: true
+    compress: true
+
 services:
   - name: tailscale-control-local
     addr: "127.0.0.1:1055"
