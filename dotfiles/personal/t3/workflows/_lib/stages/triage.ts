@@ -1,6 +1,5 @@
 import {
   getRepoPolicy,
-  hasTriagedRole,
   isTrustedOperator,
   needsAutoTriage,
   resolveTriageRole,
@@ -304,8 +303,8 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         authorTrusted,
         result.likelyDuplicateOf,
       );
-      const heldAsDuplicate =
-        effectiveRole === "needs-info" && result.nextRole === "ready-for-agent";
+      // Name the duplicate whether the workflow overrode ready-for-agent or the agent chose needs-info.
+      const heldAsDuplicate = effectiveRole === "needs-info" && result.likelyDuplicateOf.length > 0;
 
       const addLabels: string[] = [effectiveRole];
       if (result.isSpec) addLabels.push(WORKFLOW_LABELS.spec);

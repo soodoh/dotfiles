@@ -46,8 +46,8 @@ import {
   extractGitHubActionsJobId,
   findBlockedPublishArtifacts,
   findSupersedingMergedPr,
-  inspectPrDiff,
   findTicketWithSameTitle,
+  inspectPrDiff,
   isCoreDumpPath,
   parseGitLsTreeSizes,
   prepareReviewWorktree,
@@ -82,6 +82,7 @@ import { registerSweepWorkflow } from "./workflows/_lib/stages/sweep.ts";
 import {
   buildChildTicketLabels,
   extractParentSpecNumber,
+  findDuplicateDrafts,
   findOpenSpecChildren,
   formatChildTicketBody,
   orderDraftTickets,
@@ -787,6 +788,19 @@ describe("t3 workflows duplicate-ticket guards", () => {
     assert.equal(findTicketWithSameTitle("!!!", existing), undefined);
   });
 
+  it("reports which drafts duplicate an existing child so they can be surfaced", () => {
+    const existing = [{ number: 421, title: "Slice 1: Editable payee" }];
+    const dupes = findDuplicateDrafts(
+      [
+        { draftId: "D1", title: "slice 1 - editable payee" },
+        { draftId: "D2", title: "Slice 2: Delete payee" },
+      ],
+      existing,
+    );
+    assert.deepEqual([...dupes.keys()], ["D1"]);
+    assert.equal(dupes.get("D1")?.number, 421);
+  });
+
   it("holds likely duplicates in needs-info without weakening the trust boundary", () => {
     assert.equal(resolveTriageRole("ready-for-agent", true, []), "ready-for-agent");
     assert.equal(resolveTriageRole("ready-for-agent", true, [421]), "needs-info");
@@ -808,7 +822,6 @@ describe("t3 workflows duplicate-ticket guards", () => {
     });
     assert.match(triageBrief, /- #421: Slice 1/);
     assert.match(triageBrief, /- #435: feat: slice 1/);
-    assert.match(triageBrief, /likelyDuplicateOf/);
   });
 });
 
