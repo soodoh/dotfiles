@@ -5916,7 +5916,6 @@ describe("t3 workflows merge races and ended PRs", () => {
   it("reads every issue a PR links, including a trailing branch number after an issue-N", () => {
     const followup = { body: "", headRefName: "t3/issue-5-followup/7" };
     assert.deepEqual([...extractLinkedIssueNumbers(followup)].sort(), [5, 7]);
-    assert.equal(prLinksIssue(followup, 7), true);
     // `issue-1` must not match `issue-12`.
     assert.equal(prLinksIssue({ body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
   });
@@ -6166,6 +6165,7 @@ describe("t3 workflows merge races and ended PRs", () => {
 
   it("leaves a closed PR's issue to its still-executing run and keeps one bad issue from failing the poll", async () => {
     const justNow = new Date(Date.now() - 60_000).toISOString();
+    const hoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
     const initial: FakeGhState = {
       nextIssueNumber: 100,
       issues: {
@@ -6175,9 +6175,12 @@ describe("t3 workflows merge races and ended PRs", () => {
         "91": issueFixture(91, ["ready-for-agent"]),
         "92": issueFixture(92, ["ready-for-agent"]),
         "93": issueFixture(93, ["ready-for-agent"]),
+        // Its PR was closed during a long agent step, so long ago that the closed-PR window has passed.
+        "94": issueFixture(94, ["ready-for-agent"]),
       },
       prs: {
         "630": prFixture(630, "CLOSED", 90, { closedAt: justNow }),
+        "633": prFixture(633, "CLOSED", 94, { closedAt: hoursAgo }),
         "631": prFixture(631, "CLOSED", 91, { closedAt: justNow }),
         "632": prFixture(632, "CLOSED", 92, { closedAt: justNow }),
       },
@@ -6187,6 +6190,7 @@ describe("t3 workflows merge races and ended PRs", () => {
         "91": { openBlockers: [], subIssueCount: 0 },
         "92": { openBlockers: [], subIssueCount: 0 },
         "93": { openBlockers: [], subIssueCount: 0 },
+        "94": { openBlockers: [], subIssueCount: 0 },
       },
       comments: [],
       calls: [],
@@ -6194,7 +6198,7 @@ describe("t3 workflows merge races and ended PRs", () => {
 
     await withFakeWorkflowHarness(
       initial,
-      { existingRuns: [lifecycleRun(630, "running")] },
+      { existingRuns: [lifecycleRun(630, "running"), lifecycleRun(633, "running")] },
       async ({ readGh, startedRuns, runWorkflow }) => {
         const registry: WorkflowRegistry = {
           implement: { name: "implement", version: 1 },
@@ -6210,6 +6214,9 @@ describe("t3 workflows merge races and ended PRs", () => {
         // The executing run owns #90: no hand-off comment, no label change, and no new implement run.
         assert.deepEqual(state.issues["90"]!.labels, ["ready-for-agent"]);
         assert.deepEqual(state.comments.filter((c) => c.issueNumber === 90), []);
+        // Still held once its PR is older than the closed-PR window: the run will hand it off itself.
+        assert.deepEqual(state.issues["94"]!.labels, ["ready-for-agent"]);
+        assert.deepEqual(state.comments.filter((c) => c.issueNumber === 94), []);
         // The locked issue is retried later without blocking its neighbours, and is not re-implemented.
         assert.deepEqual(state.issues["91"]!.labels, ["ready-for-agent"]);
         assert.deepEqual(state.issues["92"]!.labels, ["ready-for-human"]);

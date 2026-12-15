@@ -8,6 +8,7 @@ import {
 import {
   commentOnIssue,
   editIssueLabels,
+  type ClosedPrSummary,
   extractLinkedIssueNumbers,
   isWorkflowOwnedBranch,
   tryListIssueComments,
@@ -33,13 +34,10 @@ const MAX_LINKED_ISSUES_PER_PR = 5;
  */
 export function releaseLinkedIssuesOfEndedPr(
   policy: RepoPolicy,
-  pr: {
-    readonly number: number;
-    readonly body: string;
-    readonly headRefName: string;
-    readonly author: string;
-    readonly isCrossRepository: boolean;
-  },
+  pr: Pick<
+    ClosedPrSummary,
+    "number" | "body" | "headRefName" | "author" | "isCrossRepository"
+  >,
   outcome: "MERGED" | "CLOSED",
 ): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
   return Effect.gen(function* () {

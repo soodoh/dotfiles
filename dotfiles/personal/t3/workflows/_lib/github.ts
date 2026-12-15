@@ -33,7 +33,7 @@ export interface GhPrSummary {
   readonly state: string;
   readonly isDraft: boolean;
   readonly author: string;
-  readonly isCrossRepository?: boolean;
+  readonly isCrossRepository: boolean;
   readonly headRefName: string;
   readonly headRefOid: string;
   readonly baseRefName: string;
@@ -489,7 +489,7 @@ function runGhWithMissingLabelCreation(
   args: ReadonlyArray<string>,
   labels: ReadonlyArray<string>,
   errorContext: string,
-  bestEffort = false,
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<ExecResult> {
   return Effect.gen(function* () {
     if (labels.length === 0) {
@@ -543,7 +543,7 @@ export function editIssueLabels(
         addArgs,
         toAdd,
         `Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}`,
-        bestEffort,
+        { bestEffort },
       );
       return added.exitCode === 0;
     }

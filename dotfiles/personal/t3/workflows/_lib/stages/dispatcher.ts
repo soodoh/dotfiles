@@ -126,18 +126,14 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               const prNum = parsePrNumberFromRunKey(run.key, policy.repo);
               if (prNum) executingPrNumbers.add(prNum);
             }
+            const openPrs = registry.prLifecycle ? yield* listOpenPrs(policy.repo, 50) : [];
             for (const closedPr of filterRecentlyClosedPrs(
               yield* listClosedUnmergedPrs(policy.repo, 50),
               Date.now(),
             )) {
               // A run that is still executing may have closed its own PR as superseded and be about to
               // close the issue as completed. Leave the issue alone, and keep it from being dispatched.
-              if (executingPrNumbers.has(closedPr.number)) {
-                for (const issueNumber of extractLinkedIssueNumbers(closedPr)) {
-                  settledIssues.add(issueNumber);
-                }
-                continue;
-              }
+              if (executingPrNumbers.has(closedPr.number)) continue;
               for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
                 policy,
                 closedPr,
@@ -146,10 +142,20 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 settledIssues.add(issueNumber);
               }
             }
+            // A run executing a long agent step only notices its PR ended afterwards, and that PR can
+            // age out of the closed-PR window first. Hold the issues of every executing run whose PR is
+            // no longer open until the run hands them off itself, however long that takes.
+            const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
+            for (const prNum of executingPrNumbers) {
+              if (openPrNumbers.has(prNum)) continue;
+              const executingPr = yield* tryViewPr(policy.repo, prNum);
+              if (!executingPr || executingPr.state === "OPEN") continue;
+              for (const issueNumber of extractLinkedIssueNumbers(executingPr)) {
+                settledIssues.add(issueNumber);
+              }
+            }
 
-            const openPrs = registry.prLifecycle ? yield* listOpenPrs(policy.repo, 50) : [];
             if (registry.prLifecycle) {
-              const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
               // Cancel active/paused pr-lifecycle runs whose PR is no longer open (e.g. manually merged/closed).
               const endedPrs = new Map<number, GhPrSummary | null>();
               for (const activeRun of repoPrRuns) {

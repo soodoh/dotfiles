@@ -310,9 +310,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       // The dispatcher leaves a running PR alone, and by the time this run stops the PR may have aged
       // out of its closed-PR window. A PR closed under this run hands its issues to a human here, so
       // they are not implemented again; it is the same best-effort hand-off the dispatcher performs.
-      const handOffClosedPr = (name: string) =>
+      const handOffClosedPr = (round: number) =>
         step(
-          name,
+          `hand-off-closed-pr-${round}`,
           { returns: Schema.Void },
           Effect.gen(function* () {
             yield* releaseLinkedIssuesOfEndedPr(
@@ -342,7 +342,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             viewPr(policy.repo, payload.prNumber),
           );
           if (pr.state !== "OPEN") {
-            if (pr.state === "CLOSED") yield* handOffClosedPr(`hand-off-closed-pr-${round}`);
+            if (pr.state === "CLOSED") yield* handOffClosedPr(round);
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }
           linkedNumbers = extractClosingIssueNumbers(pr.body);
@@ -452,7 +452,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
         const standing = standingOpt.value;
         if (standing.state !== "open") {
-          if (standing.state === "closed") yield* handOffClosedPr(`hand-off-closed-pr-${round}`);
+          if (standing.state === "closed") yield* handOffClosedPr(round);
           return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
         }
 
@@ -857,7 +857,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           );
           if (stateBeforeApproval && stateBeforeApproval !== "OPEN") {
             if (stateBeforeApproval === "CLOSED") {
-              yield* handOffClosedPr(`hand-off-closed-pr-${round}`);
+              yield* handOffClosedPr(round);
             }
             return yield* stop(`PR #${pr.number} is already ${stateBeforeApproval}`);
           }
@@ -945,7 +945,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           }),
         );
         if (beforeMerge.state === "CLOSED") {
-          yield* handOffClosedPr(`hand-off-closed-pr-${round}`);
+          yield* handOffClosedPr(round);
           return yield* stop(`PR #${pr.number} was closed externally`);
         }
 
@@ -972,7 +972,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               viewPr(policy.repo, payload.prNumber),
             );
             if (afterMergeErr.state === "CLOSED") {
-              yield* handOffClosedPr(`hand-off-closed-pr-${round}`);
+              yield* handOffClosedPr(round);
               return yield* stop(`PR #${pr.number} was closed externally`);
             }
             if (afterMergeErr.state !== "MERGED") {
