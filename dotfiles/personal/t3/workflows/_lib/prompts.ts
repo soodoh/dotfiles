@@ -140,6 +140,7 @@ export const WORKFLOW_COMMENT_PREFIXES = {
   implementNoOutput: "Automated implementation produced no publishable changes:",
   prePublishGuardBlocked: "Pre-publish guard blocked pushing branch",
   subIssuesCreatedHeading: "### Sub-issues Created",
+  supersededPrClosed: "Superseded PR closed:",
 } as const;
 
 function isWorkflowStatusComment(body: string): boolean {
@@ -155,8 +156,7 @@ function isTriageAgentBriefComment(body: string): boolean {
 }
 
 function formatCommentHeader(comment: GhComment): string {
-  const authorLabel = comment.author ? `@${comment.author}` : "triage-bot";
-  return `_Comment by ${authorLabel} (${comment.createdAt}):_`;
+  return `_Comment by @${comment.author} (${comment.createdAt}):_`;
 }
 
 function truncateMiddleWithNotice(
@@ -176,12 +176,19 @@ function truncateMiddleWithNotice(
   return `${text.slice(0, headLen)}${notice}${text.slice(text.length - tailLen)}`;
 }
 
+function earlierCommentsOmittedNotice(ghCommentsCmd: string): string {
+  return `_(Earlier issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`;
+}
+
+// Room for roughly one short follow-up comment (header plus a line of text) beyond the omission notice.
+const MIN_FOLLOW_UP_COMMENT_CHARS = 140;
+
 function renderRecentCommentsWithinBudget(
   comments: ReadonlyArray<GhComment>,
   maxChars: number,
   ghCommentsCmd: string,
 ): string {
-  const omissionNotice = `_(Earlier issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`;
+  const omissionNotice = earlierCommentsOmittedNotice(ghCommentsCmd);
   const keptReversed: string[] = [];
   let usedChars = 0;
 
@@ -228,7 +235,10 @@ export function formatLinkedIssueContext(
   );
 
   if (relevantComments.length === 0) {
-    return `${header}\n\n_(No triage Agent Brief or issue comments.)_`;
+    if (issue.comments.length === 0) {
+      return `${header}\n\n_(No triage Agent Brief or issue comments.)_`;
+    }
+    return `${header}\n\n_(${issue.comments.length} comment(s) from untrusted authors, or minimized, empty, or workflow-status comments, omitted; run \`${ghCommentsCmd}\` to inspect.)_`;
   }
 
   let latestBriefIdx = -1;
@@ -263,7 +273,8 @@ export function formatLinkedIssueContext(
   const followUps = relevantComments.slice(latestBriefIdx + 1);
   if (followUps.length > 0) {
     const remainingBudget = maxCommentChars - boundedBrief.length;
-    const minFollowUpBudget = `_(Earlier issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`.length + 140;
+    const minFollowUpBudget =
+      earlierCommentsOmittedNotice(ghCommentsCmd).length + MIN_FOLLOW_UP_COMMENT_CHARS;
     if (remainingBudget >= minFollowUpBudget) {
       const renderedFollowUps = renderRecentCommentsWithinBudget(
         followUps,
@@ -302,7 +313,7 @@ Follow the \`code-review\` skill to review this PR read-only (do NOT modify file
 
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or \`scripts/review-diff.sh origin/${pr.baseRefName}\` when present) against repository standards and ticket requirements.
-- When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation notice indicates omitted text.
+- When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
 - Emit:
   - \`verdict: "pass"\` when requirements, tests, edge cases, and quality bars are satisfied.
   - \`verdict: "changes"\` when concrete, actionable defects can be fixed automatically in the PR branch.

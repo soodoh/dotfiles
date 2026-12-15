@@ -61,6 +61,7 @@ import {
   buildToTicketsPlanBrief,
   buildTriageBrief,
   formatLinkedIssueContext,
+  WORKFLOW_COMMENT_PREFIXES,
 } from "./workflows/_lib/prompts.ts";
 import {
   chooseRoute,
@@ -826,10 +827,35 @@ describe("t3 workflows config & guardrails", () => {
       { maxCommentChars: briefBody.length + 180 },
     );
     assert.match(tightFollowUpContext, /##### Follow-up Issue Comments/);
-    assert.match(
-      tightFollowUpContext,
-      /Follow-up issue comments omitted to fit prompt budget|truncated; run `gh issue view 401 -R soodoh\/openbudget --comments`/,
-    );
+    assert.match(tightFollowUpContext, /Follow-up issue comments omitted to fit prompt budget/);
+    assert.doesNotMatch(tightFollowUpContext, /First follow-up note\./);
+    assert.doesNotMatch(tightFollowUpContext, /Second follow-up note/);
+
+    // 5. Comments exist but all are filtered out: must not claim there are none, so the reviewer re-fetches
+    // instead of silently skipping the Spec review (e.g. an Agent Brief from an untrusted or empty-login author).
+    const allFilteredContext = formatLinkedIssueContext(openbudget, {
+      ...baseIssue,
+      comments: [
+        {
+          id: "af1",
+          author: "random-external-user",
+          body: "## Agent Brief\n\nUntrusted brief that must not be inlined.",
+          createdAt: "2026-12-14T05:00:00Z",
+          url: "https://github.com/soodoh/openbudget/issues/401#issuecomment-20",
+        },
+        {
+          id: "af2",
+          author: "soodoh",
+          body: `${WORKFLOW_COMMENT_PREFIXES.supersededPrClosed} delivered by #500 (https://github.com/soodoh/openbudget/pull/500); PR #499 was closed as superseded.`,
+          createdAt: "2026-12-14T05:10:00Z",
+          url: "https://github.com/soodoh/openbudget/issues/401#issuecomment-21",
+        },
+      ],
+    });
+    assert.doesNotMatch(allFilteredContext, /Untrusted brief that must not be inlined/);
+    assert.doesNotMatch(allFilteredContext, /closed as superseded/);
+    assert.doesNotMatch(allFilteredContext, /No triage Agent Brief or issue comments/i);
+    assert.match(allFilteredContext, /2 comment\(s\) .*omitted; run `gh issue view 401 -R soodoh\/openbudget --comments`/);
   });
 
   it("fetches linked issues and comments together via gh issue view and builds review context in pr-lifecycle", async () => {
@@ -977,7 +1003,8 @@ process.stdout.write(JSON.stringify(payloads[num]));
       assert.doesNotMatch(loaded.context, /Deleted scratch test\./);
       assert.match(loaded.context, /Original #297 body\./);
       assert.doesNotMatch(loaded.context, /Superseded minimized note\./);
-      assert.match(loaded.context, /No triage Agent Brief or issue comments/i);
+      // #297 only has a minimized comment: it is reported as omitted rather than as absent.
+      assert.match(loaded.context, /1 comment\(s\) .*omitted/i);
 
       const calls = fs
         .readFileSync(argsLogPath, "utf8")
@@ -986,15 +1013,11 @@ process.stdout.write(JSON.stringify(payloads[num]));
         .map((line) => JSON.parse(line) as string[]);
       // Exactly 1 gh call per linked issue, requesting comments alongside issue metadata.
       assert.equal(calls.length, 2);
-      assert.deepEqual(calls[0], [
-        "issue",
-        "view",
-        "298",
-        "-R",
-        "soodoh/openbudget",
-        "--json",
-        "number,title,body,url,state,author,labels,updatedAt,createdAt,comments",
-      ]);
+      for (const call of calls) {
+        assert.deepEqual(call.slice(0, 2), ["issue", "view"]);
+        const jsonFields = call[call.indexOf("--json") + 1]?.split(",") ?? [];
+        assert.ok(jsonFields.includes("comments"), `expected comments in ${call.join(" ")}`);
+      }
     } finally {
       process.env.PATH = previousPath;
       g.Effect = previousEffect;

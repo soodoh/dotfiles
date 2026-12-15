@@ -38,7 +38,12 @@ import {
   viewPr,
   waitForChecksRegistration,
 } from "../github.ts";
-import { buildFixBrief, buildReviewBrief, formatLinkedIssueContext } from "../prompts.ts";
+import {
+  buildFixBrief,
+  buildReviewBrief,
+  formatLinkedIssueContext,
+  WORKFLOW_COMMENT_PREFIXES,
+} from "../prompts.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import {
   findInFlightToTicketsParents,
@@ -385,13 +390,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                       policy.repo,
                       issueNum,
                       "completed",
-                      `Delivered by ${supersededBy} (${superseding.url}); PR #${pr.number} was closed as superseded.`,
+                      `${WORKFLOW_COMMENT_PREFIXES.supersededPrClosed} delivered by ${supersededBy} (${superseding.url}); PR #${pr.number} was closed as superseded.`,
                     );
                   } else {
                     yield* commentOnIssue(
                       policy.repo,
                       issueNum,
-                      `PR #${pr.number} was closed as superseded (empty diff against \`${pr.baseRefName}\`), but no merged PR claiming this issue was found. Verify that the work is on \`${pr.baseRefName}\` before closing.`,
+                      `${WORKFLOW_COMMENT_PREFIXES.supersededPrClosed} PR #${pr.number} was closed as superseded (empty diff against \`${pr.baseRefName}\`), but no merged PR claiming this issue was found. Verify that the work is on \`${pr.baseRefName}\` before closing.`,
                     );
                   }
                 }
