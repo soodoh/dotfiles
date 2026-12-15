@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -37,13 +38,17 @@ import {
   type RepoPolicy,
 } from "./workflows/_lib/config.ts";
 import {
+  cleanupReviewWorktree,
+  cleanupRunReviewWorktrees,
   extractClosingIssueNumbers,
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
   findBlockedPublishArtifacts,
   findSupersedingMergedPr,
+  inspectPrDiff,
   isCoreDumpPath,
   parseGitLsTreeSizes,
+  prepareReviewWorktree,
   scanConflictMarkers,
 } from "./workflows/_lib/github.ts";
 import {
@@ -69,7 +74,7 @@ import {
 } from "./workflows/_lib/routing.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
 import { registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
-import { buildEscalationChoices } from "./workflows/_lib/stages/pr-lifecycle.ts";
+import { buildEscalationChoices, registerPrLifecycleWorkflow } from "./workflows/_lib/stages/pr-lifecycle.ts";
 import { runAgentWithFallback, type WorkflowRegistry } from "./workflows/_lib/stages/shared.ts";
 import { registerSweepWorkflow } from "./workflows/_lib/stages/sweep.ts";
 import {
@@ -2458,6 +2463,7 @@ g.Effect = {
   fn: (fn: any) => (...args: any[]) => ({ [Symbol.iterator]: () => fn(...args) }),
   gen: (fn: any) => ({ [Symbol.iterator]: () => fn() }),
   try: (thunk: () => unknown) => ({ [Symbol.iterator]: function* () { return thunk(); } }),
+  sync: (thunk: () => unknown) => ({ [Symbol.iterator]: function* () { return thunk(); } }),
   tryPromise: (fnOrOpts: any) => ({
     [Symbol.iterator]: function* () {
       return yield {
@@ -2607,14 +2613,16 @@ assert.deepEqual(launches[1]?.workspace, { type: "worktree", baseRef: "origin/ma
 
 // 2. pr-lifecycle on a drifted-bun.lock PR:
 // - fix-ci-1 enters existing_worktree (bunInstalled: false, no deadlock!) and pushes fix
-// - review-2 & review-3 use read-only { type: "worktree" } (0 extra writable worktrees)
+// - review-2 & review-3 use read-only detached PR-head worktrees, removed after each round
 // - fix-review-2 reuses activeThread (0 extra writable worktrees)
 launches.length = 0;
 const prOut = await runEff(workflows.get("pr-lifecycle").body({ repo: "soodoh/openbudget", prNumber: 500 }, { id: "r-pr" }));
 assert.equal(prOut.merged, true);
 assert.equal(countWorktrees(), 1);
 assert.equal(launches.find((l) => l.name === "fix-ci-1")?.workspace?.type, "existing_worktree");
-assert.deepEqual(launches.find((l) => l.name === "review-2")?.workspace, { type: "worktree", baseRef: "origin/main", startFromOrigin: true });
+const review2Workspace = launches.find((l) => l.name === "review-2")?.workspace;
+assert.equal(review2Workspace?.type, "existing_worktree");
+assert.match(String(review2Workspace?.worktreePath), /[/]worktrees[/]openbudget[/]review-pr-500-/);
 assert.equal(launches.find((l) => l.name === "fix-review-2")?.workspace, undefined);
 assert.deepEqual(launches.find((l) => l.name === "fix-review-2")?.thread, { threadId: "thread-fix-ci-1" });
 
@@ -4275,5 +4283,581 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
         });
       },
     );
+  });
+});
+
+function gitSync(cwd: string, args: ReadonlyArray<string>): string {
+  return execFileSync("git", [...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  }).trim();
+}
+
+async function runRealEffect<A>(buildEffect: () => T3WorkflowTypes.Effect<A>): Promise<A> {
+  const g = globalThis as Record<string, unknown>;
+  const previous = { Effect: g.Effect };
+
+  type StubSpec =
+    | { readonly _kind: "gen"; readonly fn: () => Generator<unknown, unknown, unknown> }
+    | { readonly _kind: "promise"; readonly run: () => Promise<unknown> }
+    | { readonly _kind: "sync"; readonly thunk: () => unknown }
+    | { readonly _kind: "succeed"; readonly value: unknown }
+    | { readonly _kind: "fail"; readonly error: unknown };
+
+  type StubNode = StubSpec & { [Symbol.iterator](): Generator<StubNode, unknown, unknown> };
+
+  const makeNode = (spec: StubSpec): StubNode => ({
+    ...spec,
+    *[Symbol.iterator]() {
+      return yield this;
+    },
+  });
+
+  const execute = async (node: unknown): Promise<unknown> => {
+    const stub = node as StubNode;
+    if (!stub || typeof stub !== "object" || !("_kind" in stub)) {
+      return node;
+    }
+    switch (stub._kind) {
+      case "succeed":
+        return stub.value;
+      case "fail":
+        throw stub.error;
+      case "sync":
+        return stub.thunk();
+      case "promise":
+        return await stub.run();
+      case "gen": {
+        const iter = stub.fn();
+        let next = iter.next();
+        while (!next.done) {
+          let resolved: unknown;
+          try {
+            resolved = await execute(next.value);
+          } catch (err) {
+            next = iter.throw(err);
+            continue;
+          }
+          next = iter.next(resolved);
+        }
+        return next.value;
+      }
+    }
+  };
+
+  g.Effect = {
+    gen: (fn: () => Generator<unknown, unknown, unknown>): StubNode => makeNode({ _kind: "gen", fn }),
+    fn:
+      (fn: (...args: unknown[]) => Generator<unknown, unknown, unknown>) =>
+      (...args: unknown[]): StubNode =>
+        makeNode({
+          _kind: "gen",
+          fn: () => fn(...args),
+        }),
+    tryPromise: (
+      options:
+        | (() => Promise<unknown>)
+        | { readonly try: () => Promise<unknown>; readonly catch: (error: unknown) => unknown },
+    ): StubNode =>
+      makeNode({
+        _kind: "promise",
+        run:
+          typeof options === "function"
+            ? options
+            : async () => {
+                try {
+                  return await options.try();
+                } catch (error) {
+                  throw options.catch(error);
+                }
+              },
+      }),
+    sync: (thunk: () => unknown): StubNode => makeNode({ _kind: "sync", thunk }),
+    try: (thunk: () => unknown): StubNode => makeNode({ _kind: "sync", thunk }),
+    succeed: (value: unknown): StubNode => makeNode({ _kind: "succeed", value }),
+    fail: (error: unknown): StubNode => makeNode({ _kind: "fail", error }),
+  };
+
+  try {
+    return (await execute(buildEffect())) as A;
+  } finally {
+    Object.assign(g, previous);
+  }
+}
+
+describe("t3 workflows detached PR head review worktrees", () => {
+  it("provisions a detached PR head worktree without colliding with an active branch worktree and cleans up cleanly", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "t3-review-wt-"));
+    try {
+      const originDir = path.join(tmpRoot, "origin.git");
+      const projectDir = path.join(tmpRoot, "openbudget");
+      const activeImplWorktreeDir = path.join(tmpRoot, "impl-worktree");
+      const worktreesRoot = path.join(tmpRoot, "t3-worktrees");
+
+      gitSync(tmpRoot, ["init", "--bare", "--initial-branch=main", originDir]);
+      gitSync(tmpRoot, ["clone", originDir, projectDir]);
+
+      fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
+      fs.writeFileSync(path.join(projectDir, "src", "budget.ts"), "export const limit = 100;\n");
+      gitSync(projectDir, ["add", "."]);
+      gitSync(projectDir, ["commit", "-m", "feat: initial budget"]);
+      gitSync(projectDir, ["push", "-u", "origin", "main"]);
+      const baseSha = gitSync(projectDir, ["rev-parse", "HEAD"]);
+
+      // Simulate an active implement/fix worktree holding the PR head branch checked out locally.
+      gitSync(projectDir, ["worktree", "add", "-b", "agent/42-raise-limit", activeImplWorktreeDir, "main"]);
+      fs.writeFileSync(
+        path.join(activeImplWorktreeDir, "src", "budget.ts"),
+        "export const limit = 250;\n",
+      );
+      fs.writeFileSync(
+        path.join(activeImplWorktreeDir, "src", "pr-only.ts"),
+        "export const addedInPr = true;\n",
+      );
+      gitSync(activeImplWorktreeDir, ["add", "."]);
+      gitSync(activeImplWorktreeDir, ["commit", "-m", "feat: raise budget limit"]);
+      const prHeadSha = gitSync(activeImplWorktreeDir, ["rev-parse", "HEAD"]);
+      assert.notEqual(prHeadSha, baseSha);
+
+      // Publish PR head under GitHub's refs/pull/<N>/head ref on origin (works for both same-repo and fork PRs).
+      gitSync(activeImplWorktreeDir, ["push", "origin", `HEAD:refs/pull/42/head`]);
+
+      const policy = {
+        ...getRepoPolicy("openbudget")!,
+        projectPath: projectDir,
+      };
+      const pr = {
+        number: 42,
+        title: "feat: raise budget limit",
+        body: "Closes #41",
+        url: "https://github.com/soodoh/openbudget/pull/42",
+        state: "OPEN",
+        isDraft: false,
+        author: "soodoh",
+        isCrossRepository: false,
+        headRefName: "agent/42-raise-limit",
+        headRefOid: prHeadSha,
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        updatedAt: "2026-12-13T18:00:00Z",
+        labels: [],
+      };
+
+      const inspection = await runRealEffect(() => inspectPrDiff(policy, pr));
+      assert.equal(inspection.headSha, prHeadSha);
+      assert.deepEqual(inspection.changedFiles, ["src/budget.ts", "src/pr-only.ts"]);
+
+      const prepared = await runRealEffect(() =>
+        prepareReviewWorktree(policy, pr, {
+          runId: "workflow:run/42:abc",
+          round: 1,
+          expectedHeadSha: inspection.headSha,
+          worktreesRoot,
+        }),
+      );
+
+      assert.equal(prepared.headSha, prHeadSha);
+      // Must be a 2-segment managed path under worktreesRoot (<worktreesRoot>/<repoName>/<worktreeName>).
+      const relSegments = path.relative(worktreesRoot, prepared.worktreePath).split(path.sep);
+      assert.equal(relSegments.length, 2);
+      assert.equal(relSegments[0], "openbudget");
+
+      // Worktree is detached at PR head SHA (not on a branch, and not at origin/main).
+      assert.equal(gitSync(prepared.worktreePath, ["rev-parse", "HEAD"]), prHeadSha);
+      assert.equal(gitSync(prepared.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+
+      // Direct file reads (read_file in reviewer & read-only research subagents) see PR head files, not base.
+      assert.equal(
+        fs.readFileSync(path.join(prepared.worktreePath, "src", "budget.ts"), "utf8"),
+        "export const limit = 250;\n",
+      );
+      assert.equal(
+        fs.readFileSync(path.join(prepared.worktreePath, "src", "pr-only.ts"), "utf8"),
+        "export const addedInPr = true;\n",
+      );
+
+      // Diffing origin/main against HEAD works directly inside the detached review worktree.
+      assert.equal(
+        gitSync(prepared.worktreePath, ["diff", "--name-only", "origin/main...HEAD"]),
+        "src/budget.ts\nsrc/pr-only.ts",
+      );
+
+      // Re-running prepareReviewWorktree for the same (runId, round) is idempotent on retry.
+      fs.writeFileSync(path.join(prepared.worktreePath, "untracked.txt"), "stale");
+      const retried = await runRealEffect(() =>
+        prepareReviewWorktree(policy, pr, {
+          runId: "workflow:run/42:abc",
+          round: 1,
+          expectedHeadSha: inspection.headSha,
+          worktreesRoot,
+        }),
+      );
+      assert.equal(retried.worktreePath, prepared.worktreePath);
+      assert.equal(fs.existsSync(path.join(retried.worktreePath, "untracked.txt")), false);
+
+      // Round 2 + another run's worktree to verify scoped run cleanup vs single-worktree cleanup.
+      const round2 = await runRealEffect(() =>
+        prepareReviewWorktree(policy, pr, {
+          runId: "workflow:run/42:abc",
+          round: 2,
+          expectedHeadSha: inspection.headSha,
+          worktreesRoot,
+        }),
+      );
+      const otherRun = await runRealEffect(() =>
+        prepareReviewWorktree(policy, pr, {
+          runId: "workflow:run/42:other",
+          round: 1,
+          expectedHeadSha: inspection.headSha,
+          worktreesRoot,
+        }),
+      );
+
+      await runRealEffect(() => cleanupReviewWorktree(policy, prepared.worktreePath));
+      assert.equal(fs.existsSync(prepared.worktreePath), false);
+      // Idempotent second cleanup call.
+      await runRealEffect(() => cleanupReviewWorktree(policy, prepared.worktreePath));
+      assert.equal(fs.existsSync(round2.worktreePath), true);
+      assert.equal(fs.existsSync(otherRun.worktreePath), true);
+
+      // Run-level cleanup removes remaining worktrees for that (prNumber, runId) without touching other runs.
+      await runRealEffect(() =>
+        cleanupRunReviewWorktrees(policy, pr.number, "workflow:run/42:abc", worktreesRoot),
+      );
+      assert.equal(fs.existsSync(round2.worktreePath), false);
+      assert.equal(fs.existsSync(otherRun.worktreePath), true);
+
+      const listedAfter = gitSync(projectDir, ["worktree", "list", "--porcelain"]);
+      assert.equal(listedAfter.includes(prepared.worktreePath), false);
+      assert.equal(listedAfter.includes(round2.worktreePath), false);
+      assert.equal(listedAfter.includes(otherRun.worktreePath), true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("wires pr-lifecycle review stage to a detached existing_worktree at PR head and cleans up on pass, failure, and cancellation", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "t3-pr-lifecycle-review-"));
+    const prevProjectsDir = process.env.T3_PROJECTS_DIR;
+    const prevT3Home = process.env.T3CODE_HOME;
+    try {
+      const originDir = path.join(tmpRoot, "origin.git");
+      const projectsDir = path.join(tmpRoot, "projects");
+      const projectDir = path.join(projectsDir, "openbudget");
+      const t3HomeDir = path.join(tmpRoot, "t3-home");
+      fs.mkdirSync(projectsDir, { recursive: true });
+
+      gitSync(tmpRoot, ["init", "--bare", "--initial-branch=main", originDir]);
+      gitSync(tmpRoot, ["clone", originDir, projectDir]);
+
+      fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
+      fs.writeFileSync(path.join(projectDir, "src", "feature.ts"), "export const version = 'base';\n");
+      gitSync(projectDir, ["add", "."]);
+      gitSync(projectDir, ["commit", "-m", "feat: base"]);
+      gitSync(projectDir, ["push", "-u", "origin", "main"]);
+
+      // Create PR commit on a branch checked out in a separate implement worktree and push refs/pull/88/head.
+      const implDir = path.join(tmpRoot, "impl-88");
+      gitSync(projectDir, ["worktree", "add", "-b", "t3/feature-88", implDir, "main"]);
+      fs.writeFileSync(path.join(implDir, "src", "feature.ts"), "export const version = 'pr-head';\n");
+      gitSync(implDir, ["add", "."]);
+      gitSync(implDir, ["commit", "-m", "feat: update in PR 88"]);
+      const prHeadSha = gitSync(implDir, ["rev-parse", "HEAD"]);
+      gitSync(implDir, ["push", "origin", "HEAD:refs/pull/88/head"]);
+
+      process.env.T3_PROJECTS_DIR = projectsDir;
+      process.env.T3CODE_HOME = t3HomeDir;
+
+      const samplePr = {
+        number: 88,
+        title: "feat: update in PR 88",
+        body: "",
+        url: "https://github.com/soodoh/openbudget/pull/88",
+        state: "OPEN",
+        isDraft: false,
+        author: "soodoh",
+        isCrossRepository: false,
+        headRefName: "t3/feature-88",
+        headRefOid: prHeadSha,
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        updatedAt: "2026-12-13T18:00:00Z",
+        labels: [] as string[],
+      };
+
+      const runPrReviewScenario = async (agentOutcome: "pass" | "failed") => {
+        const g = globalThis as Record<string, unknown>;
+        const previousGlobals = {
+          T3: g.T3,
+          Schema: g.Schema,
+          Option: g.Option,
+          Schedule: g.Schedule,
+        };
+
+        const schemaStub = {
+          String: { kind: "String" },
+          Number: { kind: "Number" },
+          Boolean: { kind: "Boolean" },
+          Void: { kind: "Void" },
+          Null: { kind: "Null" },
+          Unknown: { kind: "Unknown" },
+          Struct: (fields: unknown) => ({ kind: "Struct", fields }),
+          Array: (item: unknown) => ({ kind: "Array", item }),
+          Literals: (values: unknown) => ({ kind: "Literals", values }),
+          NullOr: (item: unknown) => ({ kind: "NullOr", item }),
+          Union: (members: unknown) => ({ kind: "Union", members }),
+          optional: (item: unknown) => ({ kind: "optional", item }),
+          Record: (k: unknown, v: unknown) => ({ kind: "Record", k, v }),
+        };
+
+        let capturedBody:
+          | ((
+              payload: { readonly repo: string; readonly prNumber: number },
+              run: { readonly id: string },
+            ) => T3WorkflowTypes.Effect<unknown>)
+          | undefined;
+        let capturedOnEnd:
+          | ((
+              payload: { readonly repo: string; readonly prNumber: number },
+              end: T3WorkflowTypes.WorkflowEndInfo,
+            ) => T3WorkflowTypes.Effect<unknown>)
+          | undefined;
+        let observedWorkspace: T3WorkflowTypes.WorkspaceStrategy | undefined;
+        let observedFileDuringReview = "";
+        let observedHeadDuringReview = "";
+        let observedAbbrevRefDuringReview = "";
+        let observedBrief = "";
+        let stoppedReason: string | null = null;
+        const storeMap = new Map<string, unknown>();
+
+        try {
+          return await runRealEffect(() => {
+            const Eff = (globalThis as unknown as { Effect: typeof Effect }).Effect;
+            g.Schema = schemaStub;
+            g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+            g.Option = {
+              isNone: (opt: { readonly _tag: string }) => opt._tag === "None",
+              isSome: (opt: { readonly _tag: string }) => opt._tag === "Some",
+            };
+
+            const StopSignal = class extends Error {
+              readonly stopReason: string;
+              constructor(reason: string) {
+                super(reason);
+                this.stopReason = reason;
+              }
+            };
+
+            g.T3 = {
+              workflow: (
+                name: string,
+                options: {
+                  readonly version: number;
+                  readonly onEnd?: typeof capturedOnEnd;
+                },
+                body: typeof capturedBody,
+              ) => {
+                capturedBody = body;
+                capturedOnEnd = options.onEnd;
+                return { name, version: options.version };
+              },
+              step: Object.assign(
+                (name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) => {
+                  if (name === "load-pr-initial") return Eff.succeed(samplePr);
+                  if (name === "verify-open-before-merge-1") return Eff.succeed("MERGED");
+                  if (name.endsWith("-route")) {
+                    return Eff.succeed({
+                      primary: { instanceId: "antigravity", model: "gemini-4-neon-high" },
+                      fallback: null,
+                      readings: [],
+                    });
+                  }
+                  return effect;
+                },
+                {
+                  try: (_name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) =>
+                    Eff.gen(function* () {
+                      const value = yield* effect;
+                      return { outcome: "done" as const, value };
+                    }),
+                },
+              ),
+              agent: Object.assign(() => Eff.fail(new Error("unexpected T3.agent call")), {
+                try: (
+                  name: string,
+                  options: {
+                    readonly brief: string;
+                    readonly workspace?: T3WorkflowTypes.WorkspaceStrategy;
+                  },
+                ) =>
+                  Eff.sync(() => {
+                    assert.equal(name, "review-1");
+                    observedWorkspace = options.workspace;
+                    observedBrief = options.brief;
+                    if (options.workspace?.type === "existing_worktree") {
+                      observedFileDuringReview = fs.readFileSync(
+                        path.join(options.workspace.worktreePath, "src", "feature.ts"),
+                        "utf8",
+                      );
+                      observedHeadDuringReview = gitSync(options.workspace.worktreePath, [
+                        "rev-parse",
+                        "HEAD",
+                      ]);
+                      observedAbbrevRefDuringReview = gitSync(options.workspace.worktreePath, [
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "HEAD",
+                      ]);
+                    }
+                    if (agentOutcome === "failed") {
+                      return { outcome: "failed" as const, reason: "simulated review timeout" };
+                    }
+                    return {
+                      outcome: "done" as const,
+                      value: {
+                        verdict: "pass",
+                        summary: "Clean implementation.",
+                        findings: [],
+                        runNotes: "",
+                      },
+                      thread: { threadId: "review-thread-1" },
+                    };
+                  }),
+              }),
+              within: (_pool: string, _opts: unknown, body: T3WorkflowTypes.Effect<unknown>) => body,
+              title: () => Eff.succeed(undefined),
+              tags: () => Eff.succeed(undefined),
+              subject: () => Eff.succeed(undefined),
+              stop: (reason: string) =>
+                Eff.sync(() => {
+                  stoppedReason = reason;
+                  throw new StopSignal(reason);
+                }),
+              skip: (reason: string) =>
+                Eff.sync(() => {
+                  stoppedReason = reason;
+                  throw new StopSignal(reason);
+                }),
+              ask: () => Eff.succeed({ _tag: "None" }),
+              sleep: () => Eff.succeed(undefined),
+              start: () => Eff.succeed({ runId: "started-1" }),
+              runs: () => Eff.succeed([]),
+              store: {
+                entry: (key: string) => ({
+                  get: Eff.sync(() =>
+                    storeMap.has(key)
+                      ? { _tag: "Some" as const, value: storeMap.get(key) }
+                      : { _tag: "None" as const },
+                  ),
+                  set: (val: unknown) =>
+                    Eff.sync(() => {
+                      storeMap.set(key, val);
+                    }),
+                  delete: Eff.sync(() => {
+                    storeMap.delete(key);
+                  }),
+                }),
+                entries: () => Eff.succeed([]),
+              },
+              pullRequests: {
+                wait: () =>
+                  Eff.succeed({
+                    _tag: "Some",
+                    value: {
+                      state: "open",
+                      checks: "passing",
+                      mergeability: "mergeable",
+                      url: samplePr.url,
+                    },
+                  }),
+                comment: () => Eff.succeed(undefined),
+                act: () => Eff.succeed(undefined),
+              },
+            };
+
+            registerPrLifecycleWorkflow({});
+            assert.ok(capturedBody, "expected pr-lifecycle body to be registered");
+
+            return Eff.gen(function* () {
+              const runId = `run-${agentOutcome}`;
+              try {
+                yield* capturedBody!({ repo: "soodoh/openbudget", prNumber: 88 }, { id: runId });
+              } catch (err) {
+                if (!(err instanceof StopSignal)) throw err;
+              }
+              return {
+                observedWorkspace,
+                observedFileDuringReview,
+                observedHeadDuringReview,
+                observedAbbrevRefDuringReview,
+                observedBrief,
+                stoppedReason,
+                capturedOnEnd,
+              };
+            });
+          });
+        } finally {
+          Object.assign(g, previousGlobals);
+        }
+      };
+
+      const passRun = await runPrReviewScenario("pass");
+      assert.equal(passRun.stoppedReason, null);
+      assert.equal(passRun.observedWorkspace?.type, "existing_worktree");
+      const passWorktreePath =
+        passRun.observedWorkspace?.type === "existing_worktree"
+          ? passRun.observedWorkspace.worktreePath
+          : "";
+      assert.notEqual(passWorktreePath, "");
+      assert.equal(passRun.observedFileDuringReview, "export const version = 'pr-head';\n");
+      assert.equal(passRun.observedHeadDuringReview, prHeadSha);
+      assert.equal(passRun.observedAbbrevRefDuringReview, "HEAD");
+      assert.match(passRun.observedBrief, /detached PR head/i);
+      assert.match(passRun.observedBrief, /origin\/main\.\.\.HEAD/);
+      // Detached review worktree is cleaned up after passing review.
+      assert.equal(fs.existsSync(passWorktreePath), false);
+
+      // Even when review agent fails, the detached review worktree is cleaned up before stopping.
+      const failedRun = await runPrReviewScenario("failed");
+      assert.match(failedRun.stoppedReason ?? "", /review failed/);
+      assert.equal(failedRun.observedWorkspace?.type, "existing_worktree");
+      const failedWorktreePath =
+        failedRun.observedWorkspace?.type === "existing_worktree"
+          ? failedRun.observedWorkspace.worktreePath
+          : "";
+      assert.notEqual(failedWorktreePath, "");
+      assert.equal(fs.existsSync(failedWorktreePath), false);
+
+      // If a run is cancelled mid-review before cleanup-review-worktree runs, onEnd cleans up its worktree.
+      const policy = getRepoPolicy("soodoh/openbudget")!;
+      const cancelledWt = await runRealEffect(() =>
+        prepareReviewWorktree(policy, samplePr, {
+          runId: "run-cancelled-mid-flight",
+          round: 1,
+        }),
+      );
+      assert.equal(fs.existsSync(cancelledWt.worktreePath), true);
+      await runRealEffect(() =>
+        passRun.capturedOnEnd!(
+          { repo: "soodoh/openbudget", prNumber: 88 },
+          { id: "run-cancelled-mid-flight", outcome: "cancelled", reason: "superseded" },
+        ),
+      );
+      assert.equal(fs.existsSync(cancelledWt.worktreePath), false);
+    } finally {
+      if (prevProjectsDir === undefined) delete process.env.T3_PROJECTS_DIR;
+      else process.env.T3_PROJECTS_DIR = prevProjectsDir;
+      if (prevT3Home === undefined) delete process.env.T3CODE_HOME;
+      else process.env.T3CODE_HOME = prevT3Home;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

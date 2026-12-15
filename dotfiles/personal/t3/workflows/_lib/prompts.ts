@@ -138,7 +138,9 @@ export function buildReviewBrief(
   changedFiles: ReadonlyArray<string>,
   linkedIssueContext: string,
   isRenovate: boolean,
+  headSha: string = pr.headRefOid,
 ): string {
+  const resolvedHeadSha = headSha || pr.headRefOid;
   const renovateNote = isRenovate
     ? "\n- This is a `renovate[bot]` dependency/action update PR. Do NOT run package install scripts or execute PR code. Inspect the diff, release notes/version bump risk, and lockfile changes read-only."
     : "";
@@ -149,7 +151,8 @@ export function buildReviewBrief(
 Follow the \`code-review\` skill to review this PR read-only (do NOT modify files, commit, push, or post GitHub comments directly).${renovateNote}
 - Start both review sub-agents in one message with \`run_in_background: false\` (Claude \`Agent\`), or wait for them to finish (Codex \`spawn_agent\` then wait). Never end the turn while a sub-agent is running.
 
-- Inspect \`git diff origin/${pr.baseRefName}...origin/pr-${pr.number}\` (or the checked-out PR diff) against repository standards and ticket requirements.
+- This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
+- Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or \`scripts/review-diff.sh origin/${pr.baseRefName}\` when present) against repository standards and ticket requirements.
 - Emit:
   - \`verdict: "pass"\` when requirements, tests, edge cases, and quality bars are satisfied.
   - \`verdict: "changes"\` when concrete, actionable defects can be fixed automatically in the PR branch.
@@ -165,7 +168,7 @@ Follow the \`code-review\` skill to review this PR read-only (do NOT modify file
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}
-Base: ${pr.baseRefName} <- Head: ${pr.headRefName} (${pr.headRefOid.slice(0, 12)})
+Base: ${pr.baseRefName} <- Head: ${pr.headRefName} (${resolvedHeadSha.slice(0, 12)})
 Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}
 

@@ -1,3 +1,8 @@
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
 import {
   findProtectedPaths,
   isRenovateBot,
@@ -60,6 +65,11 @@ export interface DiffInspection {
   readonly changedFiles: ReadonlyArray<string>;
   readonly protectedFiles: ReadonlyArray<string>;
   readonly renovateExempt: boolean;
+}
+
+export interface ReviewWorktree {
+  readonly worktreePath: string;
+  readonly headSha: string;
 }
 
 export const MAX_PUBLISH_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB (well under GitHub's 100 MiB hard limit)
@@ -1393,20 +1403,46 @@ export function pushAndCreatePr(
   });
 }
 
-export function inspectPrDiff(
+function fetchPrRefs(
   policy: RepoPolicy,
-  pr: GhPrSummary,
-): T3WorkflowTypes.Effect<DiffInspection> {
+  pr: Pick<GhPrSummary, "number" | "baseRefName" | "headRefOid">,
+): T3WorkflowTypes.Effect<{
+  readonly baseRef: string;
+  readonly prRef: string;
+  readonly fetchedHeadSha: string;
+}> {
   return Effect.gen(function* () {
-    const baseRef = `origin/${pr.baseRefName || policy.defaultBranch}`;
+    const baseBranch = pr.baseRefName || policy.defaultBranch;
+    const baseRef = `origin/${baseBranch}`;
     const prRef = `refs/remotes/origin/pr-${pr.number}`;
 
     yield* runGit(policy.projectPath, [
       "fetch",
       "origin",
-      pr.baseRefName || policy.defaultBranch,
+      `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`,
       `+refs/pull/${pr.number}/head:${prRef}`,
     ]);
+
+    const headRes = yield* runGit(policy.projectPath, [
+      "rev-parse",
+      "--verify",
+      `${prRef}^{commit}`,
+    ]);
+    return {
+      baseRef,
+      prRef,
+      fetchedHeadSha: headRes.stdout.trim(),
+    };
+  });
+}
+
+export function inspectPrDiff(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+): T3WorkflowTypes.Effect<DiffInspection> {
+  return Effect.gen(function* () {
+    const { baseRef, prRef, fetchedHeadSha } = yield* fetchPrRefs(policy, pr);
+    const headSha = fetchedHeadSha || pr.headRefOid;
 
     const filesRes = yield* runGit(policy.projectPath, [
       "diff",
@@ -1435,7 +1471,6 @@ export function inspectPrDiff(
     );
     let patchId = "";
     if (patchRes.exitCode === 0 && patchRes.stdout.length > 0) {
-      const { createHash } = yield* Effect.tryPromise(() => import("node:crypto"));
       // Normalize hunk line numbers (`@@ -a,b +c,d @@`) so pure base-branch shifts produce identical digests.
       const normalizedPatch = patchRes.stdout
         .split("\n")
@@ -1445,11 +1480,149 @@ export function inspectPrDiff(
     }
 
     return {
-      headSha: pr.headRefOid,
+      headSha,
       patchId,
       changedFiles,
       protectedFiles,
       renovateExempt,
+    };
+  });
+}
+
+export function resolveReviewWorktreesRoot(t3HomeOverride?: string): string {
+  const raw = (t3HomeOverride ?? process.env.T3CODE_HOME ?? "").trim();
+  const home = process.env.HOME || os.homedir();
+  let t3Home: string;
+  if (raw === "") {
+    t3Home = path.join(home, ".t3");
+  } else if (raw === "~") {
+    t3Home = home;
+  } else if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    t3Home = path.join(home, raw.slice(2));
+  } else {
+    t3Home = path.resolve(raw);
+  }
+  return path.join(t3Home, "worktrees");
+}
+
+function reviewWorktreeRunToken(runId: string): string {
+  return createHash("sha256").update(runId).digest("hex").slice(0, 12);
+}
+
+export function cleanupReviewWorktree(
+  policy: Pick<RepoPolicy, "projectPath">,
+  worktreePath: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    if (!worktreePath || !path.isAbsolute(worktreePath)) return;
+    const resolvedTarget = path.resolve(worktreePath);
+    const resolvedProject = path.resolve(policy.projectPath);
+    if (resolvedTarget === resolvedProject || path.dirname(resolvedTarget) === resolvedTarget) {
+      return;
+    }
+
+    yield* runGit(
+      policy.projectPath,
+      ["worktree", "remove", "--force", resolvedTarget],
+      { allowFailure: true },
+    );
+    yield* Effect.sync(() => {
+      fs.rmSync(resolvedTarget, { recursive: true, force: true });
+    });
+    yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
+  });
+}
+
+export function cleanupRunReviewWorktrees(
+  policy: Pick<RepoPolicy, "projectPath">,
+  prNumber: number,
+  runId: string,
+  worktreesRoot?: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const root = path.resolve(worktreesRoot ?? resolveReviewWorktreesRoot());
+    const repoWorktreesDir = path.join(root, path.basename(path.resolve(policy.projectPath)));
+    const prefix = `review-pr-${prNumber}-${reviewWorktreeRunToken(runId)}-r`;
+
+    const entries = yield* Effect.sync(() => {
+      try {
+        return fs.readdirSync(repoWorktreesDir);
+      } catch {
+        return [] as string[];
+      }
+    });
+
+    for (const entry of entries) {
+      if (entry.startsWith(prefix)) {
+        yield* cleanupReviewWorktree(policy, path.join(repoWorktreesDir, entry));
+      }
+    }
+  });
+}
+
+export function prepareReviewWorktree(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "number" | "baseRefName" | "headRefOid">,
+  options: {
+    readonly runId: string;
+    readonly round: number;
+    readonly expectedHeadSha?: string;
+    readonly worktreesRoot?: string;
+  },
+): T3WorkflowTypes.Effect<ReviewWorktree> {
+  return Effect.gen(function* () {
+    const { fetchedHeadSha } = yield* fetchPrRefs(policy, pr);
+
+    let targetHeadSha = fetchedHeadSha;
+    const expected = options.expectedHeadSha?.trim();
+    if (expected && expected !== fetchedHeadSha) {
+      let verifyExpected = yield* runGit(
+        policy.projectPath,
+        ["rev-parse", "--verify", "--quiet", `${expected}^{commit}`],
+        { allowFailure: true },
+      );
+      if (verifyExpected.exitCode !== 0) {
+        yield* runGit(policy.projectPath, ["fetch", "origin", expected], { allowFailure: true });
+        verifyExpected = yield* runGit(
+          policy.projectPath,
+          ["rev-parse", "--verify", "--quiet", `${expected}^{commit}`],
+          { allowFailure: true },
+        );
+      }
+      if (verifyExpected.exitCode === 0 && verifyExpected.stdout.trim()) {
+        targetHeadSha = verifyExpected.stdout.trim();
+      }
+    }
+
+    const root = path.resolve(options.worktreesRoot ?? resolveReviewWorktreesRoot());
+    const repoWorktreesDir = path.join(root, path.basename(path.resolve(policy.projectPath)));
+    const worktreePath = path.join(
+      repoWorktreesDir,
+      `review-pr-${pr.number}-${reviewWorktreeRunToken(options.runId)}-r${options.round}`,
+    );
+
+    yield* Effect.sync(() => {
+      fs.mkdirSync(repoWorktreesDir, { recursive: true });
+    });
+
+    const alreadyExists = yield* Effect.sync(() => fs.existsSync(worktreePath));
+    if (alreadyExists) {
+      yield* cleanupReviewWorktree(policy, worktreePath);
+    } else {
+      yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
+    }
+
+    yield* runGit(policy.projectPath, [
+      "worktree",
+      "add",
+      "--detach",
+      worktreePath,
+      targetHeadSha,
+    ]);
+
+    return {
+      worktreePath,
+      headSha: targetHeadSha,
     };
   });
 }
