@@ -8,6 +8,7 @@ import {
   RouteDecisionSchema,
   selectModelForStage,
 } from "../routing.ts";
+import { resolveAgentQuiet } from "./shared.ts";
 
 export function registerSmokeWorkflow() {
   const { workflow, step, agent, title, tags, stop } = T3;
@@ -67,6 +68,8 @@ export function registerSmokeWorkflow() {
 
       for (const route of routesToTest) {
         const model = modelForRoute(route, "standard");
+        const timeout = "5 minutes";
+        const quiet = resolveAgentQuiet({ timeout, model });
         const attempt = yield* agent.try(`smoke-${route.id}`, {
           project: targetPolicy.projectPath,
           model,
@@ -80,7 +83,8 @@ export function registerSmokeWorkflow() {
           interactionMode: "default",
           runtimeMode: "full-access",
           title: `Smoke ${route.id}`,
-          timeout: "5 minutes",
+          timeout,
+          ...(quiet !== undefined ? { quiet } : {}),
         });
         results.push({
           provider: route.id,

@@ -37,6 +37,7 @@ import {
   waitForChecksRegistration,
 } from "../github.ts";
 import { buildFixBrief, buildReviewBrief } from "../prompts.ts";
+import type { ProviderRouteId } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import {
   findInFlightToTicketsParents,
@@ -264,10 +265,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       let activeThread: T3WorkflowTypes.AgentThread | undefined = payload.implementThreadId
         ? { threadId: payload.implementThreadId }
         : undefined;
-
+      let activeThreadProvider: ProviderRouteId | undefined = payload.implementProvider;
       const buildFixSessionTarget = (headRefName: string, branchSlug: string) =>
         activeThread
-          ? { thread: activeThread }
+          ? { thread: activeThread, threadProvider: activeThreadProvider }
           : {
               project: policy.projectPath,
               writableWorktree: {
@@ -465,6 +466,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             return yield* stop(`conflict resolution failed on round ${round}`);
           }
           activeThread = conflictFix.thread;
+          activeThreadProvider = conflictFix.provider ?? activeThreadProvider;
 
           const guard = yield* step(
             `guard-conflict-${round}`,
@@ -549,6 +551,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             return yield* stop(`CI fix failed on round ${round}`);
           }
           activeThread = ciFix.thread;
+          activeThreadProvider = ciFix.provider ?? activeThreadProvider;
 
           const guard = yield* step(
             `guard-ci-${round}`,
@@ -749,6 +752,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               return yield* stop(`review fix failed on round ${round}`);
             }
             activeThread = reviewFix.thread;
+            activeThreadProvider = reviewFix.provider ?? activeThreadProvider;
 
             const guard = yield* step(
               `guard-review-fix-${round}`,
@@ -859,6 +863,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               return yield* stop("operator-requested fix failed");
             }
             activeThread = ownerFix.thread;
+            activeThreadProvider = ownerFix.provider ?? activeThreadProvider;
             yield* step(
               `push-owner-fix-${round}`,
               { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
