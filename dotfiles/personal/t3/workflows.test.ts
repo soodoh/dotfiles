@@ -3701,7 +3701,8 @@ if (args[0] === "pr" && args[1] === "list") {
   const stateFilter = (getFlagValues("--state")[0] || "open").toUpperCase();
   const list = Object.values(state.prs || {})
     .filter((pr) => !repo || pr.url.includes("/" + repo + "/"))
-    .filter((pr) => stateFilter === "ALL" || pr.state === stateFilter)
+    // Like real gh, --state closed lists merged PRs too.
+    .filter((pr) => stateFilter === "ALL" || pr.state === stateFilter || (stateFilter === "CLOSED" && pr.state === "MERGED"))
     .map(toRawPr);
   save();
   process.stdout.write(JSON.stringify(list));
@@ -5789,6 +5790,11 @@ describe("t3 workflows merge races and ended PRs", () => {
     ];
     assert.equal(findRecentMergeClosingIssue(merged, 5, now)?.number, 10);
     assert.equal(findRecentMergeClosingIssue(merged, 8, now)?.number, 13);
+    // Issue numbers match whole branch segments, not prefixes: #61's branch does not deliver #6 or #1.
+    const prefixed = [{ number: 15, url: "u15", body: "", headRefName: "t3/issue-61-work", mergedAt: "2026-12-14T11:59:00Z" }];
+    assert.equal(findRecentMergeClosingIssue(prefixed, 6, now), null);
+    assert.equal(findRecentMergeClosingIssue(prefixed, 1, now), null);
+    assert.equal(findRecentMergeClosingIssue(prefixed, 61, now)?.number, 15);
     // The newest merge wins whatever order the list arrives in.
     const twice = [
       { ...merged[3]!, number: 14, mergedAt: "2026-12-14T11:58:00Z" },
@@ -5883,6 +5889,7 @@ describe("t3 workflows merge races and ended PRs", () => {
         "65": issueFixture(65, ["ready-for-agent"]),
         "66": issueFixture(66, ["ready-for-agent"]),
         "67": issueFixture(67, ["ready-for-agent"]),
+        "68": issueFixture(68, ["ready-for-agent"]),
       },
       prs: {
         // Closed by the operator while its run waited for merge approval.
@@ -5899,6 +5906,8 @@ describe("t3 workflows merge races and ended PRs", () => {
         "605": prFixture(605, "CLOSED", 66, { closedAt: hoursAgo }),
         // Merged moments ago and linked to #67 only by its branch name.
         "606": prFixture(606, "MERGED", 67, { body: "", mergedAt: justNow }),
+        // Merged moments ago with no run left to clean up; #68 closes in a moment, so it is not "closed".
+        "607": prFixture(607, "MERGED", 68, { mergedAt: justNow }),
       },
       relations: {
         "61": { openBlockers: [], subIssueCount: 0 },
@@ -5908,6 +5917,7 @@ describe("t3 workflows merge races and ended PRs", () => {
         "65": { openBlockers: [], subIssueCount: 0 },
         "66": { openBlockers: [], subIssueCount: 0 },
         "67": { openBlockers: [], subIssueCount: 0 },
+        "68": { openBlockers: [], subIssueCount: 0 },
       },
       comments: [],
       calls: [],
@@ -5948,6 +5958,12 @@ describe("t3 workflows merge races and ended PRs", () => {
           );
         }
         assert.deepEqual(issues["66"]!.labels, ["ready-for-agent"]);
+        // A merged PR is never reported as closed, even while its issue is still open.
+        assert.deepEqual(issues["68"]!.labels, ["ready-for-agent"]);
+        assert.deepEqual(
+          readGh().comments.filter((c) => c.issueNumber === 68),
+          [],
+        );
         // A merge that bypassed the run's cleanup still clears the claim labels.
         assert.deepEqual(issues["62"]!.labels, []);
 

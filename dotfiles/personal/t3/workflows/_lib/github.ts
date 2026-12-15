@@ -172,7 +172,7 @@ export function prLinksIssue(
 ): boolean {
   return (
     extractClosingIssueNumbers(pr.body).includes(issueNumber) ||
-    pr.headRefName.includes(`issue-${issueNumber}`) ||
+    new RegExp(`issue-${issueNumber}(?!\\d)`).test(pr.headRefName) ||
     pr.headRefName.endsWith(`/${issueNumber}`)
   );
 }
@@ -1216,7 +1216,11 @@ export function listRecentMergedPrs(
   });
 }
 
-/** PRs closed without merging, most recently updated first. */
+/**
+ * PRs closed without merging, most recently updated first. `gh pr list --state closed` also returns
+ * merged PRs, so those are dropped here: a just-merged PR's issue is about to close and must not be
+ * handed to a human.
+ */
 export function listClosedUnmergedPrs(
   repo: string,
   limit = 30,
@@ -1229,6 +1233,7 @@ export function listClosedUnmergedPrs(
         readonly body?: string | null;
         readonly headRefName?: string | null;
         readonly closedAt?: string | null;
+        readonly mergedAt?: string | null;
       }>
     >([
       "pr",
@@ -1238,19 +1243,21 @@ export function listClosedUnmergedPrs(
       "--state",
       "closed",
       "--search",
-      RECENTLY_UPDATED_FIRST,
+      `${RECENTLY_UPDATED_FIRST} is:unmerged`,
       "--limit",
       String(limit),
       "--json",
-      "number,url,body,headRefName,closedAt",
+      "number,url,body,headRefName,closedAt,mergedAt",
     ]);
-    return raw.map((p) => ({
-      number: p.number,
-      url: p.url,
-      body: p.body ?? "",
-      headRefName: p.headRefName ?? "",
-      closedAt: p.closedAt ?? "",
-    }));
+    return raw
+      .filter((p) => !p.mergedAt)
+      .map((p) => ({
+        number: p.number,
+        url: p.url,
+        body: p.body ?? "",
+        headRefName: p.headRefName ?? "",
+        closedAt: p.closedAt ?? "",
+      }));
   });
 }
 
