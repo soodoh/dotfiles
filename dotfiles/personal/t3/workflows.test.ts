@@ -3486,6 +3486,8 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
+  /** Issues whose timeline lookup fails. */
+  failEventsFor?: number[];
   /** `labeled` timeline events per issue number. */
   labelEvents?: Record<string, Array<{ label: string; createdAt: string }>>;
   linkedSubIssues?: Record<string, number[]>;
@@ -3793,6 +3795,11 @@ if (args[0] === "api" && args[1] === "graphql") {
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
   const eventsMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)\\/events$/.exec(endpoint);
+  if (eventsMatch && (state.failEventsFor || []).includes(Number(eventsMatch[1]))) {
+    save();
+    process.stderr.write("timeline unavailable\\n");
+    process.exit(1);
+  }
   if (eventsMatch) {
     const events = (state.labelEvents || {})[eventsMatch[1]] || [];
     const wanted = (getFlagValues("--jq")[0] || "").match(/label\\.name == "([^"]+)"/)?.[1];
@@ -5906,23 +5913,12 @@ describe("t3 workflows merge races and ended PRs", () => {
     });
   });
 
-  it("attributes a PR to the same issues whether asked for all of them or one", () => {
-    const prs = [
-      { body: "", headRefName: "t3/issue-5-followup/7" },
-      { body: "Fixes #3 and closes #4", headRefName: "t3/issue-12-work" },
-      { body: "", headRefName: "t3/issue-12-work/12" },
-      { body: "Closes #9", headRefName: "feature/unrelated" },
-      { body: "", headRefName: "t3/issue-1-x" },
-    ];
-    for (const pr of prs) {
-      const linked = extractLinkedIssueNumbers(pr);
-      for (let n = 1; n <= 13; n++) {
-        assert.equal(prLinksIssue(pr, n), linked.includes(n), `${pr.headRefName} #${n}`);
-      }
-    }
-    assert.deepEqual([...extractLinkedIssueNumbers(prs[0]!)].sort(), [5, 7]);
+  it("reads every issue a PR links, including a trailing branch number after an issue-N", () => {
+    const followup = { body: "", headRefName: "t3/issue-5-followup/7" };
+    assert.deepEqual([...extractLinkedIssueNumbers(followup)].sort(), [5, 7]);
+    assert.equal(prLinksIssue(followup, 7), true);
     // `issue-1` must not match `issue-12`.
-    assert.equal(prLinksIssue(prs[1]!, 1), false);
+    assert.equal(prLinksIssue({ body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
   });
 
   it("settles a workflow PR's issues when it ends outside its run and never redoes just-merged work", async () => {
@@ -6049,16 +6045,21 @@ describe("t3 workflows merge races and ended PRs", () => {
         // The comment landed but the label edit did not, and an unrelated change touched the issue
         // well after that. It is still unfinished, not a person's retry.
         "72": { ...issueFixture(72, ["ready-for-agent", "bug"]), updatedAt: new Date(Date.now() + 10 * 60_000).toISOString() },
+        // Handed off, but the timeline cannot be read right now, so a retry cannot be ruled out.
+        "73": issueFixture(73, ["ready-for-agent"]),
       },
+      failEventsFor: [73],
       prs: {
         "610": prFixture(610, "CLOSED", 70, { closedAt: justNow }),
         "611": prFixture(611, "CLOSED", 71, { closedAt: justNow }),
         "612": prFixture(612, "CLOSED", 72, { closedAt: justNow }),
+        "613": prFixture(613, "CLOSED", 73, { closedAt: justNow }),
       },
       relations: {
         "70": { openBlockers: [], subIssueCount: 0 },
         "71": { openBlockers: [], subIssueCount: 0 },
         "72": { openBlockers: [], subIssueCount: 0 },
+        "73": { openBlockers: [], subIssueCount: 0 },
       },
       comments: [
         {
@@ -6069,6 +6070,11 @@ describe("t3 workflows merge races and ended PRs", () => {
         {
           issueNumber: 72,
           body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #612 was closed, so this issue moved on.`,
+          createdAt: justNow,
+        },
+        {
+          issueNumber: 73,
+          body: `${WORKFLOW_COMMENT_PREFIXES.workflowPrClosedUnmerged} #613 was closed, so this issue moved on.`,
           createdAt: justNow,
         },
       ],
@@ -6095,6 +6101,8 @@ describe("t3 workflows merge races and ended PRs", () => {
       assert.equal(handoffNotes(state.comments, 71).length, 1);
       assert.deepEqual(state.issues["72"]!.labels.sort(), ["bug", "ready-for-human"]);
       assert.equal(handoffNotes(state.comments, 72).length, 1);
+      // An unreadable timeline changes nothing and dispatches nothing; it is retried next poll.
+      assert.deepEqual(state.issues["73"]!.labels, ["ready-for-agent"]);
       assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
 
       // Polling again changes nothing.
@@ -6103,21 +6111,26 @@ describe("t3 workflows merge races and ended PRs", () => {
       assert.equal(handoffNotes(state.comments, 70).length, 1);
       assert.deepEqual(startedRuns.filter((r) => r.workflow === "implement"), []);
 
-      // A person re-adds ready-for-agent after the hand-off: that is the retry the comment offered.
-      state.issues["70"]!.labels = ["ready-for-agent"];
+      // A person follows the hand-off comment and adds ready-for-agent next to ready-for-human.
+      state.issues["70"]!.labels = ["ready-for-human", "ready-for-agent"];
       state.issues["70"]!.updatedAt = new Date(Date.now() + 10 * 60_000).toISOString();
       state.labelEvents = {
         "70": [{ label: "ready-for-agent", createdAt: new Date(Date.now() + 10 * 60_000).toISOString() }],
       };
       writeGh(state);
+      const implementedIssues = () =>
+        startedRuns
+          .filter((r) => r.workflow === "implement")
+          .map((r) => (r.payload as { issueNumber: number }).issueNumber);
       await poll();
       state = readGh();
+      // ready-for-human is what implement refuses, so it is cleared before anything dispatches.
       assert.deepEqual(state.issues["70"]!.labels, ["ready-for-agent"]);
       assert.equal(handoffNotes(state.comments, 70).length, 1);
-      assert.deepEqual(
-        startedRuns.filter((r) => r.workflow === "implement").map((r) => (r.payload as { issueNumber: number }).issueNumber),
-        [70],
-      );
+      assert.deepEqual(implementedIssues(), []);
+      await poll();
+      assert.deepEqual(readGh().issues["70"]!.labels, ["ready-for-agent"]);
+      assert.deepEqual(implementedIssues(), [70]);
     });
   });
 

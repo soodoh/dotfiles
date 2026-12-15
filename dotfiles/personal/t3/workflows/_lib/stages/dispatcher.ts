@@ -34,6 +34,9 @@ import { WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
 
+/** A PR rarely closes more issues than this; bounds the GitHub calls a mislinked PR can cause. */
+const MAX_LINKED_ISSUES_PER_PR = 5;
+
 /**
  * Settle the issues a workflow PR closes once that PR has ended outside its lifecycle run.
  * Merged: drop the claim labels (GitHub closes the issues). Closed unmerged: hand the issue to a
@@ -46,7 +49,7 @@ import { extractParentSpecNumber } from "./to-tickets.ts";
  *
  * The comment goes first and is posted once per PR: a failed label edit is retried on the next
  * poll without a second comment, and a person re-adding `ready-for-agent` after the hand-off is
- * left alone.
+ * respected: `ready-for-human` is cleared and the issue is dispatched normally.
  */
 function releaseLinkedIssuesOfEndedPr(
   policy: RepoPolicy,
@@ -65,13 +68,13 @@ function releaseLinkedIssuesOfEndedPr(
     // Only PRs the workflow opened, from this repo: anyone can open and close a fork PR named t3/*.
     if (!isWorkflowOwnedBranch(pr.headRefName)) return held;
     if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return held;
-    for (const issueNumber of extractLinkedIssueNumbers(pr).slice(0, 5)) {
+    for (const issueNumber of extractLinkedIssueNumbers(pr).slice(0, MAX_LINKED_ISSUES_PER_PR)) {
       const issue = yield* tryViewIssue(repo, issueNumber);
       if (!issue || issue.state !== "OPEN") continue;
       const claimed = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
       if (outcome === "MERGED") {
         if (claimed.length > 0) {
-          yield* editIssueLabels(repo, issueNumber, { remove: claimed }, true);
+          yield* editIssueLabels(repo, issueNumber, { remove: claimed }, { bestEffort: true });
         }
         held.push(issueNumber);
         continue;
@@ -93,14 +96,34 @@ function releaseLinkedIssuesOfEndedPr(
           issueNumber,
           WORKFLOW_LABELS.readyForAgent,
         );
+        // Without the timeline a retry cannot be told from an unfinished hand-off, and guessing
+        // wrong would undo the operator's retry, so wait for the next poll.
+        if (readdedTimes === null) {
+          held.push(issueNumber);
+          continue;
+        }
         const commentedMs = Date.parse(handoffComment.createdAt);
-        if (readdedTimes?.some((time) => Date.parse(time) > commentedMs)) continue;
+        if (readdedTimes.some((time) => Date.parse(time) > commentedMs)) {
+          // The operator retried as the comment asked, but the hand-off's own `ready-for-human` is
+          // still there and implement refuses issues that carry it. Clear it, and let the next poll
+          // dispatch once the issue is plainly ready for an agent.
+          if (issue.labels.includes(WORKFLOW_LABELS.readyForHuman)) {
+            yield* editIssueLabels(
+              repo,
+              issueNumber,
+              { remove: [WORKFLOW_LABELS.readyForHuman] },
+              { bestEffort: true },
+            );
+            held.push(issueNumber);
+          }
+          continue;
+        }
       } else {
         const commented = yield* commentOnIssue(
           repo,
           issueNumber,
           `${marker}is closed, so this issue moved to \`${WORKFLOW_LABELS.readyForHuman}\` instead of being implemented again. Add \`${WORKFLOW_LABELS.readyForAgent}\` to retry.`,
-          true,
+          { bestEffort: true },
         );
         if (!commented) {
           held.push(issueNumber);
@@ -111,7 +134,7 @@ function releaseLinkedIssuesOfEndedPr(
         repo,
         issueNumber,
         { add: [WORKFLOW_LABELS.readyForHuman], remove: claimed },
-        true,
+        { bestEffort: true },
       );
       held.push(issueNumber);
     }

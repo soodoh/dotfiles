@@ -502,20 +502,13 @@ export function tryListIssueComments(
   repo: string,
   number: number,
 ): T3WorkflowTypes.Effect<ReadonlyArray<GhComment> | null> {
-  return Effect.gen(function* () {
-    const res = yield* runGh(
-      ["issue", "view", String(number), "-R", repo, "--json", "comments"],
-      { allowFailure: true },
-    );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
-    try {
-      return normalizeComments(
-        (JSON.parse(res.stdout) as { readonly comments?: ReadonlyArray<RawGhComment> }).comments,
-      );
-    } catch {
-      return null;
-    }
-  });
+  return tryViewJson<{ readonly comments?: ReadonlyArray<RawGhComment> }, ReadonlyArray<GhComment>>(
+    "issue",
+    repo,
+    number,
+    "comments",
+    (raw) => normalizeComments(raw.comments),
+  );
 }
 
 function runGhWithMissingLabelCreation(
@@ -555,8 +548,8 @@ export function editIssueLabels(
     readonly add?: ReadonlyArray<string>;
     readonly remove?: ReadonlyArray<string>;
   },
-  /** Report a failed addition as `false` instead of failing the caller. */
-  bestEffort = false,
+  /** With `bestEffort`, a failed addition yields `false` instead of failing the caller. */
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
     const toRemove = [...new Set(options.remove ?? [])].filter((l) => l.length > 0);
@@ -590,7 +583,7 @@ export function commentOnIssue(
   repo: string,
   number: number,
   body: string,
-  bestEffort = false,
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
     const res = yield* runGh(["issue", "comment", String(number), "-R", repo, "--body", body], {
@@ -1693,6 +1686,7 @@ export function pushAndCreatePr(
         // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
         const lease =
           input.expectedRemoteSha &&
+          !prBefore.isCrossRepository &&
           isWorkflowOwnedBranch(remoteBranch) &&
           (yield* branchStartedFrom(policy.projectPath, input.branch, input.expectedRemoteSha))
             ? [`--force-with-lease=${remoteRef}:${input.expectedRemoteSha}`]
