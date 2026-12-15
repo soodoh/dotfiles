@@ -133,7 +133,14 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             )) {
               // A run that is still executing may have closed its own PR as superseded and be about to
               // close the issue as completed. Leave the issue alone, and keep it from being dispatched.
-              if (executingPrNumbers.has(closedPr.number)) continue;
+              if (executingPrNumbers.has(closedPr.number)) {
+                // The listing already carries the body and branch, so this hold survives a failed
+                // `tryViewPr` below.
+                for (const issueNumber of extractLinkedIssueNumbers(closedPr)) {
+                  settledIssues.add(issueNumber);
+                }
+                continue;
+              }
               for (const issueNumber of yield* releaseLinkedIssuesOfEndedPr(
                 policy,
                 closedPr,

@@ -48,7 +48,13 @@ export function releaseLinkedIssuesOfEndedPr(
     if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return held;
     for (const issueNumber of extractWorkflowPrIssueNumbers(pr).slice(0, MAX_LINKED_ISSUES_PER_PR)) {
       const issue = yield* tryViewIssue(repo, issueNumber);
-      if (!issue || issue.state !== "OPEN") continue;
+      // A failed lookup says nothing about the issue: it may still be labeled ready-for-agent, so
+      // hold it rather than let the dispatcher implement it again before the next poll retries.
+      if (!issue) {
+        held.push(issueNumber);
+        continue;
+      }
+      if (issue.state !== "OPEN") continue;
       const claimed = ISSUE_CLAIM_LABELS.filter((label) => issue.labels.includes(label));
       if (outcome === "MERGED") {
         if (claimed.length > 0) {

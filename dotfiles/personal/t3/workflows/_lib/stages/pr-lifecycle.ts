@@ -959,7 +959,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               viewPr(policy.repo, payload.prNumber),
             );
             if (afterMergeErr.state === "CLOSED") {
-                  return yield* stop(`PR #${pr.number} was closed externally`);
+              return yield* stop(`PR #${pr.number} was closed externally`);
             }
             if (afterMergeErr.state !== "MERGED") {
               // --match-head-commit refuses a head that moved after the check above.
