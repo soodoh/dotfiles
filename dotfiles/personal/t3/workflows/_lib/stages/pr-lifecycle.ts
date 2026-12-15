@@ -926,7 +926,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         // 7. Squash-merge PR and trigger post-merge cleanup + unblock!
         const beforeMerge = yield* step(
           `verify-before-merge-${round}`,
-          { returns: Schema.Struct({ state: Schema.String, headSha: Schema.String }) },
+          {
+            returns: Schema.Struct({ state: Schema.String, headSha: Schema.String }),
+            retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
+          },
           Effect.gen(function* () {
             const latest = yield* viewPr(policy.repo, payload.prNumber);
             return { state: latest.state, headSha: latest.headRefOid };

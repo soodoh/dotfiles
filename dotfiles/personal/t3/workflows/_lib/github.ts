@@ -1275,13 +1275,14 @@ export function listRecentMergedPrs(
 }
 
 /**
- * PRs closed without merging, most recently updated first. `gh pr list --state closed` also returns
+ * PRs closed without merging, in the list API's order: by creation, newest first (a PR created long
+ * ago but closed just now can fall outside `limit`). `gh pr list --state closed` also returns
  * merged PRs, so those are dropped here: a just-merged PR's issue is about to close and must not be
  * handed to a human.
  */
 export function listClosedUnmergedPrs(
   repo: string,
-  limit = 30,
+  limit: number,
 ): T3WorkflowTypes.Effect<ReadonlyArray<ClosedPrSummary>> {
   return Effect.gen(function* () {
     const raw = yield* runGhJson<

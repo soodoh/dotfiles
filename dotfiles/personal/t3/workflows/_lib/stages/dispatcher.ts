@@ -119,7 +119,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             // its issue labeled ready-for-agent until this hands it to a human, and dispatching first
             // would implement it again. Closed PRs are found by scanning recent closures, not via a
             // lifecycle run, because the run may have stopped, finished, or never existed.
-            const settledIssues = new Set<number>();
+            const heldIssues = new Set<number>();
             const executingPrNumbers = new Set<number>();
             for (const run of repoPrRuns) {
               if (run.status !== "running") continue;
@@ -137,7 +137,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 // The listing already carries the body and branch, so this hold survives a failed
                 // `tryViewPr` below.
                 for (const issueNumber of extractLinkedIssueNumbers(closedPr)) {
-                  settledIssues.add(issueNumber);
+                  heldIssues.add(issueNumber);
                 }
                 continue;
               }
@@ -146,19 +146,26 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 closedPr,
                 "CLOSED",
               )) {
-                settledIssues.add(issueNumber);
+                heldIssues.add(issueNumber);
               }
             }
             // A run executing a long agent step only notices its PR ended afterwards, and that PR can
             // age out of the closed-PR window first. Hold the issues of every executing run whose PR is
             // no longer open until the run hands them off itself, however long that takes.
+            let holdAllReadyIssues = false;
             const openPrNumbers = new Set(openPrs.map((pr) => pr.number));
             for (const prNum of executingPrNumbers) {
               if (openPrNumbers.has(prNum)) continue;
               const executingPr = yield* tryViewPr(policy.repo, prNum);
-              if (!executingPr || executingPr.state === "OPEN") continue;
+              // Past the closed-PR window this lookup is the only hold, and a run key names no issue.
+              // Fail closed: dispatch nothing for this repo until a later poll can see the PR.
+              if (!executingPr) {
+                holdAllReadyIssues = true;
+                continue;
+              }
+              if (executingPr.state === "OPEN") continue;
               for (const issueNumber of extractLinkedIssueNumbers(executingPr)) {
-                settledIssues.add(issueNumber);
+                heldIssues.add(issueNumber);
               }
             }
 
@@ -184,7 +191,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                       endedPr,
                       endedPr.state === "MERGED" ? "MERGED" : "CLOSED",
                     )) {
-                      settledIssues.add(issueNumber);
+                      heldIssues.add(issueNumber);
                     }
                   }
                 }
@@ -208,7 +215,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             );
             let recentMergedPrs: ReadonlyArray<MergedPrSummary> | undefined;
             for (const issue of readyIssues) {
-              if (settledIssues.has(issue.number)) continue;
+              if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
