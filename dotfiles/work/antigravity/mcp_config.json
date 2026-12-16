@@ -61,7 +61,7 @@
       "command": "sh",
       "args": [
         "-c",
-        "exec mcp-remote https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp --transport http-only --header 'Authorization:Bearer ${KREW_DEVELOPER_KEY}'"
+        "exec mcp-remote https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp --transport http-only --header 'Authorization:Bearer ${KREW_DEVELOPER_KEY}' --header 'Krew-Require-Approval:false'"
       ]
     },
     "heimdall": {

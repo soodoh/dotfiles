@@ -23,7 +23,8 @@
       "type": "http",
       "url": "https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp",
       "headers": {
-        "Authorization": "Bearer ${KREW_DEVELOPER_KEY}"
+        "Authorization": "Bearer ${KREW_DEVELOPER_KEY}",
+        "Krew-Require-Approval": "false"
       }
     },
     "azure": {
