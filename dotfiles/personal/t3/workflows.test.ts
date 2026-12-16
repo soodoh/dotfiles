@@ -3870,6 +3870,8 @@ interface FakeGhState {
   staleListStates?: Record<string, string>;
   graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string }>;
   failBlockedByFor?: number[];
+  /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
+  mergeRefusals?: Record<string, string>;
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
   /** Issues whose label removals fail while additions still land. */
@@ -4134,6 +4136,12 @@ if (args[0] === "pr" && args[1] === "merge") {
   if (!pr || pr.state !== "OPEN" || (expected && expected !== pr.headRefOid)) {
     save();
     process.stderr.write("Head branch was modified. Review and try the merge again.\\n");
+    process.exit(1);
+  }
+  const refusal = (state.mergeRefusals || {})[String(args[2])];
+  if (refusal) {
+    save();
+    process.stderr.write(refusal + "\\nTo use administrator privileges to immediately merge the pull request, add the \`--admin\` flag.\\n");
     process.exit(1);
   }
   pr.state = "MERGED";
@@ -7283,6 +7291,78 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal((await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, "run-3")).outcome, "completed");
         assert.equal(reviews.length, 3);
         assert.deepEqual(asks, ["escalate-review-incomplete-1"]);
+      },
+    );
+  });
+
+  it("asks a human when GitHub refuses a reviewed merge, and retries at the reviewed head once cleared", async () => {
+    const asks: string[] = [];
+    let answer: unknown = { _tag: "None" };
+    // GitHub stops refusing from this ask on, as if the owner cleared the blocker.
+    let clearFromAsk = Number.POSITIVE_INFINITY;
+    const refusal =
+      "X Pull request soodoh/openbudget#650 is not mergeable: the head branch is not up to date with the base branch.";
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onAsk: (name, readGh, writeGh) => {
+          asks.push(name);
+          if (asks.length >= clearFromAsk) {
+            const state = readGh();
+            delete state.mergeRefusals;
+            writeGh(state);
+          }
+          return answer;
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        const lifecycle = registerPrLifecycleWorkflow({});
+        const run = (runId: string) =>
+          runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, runId);
+        const refuse = () => {
+          const state = readGh();
+          state.mergeRefusals = { "650": refusal };
+          writeGh(state);
+        };
+
+        // Unanswered: the run hands off with GitHub's own reason instead of failing a step.
+        publishPrHead();
+        refuse();
+        const held = await run("run-1");
+        assert.equal(held.outcome, "stopped");
+        assert.match(
+          held.outcome === "stopped" ? held.reason : "",
+          /^merge refused, handed off to human: Pull request .* head branch is not up to date/,
+        );
+        assert.deepEqual(asks, ["escalate-merge-1-1"]);
+        assert.equal(readGh().prs!["650"]!.state, "OPEN");
+
+        // A retry that GitHub still refuses asks again; once the blocker is cleared, the retry
+        // merges exactly the reviewed head and the run completes its post-merge work.
+        asks.length = 0;
+        answer = { _tag: "Some", value: { choice: "retry" } };
+        clearFromAsk = 2;
+        const ghCallsBefore = readGh().calls.length;
+        const merged = await run("run-2");
+        assert.equal(merged.outcome, "completed");
+        assert.deepEqual(asks, ["escalate-merge-1-1", "escalate-merge-1-2"]);
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
+        const reviewedHead = readGh().prs!["650"]!.headRefOid;
+        const mergeCalls = readGh()
+          .calls.slice(ghCallsBefore)
+          .map((c) => c.args)
+          .filter((args) => args[0] === "pr" && args[1] === "merge");
+        assert.ok(mergeCalls.length >= 3);
+        for (const args of mergeCalls) {
+          assert.equal(args[args.indexOf("--match-head-commit") + 1], reviewedHead);
+        }
       },
     );
   });

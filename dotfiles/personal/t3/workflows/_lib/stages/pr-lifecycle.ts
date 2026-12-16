@@ -88,12 +88,30 @@ import {
 } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
 
-export type EscalationKind = "conflict" | "ci" | "review";
+export type EscalationKind = "conflict" | "ci" | "review" | "merge";
+
+/**
+ * One line for an ask title from a failed `gh pr merge`: GitHub's own refusal, without the command
+ * echo, the CLI's `X` marker, or its `--auto`/`--admin` hints.
+ */
+export function summarizeMergeRefusal(reason: string): string {
+  const afterCommand = reason.replace(/^[\s\S]*?failed \(exit \d+\):\s*/, "");
+  const firstLine = afterCommand.split("\n").find((line) => line.trim() !== "") ?? afterCommand;
+  const cleaned = firstLine.replace(/^\s*X\s+/, "").trim();
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
 
 export function buildEscalationChoices(
   kind: EscalationKind,
   canGrantAgentRound: boolean,
 ): ReadonlyArray<T3WorkflowTypes.AskChoiceObject> {
+  if (kind === "merge") {
+    // The review already passed; only GitHub refused the merge, so no agent round can help.
+    return [
+      { value: "retry", description: "I cleared the blocker; retry the merge at the reviewed head" },
+      { value: "hold", description: "Stop workflow and handle manually" },
+    ];
+  }
   const grantChoice: T3WorkflowTypes.AskChoiceObject =
     kind === "conflict"
       ? { value: "grant_round", description: "Grant 1 more agent conflict-fix round" }
@@ -1460,11 +1478,63 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
                 continue;
               }
-              yield* step(
-                `merge-pr-failed-${round}`,
-                { returns: Schema.Void },
-                Effect.fail(new Error(mergeAttempt.reason)),
-              );
+              // Any other refusal (a ruleset or branch-protection requirement, a GitHub outage) needs
+              // someone to clear the blocker. Ask, then retry at the reviewed head; never stop on a
+              // step that a resume could only fail again.
+              let refusal = mergeAttempt.reason;
+              let rerouteToConflictFix = false;
+              for (let attempt = 1; ; attempt++) {
+                const decision = yield* ask(`escalate-merge-${round}-${attempt}`, {
+                  kind: "escalate",
+                  title: `Merge of ${policy.id}#${pr.number} was refused: ${summarizeMergeRefusal(refusal)}`,
+                  choices: buildEscalationChoices("merge", false),
+                  data: { error: refusal, reviewedHead: inspection.headSha },
+                  links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+                  timeout: "7 days",
+                });
+                if (Option.isNone(decision) || decision.value.choice !== "retry") {
+                  return yield* stop(`merge refused, handed off to human: ${summarizeMergeRefusal(refusal)}`);
+                }
+
+                const beforeRetry = yield* step(
+                  `verify-before-merge-retry-${round}-${attempt}`,
+                  { returns: PrSnapshotSchema },
+                  viewPr(policy.repo, payload.prNumber),
+                );
+                if (beforeRetry.state === "MERGED") break;
+                if (beforeRetry.state === "CLOSED") {
+                  return yield* stop(`PR #${pr.number} was closed externally`);
+                }
+                if (beforeRetry.headRefOid !== inspection.headSha) {
+                  return yield* stopHeadMoved(beforeRetry.headRefOid, "while the merge was refused");
+                }
+
+                const retry = yield* step.try(
+                  `merge-pr-${round}-retry-${attempt}`,
+                  { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
+                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
+                );
+                if (retry.outcome === "done") break;
+
+                const afterRetry = yield* step(
+                  `verify-after-merge-retry-${round}-${attempt}`,
+                  { returns: PrSnapshotSchema },
+                  viewPr(policy.repo, payload.prNumber),
+                );
+                if (afterRetry.state === "MERGED") break;
+                if (afterRetry.state === "CLOSED") {
+                  return yield* stop(`PR #${pr.number} was closed externally`);
+                }
+                if (afterRetry.headRefOid !== inspection.headSha) {
+                  return yield* stopHeadMoved(afterRetry.headRefOid, "during merge");
+                }
+                if (afterRetry.mergeable === "CONFLICTING" && round < maxTotalLoops) {
+                  rerouteToConflictFix = true;
+                  break;
+                }
+                refusal = retry.reason;
+              }
+              if (rerouteToConflictFix) continue;
             }
           }
 
