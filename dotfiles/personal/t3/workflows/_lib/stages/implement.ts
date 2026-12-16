@@ -6,12 +6,19 @@ import {
   editIssueLabels,
   findOpenPrForIssue,
   findRecentMergeClosingIssue,
+  extractWorkflowPrIssueNumbers,
   getIssueRelations,
   listRecentMergedPrs,
+  type MergedPrSummary,
   pushAndCreatePr,
   viewIssue,
+  viewIssueWithComments,
 } from "../github.ts";
-import { buildImplementBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
+import {
+  buildImplementBrief,
+  formatLinkedIssueContext,
+  WORKFLOW_COMMENT_PREFIXES,
+} from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
   claimWorkingLabel,
@@ -23,6 +30,23 @@ import {
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
+
+/**
+ * When implement returns no publishable changes, the issue may already be done (a racing run,
+ * or work that landed elsewhere). Only GitHub's word ends the run silently: the issue is closed,
+ * or a merged PR claims it. An agent saying "already on main" still goes to a human.
+ */
+export function findNoOutputDelivery(input: {
+  readonly issueNumber: number;
+  readonly issueState: string;
+  readonly mergedPrs: ReadonlyArray<MergedPrSummary>;
+}): string | null {
+  if (input.issueState !== "OPEN") return `issue #${input.issueNumber} is ${input.issueState}`;
+  const merged = input.mergedPrs.find((pr) =>
+    extractWorkflowPrIssueNumbers(pr).includes(input.issueNumber),
+  );
+  return merged ? `merged PR #${merged.number} already delivers #${input.issueNumber}` : null;
+}
 
 export function registerImplementWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
@@ -151,6 +175,16 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         return yield* skip(`#${issue.number} was just delivered by merged PR #${recentMerge.number}`);
       }
 
+      // The same context the reviewer grades against: triage Agent Brief and owner comments.
+      const linkedIssueContext = yield* step(
+        "load-issue-context",
+        { returns: Schema.String, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+        Effect.gen(function* () {
+          const withComments = yield* viewIssueWithComments(policy.repo, issue.number);
+          return formatLinkedIssueContext(policy, withComments);
+        }),
+      );
+
       yield* step(
         "mark-working",
         { returns: Schema.Void },
@@ -170,7 +204,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: issue.url },
-          brief: buildImplementBrief(policy, issue, payload.reason),
+          brief: buildImplementBrief(policy, issue, { linkedIssueContext, reason: payload.reason }),
           returns: ImplementOutcomeSchema,
           writableWorktree: {
             stage: "implement",
@@ -296,6 +330,35 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       }
 
       if (result.outcome !== "implemented") {
+        const delivered = yield* step(
+          "check-no-output-delivered",
+          { returns: Schema.NullOr(Schema.String) },
+          Effect.gen(function* () {
+            const live = yield* viewIssue(policy.repo, issue.number);
+            if (live.state !== "OPEN") {
+              return findNoOutputDelivery({ issueNumber: issue.number, issueState: live.state, mergedPrs: [] });
+            }
+            return findNoOutputDelivery({
+              issueNumber: issue.number,
+              issueState: live.state,
+              mergedPrs: yield* listRecentMergedPrs(policy.repo, 50),
+            });
+          }),
+        );
+        if (delivered) {
+          yield* step(
+            "release-delivered-no-output",
+            { returns: Schema.Void },
+            Effect.gen(function* () {
+              // Nothing is left to implement, so drop the claim labels without asking anyone.
+              yield* editIssueLabels(policy.repo, issue.number, {
+                remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
+              });
+              yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+            }),
+          );
+          return yield* skip(`no output: ${delivered}`);
+        }
         yield* step(
           "handle-no-output",
           { returns: Schema.Void },

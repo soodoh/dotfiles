@@ -1,6 +1,6 @@
 import {
   getRepoPolicy,
-  isTrustedOperator,
+  isTrustedIssueAuthor,
   needsAutoTriage,
   resolveTriageRole,
   WORKFLOW_LABELS,
@@ -15,7 +15,7 @@ import {
   loadLiveTriageState,
   viewIssue,
 } from "../github.ts";
-import { buildTriageBrief } from "../prompts.ts";
+import { buildTriageBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
   claimWorkingLabel,
@@ -31,8 +31,69 @@ import {
 } from "./shared.ts";
 import { extractParentSpecNumber, findOpenSpecChildren } from "./to-tickets.ts";
 
+/** Consecutive failed triage runs before the issue goes to a human, and the first retry delay. */
+export const TRIAGE_FAILURE_RETRY = {
+  maxConsecutiveFailures: 3,
+  baseBackoffMs: 15 * 60_000,
+} as const;
+
+/** Consecutive triage failures for one issue; deleted when triage succeeds or escalates. */
+export interface TriageFailureRecord {
+  readonly failures: number;
+  /** ISO time before which the dispatcher must not start triage again. */
+  readonly nextAttemptAfter: string;
+  readonly lastReason: string;
+}
+
+export function triageFailureKey(repo: string, issueNumber: number): string {
+  return `triage-failure/${repo}#${issueNumber}`;
+}
+
+export function TriageFailureSchema() {
+  return Schema.Struct({
+    failures: Schema.Number,
+    nextAttemptAfter: Schema.String,
+    lastReason: Schema.String,
+  });
+}
+
+export type TriageFailureDecision =
+  | { readonly action: "retry"; readonly record: TriageFailureRecord }
+  | { readonly action: "escalate"; readonly failures: number };
+
+/**
+ * A failed triage run is retried with exponential backoff (15m, then 30m) and goes to a human
+ * only after `maxConsecutiveFailures` in a row, so a provider blip never parks an issue.
+ */
+export function decideTriageFailure(
+  previous: TriageFailureRecord | undefined,
+  nowMs: number,
+  reason: string,
+): TriageFailureDecision {
+  const failures = (previous?.failures ?? 0) + 1;
+  if (failures >= TRIAGE_FAILURE_RETRY.maxConsecutiveFailures) {
+    return { action: "escalate", failures };
+  }
+  const delayMs = TRIAGE_FAILURE_RETRY.baseBackoffMs * 2 ** (failures - 1);
+  return {
+    action: "retry",
+    record: {
+      failures,
+      nextAttemptAfter: new Date(nowMs + delayMs).toISOString(),
+      lastReason: reason,
+    },
+  };
+}
+
+/** Whether a recorded failure still holds the issue back from another triage run. */
+export function isTriageBackedOff(record: TriageFailureRecord | undefined, nowMs: number): boolean {
+  if (!record) return false;
+  const nextMs = Date.parse(record.nextAttemptAfter);
+  return Number.isFinite(nextMs) && nowMs < nextMs;
+}
+
 export function registerTriageWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
+  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, store } = T3;
 
   const TriageResultSchema = Schema.Struct({
     nextRole: Schema.Literals(["ready-for-agent", "ready-for-human", "needs-info", "wontfix"]),
@@ -118,7 +179,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         }
       }
 
-      const initialAuthorTrusted = isTrustedOperator(initialIssue.author, policy);
+      const initialAuthorTrusted = isTrustedIssueAuthor(initialIssue, policy);
       if (!initialAuthorTrusted) {
         const decision = yield* ask("approve-external-triage", {
           kind: "external",
@@ -252,7 +313,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
               }
               everClaimedWorking = true;
 
-              const liveAuthorTrusted = isTrustedOperator(liveIssue.author, policy);
+              const liveAuthorTrusted = isTrustedIssueAuthor(liveIssue, policy);
               return {
                 skipReason: null,
                 brief: buildTriageBrief(policy, liveIssue, liveAuthorTrusted, overlap),
@@ -275,25 +336,82 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       }
 
       const issue = latestIssue;
-      const authorTrusted = isTrustedOperator(issue.author, policy);
+      const authorTrusted = isTrustedIssueAuthor(issue, policy);
+      const failureEntry = store.entry(triageFailureKey(policy.repo, issue.number), TriageFailureSchema());
 
       if (attempt.outcome === "failed") {
+        const failureReason = attempt.reason;
+        const failure = yield* step(
+          "record-triage-failure",
+          {
+            returns: Schema.Struct({
+              escalate: Schema.Boolean,
+              failures: Schema.Number,
+              nextAttemptAfter: Schema.String,
+            }),
+          },
+          Effect.gen(function* () {
+            const previous = yield* failureEntry.get;
+            const decision = decideTriageFailure(
+              Option.isSome(previous) ? previous.value : undefined,
+              Date.now(),
+              failureReason,
+            );
+            if (decision.action === "escalate") {
+              yield* failureEntry.delete;
+              return { escalate: true, failures: decision.failures, nextAttemptAfter: "" };
+            }
+            yield* failureEntry.set(decision.record);
+            return {
+              escalate: false,
+              failures: decision.record.failures,
+              nextAttemptAfter: decision.record.nextAttemptAfter,
+            };
+          }),
+        );
+
+        if (failure.escalate) {
+          yield* step(
+            "escalate-triage-failure",
+            { returns: Schema.Void },
+            Effect.gen(function* () {
+              yield* editIssueLabels(policy.repo, issue.number, {
+                add: [WORKFLOW_LABELS.readyForHuman],
+                remove: [
+                  WORKFLOW_LABELS.needsTriage,
+                  WORKFLOW_LABELS.agentWorking,
+                  WORKFLOW_LABELS.specSplit,
+                ],
+              });
+              yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+              yield* commentOnIssue(
+                policy.repo,
+                issue.number,
+                `${WORKFLOW_COMMENT_PREFIXES.triageFailed} ${failure.failures} times in a row and needs human attention. Last failure:\n\n> ${failureReason}`,
+              );
+            }),
+          );
+          return yield* stop(`triage failed ${failure.failures} times: ${failureReason}`);
+        }
+
+        // Keep `needs-triage` so the dispatcher retries after the backoff.
         yield* step(
-          "escalate-triage-failure",
+          "report-triage-failure",
           { returns: Schema.Void },
           Effect.gen(function* () {
             yield* editIssueLabels(policy.repo, issue.number, {
-              add: [WORKFLOW_LABELS.readyForHuman],
-              remove: [
-                WORKFLOW_LABELS.needsTriage,
-                WORKFLOW_LABELS.agentWorking,
-                WORKFLOW_LABELS.specSplit,
-              ],
+              add: [WORKFLOW_LABELS.triageFailed],
+              remove: [WORKFLOW_LABELS.agentWorking],
             });
             yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `${WORKFLOW_COMMENT_PREFIXES.triageFailed} (attempt ${failure.failures} of ${TRIAGE_FAILURE_RETRY.maxConsecutiveFailures}); the workflow retries after ${failure.nextAttemptAfter}.\n\n> ${failureReason}`,
+            );
           }),
         );
-        return yield* stop(`triage failed: ${attempt.reason}`);
+        return yield* stop(`triage failed (attempt ${failure.failures}): ${failureReason}`);
       }
 
       const result = attempt.value;
@@ -324,9 +442,11 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
               WORKFLOW_LABELS.needsTriage,
               WORKFLOW_LABELS.agentWorking,
               WORKFLOW_LABELS.specSplit,
+              WORKFLOW_LABELS.triageFailed,
             ],
           });
           yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+          yield* failureEntry.delete;
         }),
       );
 

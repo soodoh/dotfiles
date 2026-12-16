@@ -24,17 +24,40 @@ export interface RepoPolicy {
   readonly trustedOperators: ReadonlyArray<string>;
   readonly verificationChecks: ReadonlyArray<string>;
   readonly visualTesting?: VisualTestingConfig;
-  readonly extraProtectedPaths: ReadonlyArray<string>;
+  /**
+   * Repo-specific Elevated-Review Paths on top of the defaults: literal files, or directory
+   * prefixes ending in `/` (no globs). See `isElevatedPath`.
+   */
+  readonly extraElevatedPaths: ReadonlyArray<string>;
   /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */
   readonly skillsDir?: string;
 }
 
 export const DEFAULT_SKILLS_DIR = ".agents/skills";
 
+/** Repo docs the reviewer grades against; read from the base branch, never the PR head. */
+export const REVIEW_RUBRIC_DOCS: ReadonlyArray<string> = [
+  "AGENTS.md",
+  "CODING_STANDARDS.md",
+  "GLOSSARY.md",
+];
+
+/** Optional repo helper that splits the review diff; executed only from the base branch. */
+export const REVIEW_DIFF_SCRIPT = "scripts/review-diff.sh";
+
+/** Repo-relative directory of the vendored `code-review` skill. */
+export function reviewSkillDir(policy: Pick<RepoPolicy, "skillsDir">): string {
+  return `${policy.skillsDir ?? DEFAULT_SKILLS_DIR}/code-review`;
+}
+
 export interface AttemptBudgets {
   readonly reviewRounds: number;
+  /**
+   * Most review-fix rounds a PR may spend before a human is asked, counting rounds the workflow
+   * grants itself while the review converges (see `decideReviewBudget`). Operator grants may exceed it.
+   */
+  readonly reviewRoundsHardCap: number;
   readonly ciFixAttempts: number;
-  readonly renovateCiFixAttempts: number;
   readonly conflictAttempts: number;
 }
 
@@ -54,6 +77,10 @@ export const WORKFLOW_LABELS = {
   retro: "retro",
   archReview: "arch-review",
   tierStrong: "tier:strong",
+  /** Triage's agent run failed; the dispatcher retries with backoff before a human is asked. */
+  triageFailed: "triage-failed",
+  /** PR auto-merged after the reviewer risk-assessed changes to Elevated-Review Paths. */
+  autoMergedElevated: "auto-merged:elevated",
 } as const;
 
 /** Labels that mark an issue as claimed for (or being worked by) an agent run; cleared when its work ends. */
@@ -75,7 +102,13 @@ export const DEFAULT_TRUSTED_OPERATORS: ReadonlyArray<string> = [
 
 export const RENOVATE_BOT_LOGINS: ReadonlyArray<string> = ["renovate[bot]", "app/renovate"];
 
-export const DEFAULT_PROTECTED_PREFIXES: ReadonlyArray<string> = [
+/**
+ * Elevated-Review Paths (every repo): agent harness config, CI, and the files that steer agents.
+ * Touching one never forces a human merge by itself; the reviewer must give an explicit risk
+ * assessment instead (see `buildReviewBrief`). The deterministic human floor is
+ * `findMergeHardFloorReasons`.
+ */
+export const DEFAULT_ELEVATED_PREFIXES: ReadonlyArray<string> = [
   ".github/",
   ".agent-workflows/",
   ".claude/",
@@ -84,12 +117,59 @@ export const DEFAULT_PROTECTED_PREFIXES: ReadonlyArray<string> = [
   ".agents/",
 ];
 
-export const DEFAULT_PROTECTED_EXACT: ReadonlyArray<string> = ["CODEOWNERS"];
+/** Repo-root files that are elevated, including the diff helper the reviewer runs. */
+export const DEFAULT_ELEVATED_EXACT: ReadonlyArray<string> = [
+  "CODEOWNERS",
+  "renovate.json",
+  REVIEW_DIFF_SCRIPT,
+];
+
+/**
+ * Agent instruction files and every review rubric doc, elevated wherever they live (nested ones
+ * scope a subtree). Derived from `REVIEW_RUBRIC_DOCS` so a doc the reviewer grades against can
+ * never change without a risk assessment.
+ */
+export const DEFAULT_ELEVATED_BASENAMES: ReadonlyArray<string> = [
+  ...new Set([...REVIEW_RUBRIC_DOCS.map((doc) => path.posix.basename(doc)), "CLAUDE.md"]),
+];
+
+/**
+ * Files agent harnesses load on their own when a session starts in a checkout (project
+ * instructions, settings and hooks, MCP servers, skills). The review worktree resets them to the
+ * base branch so the PR under review cannot steer its own reviewer.
+ */
+const HARNESS_AUTOLOAD_BASENAMES: ReadonlyArray<string> = [
+  "AGENTS.md",
+  "AGENTS.override.md",
+  "CLAUDE.md",
+  "CLAUDE.local.md",
+  "GEMINI.md",
+];
+const HARNESS_AUTOLOAD_ROOT_DIRS: ReadonlyArray<string> = [
+  ".claude",
+  ".codex",
+  ".pi",
+  ".agents",
+  ".agent",
+  ".gemini",
+];
+const HARNESS_AUTOLOAD_ROOT_FILES: ReadonlyArray<string> = [".mcp.json"];
+
+export function isHarnessAutoloadPath(
+  filePath: string,
+  policy: Pick<RepoPolicy, "skillsDir">,
+): boolean {
+  const normalized = filePath.replace(/^\/+/, "");
+  if (HARNESS_AUTOLOAD_BASENAMES.includes(path.posix.basename(normalized))) return true;
+  if (HARNESS_AUTOLOAD_ROOT_FILES.includes(normalized)) return true;
+  const dirs = [...HARNESS_AUTOLOAD_ROOT_DIRS, policy.skillsDir ?? DEFAULT_SKILLS_DIR];
+  return dirs.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`));
+}
 
 export const DEFAULT_BUDGETS: AttemptBudgets = {
   reviewRounds: 2,
+  reviewRoundsHardCap: 4,
   ciFixAttempts: 2,
-  renovateCiFixAttempts: 1,
   conflictAttempts: 2,
 };
 
@@ -183,6 +263,27 @@ export function needsAutoTriage(issue: {
   return !issue.labels.some((label) => WORKFLOW_ROLE_LABELS.includes(label));
 }
 
+/**
+ * Whether the dispatcher starts `triage` for this issue. Repos with `autoTriage` triage every
+ * eligible issue; the others triage only `retro` findings the workflow filed as `needs-triage`
+ * (both labels need repo write access), so a finding's premise is checked before any work starts.
+ */
+export function isTriageDispatchable(
+  policy: Pick<RepoPolicy, "autoTriage">,
+  issue: {
+    readonly labels: ReadonlyArray<string>;
+    readonly author: string;
+    readonly subIssueCount?: number;
+  },
+): boolean {
+  if (!needsAutoTriage(issue)) return false;
+  if (policy.autoTriage) return true;
+  return (
+    issue.labels.includes(WORKFLOW_LABELS.needsTriage) &&
+    issue.labels.includes(WORKFLOW_LABELS.retro)
+  );
+}
+
 function homeDir(): string {
   return process.env.HOME || os.homedir();
 }
@@ -208,11 +309,28 @@ function projectPath(name: string): string {
  *
  * `openfit`, `openbudget`, and `openstudy` are temporarily paused
  * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
- * to resume. `hame` stays `mergePolicy: "manual"` until its CI runs
- * typecheck and tests, not just lint.
+ * to resume.
  *
- * `dotfiles` stays `mergePolicy: "manual"` and serves as the `retro` target for
- * cross-repo workflow/prompt/skill improvements.
+ * `hame` has no application code yet (docs, ADRs, vendored skills), so its lint-only
+ * `verificationChecks` and CI cover what it holds. Add build/test checks to both before
+ * the Rust client lands, or auto-merge will ship code that CI never compiled.
+ *
+ * `dotfiles` is the `retro` target for cross-repo workflow/prompt/skill improvements.
+ *
+ * Merge gating is risk-assessed, not path-based. `extraElevatedPaths` (on top of the
+ * `DEFAULT_ELEVATED_*` paths) marks files whose changes the reviewer must risk-assess
+ * explicitly: for dotfiles that is the workflow's own source and every profile's and platform's
+ * T3 settings, the agent skill catalogs, the Claude/Pi/agy harness configs and Pi extensions,
+ * the worker image, and the mise configs (they map `~/.t3/workflows` and the harness settings
+ * to their checkout sources, define `validate:fast`, and with `mise.lock.py` hold the code the
+ * write-token repository-updates workflow runs). `mise.toml` is elevated even though Renovate
+ * touches it often: a bump costs the reviewer one `risk` line. A reasonable,
+ * well-tested change to them auto-merges (labelled `auto-merged:elevated`, with the risk
+ * rationale in the review comment); the reviewer returns `human` when one weakens a guard or
+ * widens trust. The reviewer reads its rubric from the base branch, so a PR cannot rewrite
+ * the rules it is graded against. Independent of the reviewer, `findMergeHardFloorReasons`
+ * (CODEOWNERS, credential-bearing or privileged GitHub workflows), external authors, and
+ * `mergePolicy: "manual"` always ask a human.
  */
 export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
   {
@@ -240,7 +358,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
         "apps/openfit/e2e/visual/__screenshots__/",
       ],
     },
-    extraProtectedPaths: [
+    extraElevatedPaths: [
       "apps/openfit/scripts/Dockerfile.visual",
       "apps/openfit/scripts/visual-test.sh",
       "apps/openfit/playwright.visual.config.ts",
@@ -265,7 +383,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "bun run typecheck",
       "bun run test:run",
     ],
-    extraProtectedPaths: [],
+    extraElevatedPaths: [],
   },
   {
     id: "openstudy",
@@ -280,7 +398,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test", "bun run build"],
-    extraProtectedPaths: [],
+    extraElevatedPaths: [],
   },
   {
     id: "hame",
@@ -291,11 +409,11 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
-    mergePolicy: "manual",
+    mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint"],
-    extraProtectedPaths: [],
+    extraElevatedPaths: [],
   },
   {
     id: "dotfiles",
@@ -306,11 +424,37 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     autoTriage: false,
     retroEnabled: false,
     archReviewEnabled: false,
-    mergePolicy: "manual",
-    renovateUsesExemption: false,
+    mergePolicy: "auto",
+    renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["mise run validate:fast"],
-    extraProtectedPaths: ["dotfiles/personal/t3/workflows/"],
+    extraElevatedPaths: [
+      "mise.toml",
+      "mise.personal.toml",
+      "mise.work.toml",
+      "mise.macos.toml",
+      "mise.linux.toml",
+      "mise.lock.py",
+      "mise_resolution.py",
+      "dotfiles/common/t3/",
+      "dotfiles/personal/t3/",
+      "dotfiles/work/t3/",
+      "dotfiles/macos/t3/",
+      "dotfiles/linux/t3/",
+      "pi-extensions/",
+      "dotfiles/personal/agents/",
+      "dotfiles/work/agents/",
+      "dotfiles/common/claude/",
+      "dotfiles/personal/claude/",
+      "dotfiles/work/claude/",
+      "dotfiles/common/pi/",
+      "dotfiles/personal/pi/",
+      "dotfiles/work/pi/",
+      "dotfiles/common/antigravity/",
+      "dotfiles/personal/antigravity/",
+      "dotfiles/work/antigravity/",
+      "docker/",
+    ],
     skillsDir: "dotfiles/personal/agents/skills",
   },
 ];
@@ -360,24 +504,33 @@ export function isTrustedOperator(login: string, policy: RepoPolicy): boolean {
 }
 
 /**
- * Trust check for issues eligible for unattended execution (`to-tickets` / `implement`):
+ * The workflow's GitHub App was retired before this time. Issues GitHub reports as authored by
+ * `app/` and created earlier are the retired agent's; a later `app/` issue could be any other
+ * deleted App's.
+ */
+export const LEGACY_APP_AUTHOR_CUTOFF = "2026-12-11T00:00:00Z";
+
+/**
+ * Trust check for issue authors (`triage`, `to-tickets`, `implement`):
  * - Standard trusted operators (`soodoh`, `app/soodoh-agent`, etc.) are always trusted.
  * - After retiring a GitHub App, GitHub's GraphQL API reports its historical issues as
- *   `author.login = "app/"`. Trust those ONLY when the issue already carries the
+ *   `author.login = "app/"`. Trust those when the issue was created before
+ *   `LEGACY_APP_AUTHOR_CUTOFF` in this managed repo, or when it already carries the
  *   repo-write-gated `ready-for-agent` label (external users cannot apply labels).
  */
 export function isTrustedIssueAuthor(
   issue: {
     readonly author: string;
     readonly labels: ReadonlyArray<string>;
+    readonly createdAt?: string;
   },
   policy: RepoPolicy,
 ): boolean {
   if (isTrustedOperator(issue.author, policy)) return true;
-  return (
-    normalizeLogin(issue.author) === "app/" &&
-    issue.labels.includes(WORKFLOW_LABELS.readyForAgent)
-  );
+  if (normalizeLogin(issue.author) !== "app/") return false;
+  if (issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) return true;
+  const createdMs = Date.parse(issue.createdAt ?? "");
+  return Number.isFinite(createdMs) && createdMs < Date.parse(LEGACY_APP_AUTHOR_CUTOFF);
 }
 
 /**
@@ -434,35 +587,267 @@ export function isRenovateBot(login: string): boolean {
   return RENOVATE_BOT_LOGINS.some((bot) => normalizeLogin(bot) === normalized);
 }
 
+/** Branch Renovate uses for lock-file maintenance (`branchPrefix` + `lock-file-maintenance`). */
+export function isRenovateLockMaintenanceBranch(headRefName: string | undefined): boolean {
+  return /(^|\/)lock-file-maintenance$/.test(headRefName ?? "");
+}
+
 /**
- * Same-repo Renovate PRs (never forks) are eligible for a single bounded CI auto-fix round.
+ * Same-repo Renovate PRs (never forks) get the agent fix loop: the reviewer assesses the bump and
+ * fix agents adopt it (migrations, config, code for removed APIs). An unknown origin counts as a fork.
+ * Lock-file maintenance is excluded: it skips `minimumReleaseAge`, so it can pull transitive
+ * versions published minutes earlier, and fix agents would install and run them with the owner's
+ * token. It is reviewed and merged, or escalated, without agent fixes.
  */
 export function canAutoFixRenovatePr(pr: {
   readonly author: string;
   readonly isCrossRepository?: boolean;
+  readonly headRefName?: string;
 }): boolean {
-  return isRenovateBot(pr.author) && pr.isCrossRepository === false;
+  return (
+    isRenovateBot(pr.author) &&
+    pr.isCrossRepository === false &&
+    !isRenovateLockMaintenanceBranch(pr.headRefName)
+  );
 }
 
-export function isProtectedPath(filePath: string, policy: RepoPolicy): boolean {
+export type AgentFixBudgets = Pick<AttemptBudgets, "ciFixAttempts" | "reviewRounds" | "conflictAttempts">;
+
+/**
+ * Starting agent fix rounds for a PR. Trusted authors and same-repo Renovate PRs share
+ * `DEFAULT_BUDGETS`; any other author (external, forked Renovate) gets none, so no agent ever
+ * executes or pushes to their branch.
+ */
+export function agentFixBudgets(
+  pr: { readonly author: string; readonly isCrossRepository?: boolean; readonly headRefName: string },
+  policy: RepoPolicy,
+): AgentFixBudgets {
+  const eligible = isTrustedPrAuthor(pr, policy) || canAutoFixRenovatePr(pr);
+  return {
+    ciFixAttempts: eligible ? DEFAULT_BUDGETS.ciFixAttempts : 0,
+    reviewRounds: eligible ? DEFAULT_BUDGETS.reviewRounds : 0,
+    conflictAttempts: eligible ? DEFAULT_BUDGETS.conflictAttempts : 0,
+  };
+}
+
+/**
+ * Elevated-Review Paths: changes here need an explicit reviewer risk assessment (not a human).
+ * Matching is literal: exact files, or directory prefixes ending in `/`.
+ */
+export function isElevatedPath(filePath: string, policy: RepoPolicy): boolean {
   const normalized = filePath.replace(/^\/+/, "");
-  if (DEFAULT_PROTECTED_EXACT.includes(normalized)) return true;
-  if (DEFAULT_PROTECTED_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
-  return policy.extraProtectedPaths.some((pattern) =>
+  if (DEFAULT_ELEVATED_EXACT.includes(normalized)) return true;
+  if (DEFAULT_ELEVATED_BASENAMES.includes(path.posix.basename(normalized))) return true;
+  if (DEFAULT_ELEVATED_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
+  // The skill catalog holds the reviewer's own `code-review` skill, wherever the repo keeps it.
+  if (normalized.startsWith(`${policy.skillsDir ?? DEFAULT_SKILLS_DIR}/`)) return true;
+  return policy.extraElevatedPaths.some((pattern) =>
     pattern.endsWith("/") ? normalized.startsWith(pattern) : normalized === pattern,
   );
 }
 
-export function findProtectedPaths(
+export function findElevatedPaths(
   changedFiles: ReadonlyArray<string>,
   policy: RepoPolicy,
 ): ReadonlyArray<string> {
-  return changedFiles.filter((filePath) => isProtectedPath(filePath, policy));
+  return changedFiles.filter((filePath) => isElevatedPath(filePath, policy));
+}
+
+/** GitHub reads CODEOWNERS from these locations only. */
+const CODEOWNERS_PATHS: ReadonlyArray<string> = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
+
+export function isGithubWorkflowFile(filePath: string): boolean {
+  return /^\.github\/workflows\/.+\.ya?ml$/.test(filePath);
+}
+
+/** Local actions (`.github/actions/<name>/action.yml`) run inside workflow jobs with their token. */
+export function isGithubActionFile(filePath: string): boolean {
+  return /^\.github\/actions\/(?:.+\/)?action\.ya?ml$/.test(filePath);
+}
+
+/** Files whose content the hard floor scans: workflows and the local actions they run. */
+export function isPrivilegedCiFile(filePath: string): boolean {
+  return isGithubWorkflowFile(filePath) || isGithubActionFile(filePath);
 }
 
 /**
- * Returns true if the diff only changes `uses:` lines in `.github/workflows/*.yml|*.yaml`
- * (allowing Renovate GitHub Actions SHA bumps to auto-merge when `renovateUsesExemption` is true).
+ * Constructs that give a GitHub workflow credentials or privilege. Matched on raw lines (YAML
+ * comments included: `${{ }}` expressions are interpolated even inside shell comments in `run:`).
+ */
+const PRIVILEGED_WORKFLOW_PATTERNS: ReadonlyArray<{ readonly label: string; readonly pattern: RegExp }> = [
+  // `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block, `toJSON(secrets)`.
+  { label: "references secrets", pattern: /\bsecrets\s*(?:\.|\[|:|\))/ },
+  { label: "grants write permissions", pattern: /:\s*write\b|\bwrite-all\b/ },
+  {
+    label: "uses a privileged trigger (pull_request_target or workflow_run)",
+    pattern: /\b(?:pull_request_target|workflow_run)\b/,
+  },
+  { label: "uses a deployment environment", pattern: /^\s*(?:-\s*)?environment\s*:/ },
+];
+
+/** The job token (`github.token`, `GITHUB_TOKEN`): privileged whenever permissions are not read-only. */
+const WORKFLOW_TOKEN_PATTERN = /\bgithub\.token\b|\bGITHUB_TOKEN\b/;
+
+function indentOf(line: string): number {
+  return line.length - line.trimStart().length;
+}
+
+/**
+ * True when a workflow leaves its token permissions to the repository default (read-write on
+ * older repositories): no top-level `permissions:` key and at least one job without its own.
+ * A line-based reading of the usual block-style YAML; anything it cannot follow counts as
+ * undeclared, so the check fails closed.
+ */
+export function workflowInheritsDefaultPermissions(content: string): boolean {
+  const lines = content.split("\n").filter((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
+  if (lines.some((l) => /^permissions\s*:/.test(l))) return false;
+  const jobsAt = lines.findIndex((l) => /^jobs\s*:\s*$/.test(l));
+  if (jobsAt === -1) return true;
+  let jobIndent = -1;
+  let jobs = 0;
+  let current: { propIndent: number; declared: boolean } | null = null;
+  const undeclared = () => current !== null && !current.declared;
+  for (const line of lines.slice(jobsAt + 1)) {
+    const indent = indentOf(line);
+    if (indent === 0) break;
+    if (jobIndent === -1) jobIndent = indent;
+    if (indent === jobIndent) {
+      if (undeclared()) return true;
+      current = { propIndent: -1, declared: false };
+      jobs++;
+      continue;
+    }
+    if (!current || indent < jobIndent) return true;
+    if (current.propIndent === -1) current.propIndent = indent;
+    if (indent === current.propIndent && /^\s*permissions\s*:/.test(line)) current.declared = true;
+  }
+  return jobs === 0 || undeclared();
+}
+
+/**
+ * A changed workflow line that only moves a dependency pin: an action `uses:` ref or a
+ * `version:` input (e.g. `jdx/mise-action`'s). Renovate bumps exactly these.
+ */
+function isDependencyPinLine(line: string): boolean {
+  return /^\s*-?\s*uses:\s+\S+(\s+#.*)?$/.test(line) || /^\s*version:\s*\S+(\s+#.*)?$/.test(line);
+}
+
+function privilegedContentReasons(content: string, workflow: boolean): ReadonlyArray<string> {
+  const reasons = new Set<string>();
+  let usesToken = false;
+  for (const line of content.split("\n")) {
+    for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
+      if (pattern.test(line)) reasons.add(label);
+    }
+    if (WORKFLOW_TOKEN_PATTERN.test(line)) usesToken = true;
+  }
+  const inherits = workflow && workflowInheritsDefaultPermissions(content);
+  if (inherits) reasons.add("permissions not declared (inherits the repository default token)");
+  if (usesToken && (inherits || reasons.has("grants write permissions"))) {
+    reasons.add("uses the job token with write or undeclared permissions");
+  }
+  return [...reasons];
+}
+
+/** Changed (added or removed) lines per file in a unified diff, keyed by post-change path. */
+export function changedLinesByFile(unifiedDiff: string): ReadonlyMap<string, ReadonlyArray<string>> {
+  const byFile = new Map<string, string[]>();
+  let current: string | null = null;
+  let inHeader = false;
+  for (const line of unifiedDiff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      inHeader = true;
+      current = /^diff --git a\/.+ b\/(.+)$/.exec(line)?.[1] ?? null;
+      continue;
+    }
+    if (inHeader) {
+      if (line.startsWith("+++ ") && line !== "+++ /dev/null") {
+        current = line.slice(4).replace(/^b\//, "");
+      } else if (line.startsWith("@@")) {
+        inHeader = false;
+      }
+      continue;
+    }
+    if (current === null || line.startsWith("@@")) continue;
+    if (line.startsWith("+") || line.startsWith("-")) {
+      const lines = byFile.get(current) ?? [];
+      lines.push(line.slice(1));
+      byFile.set(current, lines);
+    }
+  }
+  return byFile;
+}
+
+export interface ChangedWorkflowFile {
+  readonly path: string;
+  /** File content at the PR head; null when deleted or unreadable. */
+  readonly content: string | null;
+  readonly deleted: boolean;
+  /**
+   * File content at the current base tip; null when the file is new there. The merge combines
+   * both sides, so a secret the base gained after the PR branched reaches the PR's new steps.
+   */
+  readonly baseContent?: string | null;
+}
+
+/**
+ * Deterministic merge floor: reasons a PR must always get a human merge, whatever the
+ * reviewer says. CODEOWNERS changes; and changed `.github/workflows/*.yml|yaml` files (and
+ * local `.github/actions/**\/action.yml` files) whose content at the PR head or the base tip
+ * (not just the diff: a new step inherits job-level secret env and token permissions)
+ * references secrets, grants write permissions, leaves permissions undeclared, uses privileged
+ * triggers, or uses a deployment environment, or whose diff adds/removes such lines or a
+ * `permissions:` key.
+ *
+ * `renovatePinBumpEligible` (a same-repo Renovate PR in a repo with `renovateUsesExemption`)
+ * relaxes this per file: a file whose changed lines are all dependency pins (`uses:` refs,
+ * `version:` inputs) skips the content scans, so a grouped bump that also touches non-workflow
+ * files still merges on the reviewer's assessment. Any other changed line in that file, and
+ * CODEOWNERS, keep the floor.
+ */
+export function findMergeHardFloorReasons(input: {
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly unifiedDiff: string;
+  readonly workflowFiles: ReadonlyArray<ChangedWorkflowFile>;
+  readonly renovatePinBumpEligible: boolean;
+}): ReadonlyArray<string> {
+  const reasons: string[] = [];
+  const codeowners = input.changedFiles.filter((f) => CODEOWNERS_PATHS.includes(f));
+  if (codeowners.length > 0) reasons.push(`CODEOWNERS changed (${codeowners.join(", ")})`);
+
+  const diffLines = changedLinesByFile(input.unifiedDiff);
+  for (const filePath of input.changedFiles.filter(isPrivilegedCiFile)) {
+    const changed = diffLines.get(filePath) ?? [];
+    const pinOnly = changed.length > 0 && changed.every(isDependencyPinLine);
+    if (input.renovatePinBumpEligible && pinOnly) continue;
+
+    const workflow = isGithubWorkflowFile(filePath);
+    const fileReasons = new Set<string>();
+    const snapshot = input.workflowFiles.find((f) => f.path === filePath);
+    if (!snapshot || (!snapshot.deleted && snapshot.content === null)) {
+      // Fail closed: an unreadable workflow cannot be shown to be credential-free.
+      fileReasons.add("post-change content could not be read");
+    } else if (snapshot.content !== null) {
+      for (const reason of privilegedContentReasons(snapshot.content, workflow)) fileReasons.add(reason);
+    }
+    if (snapshot?.baseContent) {
+      for (const reason of privilegedContentReasons(snapshot.baseContent, workflow)) fileReasons.add(reason);
+    }
+    for (const line of changed) {
+      for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
+        if (pattern.test(line)) fileReasons.add(`diff changes a line that ${label}`);
+      }
+      if (/^\s*permissions\s*:/.test(line)) fileReasons.add("diff changes a permissions block");
+    }
+    for (const reason of fileReasons) reasons.push(`${filePath}: ${reason}`);
+  }
+  return reasons;
+}
+
+/**
+ * Returns true if the diff only changes `uses:` lines in `.github/workflows/*.yml|*.yaml`.
+ * Feeds `DiffInspection.renovateExempt`, which only journals from before the hard floor read;
+ * the floor itself applies the Renovate pin exemption per file.
  */
 export function isRenovateUsesOnlyDiff(
   changedFiles: ReadonlyArray<string>,

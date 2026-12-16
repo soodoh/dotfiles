@@ -4,11 +4,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
-  findProtectedPaths,
+  type ChangedWorkflowFile,
+  findElevatedPaths,
+  findMergeHardFloorReasons,
+  isHarnessAutoloadPath,
+  isPrivilegedCiFile,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
   needsAutoTriage,
+  REVIEW_DIFF_SCRIPT,
+  REVIEW_RUBRIC_DOCS,
   type RepoPolicy,
+  reviewSkillDir,
   WORKFLOW_LABELS,
 } from "./config.ts";
 import { type ExecResult, runGh, runGhJson, runGit } from "./exec.ts";
@@ -60,6 +67,7 @@ export interface PrePublishCheckResult {
   readonly reason: string;
   readonly commitsAhead: number;
   readonly changedFiles: ReadonlyArray<string>;
+  /** Elevated-Review Paths among `changedFiles` (journaled under its original name). */
   readonly protectedFiles: ReadonlyArray<string>;
   readonly hasConflictMarkers: boolean;
 }
@@ -68,13 +76,21 @@ export interface DiffInspection {
   readonly headSha: string;
   readonly patchId: string;
   readonly changedFiles: ReadonlyArray<string>;
+  /** Elevated-Review Paths among `changedFiles` (journaled under its original name). */
   readonly protectedFiles: ReadonlyArray<string>;
+  /** Renovate `uses:`-only pin bump that skips the workflow hard floor. */
   readonly renovateExempt: boolean;
+  /** `findMergeHardFloorReasons` output; absent in journals from before the hard floor existed. */
+  readonly hardFloorReasons?: ReadonlyArray<string>;
 }
 
 export interface ReviewWorktree {
   readonly worktreePath: string;
   readonly headSha: string;
+  /** Directory holding base-branch copies of the review rubric (`<dir>/<repo path>`). */
+  readonly baseRubricDir?: string;
+  /** Repo-relative rubric paths that exist on the base branch and were copied to `baseRubricDir`. */
+  readonly baseRubricFiles?: ReadonlyArray<string>;
 }
 
 export const MAX_PUBLISH_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB (well under GitHub's 100 MiB hard limit)
@@ -566,6 +582,31 @@ export function editIssueLabels(
       return added.exitCode === 0;
     }
     return true;
+  });
+}
+
+/**
+ * Adds labels to a PR, creating missing labels first. Best-effort: never fails the caller and
+ * yields whether the labels were applied.
+ */
+export function addPrLabelsBestEffort(
+  repo: string,
+  number: number,
+  labels: ReadonlyArray<string>,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const toAdd = [...new Set(labels)].filter((l) => l.length > 0);
+    if (toAdd.length === 0) return true;
+    const args = ["pr", "edit", String(number), "-R", repo];
+    for (const label of toAdd) args.push("--add-label", label);
+    const added = yield* runGhWithMissingLabelCreation(
+      repo,
+      args,
+      toAdd,
+      `Failed to add labels [${toAdd.join(", ")}] to ${repo}#${number}`,
+      { bestEffort: true },
+    );
+    return added.exitCode === 0;
   });
 }
 
@@ -1568,7 +1609,7 @@ export function checkPrePublishGuards(
 
     const diffRes = yield* runGit(policy.projectPath, ["diff", `${baseRef}...${branch}`]);
     const hasConflictMarkers = scanConflictMarkers(diffRes.stdout);
-    const protectedFiles = findProtectedPaths(changedFiles, policy);
+    const protectedFiles = findElevatedPaths(changedFiles, policy);
 
     if (hasConflictMarkers) {
       return {
@@ -1612,6 +1653,28 @@ export function checkPrePublishGuards(
       protectedFiles,
       hasConflictMarkers: false,
     };
+  });
+}
+
+/** Whether `sha` is already on `origin/<branch>` (fetched afresh). Unknown commits are not. */
+export function isCommitOnRemoteBranch(
+  policy: Pick<RepoPolicy, "projectPath">,
+  branch: string,
+  sha: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    if (!sha.trim()) return false;
+    yield* runGit(
+      policy.projectPath,
+      ["fetch", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+      { allowFailure: true },
+    );
+    const res = yield* runGit(
+      policy.projectPath,
+      ["merge-base", "--is-ancestor", sha, `refs/remotes/origin/${branch}`],
+      { allowFailure: true },
+    );
+    return res.exitCode === 0;
   });
 }
 
@@ -1798,13 +1861,55 @@ export function inspectPrDiff(
       .filter((s) => s.length > 0);
 
     const diffRes = yield* runGit(policy.projectPath, ["diff", `${baseRef}...${prRef}`]);
-    const protectedFiles = findProtectedPaths(changedFiles, policy);
+    const protectedFiles = findElevatedPaths(changedFiles, policy);
 
     const renovateExempt =
       protectedFiles.length > 0 &&
       policy.renovateUsesExemption &&
       isRenovateBot(pr.author) &&
       isRenovateUsesOnlyDiff(changedFiles, diffRes.stdout);
+
+    // The hard floor judges each changed workflow's whole file, read at the PR head and at the
+    // base tip (the squash merge combines both sides).
+    const deletedRes = yield* runGit(policy.projectPath, [
+      "diff",
+      "--name-only",
+      "--diff-filter=D",
+      `${baseRef}...${prRef}`,
+    ]);
+    const deletedFiles = new Set(
+      deletedRes.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+    );
+    const workflowFiles: ChangedWorkflowFile[] = [];
+    for (const filePath of changedFiles.filter(isPrivilegedCiFile)) {
+      const onBase = yield* runGit(policy.projectPath, ["show", `${baseRef}:${filePath}`], {
+        allowFailure: true,
+      });
+      const baseContent = onBase.exitCode === 0 ? onBase.stdout : null;
+      if (deletedFiles.has(filePath)) {
+        workflowFiles.push({ path: filePath, content: null, deleted: true, baseContent });
+        continue;
+      }
+      const shown = yield* runGit(policy.projectPath, ["show", `${prRef}:${filePath}`], {
+        allowFailure: true,
+      });
+      workflowFiles.push({
+        path: filePath,
+        content: shown.exitCode === 0 ? shown.stdout : null,
+        deleted: false,
+        baseContent,
+      });
+    }
+    const hardFloorReasons = findMergeHardFloorReasons({
+      changedFiles,
+      unifiedDiff: diffRes.stdout,
+      workflowFiles,
+      renovatePinBumpEligible:
+        policy.renovateUsesExemption && isRenovateBot(pr.author) && pr.isCrossRepository === false,
+    });
 
     // Compute a stable verbatim patch-id for carry-review across pure base merges/rebases.
     const patchRes = yield* runGit(
@@ -1828,6 +1933,7 @@ export function inspectPrDiff(
       changedFiles,
       protectedFiles,
       renovateExempt,
+      hardFloorReasons,
     };
   });
 }
@@ -1852,6 +1958,105 @@ function reviewWorktreeRunToken(runId: string): string {
   return createHash("sha256").update(runId).digest("hex").slice(0, 12);
 }
 
+/** Sibling of a review worktree that holds base-branch copies of the review rubric. */
+export function baseRubricDirFor(worktreePath: string): string {
+  return `${path.resolve(worktreePath)}-base-rubric`;
+}
+
+/**
+ * Copies the review rubric (code-review skill, repo standards docs, review-diff script) from the
+ * base branch into `rubricDir`, so a PR cannot rewrite the rules it is graded against or plant a
+ * script the reviewer runs. Returns the repo-relative paths that exist on base.
+ */
+function materializeBaseRubric(
+  policy: RepoPolicy,
+  baseRef: string,
+  rubricDir: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
+  return Effect.gen(function* () {
+    const skillDir = reviewSkillDir(policy);
+    const skillFilesRes = yield* runGit(
+      policy.projectPath,
+      ["ls-tree", "-r", "--name-only", baseRef, "--", `${skillDir}/`],
+      { allowFailure: true },
+    );
+    const skillFiles =
+      skillFilesRes.exitCode === 0
+        ? skillFilesRes.stdout
+            .split("\n")
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0)
+        : [];
+    const candidates = [...skillFiles, ...REVIEW_RUBRIC_DOCS, REVIEW_DIFF_SCRIPT];
+
+    yield* Effect.sync(() => {
+      fs.rmSync(rubricDir, { recursive: true, force: true });
+      fs.mkdirSync(rubricDir, { recursive: true });
+    });
+    const copied: string[] = [];
+    for (const repoPath of candidates) {
+      const target = path.resolve(rubricDir, repoPath);
+      if (!target.startsWith(`${rubricDir}${path.sep}`)) continue;
+      const shown = yield* runGit(policy.projectPath, ["show", `${baseRef}:${repoPath}`], {
+        allowFailure: true,
+      });
+      if (shown.exitCode !== 0) continue;
+      yield* Effect.sync(() => {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, shown.stdout);
+      });
+      copied.push(repoPath);
+    }
+    return copied;
+  });
+}
+
+function listTreePaths(
+  cwd: string,
+  ref: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
+  return Effect.gen(function* () {
+    const res = yield* runGit(cwd, ["ls-tree", "-r", "--name-only", "-z", ref]);
+    return res.stdout.split("\0").filter((s) => s.length > 0);
+  });
+}
+
+/**
+ * Agent harnesses auto-load project instructions, settings, hooks, and skills from the session's
+ * checkout before reading the brief. In the review worktree those come from the PR under review,
+ * so reset each of them to its base-branch version (or remove it when base has none). The
+ * reviewer still sees the PR's versions through `git diff` and `git show HEAD:<path>`.
+ */
+function resetHarnessAutoloadFiles(
+  policy: RepoPolicy,
+  worktreePath: string,
+  baseRef: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const autoload = (paths: ReadonlyArray<string>) =>
+      paths.filter((p) => isHarnessAutoloadPath(p, policy));
+    const onHead = autoload(yield* listTreePaths(worktreePath, "HEAD"));
+    const onBase = autoload(yield* listTreePaths(worktreePath, baseRef));
+    const root = path.resolve(worktreePath);
+    yield* Effect.sync(() => {
+      for (const repoPath of onHead) {
+        const target = path.resolve(root, repoPath);
+        if (target.startsWith(`${root}${path.sep}`)) fs.rmSync(target, { force: true });
+      }
+    });
+    const chunkSize = 200;
+    for (let i = 0; i < onBase.length; i += chunkSize) {
+      yield* runGit(worktreePath, [
+        "--literal-pathspecs",
+        "checkout",
+        baseRef,
+        "--",
+        ...onBase.slice(i, i + chunkSize),
+      ]);
+    }
+  });
+}
+
 export function cleanupReviewWorktree(
   policy: Pick<RepoPolicy, "projectPath">,
   worktreePath: string,
@@ -1871,6 +2076,7 @@ export function cleanupReviewWorktree(
     );
     yield* Effect.sync(() => {
       fs.rmSync(resolvedTarget, { recursive: true, force: true });
+      fs.rmSync(baseRubricDirFor(resolvedTarget), { recursive: true, force: true });
     });
     yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
   });
@@ -1914,7 +2120,7 @@ export function prepareReviewWorktree(
   },
 ): T3WorkflowTypes.Effect<ReviewWorktree> {
   return Effect.gen(function* () {
-    const { fetchedHeadSha } = yield* fetchPrRefs(policy, pr);
+    const { baseRef, fetchedHeadSha } = yield* fetchPrRefs(policy, pr);
 
     let targetHeadSha = fetchedHeadSha;
     const expected = options.expectedHeadSha?.trim();
@@ -1932,9 +2138,16 @@ export function prepareReviewWorktree(
           { allowFailure: true },
         );
       }
-      if (verifyExpected.exitCode === 0 && verifyExpected.stdout.trim()) {
-        targetHeadSha = verifyExpected.stdout.trim();
+      if (verifyExpected.exitCode !== 0 || !verifyExpected.stdout.trim()) {
+        // The review is recorded (and the merge pinned) under the expected head, so reviewing
+        // any other commit in its place would approve code nobody reviewed.
+        return yield* Effect.fail(
+          new Error(
+            `Expected PR head ${expected.slice(0, 12)} is not available (PR head is now ${fetchedHeadSha.slice(0, 12)}); not reviewing a different commit`,
+          ),
+        );
       }
+      targetHeadSha = verifyExpected.stdout.trim();
     }
 
     const root = path.resolve(options.worktreesRoot ?? resolveReviewWorktreesRoot());
@@ -1963,9 +2176,16 @@ export function prepareReviewWorktree(
       targetHeadSha,
     ]);
 
+    yield* resetHarnessAutoloadFiles(policy, worktreePath, baseRef);
+
+    const baseRubricDir = baseRubricDirFor(worktreePath);
+    const baseRubricFiles = yield* materializeBaseRubric(policy, baseRef, baseRubricDir);
+
     return {
       worktreePath,
       headSha: targetHeadSha,
+      baseRubricDir,
+      baseRubricFiles,
     };
   });
 }

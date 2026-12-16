@@ -1,7 +1,7 @@
 import {
   getEnabledRepos,
   isTrustedIssueAuthor,
-  needsAutoTriage,
+  isTriageDispatchable,
   parsePrNumberFromRunKey,
   WORKFLOW_LABELS,
 } from "../config.ts";
@@ -24,6 +24,7 @@ import {
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
+import { isTriageBackedOff, triageFailureKey, TriageFailureSchema } from "./triage.ts";
 
 export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, every, skip, start, runs, cancel, store, Tick } = T3;
@@ -72,10 +73,16 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             const openIssues = yield* listOpenIssues(policy.repo, undefined, 50);
             const liveIssuesByNumber = new Map<number, GhIssueSummary>();
 
-            // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label or sub-issues).
-            if (policy.autoTriage && registry.triage) {
+            // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label or
+            //    sub-issues); repos without auto-triage only triage workflow-filed retro findings.
+            if (registry.triage) {
               for (const issue of openIssues) {
-                if (!needsAutoTriage(issue)) continue;
+                if (!isTriageDispatchable(policy, issue)) continue;
+                // A failed triage run backs off before the next attempt (see `decideTriageFailure`).
+                const failure = yield* store
+                  .entry(triageFailureKey(policy.repo, issue.number), TriageFailureSchema())
+                  .get;
+                if (Option.isSome(failure) && isTriageBackedOff(failure.value, Date.now())) continue;
                 const prefix = `triage/${policy.repo}#${issue.number}/`;
                 const existing = yield* runs({
                   workflow: registry.triage,
@@ -93,7 +100,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 const liveTriage = yield* tryLoadLiveTriageState(policy.repo, issue.number);
                 if (!liveTriage) continue;
                 liveIssuesByNumber.set(issue.number, liveTriage.issue);
-                if (!liveTriage.eligible) continue;
+                if (!liveTriage.eligible || !isTriageDispatchable(policy, liveTriage.issue)) continue;
 
                 const liveKey = `${prefix}${liveTriage.issue.updatedAt}`;
                 if (existing.some((r) => isActiveStatus(r.status) || r.key === liveKey)) continue;

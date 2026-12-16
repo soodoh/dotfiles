@@ -3,6 +3,7 @@ import {
   recordArchReviewMergeEvent,
 } from "../arch-review-state.ts";
 import {
+  agentFixBudgets,
   canAutoFixRenovatePr,
   DEFAULT_BUDGETS,
   getRepoPolicy,
@@ -10,10 +11,12 @@ import {
   isTrustedIssueAuthor,
   isTrustedPrAuthor,
   ISSUE_CLAIM_LABELS,
+  type MergePolicy,
   type RepoPolicy,
   WORKFLOW_LABELS,
 } from "../config.ts";
 import {
+  addPrLabelsBestEffort,
   checkPrePublishGuards,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
@@ -28,8 +31,10 @@ import {
   getPrMergeCommitSha,
   getPrState,
   inspectPrDiff,
+  isCommitOnRemoteBranch,
   isPrDiffEmpty,
   listOpenIssues,
+  listPrComments,
   listRecentMergedPrs,
   mergePrAtHead,
   prepareReviewWorktree,
@@ -45,9 +50,31 @@ import {
   buildFixBrief,
   buildReviewBrief,
   formatLinkedIssueContext,
+  formatOwnerPrComments,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
-import type { ProviderRouteId } from "../routing.ts";
+import {
+  advisoryFindings,
+  blockingFindings,
+  cachedReviewFor,
+  decideReviewBudget,
+  deriveReviewVerdict,
+  EMPTY_FIX_BUDGET,
+  formatFinding,
+  formatLedger,
+  formatReviewComment,
+  newlyResolvedIds,
+  normalizeFindings,
+  type PrFixBudget,
+  recordFixRound,
+  recordReview,
+  reviewContextKey,
+  type ReviewFinding,
+  type ReviewLedger,
+  type ReviewVerdict,
+  roundsToGrant,
+} from "../pr-review-state.ts";
+import { isQuotaOrRateLimitError, PROVIDER_ROUTE_IDS, type ProviderRouteId } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
@@ -91,9 +118,56 @@ export function buildEscalationChoices(
   return [
     ...(canGrantAgentRound ? [grantChoice] : []),
     { value: "merge", description: "Override and squash-merge anyway" },
-    { value: "retry", description: "I pushed fixes; re-run CI & review" },
+    { value: "retry", description: "I pushed fixes or answered on the linked issue; re-run CI & review" },
     { value: "hold", description: "Stop workflow and leave PR open" },
   ];
+}
+
+/**
+ * Repos whose `mergePolicy` was `manual` before merge gating became risk-assessed. A run whose
+ * diff inspection was journaled then still asks a human, as it did when it was written.
+ */
+export const LEGACY_MANUAL_POLICY_REPOS: ReadonlyArray<string> = ["dotfiles", "hame"];
+
+export interface ReviewRisk {
+  readonly level: "low" | "medium" | "high";
+  readonly rationale: string;
+}
+
+/**
+ * Deterministic merge gate: the reasons this PR needs a human merge (empty = auto-merge).
+ * Elevated-Review Paths alone never ask; they need a reviewer risk assessment that is present
+ * and not `high`, unless the operator already chose to merge. The hard floor, a `human`
+ * verdict, `mergePolicy: "manual"`, and external authors always ask.
+ */
+export function mergeGateReasons(input: {
+  readonly verdict: ReviewVerdict;
+  readonly hardFloorReasons: ReadonlyArray<string>;
+  readonly elevatedFiles: ReadonlyArray<string>;
+  readonly risk: ReviewRisk | undefined;
+  readonly operatorApprovedMerge: boolean;
+  readonly mergePolicy: MergePolicy;
+  readonly trustedAuthor: boolean;
+  readonly renovateAuthor: boolean;
+  readonly author: string;
+}): ReadonlyArray<string> {
+  const reasons: string[] = [];
+  if (input.verdict === "human") reasons.push("reviewer requested human judgment");
+  for (const reason of input.hardFloorReasons) reasons.push(`hard floor: ${reason}`);
+  if (input.elevatedFiles.length > 0 && input.verdict !== "human" && !input.operatorApprovedMerge) {
+    if (!input.risk) {
+      reasons.push(`no reviewer risk assessment for elevated paths: ${input.elevatedFiles.join(", ")}`);
+    } else if (input.risk.level === "high") {
+      reasons.push(`reviewer rated the elevated change high risk: ${input.risk.rationale}`);
+    }
+  }
+  if (input.mergePolicy === "manual") reasons.push("repo merge policy is manual");
+  if (!input.trustedAuthor && !input.renovateAuthor) reasons.push(`external author @${input.author}`);
+  return reasons;
+}
+
+export function formatReviewRisk(risk: ReviewRisk | undefined): string {
+  return risk ? `**Risk (elevated paths): ${risk.level}.** ${risk.rationale}` : "";
 }
 
 export function loadLinkedIssuesForReview(
@@ -140,20 +214,105 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     headSha: Schema.String,
     patchId: Schema.String,
     changedFiles: Schema.Array(Schema.String),
+    /** Elevated-Review Paths (journaled under the pre-rename field name). */
     protectedFiles: Schema.Array(Schema.String),
     renovateExempt: Schema.Boolean,
+    // Absent in journals from before the hard floor; the gate then applies the legacy rule.
+    hardFloorReasons: Schema.optional(Schema.Array(Schema.String)),
+  });
+
+  const ReviewRiskSchema = Schema.Struct({
+    level: Schema.Literals(["low", "medium", "high"]),
+    rationale: Schema.String,
+  });
+
+  const FindingSeveritySchema = Schema.Literals(["blocking", "advisory"]);
+
+  const ReviewFindingSchema = Schema.Struct({
+    id: Schema.String,
+    severity: FindingSeveritySchema,
+    file: Schema.optional(Schema.String),
+    line: Schema.optional(Schema.Number),
+    scenario: Schema.String,
+    fix: Schema.String,
   });
 
   const ReviewOutcomeSchema = Schema.Struct({
-    verdict: Schema.Literals(["pass", "changes", "human"]),
+    verdict: Schema.Literals(["pass", "changes", "human", "incomplete"]),
     summary: Schema.String,
-    findings: Schema.Array(Schema.String),
+    // Plain strings in journals from before severities; they count as blocking findings.
+    findings: Schema.Union([Schema.Array(ReviewFindingSchema), Schema.Array(Schema.String)]),
     runNotes: Schema.String,
+    risk: Schema.optional(ReviewRiskSchema),
+    /** What an `incomplete` review could not cover, and why. */
+    gaps: Schema.optional(Schema.Array(Schema.String)),
+    /** Why a `human` verdict needs the owner. Informational: it never changes the verdict. */
+    humanReason: Schema.optional(
+      Schema.Literals([
+        "product_decision",
+        "breaking_public_contract",
+        "security_or_trust_boundary",
+        "irreversible_data_change",
+        "spec_conflict",
+        "dependency_major_breaking",
+      ]),
+    ),
+    /** The option the reviewer recommends for a `human` verdict, shown in the merge ask. */
+    recommendedOption: Schema.optional(Schema.String),
+  });
+
+  const DispositionStatusSchema = Schema.Literals(["fixed", "disputed", "out_of_scope"]);
+
+  const ReviewLedgerSchema = Schema.Struct({
+    reviews: Schema.Number,
+    reviewedSha: Schema.String,
+    reviewerProvider: Schema.optional(Schema.String),
+    findings: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        severity: FindingSeveritySchema,
+        file: Schema.optional(Schema.String),
+        line: Schema.optional(Schema.Number),
+        scenario: Schema.String,
+        fix: Schema.String,
+        status: Schema.Literals(["open", "resolved"]),
+        firstReview: Schema.Number,
+        fixAttempts: Schema.Number,
+        disposition: Schema.optional(
+          Schema.Struct({ status: DispositionStatusSchema, evidence: Schema.String }),
+        ),
+      }),
+    ),
+    lastReview: Schema.optional(
+      Schema.Struct({
+        headSha: Schema.String,
+        contextKey: Schema.optional(Schema.String),
+        verdict: Schema.Literals(["pass", "changes", "human"]),
+        summary: Schema.String,
+        findings: Schema.Array(ReviewFindingSchema),
+        risk: Schema.optional(ReviewRiskSchema),
+      }),
+    ),
+  });
+
+  // The declared codec types spell optional fields as required `| undefined`; the stored JSON
+  // simply omits them.
+  const toStoredLedger = (ledger: ReviewLedger) => ledger as (typeof ReviewLedgerSchema)["Type"];
+
+  const FixBudgetSchema = Schema.Struct({
+    ciFixesUsed: Schema.Number,
+    reviewFixesUsed: Schema.Number,
+    conflictFixesUsed: Schema.Number,
+    ciGranted: Schema.Number,
+    reviewGranted: Schema.Number,
+    conflictGranted: Schema.Number,
   });
 
   const ReviewWorktreeSchema = Schema.Struct({
     worktreePath: Schema.String,
     headSha: Schema.String,
+    baseRubricDir: Schema.optional(Schema.String),
+    baseRubricFiles: Schema.optional(Schema.Array(Schema.String)),
   });
 
   const FixOutcomeSchema = Schema.Struct({
@@ -163,12 +322,21 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     summary: Schema.String,
     question: Schema.optional(Schema.String),
     runNotes: Schema.String,
+    /** Review fixes: the fixer's claim for each blocking finding id. */
+    dispositions: Schema.optional(
+      Schema.Array(
+        Schema.Struct({ id: Schema.String, status: DispositionStatusSchema, evidence: Schema.String }),
+      ),
+    ),
   });
 
   const LastPassSchema = Schema.Struct({
     headSha: Schema.String,
     patchId: Schema.String,
     passedAt: Schema.String,
+    risk: Schema.optional(ReviewRiskSchema),
+    /** An operator merged over a `changes` review: no review passed this patch, so it never carries. */
+    overridden: Schema.optional(Schema.Boolean),
   });
 
   const ActivePrShaSchema = Schema.Struct({
@@ -240,16 +408,25 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         return yield* skip(`PR #${pr.number} is ${pr.isDraft ? "draft" : pr.state}`);
       }
 
+      // Snapshots journaled before `isCrossRepository` joined the schema decode without it, and an
+      // unknown origin counts as a fork: a same-repo Renovate PR then got 0 fix rounds and escalated
+      // red CI as "0/0 auto-fixes used". Read the origin afresh instead of failing closed on a gap.
+      if (pr.isCrossRepository === undefined) {
+        const isCrossRepository = yield* step(
+          "load-pr-origin",
+          { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+          Effect.gen(function* () {
+            return (yield* viewPr(policy.repo, payload.prNumber)).isCrossRepository;
+          }),
+        );
+        pr = { ...pr, isCrossRepository };
+      }
+
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
-      const canAutoFixCi = trustedAuthor || canAutoFixRenovatePr(pr);
-      let maxCiFixes = trustedAuthor
-        ? DEFAULT_BUDGETS.ciFixAttempts
-        : canAutoFixRenovatePr(pr)
-          ? DEFAULT_BUDGETS.renovateCiFixAttempts
-          : 0;
-      let maxReviewFixes = trustedAuthor ? DEFAULT_BUDGETS.reviewRounds : 0;
-      let maxConflictFixes = trustedAuthor ? DEFAULT_BUDGETS.conflictAttempts : 0;
+      // Trusted authors and same-repo Renovate PRs get agent fix rounds; everyone else gets none.
+      const budgets = agentFixBudgets(pr, policy);
+      const canAutoFix = trustedAuthor || canAutoFixRenovatePr(pr);
 
       if (!trustedAuthor && !renovateAuthor) {
         const externalDecision = yield* ask("approve-external-pr", {
@@ -291,32 +468,79 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         ? { threadId: payload.implementThreadId }
         : undefined;
       let activeThreadProvider: ProviderRouteId | undefined = payload.implementProvider;
-      const buildFixSessionTarget = (headRefName: string, branchSlug: string) =>
-        activeThread
-          ? { thread: activeThread, threadProvider: activeThreadProvider }
-          : {
-              project: policy.projectPath,
-              writableWorktree: {
-                stage: "fix" as const,
-                baseBranch: headRefName,
-                branchSlug,
-              },
-              runtimeMode: "full-access" as const,
-              interactionMode: "default" as const,
-            };
+      const freshFixTarget = (branchSlug: string) => ({
+        project: policy.projectPath,
+        writableWorktree: {
+          stage: "fix" as const,
+          baseBranch: pr.headRefName,
+          branchSlug,
+        },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      });
 
-      let ciFixesUsed = 0;
-      let reviewFixesUsed = 0;
-      let conflictFixesUsed = 0;
-      let maxTotalLoops =
-        DEFAULT_BUDGETS.ciFixAttempts +
-        DEFAULT_BUDGETS.reviewRounds +
-        DEFAULT_BUDGETS.conflictAttempts +
-        1;
+      /**
+       * The owner's PR comments for a fix brief. Best effort: a failed lookup leaves them out
+       * rather than stopping the fix.
+       */
+      const loadOwnerPrComments = (name: string) =>
+        Effect.gen(function* () {
+          const loaded = yield* step.try(
+            name,
+            { returns: Schema.String },
+            Effect.gen(function* () {
+              return formatOwnerPrComments(policy, pr, yield* listPrComments(policy.repo, pr.number));
+            }),
+          );
+          return loaded.outcome === "done" ? loaded.value : "";
+        });
+
+      /**
+       * Runs a fix agent, continuing the active thread unless `fresh` is set. A continued thread
+       * that fails for any reason but quota gets one more try in a fresh worktree before the run
+       * gives up: the thread's own state (a stale worktree, a confused session) is the likely cause.
+       */
+      const runFixAgent = (input: {
+        readonly name: string;
+        readonly tier: "standard" | "strong";
+        readonly seed: string;
+        readonly branchSlug: string;
+        readonly title: string;
+        readonly brief: string;
+        readonly fresh?: boolean;
+      }) =>
+        Effect.gen(function* () {
+          const common = {
+            tier: input.tier,
+            seed: input.seed,
+            title: input.title,
+            brief: input.brief,
+            returns: FixOutcomeSchema,
+            timeout: "45 minutes",
+          };
+          const thread = input.fresh ? undefined : activeThread;
+          const attempt = yield* runAgentWithFallback({
+            name: input.name,
+            ...common,
+            ...(thread
+              ? { thread, threadProvider: activeThreadProvider }
+              : freshFixTarget(input.branchSlug)),
+          });
+          if (attempt.outcome === "done" || !thread || isQuotaOrRateLimitError(attempt.reason)) {
+            return attempt;
+          }
+          return yield* runAgentWithFallback({
+            name: `${input.name}-fresh-retry`,
+            ...common,
+            ...freshFixTarget(`${input.branchSlug}-retry`),
+          });
+        });
 
       const prRef = { project: policy.projectPath, url: pr.url };
       const passStoreKey = `pr-pass/${policy.id}/${pr.number}`;
       const activeShaKey = `pr-active-sha/${policy.id}/${pr.number}`;
+      const fixBudgetKey = `pr-fix-budget/${policy.id}/${pr.number}`;
+      const reviewLedgerKey = `pr-review-ledger/${policy.id}/${pr.number}`;
 
       yield* step(
         "claim-active-sha-initial",
@@ -326,6 +550,41 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           headSha: pr.headRefOid,
         }),
       );
+
+      // Fix rounds are spent per PR, not per run: a push (human, Renovate, or rebase) starts a new
+      // run on the new head, which must not get a fresh budget.
+      const savedBudget = yield* step(
+        "load-fix-budget",
+        { returns: FixBudgetSchema },
+        Effect.gen(function* () {
+          const saved = yield* store.entry(fixBudgetKey, FixBudgetSchema).get;
+          return Option.isSome(saved) ? saved.value : EMPTY_FIX_BUDGET;
+        }),
+      );
+      let ciFixesUsed = savedBudget.ciFixesUsed;
+      let reviewFixesUsed = savedBudget.reviewFixesUsed;
+      let conflictFixesUsed = savedBudget.conflictFixesUsed;
+      let maxCiFixes = budgets.ciFixAttempts + savedBudget.ciGranted;
+      let maxReviewFixes = budgets.reviewRounds + savedBudget.reviewGranted;
+      let maxConflictFixes = budgets.conflictAttempts + savedBudget.conflictGranted;
+      // A safety net on loop iterations: every fix is bounded by its budget, and every grant or
+      // retry answer raises this too.
+      let maxTotalLoops =
+        DEFAULT_BUDGETS.ciFixAttempts +
+        DEFAULT_BUDGETS.reviewRoundsHardCap +
+        DEFAULT_BUDGETS.conflictAttempts +
+        1;
+      const saveFixBudget = (name: string) => {
+        const budget: PrFixBudget = {
+          ciFixesUsed,
+          reviewFixesUsed,
+          conflictFixesUsed,
+          ciGranted: maxCiFixes - budgets.ciFixAttempts,
+          reviewGranted: maxReviewFixes - budgets.reviewRounds,
+          conflictGranted: maxConflictFixes - budgets.conflictAttempts,
+        };
+        return step(name, { returns: Schema.Void }, store.entry(fixBudgetKey, FixBudgetSchema).set(budget));
+      };
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
@@ -447,24 +706,26 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
         }
 
-        // 2. Handle merge conflicts (trusted authors only; never execute untrusted PR branches).
+        // 2. Handle merge conflicts (trusted and same-repo Renovate authors only; never execute untrusted
+        // PR branches). Renovate stops rebasing a branch someone else committed to, so after any agent
+        // fix the workflow owns conflict resolution; it merges the base in and fast-forward pushes.
         if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
           let operatorNote = "";
-          if (!trustedAuthor || conflictFixesUsed >= maxConflictFixes) {
+          if (!canAutoFix || conflictFixesUsed >= maxConflictFixes) {
             const choice = yield* ask(`escalate-conflict-${round}`, {
               kind: "escalate",
-              title: trustedAuthor
+              title: canAutoFix
                 ? `PR ${policy.id}#${pr.number} has merge conflicts (${conflictFixesUsed}/${maxConflictFixes} fix rounds used)`
                 : `PR ${policy.id}#${pr.number} has merge conflicts`,
-              choices: buildEscalationChoices("conflict", trustedAuthor),
+              choices: buildEscalationChoices("conflict", canAutoFix),
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
             });
             if (Option.isNone(choice) || choice.value.choice === "hold") {
               return yield* stop("merge conflicts handed off to human");
             }
-            if (choice.value.choice === "grant_round" && trustedAuthor) {
-              maxConflictFixes++;
+            if (choice.value.choice === "grant_round" && canAutoFix) {
+              maxConflictFixes += roundsToGrant(conflictFixesUsed, maxConflictFixes);
               maxTotalLoops++;
               operatorNote = choice.value.reason?.trim() ?? "";
             } else if (choice.value.choice === "retry") {
@@ -476,20 +737,19 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           }
 
           conflictFixesUsed++;
+          yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
           const conflictDetails =
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
           const conflictFix = yield* within(
             `repo-work:${policy.id}`,
             { limit: 1 },
-            runAgentWithFallback({
+            runFixAgent({
               name: `fix-conflict-${round}`,
               tier: "standard",
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
-              ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-conflict-${round}`),
+              branchSlug: `pr-${pr.number}-conflict-${round}`,
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
               brief: buildFixBrief(policy, pr, "conflict", conflictDetails),
-              returns: FixOutcomeSchema,
-              timeout: "45 minutes",
             }),
           );
 
@@ -538,11 +798,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           );
 
           let operatorNote = "";
-          if (!canAutoFixCi || ciFixesUsed >= maxCiFixes) {
+          if (!canAutoFix || ciFixesUsed >= maxCiFixes) {
             const ciDecision = yield* ask(`escalate-ci-${round}`, {
               kind: "escalate",
               title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`,
-              choices: buildEscalationChoices("ci", canAutoFixCi),
+              choices: buildEscalationChoices("ci", canAutoFix),
               data: { failedChecks: ciDetails },
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
@@ -550,8 +810,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             if (Option.isNone(ciDecision) || ciDecision.value.choice === "hold") {
               return yield* stop("CI failure escalated to human");
             }
-            if (ciDecision.value.choice === "grant_round" && canAutoFixCi) {
-              maxCiFixes++;
+            if (ciDecision.value.choice === "grant_round" && canAutoFix) {
+              maxCiFixes += roundsToGrant(ciFixesUsed, maxCiFixes);
               maxTotalLoops++;
               operatorNote = ciDecision.value.reason?.trim() ?? "";
             } else if (ciDecision.value.choice === "retry") {
@@ -563,19 +823,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           }
 
           ciFixesUsed++;
+          yield* saveFixBudget(`save-fix-budget-ci-${round}`);
           const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
           const ciFix = yield* within(
             `repo-work:${policy.id}`,
             { limit: 1 },
-            runAgentWithFallback({
+            runFixAgent({
               name: `fix-ci-${round}`,
               tier: "standard",
               seed: `${policy.repo}#${pr.number}:ci:${round}`,
-              ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-ci-${ciFixesUsed}`),
+              branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
               title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
               brief: buildFixBrief(policy, pr, "ci", ciFixDetails),
-              returns: FixOutcomeSchema,
-              timeout: "45 minutes",
             }),
           );
 
@@ -629,7 +888,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           continue;
         }
 
-        // 4. Inspect diff: Protected Paths + Renovate uses:-only exemption + patch-id carry-review.
+        // 4. Inspect diff: Elevated-Review Paths, the merge hard floor, and patch-id carry-review.
         const inspection = yield* step(
           `inspect-diff-${round}`,
           { returns: DiffInspectionSchema },
@@ -642,113 +901,278 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           Effect.gen(function* () {
             if (!inspection.patchId) return false;
             const prev = yield* store.entry(passStoreKey, LastPassSchema).get;
-            return Option.isSome(prev) && prev.value.patchId === inspection.patchId;
+            // An operator override is not a reviewed pass, so it never carries to a new head.
+            return (
+              Option.isSome(prev) && prev.value.patchId === inspection.patchId && !prev.value.overridden
+            );
           }),
         );
 
-        let verdict: "pass" | "changes" | "human" = "pass";
+        let verdict: ReviewVerdict = "pass";
         let reviewSummary = "Carried over prior passing review (verbatim patch-id match after base update).";
-        let findings: ReadonlyArray<string> = [];
+        let findings: ReadonlyArray<ReviewFinding> = [];
+        // Reviews journaled before severities keep their old path (verdict as reported, no ladder).
+        let legacyReview = false;
+        let ledger: ReviewLedger | undefined;
+        let risk: ReviewRisk | undefined;
+        // Set only by a fresh `human` review; shown to the owner in the merge ask.
+        let humanDecision: { readonly reason?: string; readonly recommendedOption?: string } | undefined;
+        let operatorApprovedMerge = false;
+        // Journals from before the hard floor carry no `hardFloorReasons`: keep their old
+        // path-based gate, including the manual merge policy those repos had then, so a replayed
+        // run reaches the same ask (and reads the answer given to it) instead of merging. Elevated
+        // paths are not recomputed for them: in the repos that were already `auto`, that would add
+        // asks a replayed run never journaled.
+        const legacyInspection = inspection.hardFloorReasons === undefined;
+        const elevatedFiles = legacyInspection ? [] : inspection.protectedFiles;
+        const hardFloorReasons = legacyInspection
+          ? [
+              ...(inspection.protectedFiles.length > 0 && !inspection.renovateExempt
+                ? [`protected paths touched: ${inspection.protectedFiles.join(", ")}`]
+                : []),
+              ...(LEGACY_MANUAL_POLICY_REPOS.includes(policy.id) ? ["repo merge policy was manual"] : []),
+            ]
+          : (inspection.hardFloorReasons ?? []);
+
+        if (carriedPass && elevatedFiles.length > 0) {
+          const carriedRisk = yield* step(
+            `load-carried-risk-${round}`,
+            { returns: Schema.NullOr(ReviewRiskSchema) },
+            Effect.gen(function* () {
+              const prev = yield* store.entry(passStoreKey, LastPassSchema).get;
+              return Option.isSome(prev) ? (prev.value.risk ?? null) : null;
+            }),
+          );
+          risk = carriedRisk ?? undefined;
+        }
 
         if (!carriedPass) {
-          const reviewAttempt = yield* within(
-            "agent-pool:review",
-            { limit: 3 },
+          const loadedLedger = yield* step(
+            `load-review-ledger-${round}`,
+            { returns: Schema.NullOr(ReviewLedgerSchema) },
             Effect.gen(function* () {
-              const reviewWorktree = yield* step(
-                `prepare-review-worktree-${round}`,
-                { returns: ReviewWorktreeSchema },
-                prepareReviewWorktree(policy, pr, {
-                  runId: run.id,
-                  round,
-                  expectedHeadSha: inspection.headSha,
+              const saved = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
+              return Option.isSome(saved) ? saved.value : null;
+            }),
+          );
+          const ledgerBefore: ReviewLedger | undefined = loadedLedger ?? undefined;
+          // A retry answer (or a new run) on a head that already has a completed review reuses it,
+          // unless the linked issues changed since (an owner's decision or clarification there).
+          const contextKey = reviewContextKey(linkedIssueContext);
+          const cached = cachedReviewFor(ledgerBefore, inspection.headSha, contextKey);
+
+          if (cached) {
+            verdict = cached.verdict;
+            reviewSummary = cached.summary;
+            findings = cached.findings;
+            risk = cached.risk;
+            ledger = ledgerBefore;
+          } else {
+            const reviewNumber = (ledgerBefore?.reviews ?? 0) + 1;
+            const preferredReviewer = PROVIDER_ROUTE_IDS.find((id) => id === ledgerBefore?.reviewerProvider);
+            const runReview = (suffix: string, seed: string) =>
+              within(
+                "agent-pool:review",
+                { limit: 3 },
+                Effect.gen(function* () {
+                  const reviewWorktree = yield* step(
+                    `prepare-review-worktree-${round}${suffix}`,
+                    { returns: ReviewWorktreeSchema },
+                    prepareReviewWorktree(policy, pr, {
+                      runId: run.id,
+                      round,
+                      expectedHeadSha: inspection.headSha,
+                    }),
+                  );
+
+                  const attempt = yield* runAgentWithFallback({
+                    name: `review-${round}${suffix}`,
+                    tier: "strong",
+                    // Stable per PR, and later rounds prefer the first reviewer's provider, so the
+                    // bar does not move between models from round to round.
+                    seed,
+                    ...(preferredReviewer ? { preferredProvider: preferredReviewer } : {}),
+                    project: policy.projectPath,
+                    brief: buildReviewBrief(
+                      policy,
+                      pr,
+                      inspection.changedFiles,
+                      linkedIssueContext,
+                      renovateAuthor,
+                      reviewWorktree.headSha,
+                      {
+                        elevatedFiles,
+                        baseRubric:
+                          reviewWorktree.baseRubricDir && reviewWorktree.baseRubricFiles
+                            ? { dir: reviewWorktree.baseRubricDir, files: reviewWorktree.baseRubricFiles }
+                            : undefined,
+                        history: { reviewNumber, ledger: ledgerBefore },
+                      },
+                    ),
+                    returns: ReviewOutcomeSchema,
+                    workspace: {
+                      type: "existing_worktree",
+                      worktreePath: reviewWorktree.worktreePath,
+                    },
+                    interactionMode: "default",
+                    runtimeMode: "full-access",
+                    title: `Review ${policy.id}#${pr.number} (round ${round})`,
+                    timeout: "30 minutes",
+                  });
+
+                  yield* step(
+                    `cleanup-review-worktree-${round}${suffix}`,
+                    { returns: Schema.Void },
+                    cleanupReviewWorktree(policy, reviewWorktree.worktreePath),
+                  );
+
+                  return attempt;
                 }),
               );
 
-              const attempt = yield* runAgentWithFallback({
-                name: `review-${round}`,
-                tier: "strong",
-                seed: `${policy.repo}#${pr.number}:review:${reviewWorktree.headSha}`,
-                project: policy.projectPath,
-                brief: buildReviewBrief(
-                  policy,
-                  pr,
-                  inspection.changedFiles,
-                  linkedIssueContext,
-                  renovateAuthor,
-                  reviewWorktree.headSha,
-                ),
-                returns: ReviewOutcomeSchema,
-                workspace: {
-                  type: "existing_worktree",
-                  worktreePath: reviewWorktree.worktreePath,
-                },
-                interactionMode: "default",
-                runtimeMode: "full-access",
-                title: `Review ${policy.id}#${pr.number} (round ${round})`,
-                timeout: "30 minutes",
+            let reviewAttempt = yield* runReview("", `${policy.repo}#${pr.number}:review`);
+            // Partial coverage (a sub-agent that never reported, a missing tool) and a failed
+            // attempt other than a quota error (a transient outage) get one re-run.
+            if (
+              (reviewAttempt.outcome === "done" && reviewAttempt.value.verdict === "incomplete") ||
+              (reviewAttempt.outcome === "failed" && !isQuotaOrRateLimitError(reviewAttempt.reason))
+            ) {
+              reviewAttempt = yield* runReview("-rerun", `${policy.repo}#${pr.number}:review:retry`);
+            }
+
+            const normalized =
+              reviewAttempt.outcome === "done"
+                ? normalizeFindings(reviewAttempt.value.findings, reviewNumber)
+                : undefined;
+            const derived =
+              reviewAttempt.outcome === "done" && normalized
+                ? deriveReviewVerdict(reviewAttempt.value.verdict, normalized)
+                : undefined;
+            if (reviewAttempt.outcome === "failed" || !normalized || !derived || derived === "incomplete") {
+              const gaps = reviewAttempt.outcome === "done" ? (reviewAttempt.value.gaps ?? []) : [];
+              const problem =
+                reviewAttempt.outcome === "failed"
+                  ? `review failed: ${reviewAttempt.reason}`
+                  : `review incomplete after a re-run${gaps.length > 0 ? `: ${gaps.join("; ")}` : ""}`;
+              // Nothing re-dispatches a run for an unchanged head, so put the PR in the human
+              // queue instead of stopping silently.
+              const unreviewed = yield* ask(`escalate-review-incomplete-${round}`, {
+                kind: "escalate",
+                title: `Review of ${policy.id}#${pr.number} did not complete: ${problem}`.slice(0, 300),
+                choices: [
+                  { value: "retry", description: "Re-run CI & review" },
+                  { value: "hold", description: "Stop workflow and leave PR open" },
+                ],
+                data: { problem, gaps },
+                links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+                timeout: "7 days",
               });
+              if (Option.isSome(unreviewed) && unreviewed.value.choice === "retry") {
+                maxTotalLoops++;
+                continue;
+              }
+              return yield* stop(problem);
+            }
+            verdict = derived;
+            reviewSummary = reviewAttempt.value.summary;
+            findings = normalized.findings;
+            // A `changes` with no findings has nothing for the ledger to track: it takes the plain
+            // budgeted path (no automatic grants), as such a review always did before severities.
+            legacyReview = normalized.legacy || (verdict === "changes" && findings.length === 0);
+            risk = reviewAttempt.value.risk;
+            if (verdict === "human") {
+              humanDecision = {
+                reason: reviewAttempt.value.humanReason,
+                recommendedOption: reviewAttempt.value.recommendedOption,
+              };
+            }
+            const updatedLedger = recordReview(ledgerBefore, {
+              headSha: inspection.headSha,
+              provider: reviewAttempt.provider,
+              verdict,
+              summary: reviewSummary,
+              findings,
+              risk,
+              contextKey,
+              cacheable: !legacyReview,
+            });
+            ledger = updatedLedger;
 
-              yield* step(
-                `cleanup-review-worktree-${round}`,
-                { returns: Schema.Void },
-                cleanupReviewWorktree(policy, reviewWorktree.worktreePath),
-              );
+            yield* step(
+              `save-review-ledger-${round}`,
+              { returns: Schema.Void },
+              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(updatedLedger)),
+            );
 
-              return attempt;
-            }),
-          );
+            yield* step(
+              `comment-review-${round}`,
+              { returns: Schema.Void },
+              pullRequests.comment(
+                prRef,
+                formatReviewComment({
+                  verdict,
+                  summary: reviewSummary,
+                  riskLine: formatReviewRisk(risk),
+                  findings,
+                  resolvedIds: newlyResolvedIds(ledgerBefore, updatedLedger),
+                }),
+              ),
+            );
 
-          if (reviewAttempt.outcome === "failed") {
-            return yield* stop(`review failed: ${reviewAttempt.reason}`);
+            yield* step(
+              `note-review-${round}`,
+              { returns: Schema.Void },
+              recordRunNote(policy.id, {
+                runId: run.id,
+                repo: policy.repo,
+                stage: "review",
+                targetRef: `PR #${pr.number}`,
+                outcome: verdict,
+                notes: reviewAttempt.value.runNotes || reviewSummary.slice(0, 400),
+                fixRounds: ciFixesUsed + reviewFixesUsed,
+              }),
+            );
           }
-
-          verdict = reviewAttempt.value.verdict;
-          reviewSummary = reviewAttempt.value.summary;
-          findings = reviewAttempt.value.findings;
-
-          yield* step(
-            `comment-review-${round}`,
-            { returns: Schema.Void },
-            pullRequests.comment(
-              prRef,
-              `### Agent Review (${verdict})\n\n${reviewSummary}${findings.length > 0 ? `\n\n**Findings:**\n${findings.map((f) => `- ${f}`).join("\n")}` : ""}`,
-            ),
-          );
-
-          yield* step(
-            `note-review-${round}`,
-            { returns: Schema.Void },
-            recordRunNote(policy.id, {
-              runId: run.id,
-              repo: policy.repo,
-              stage: "review",
-              targetRef: `PR #${pr.number}`,
-              outcome: verdict,
-              notes: reviewAttempt.value.runNotes || reviewSummary.slice(0, 400),
-              fixRounds: ciFixesUsed + reviewFixesUsed,
-            }),
-          );
         }
 
-        // 5. Handle requested changes via bounded fix loop (trusted authors only).
+        // 5. Handle requested changes via bounded fix loop (trusted and same-repo Renovate authors only).
         if (verdict === "changes") {
           let runReviewFix = true;
           let operatorNote = "";
-          if (!trustedAuthor || reviewFixesUsed >= maxReviewFixes) {
+          let escalationReason = "";
+          if (!canAutoFix) {
+            escalationReason = "agent fixes are disabled for this PR (external author, fork, or Renovate lock-file maintenance)";
+          } else if (legacyReview || !ledger) {
+            if (reviewFixesUsed >= maxReviewFixes) escalationReason = "fix rounds used up";
+          } else {
+            const decision = decideReviewBudget({
+              ledger,
+              reviewFixesUsed,
+              maxReviewFixes,
+              hardCap: DEFAULT_BUDGETS.reviewRoundsHardCap,
+            });
+            if (decision.action === "auto_grant") {
+              maxReviewFixes = reviewFixesUsed + 1;
+              maxTotalLoops++;
+            } else if (decision.action === "escalate") {
+              escalationReason = decision.reason;
+            }
+          }
+
+          if (escalationReason) {
             const escalateReview = yield* ask(`escalate-review-${round}`, {
               kind: "escalate",
-              title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used)`,
-              choices: buildEscalationChoices("review", trustedAuthor),
-              data: { summary: reviewSummary, findings },
+              title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used): ${escalationReason}`,
+              choices: buildEscalationChoices("review", canAutoFix),
+              data: { summary: reviewSummary, findings: findings.map(formatFinding), reason: escalationReason },
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
             });
             if (Option.isNone(escalateReview) || escalateReview.value.choice === "hold") {
               return yield* stop("review changes escalated to human");
             }
-            if (escalateReview.value.choice === "grant_round" && trustedAuthor) {
-              maxReviewFixes++;
+            if (escalateReview.value.choice === "grant_round" && canAutoFix) {
+              maxReviewFixes += roundsToGrant(reviewFixesUsed, maxReviewFixes);
               maxTotalLoops++;
               operatorNote = escalateReview.value.reason?.trim() ?? "";
             } else if (escalateReview.value.choice === "retry") {
@@ -758,6 +1182,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               // Fall through to merge on explicit operator override.
               verdict = "pass";
               runReviewFix = false;
+              operatorApprovedMerge = true;
             } else {
               return yield* stop("review changes escalated to human");
             }
@@ -765,19 +1190,37 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
           if (runReviewFix) {
             reviewFixesUsed++;
-            const reviewFixDetails = `${reviewSummary}\n\n${findings.map((f) => `- ${f}`).join("\n")}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
+            yield* saveFixBudget(`save-fix-budget-review-${round}`);
+            // From the second review fix on, a stronger model in a fresh worktree takes over: the
+            // implementer's thread has already failed to satisfy this review once.
+            const freshStrongFix = !legacyReview && reviewFixesUsed >= 2;
+            const blocking = blockingFindings(findings);
+            const advisory = advisoryFindings(findings);
+            const findingsText = [
+              blocking.length > 0 ? `#### Blocking findings\n${blocking.map((f) => `- ${formatFinding(f)}`).join("\n")}` : "",
+              advisory.length > 0
+                ? `#### Advisory findings (optional)\n${advisory.map((f) => `- ${formatFinding(f)}`).join("\n")}`
+                : "",
+              freshStrongFix && ledger ? `#### Findings ledger (all review rounds)\n${formatLedger(ledger)}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+            const reviewFixDetails = `${reviewSummary}\n\n${findingsText}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
+            const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const reviewFix = yield* within(
               `repo-work:${policy.id}`,
               { limit: 1 },
-              runAgentWithFallback({
-                name: `fix-review-${round}`,
-                tier: "standard",
+              runFixAgent({
+                name: freshStrongFix ? `fix-review-${round}-fresh` : `fix-review-${round}`,
+                tier: freshStrongFix ? "strong" : "standard",
                 seed: `${policy.repo}#${pr.number}:review-fix:${round}`,
-                ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-review-${reviewFixesUsed}`),
+                branchSlug: `pr-${pr.number}-review-${reviewFixesUsed}`,
                 title: `Fix review ${policy.id}#${pr.number} (round ${reviewFixesUsed})`,
-                brief: buildFixBrief(policy, pr, "review", reviewFixDetails),
-                returns: FixOutcomeSchema,
-                timeout: "45 minutes",
+                brief: buildFixBrief(policy, pr, "review", reviewFixDetails, {
+                  linkedIssueContext,
+                  ownerPrComments: reviewOwnerComments,
+                }),
+                fresh: freshStrongFix,
               }),
             );
 
@@ -786,6 +1229,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             }
             activeThread = reviewFix.thread;
             activeThreadProvider = reviewFix.provider ?? activeThreadProvider;
+
+            if (ledger) {
+              const afterFix = recordFixRound(ledger, reviewFix.value.dispositions);
+              ledger = afterFix;
+              yield* step(
+                `save-review-fix-ledger-${round}`,
+                { returns: Schema.Void },
+                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(afterFix)),
+              );
+            }
 
             const guard = yield* step(
               `guard-review-fix-${round}`,
@@ -818,7 +1271,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           }
         }
 
-        // Record passing patch-id for future carry-review.
+        // Record the passing patch-id for future carry-review; an operator override is marked so it
+        // never counts as one.
         if (verdict === "pass" && inspection.patchId) {
           yield* step(
             `save-pass-patch-${round}`,
@@ -827,18 +1281,25 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               headSha: inspection.headSha,
               patchId: inspection.patchId,
               passedAt: new Date().toISOString(),
+              risk,
+              overridden: operatorApprovedMerge ? true : undefined,
             }),
           );
         }
 
-        // 6. Deterministic Merge Gate: Protected Paths, manual merge policy, external PRs, or `human` verdict.
-        const touchedProtected =
-          inspection.protectedFiles.length > 0 && !inspection.renovateExempt;
-        const requiresHumanApproval =
-          verdict === "human" ||
-          touchedProtected ||
-          policy.mergePolicy === "manual" ||
-          (!trustedAuthor && !renovateAuthor);
+        // 6. Deterministic Merge Gate: hard floor, elevated-path risk, manual policy, external PRs, or `human` verdict.
+        const reasons = mergeGateReasons({
+          verdict,
+          hardFloorReasons,
+          elevatedFiles,
+          risk,
+          operatorApprovedMerge,
+          mergePolicy: policy.mergePolicy,
+          trustedAuthor,
+          renovateAuthor,
+          author: pr.author,
+        });
+        const requiresHumanApproval = reasons.length > 0;
 
         if (requiresHumanApproval) {
           const stateBeforeApproval = yield* step(
@@ -850,14 +1311,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             return yield* stop(`PR #${pr.number} is already ${stateBeforeApproval}`);
           }
 
-          const reasons: string[] = [];
-          if (verdict === "human") reasons.push("reviewer requested human judgment");
-          if (touchedProtected) {
-            reasons.push(`protected paths touched: ${inspection.protectedFiles.join(", ")}`);
-          }
-          if (policy.mergePolicy === "manual") reasons.push("repo merge policy is manual");
-          if (!trustedAuthor && !renovateAuthor) reasons.push(`external author @${pr.author}`);
-
           const mergeDecision = yield* ask(`approve-merge-${round}`, {
             kind: "merge",
             title: `Merge ${policy.id}#${pr.number}? (${reasons.join("; ")})`,
@@ -866,7 +1319,17 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               { value: "fix", description: "Request agent fixes with instructions", requireReason: true },
               { value: "hold", description: "Leave open for manual handling" },
             ],
-            data: { summary: reviewSummary, findings, protectedFiles: inspection.protectedFiles },
+            data: {
+              summary: reviewSummary,
+              findings: findings.map(formatFinding),
+              elevatedFiles,
+              hardFloorReasons,
+              ...(risk ? { risk } : {}),
+              ...(humanDecision?.reason ? { humanReason: humanDecision.reason } : {}),
+              ...(humanDecision?.recommendedOption
+                ? { recommendedOption: humanDecision.recommendedOption }
+                : {}),
+            },
             links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
             timeout: "7 days",
           });
@@ -876,21 +1339,23 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           }
 
           if (mergeDecision.value.choice === "fix" && mergeDecision.value.reason) {
-            if (!canAutoFixCi) {
+            if (!canAutoFix) {
               return yield* stop("cannot run unattended fix on external PR");
             }
+            const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const ownerFix = yield* within(
               `repo-work:${policy.id}`,
               { limit: 1 },
-              runAgentWithFallback({
+              runFixAgent({
                 name: `fix-owner-${round}`,
                 tier: "standard",
                 seed: `${policy.repo}#${pr.number}:owner:${round}`,
-                ...buildFixSessionTarget(pr.headRefName, `pr-${pr.number}-owner-${round}`),
+                branchSlug: `pr-${pr.number}-owner-${round}`,
                 title: `Operator fix ${policy.id}#${pr.number}`,
-                brief: buildFixBrief(policy, pr, "owner", mergeDecision.value.reason),
-                returns: FixOutcomeSchema,
-                timeout: "45 minutes",
+                brief: buildFixBrief(policy, pr, "owner", mergeDecision.value.reason, {
+                  linkedIssueContext,
+                  ownerPrComments: ownerFixComments,
+                }),
               }),
             );
             if (ownerFix.outcome !== "done" || ownerFix.value.outcome !== "fixed") {
@@ -898,6 +1363,29 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             }
             activeThread = ownerFix.thread;
             activeThreadProvider = ownerFix.provider ?? activeThreadProvider;
+
+            // This guard step is newer than `push-owner-fix-N`: a run replaying a journaled push
+            // reaches it live, possibly after the fix branch was garbage-collected. A fix commit
+            // already on the PR branch was published, so there is nothing left to guard.
+            const guard = yield* step(
+              `guard-owner-fix-${round}`,
+              { returns: PrePublishSchema },
+              Effect.gen(function* () {
+                if (yield* isCommitOnRemoteBranch(policy, pr.headRefName, ownerFix.value.headSha)) {
+                  return {
+                    ok: true,
+                    reason: "fix commit already published",
+                    commitsAhead: 0,
+                    changedFiles: [],
+                    protectedFiles: [],
+                    hasConflictMarkers: false,
+                  };
+                }
+                return yield* checkPrePublishGuards(policy, ownerFix.value.branch);
+              }),
+            );
+            if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+
             yield* step(
               `push-owner-fix-${round}`,
               { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
@@ -978,6 +1466,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 Effect.fail(new Error(mergeAttempt.reason)),
               );
             }
+          }
+
+          // Elevated changes merged without a human get a label so the owner can audit them later.
+          if (!requiresHumanApproval && elevatedFiles.length > 0) {
+            yield* step(
+              `label-auto-merged-elevated-${round}`,
+              { returns: Schema.Boolean },
+              addPrLabelsBestEffort(policy.repo, pr.number, [WORKFLOW_LABELS.autoMergedElevated]),
+            );
           }
         }
 

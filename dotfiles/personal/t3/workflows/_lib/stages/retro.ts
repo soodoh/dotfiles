@@ -204,34 +204,38 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
             continue;
           }
 
-          // `dotfiles_improvement`: auto-file retro issue + kick off a manual-merge PR on soodoh/dotfiles
-          // (single human gate at PR merge via `mergePolicy: "manual"`, instead of asking twice).
+          // `dotfiles_improvement`: file a `needs-triage` retro issue on soodoh/dotfiles and start
+          // triage, never implement directly. Triage checks the finding's premise (every file or
+          // runtime artifact it relies on must exist in dotfiles) and its size before any PR work;
+          // dotfiles has no auto-triage, so this run starts it. A resulting PR touches
+          // Elevated-Review Paths (`extraElevatedPaths` in config.ts) that the reviewer must
+          // risk-assess, and the deterministic hard floor (CODEOWNERS, privileged CI) always asks a human.
           const createdDotfilesIssue = yield* step(
             `file-dotfiles-issue-${policy.id}-${i}`,
             { returns: Schema.Struct({ number: Schema.Number, url: Schema.String }) },
             createIssue(dotfilesPolicy.repo, {
               title: finding.title,
               body: `${finding.body}${evidenceFooter}`,
-              labels: [WORKFLOW_LABELS.retro, WORKFLOW_LABELS.readyForAgent],
+              labels: [WORKFLOW_LABELS.retro, WORKFLOW_LABELS.needsTriage],
             }),
           );
           routedCount++;
 
-          if (registry.implement) {
-            const implWorkflow = registry.implement;
+          if (registry.triage) {
+            const triageWorkflow = registry.triage;
             yield* step(
-              `start-dotfiles-pr-${policy.id}-${i}`,
+              `start-dotfiles-triage-${policy.id}-${i}`,
               { returns: Schema.Void },
               Effect.gen(function* () {
                 yield* start(
-                  implWorkflow,
+                  triageWorkflow,
                   {
                     repo: dotfilesPolicy.repo,
                     issueNumber: createdDotfilesIssue.number,
                     reason: `retro-from-${policy.id}`,
                   },
                   {
-                    key: `implement/${dotfilesPolicy.repo}#${createdDotfilesIssue.number}/retro`,
+                    key: `triage/${dotfilesPolicy.repo}#${createdDotfilesIssue.number}/retro`,
                     subject: createdDotfilesIssue.url,
                   },
                 );

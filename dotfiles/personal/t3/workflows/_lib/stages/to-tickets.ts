@@ -162,6 +162,28 @@ export function orderDraftTickets<
   return ordered;
 }
 
+/**
+ * Chains tickets that add schema migrations in plan order, each blocked by the previous one, so
+ * migrations never land concurrently and need resequencing. Expects tickets already in
+ * dependency order (`orderDraftTickets`); edges only point backwards, so no cycle can form.
+ */
+export function serializeMigrationDrafts<
+  T extends {
+    readonly draftId: string;
+    readonly blockedBy: ReadonlyArray<string>;
+    readonly schemaMigration?: boolean;
+  },
+>(ordered: ReadonlyArray<T>): ReadonlyArray<T> {
+  let previousMigration: string | null = null;
+  return ordered.map((ticket) => {
+    if (!ticket.schemaMigration) return ticket;
+    const prev = previousMigration;
+    previousMigration = ticket.draftId;
+    if (prev === null || ticket.blockedBy.includes(prev)) return ticket;
+    return { ...ticket, blockedBy: [...ticket.blockedBy, prev] };
+  });
+}
+
 export function resolveChildTicketBlockers(input: {
   readonly ticketBlockedBy: ReadonlyArray<string>;
   readonly idMap: ReadonlyMap<string, number>;
@@ -203,6 +225,9 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     body: Schema.String,
     blockedBy: Schema.Array(Schema.String),
     strongTier: Schema.Boolean,
+    // Optional so plans journaled before these fields still decode.
+    estimatedAddedLines: Schema.optional(Schema.Number),
+    schemaMigration: Schema.optional(Schema.Boolean),
   });
 
   const TicketPlanSchema = Schema.Struct({
@@ -354,7 +379,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             if (dup) {
               return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
             }
-            return `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`;
+            return `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`;
           })
           .join("\n");
 
@@ -475,7 +500,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         return yield* stop(`every drafted slice for spec #${issue.number} already has a ticket`);
       }
 
-      const orderedTickets = orderDraftTickets(plan.tickets);
+      const orderedTickets = serializeMigrationDrafts(orderDraftTickets(plan.tickets));
       const idMap = new Map<string, number>();
       const created: Array<{
         readonly draftId: string;
