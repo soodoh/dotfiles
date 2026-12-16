@@ -49,6 +49,8 @@ platforms= { macos-arm64 = { url = "https://teamwork-graph.atlassian.com/cli/twg
 
 [bootstrap.packages]
 "brew:gost" = { version = "latest", os = "macos" }
+# Auto-joins accepted meetings with a Zoom link; calendar and join settings live in the app.
+"brew-cask:meetingbar" = { version = "latest", os = "macos" }
 
 [bootstrap.directories."/etc/tailscale"]
 owner = "root"
