@@ -720,23 +720,17 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                 "a trusted user token must publish updates so PR validation can run",
             )
 
-    def test_manual_merge_update_job_never_enables_automerge(self) -> None:
-        manual_jobs = [
-            (job_name, job)
-            for job_name, job in self.update_workflow["jobs"].items()
-            if any(
-                re.search(r"\bpython3\s+mise\.lock\.py\s+update-manual\b", step.get("run", ""))
-                for step in job["steps"]
-            )
-        ]
-        self.assertTrue(manual_jobs)
-        for job_name, job in manual_jobs:
+    def test_update_jobs_leave_merging_to_the_review_workflow(self) -> None:
+        # The T3 PR workflow reviews update PRs (skill catalogs need its risk assessment) and
+        # merges them; a job that merged or enabled auto-merge itself would race past that review.
+        self.assertTrue(self.update_workflow["jobs"])
+        for job_name, job in self.update_workflow["jobs"].items():
             with self.subTest(job=job_name):
                 for step in job["steps"]:
                     self.assertNotRegex(
                         step.get("run", ""),
                         r"\bgh\s+pr\s+merge\b",
-                        "manual-merge update jobs must not auto-merge their pull requests",
+                        "update jobs must leave merging to the T3 PR workflow",
                     )
 
     def test_tool_cache_round_trip_preserves_the_selected_cli(self) -> None:
@@ -853,67 +847,6 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                         self.assertNotRegex(
                             step.get("if", ""), r"\b(?:always|failure|cancelled)\s*\("
                         )
-
-    def test_update_pull_requests_guard_auto_merge_with_the_head_commit(self) -> None:
-        merge_scripts = [
-            step["run"]
-            for job in self.update_workflow["jobs"].values()
-            for step in job["steps"]
-            if re.search(r"\bgh\s+pr\s+merge\b", step.get("run", ""))
-        ]
-        self.assertTrue(merge_scripts)
-        for script in merge_scripts:
-            with tempfile.TemporaryDirectory() as directory:
-                home = Path(directory)
-                binaries = home / "bin"
-                binaries.mkdir()
-                gh = binaries / "gh"
-                gh.write_text(
-                    f"#!{sys.executable}\n"
-                    "import json, os, sys\n"
-                    "with open(os.environ['GH_CALLS'], 'a') as log:\n"
-                    "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                    "if sys.argv[1:3] == ['pr', 'list']: print('42')\n"
-                    "elif sys.argv[1:3] != ['pr', 'merge']: sys.exit(99)\n"
-                )
-                git = binaries / "git"
-                git.write_text(
-                    '#!/bin/sh\n[ "$*" = "rev-parse HEAD" ] || exit 99\n'
-                    'printf "%s\\n" "$FIXTURE_HEAD"\n'
-                )
-                for binary in (gh, git):
-                    binary.chmod(0o755)
-                calls_path = home / "gh-calls.jsonl"
-                head = "a" * 40
-                result = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", script],
-                    cwd=home,
-                    env={
-                        "HOME": str(home),
-                        "PATH": str(binaries) + os.pathsep + os.defpath,
-                        "GH_CALLS": str(calls_path),
-                        "GH_TOKEN": "fixture-only",
-                        "FIXTURE_HEAD": head,
-                        "UPDATE_BRANCH": "fixture-updates",
-                        "BASE_BRANCH": "main",
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                calls = [
-                    json.loads(line) for line in calls_path.read_text().splitlines()
-                ]
-                merges = [call for call in calls if call[:2] == ["pr", "merge"]]
-                self.assertEqual(len(merges), 1)
-                self.assertEqual(merges[0][2], "fixture-updates")
-                self.assertIn("--auto", merges[0])
-                self.assertIn("--match-head-commit", merges[0])
-                self.assertEqual(
-                    merges[0][merges[0].index("--match-head-commit") + 1], head
-                )
 
 
 if __name__ == "__main__":

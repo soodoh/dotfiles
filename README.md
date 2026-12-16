@@ -376,7 +376,7 @@ if you use both profiles on the same macOS account.
 
 Both profiles install the same mise-pinned `agy` (`http:agy`; Renovate cannot see
 its build-stamped archives, so `python3 mise.lock.py update-manual` bumps it in a
-separate weekly PR that requires manual merge).
+separate weekly PR that the T3 PR workflow reviews and merges).
 `AGY_CLI_DISABLE_AUTO_UPDATE` keeps its self-updater from replacing the locked binary.
 On an already configured Mac (use `work` on the work Mac):
 

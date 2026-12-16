@@ -112,7 +112,7 @@ jobs:
           git commit -m "chore(root): refresh repository assets"
           git push --force origin "HEAD:$UPDATE_BRANCH"
 
-      - name: Open pull request and enable auto-merge
+      - name: Open pull request
         if: steps.changes.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.REPOSITORY_UPDATES_TOKEN }}
@@ -124,12 +124,8 @@ jobs:
               --base "$BASE_BRANCH" \
               --head "$UPDATE_BRANCH" \
               --title "chore(root): refresh repository assets" \
-              --body $'Updates repository-managed assets that Renovate does not maintain:\n\n- Renovate-unsupported mise tools and lockfiles\n- personal and work skill catalogs, including TWG skills matched to its pinned CLI\n- Neovim plugin lock state\n- Herdr plugin commit pins (source resolution only; no plugin code built or executed)\n\nConfiguration and lock validation passed before this PR was opened. This PR is configured to squash-merge automatically after all required checks pass. After pulling, apply committed pins with MISE_ENV=<profile> mise bootstrap, or mise --env <profile> run update:herdr-plugins for plugins only. Changed pins execute upstream build code and may upgrade or roll back plugins; reconciliation never resolves newer upstream versions.'
+              --body $'Updates repository-managed assets that Renovate does not maintain:\n\n- Renovate-unsupported mise tools and lockfiles\n- personal and work skill catalogs, including TWG skills matched to its pinned CLI\n- Neovim plugin lock state\n- Herdr plugin commit pins (source resolution only; no plugin code built or executed)\n\nConfiguration and lock validation passed before this PR was opened. The T3 PR workflow reviews it (skill catalog changes need a reviewer risk assessment) and squash-merges it on a pass. After pulling, apply committed pins with MISE_ENV=<profile> mise bootstrap, or mise --env <profile> run update:herdr-plugins for plugins only. Changed pins execute upstream build code and may upgrade or roll back plugins; reconciliation never resolves newer upstream versions.'
           fi
-          gh pr merge "$UPDATE_BRANCH" \
-            --auto \
-            --squash \
-            --match-head-commit "$(git rev-parse HEAD)"
 
   update-agy:
     runs-on: ubuntu-26.04
@@ -187,7 +183,7 @@ jobs:
           git commit -m "chore(agents): update agy to $AGY_VERSION"
           git push --force origin "HEAD:$UPDATE_BRANCH"
 
-      - name: Open pull request for manual merge
+      - name: Open pull request
         if: steps.changes.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.REPOSITORY_UPDATES_TOKEN }}
@@ -200,7 +196,7 @@ jobs:
               --base "$BASE_BRANCH" \
               --head "$UPDATE_BRANCH" \
               --title "chore(agents): update agy to $AGY_VERSION" \
-              --body $'Updates the pinned Antigravity CLI (`http:agy`) and its committed lockfile entries.\n\nLock validation passed before this PR was opened. Auto-merge is intentionally disabled so `agy` updates are reviewed and merged manually. After pulling, apply the committed pin with `MISE_ENV=<profile> mise bootstrap`.'
+              --body $'Updates the pinned Antigravity CLI (`http:agy`) and its committed lockfile entries.\n\nLock validation passed before this PR was opened. The T3 PR workflow reviews it and squash-merges it on a pass. After pulling, apply the committed pin with `MISE_ENV=<profile> mise bootstrap`.'
           else
             gh pr edit "$existing_pr" --title "chore(agents): update agy to $AGY_VERSION"
           fi
