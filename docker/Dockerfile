@@ -1,4 +1,4 @@
-FROM ghcr.io/jdx/mise:2026.12.9-debian@sha256:830d44e9ae8c3cf389e7707b3798dcb817561a72c8832ae296ccca7bf74c2848
+FROM ghcr.io/jdx/mise:2026.12.10-debian@sha256:322d390f9284732c4388983676219458ba15a19b608d80b66d4a0d5af026b0a4
 
 ARG DEBIAN_FRONTEND=noninteractive
 
