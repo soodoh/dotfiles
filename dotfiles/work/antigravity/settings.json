@@ -1,3 +1,9 @@
 {
-  "model": "Gemini 4 Neon (High)"
+  "model": "Gemini 4 Neon (High)",
+  "permissions": {
+    "deny": [
+      "mcp(glean/code_search)",
+      "command(twg search-code)"
+    ]
+  }
 }

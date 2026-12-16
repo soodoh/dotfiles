@@ -20,7 +20,9 @@
       "mcp__plugin_profile-skills_mixpanel__Bulk-Edit-*",
       "mcp__plugin_profile-skills_mixpanel__Rename-*",
       "mcp__plugin_profile-skills_mixpanel__Dismiss-*",
-      "mcp__plugin_profile-skills_mixpanel__Merge-*"
+      "mcp__plugin_profile-skills_mixpanel__Merge-*",
+      "mcp__plugin_profile-skills_glean__code_search",
+      "Bash(twg search-code *)"
     ]
   },
   "deniedMcpServers": [

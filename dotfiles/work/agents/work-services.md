@@ -14,3 +14,11 @@ Use the designated MCP connector for Azure, Kusto, Mixpanel, Slack, and Azure De
 - Prefer the Azure DevOps connector over the CLI; it uses its own PAT.
 - Use the `krew` connector for Krewmates, workflows, Kody tasks, and docklets; it acts as the user. Server-side write approval is turned off, so writes run immediately.
 - For enterprise research, use the designated search connectors and skills. For 1DS or `@1ds/qe`, follow ACM’s `1ds-heimdall-usage` skill.
+
+## Search routing
+
+Our organization has not enabled code search in Glean or TWG (Rovo), so their code tools fail or return nothing.
+
+- Use Glean only for Slack history and documentation (Confluence, Google Drive, Jira, and similar). Do not use it for code: skip `code_search`, and do not pass `app: "github"` to `search`, even where Glean's server instructions suggest it.
+- Do not run `twg search-code` or follow the code-search routes in the `twg` skills. Other TWG commands are unaffected.
+- For code, symbols, repositories, and consumers, search local clones first with `rg` across `~/Projects` (and `~/.herdr/worktrees` for in-flight branches); check that a clone is current before relying on it. Then search GitHub Enterprise with `gh search code`, `gh search repos`, or `gh search prs`.

@@ -75,7 +75,8 @@ class ClaudeSettingsTests(unittest.TestCase):
             servers = plugin_servers(profile)
             self.assertTrue(any(servers.values()), profile)
             permissions = settings(profile)["permissions"]
-            rules = [rule for key in ("ask", "deny") for rule in permissions.get(key, [])]
+            rules = [rule for key in ("ask", "deny") for rule in permissions.get(key, [])
+                     if rule.startswith("mcp__")]
             self.assertTrue(rules, profile)
             prefixes = {f"mcp__plugin_{plugin}_{server}__"
                         for plugin, names in servers.items() for server in names}

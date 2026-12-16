@@ -26,9 +26,12 @@
       }
     },
     "glean": {
-      "description": "Search Docusign internal company knowledge across Glean-connected sources.",
+      "description": "Search Docusign Slack history and documentation (Confluence, Google Drive, Jira) through Glean; not code.",
       "url": "https://docusign-prod-be.glean.com/mcp/default",
       "exposure": "deferred",
+      "toolExposure": {
+        "code_search": "hidden"
+      },
       "oauth": {
         "callbackUrl": "http://localhost:19876/callback"
       }

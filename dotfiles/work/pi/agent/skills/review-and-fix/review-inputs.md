@@ -30,6 +30,6 @@ The parent owns Git access, external work lookups (Heimdall MCP, Jira/TWG, GitHu
 
 When the range changes the public surface of a package consumed outside the repo (exports, types, runtime behavior, or error semantics), gather bounded consumer evidence in the parent before Phase 1:
 
-1. Find consumers in local checkouts (`~/Projects`, `~/.herdr/worktrees`), with `gh search code` on the repo's host, and with TWG code search (`twg-engineering-work`).
+1. Find consumers in local checkouts (`~/Projects`, `~/.herdr/worktrees`) and with `gh search code` on the repo's host.
 2. Read each consumer at a pinned commit (e.g. its `origin/HEAD`), not its working copy. Export only the call sites, wrappers, and tests that use changed or removed symbols, plus the consumer's declared version of the package, recording repo, commit, and path in the source map.
 3. Record consumers found but not inspected, and searches that were unavailable, as coverage gaps. Reviewers request more consumer evidence through the bridge.
