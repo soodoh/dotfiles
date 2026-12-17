@@ -70,7 +70,10 @@ priority = 965
 region = "bottom_non_empty_lines(12)"
 visible_working = true
 regex = ['(?m)^[\x{002A}\x{00B7}\x{2722}\x{2736}\x{273B}\x{273D}][ \t]+\S[^\n]*?(?:\n[ \t]+[^\n]*?){0,3}·(?:[ \t]+|\n[ \t]*)[1-9]\d*(?:[ \t]+|\n[ \t]*)MCP(?:[ \t]+|\n[ \t]*)tasks?(?:[ \t]+|\n[ \t]*)still(?:[ \t]+|\n[ \t]*)running[ \t]*$']
+not = [{ contains = ["do you want to proceed?"] }, { contains = ["esc to cancel"] }]
 """
+
+CLAUDE_STATUS = "  Opus 5.5 (61%)   high   main   15.0%/1.0M"
 
 
 def generated_rule(manifest_text, agent, rule_id):
@@ -223,6 +226,56 @@ visible_working = true
 line_regex = ['[1-9]\\d*\\s+task\\(s\\)\\s*·\\s*/tasks']
 """
         self.assertIsNotNone(agent_detection.render(footer_only, agent="agy"))
+
+
+class ClaudeDetectionTests(unittest.TestCase):
+    def rule(self):
+        rule, _ = generated_rule(MINIMAL_CLAUDE_MANIFEST, "claude", agent_detection.CLAUDE_RULE_ID)
+        return rule
+
+    def test_generated_rule_matches_idle_prompt_with_pending_background_work(self):
+        rule = self.rule()
+        screens = {
+            "turn-end shell line": "✻ Worked for 3m 12s · 1 shell still running",
+            "footer count of shells": screen(
+                "✻ Worked for 3m 12s", RULE, "❯ ", RULE, CLAUDE_STATUS,
+                "  ⏵⏵ accept edits on · 1 shell · ↓ to manage",
+            ),
+            "footer count of mixed tasks above the agent panel": screen(
+                "✻ Worked for 41s", RULE, "❯ ", RULE, CLAUDE_STATUS,
+                "  ⏵⏵ bypass permissions on · 3 background tasks · ↓ to manage",
+                "",
+                "  ⏺ main",
+                "  ◯ general-purpose  Research agent         11s · ↓ 46.0k tokens",
+            ),
+            "footer count without a permission mode": screen(
+                RULE, "❯ ", RULE, "  1 monitor · ↓ to manage",
+            ),
+        }
+        for name, sample in screens.items():
+            with self.subTest(case=name):
+                self.assertTrue(agent_detection.predicate_matches(rule, sample))
+
+    def test_generated_rule_ignores_idle_screens_and_permission_prompts(self):
+        rule = self.rule()
+        non_working = {
+            "plain idle": screen(
+                "✻ Worked for 5s", RULE, "❯ ", RULE, CLAUDE_STATUS,
+                "  ⏵⏵ bypass permissions on",
+            ),
+            "permission prompt while background work runs": screen(
+                " Bash command", " Do you want to proceed?", " ❯ 1. Yes", "   2. No",
+                " Esc to cancel",
+                "  ⏵⏵ accept edits on · 1 shell · ↓ to manage",
+            ),
+        }
+        for name, sample in non_working.items():
+            with self.subTest(case=name):
+                self.assertFalse(agent_detection.predicate_matches(rule, sample))
+
+    def test_generated_regexes_avoid_lookaround_unsupported_by_rust_regex(self):
+        for pattern in collect_regexes(self.rule()):
+            self.assertIsNone(re.search(r"\(\?[<!=]", pattern), pattern)
 
 
 class ReconcileTests(unittest.TestCase):

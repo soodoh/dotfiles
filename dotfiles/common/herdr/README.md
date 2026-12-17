@@ -37,10 +37,14 @@ a workstation bootstrap or upstream integration installer for this change.
 Claude Code and Antigravity CLI (`agy`) state both come from Herdr's screen
 manifests; their hooks only report session identity.
 
-- Claude: upstream reads "· N MCP tasks still running" as working but not "· N
-  shells still running", so `configure:claude-hooks` (bootstrap and update)
-  writes `~/.config/herdr/agent-detection/claude.toml`: the cached remote
-  manifest plus one derived shell rule.
+- Claude: upstream reads "· N MCP tasks still running" as working, but not "· N
+  shells still running" or the footer count of live background work ("· 2 shells
+  · ↓ to manage", "· 3 background tasks · ↓ to manage"). That count covers
+  background shells, monitors, subagents, and scheduled wakeups, and disappears
+  when they end. `configure:claude-hooks` (bootstrap and update) writes
+  `~/.config/herdr/agent-detection/claude.toml`: the cached remote manifest plus
+  one rule, derived from upstream's MCP rule, that keeps such a pane working.
+  A long-lived dev server or recurring `/loop` therefore keeps its pane working.
 - `agy`: upstream ignores background tasks and subagents once `agy` is back at
   its prompt, so `configure:agy-hooks` (bootstrap and update) writes
   `~/.config/herdr/agent-detection/agy.toml`: the cached remote manifest plus a
