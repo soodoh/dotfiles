@@ -19,10 +19,10 @@
         "Search-*": "codemode",
         "Describe-*": "codemode",
         "Explain-*": "codemode",
-        "Run-Query": "codemode",
+        "Run-*": "codemode",
         "Display-Query": "codemode",
-        "Run-Experiment-Pre-Launch-Checks": "codemode",
-        "Find-Duplicate-Groups": "codemode"
+        "Find-Duplicate-Groups": "codemode",
+        "Recall-Context": "codemode"
       }
     },
     "glean": {
@@ -52,7 +52,8 @@
       "oauth": {
         "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
         "clientSecret": "${GWS_MCP_CLIENT_SECRET}",
-        "callbackPort": 8080
+        "callbackPort": 8080,
+        "scope": "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly"
       }
     },
     "gws-gmail": {
@@ -78,7 +79,8 @@
       "oauth": {
         "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
         "clientSecret": "${GWS_MCP_CLIENT_SECRET}",
-        "callbackPort": 8080
+        "callbackPort": 8080,
+        "scope": "https://www.googleapis.com/auth/documents"
       }
     },
     "gws-sheets": {
@@ -88,7 +90,8 @@
       "oauth": {
         "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
         "clientSecret": "${GWS_MCP_CLIENT_SECRET}",
-        "callbackPort": 8080
+        "callbackPort": 8080,
+        "scope": "https://www.googleapis.com/auth/spreadsheets"
       }
     },
     "gws-slides": {
@@ -98,7 +101,8 @@
       "oauth": {
         "clientId": "105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com",
         "clientSecret": "${GWS_MCP_CLIENT_SECRET}",
-        "callbackPort": 8080
+        "callbackPort": 8080,
+        "scope": "https://www.googleapis.com/auth/presentations"
       }
     },
     "krew": {
@@ -112,10 +116,11 @@
     },
     "heimdall": {
       "description": "Search Docusign 1DS framework documentation and implementation guidance.",
-      "url": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall/mcp",
+      "url": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall-queries/mcp",
       "exposure": "hidden",
       "toolExposure": {
-        "heimdall-query": "deferred"
+        "heimdall-query": "deferred",
+        "find-modes": "deferred"
       }
     },
     "azure": {
@@ -124,7 +129,17 @@
       "args": [
         "server",
         "start",
-        "--read-only"
+        "--read-only",
+        "--namespace",
+        "kusto",
+        "--namespace",
+        "subscription",
+        "--namespace",
+        "group",
+        "--namespace",
+        "resourcehealth",
+        "--namespace",
+        "monitor"
       ],
       "env": {
         "HOME": "${HOME}/.azure/prod",
@@ -150,7 +165,17 @@
         "azmcp",
         "server",
         "start",
-        "--read-only"
+        "--read-only",
+        "--namespace",
+        "kusto",
+        "--namespace",
+        "subscription",
+        "--namespace",
+        "group",
+        "--namespace",
+        "resourcehealth",
+        "--namespace",
+        "monitor"
       ],
       "env": {
         "HOME": "${HOME}/.azure/dev",

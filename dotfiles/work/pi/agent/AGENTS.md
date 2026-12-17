@@ -1,6 +1,6 @@
 # Work cloud services
 
-Read `~/.agents/work-services.md` before choosing a connector or fallback for Azure, Kusto, Mixpanel, Azure DevOps, enterprise research, code search, or 1DS. It defines account and environment routing for both Pi and Claude.
+Read `~/.agents/work-services.md` before choosing a connector or fallback for Azure, Kusto, Mixpanel, Azure DevOps, enterprise research, code search, or 1DS. It defines account and environment routing for Pi, Claude, and agy.
 
 - Discover MCP tools with `tool_search` or codemode's `searchTools()`. Use `codemode` for batching and filtering; script tool identifiers normalize hyphens to underscores. Native MCP calls return `{ content, structuredContent?, isError? }`; check `isError` and prefer `structuredContent`, otherwise parse JSON text when the tool returns it.
 - In Pi, the 1DS Heimdall tool is `mcp__heimdall__heimdall-query` with `modeType: "1ds-docs"`.

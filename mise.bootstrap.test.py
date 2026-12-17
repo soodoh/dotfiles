@@ -550,6 +550,7 @@ class MiseConfigurationTests(unittest.TestCase):
                 self.assertEqual(set(self.work_environment[variable]), {"age"})
                 self.assertNotIn(variable, self.shared_environment)
                 self.assertNotIn(variable, self.personal_environment)
+                self.assertTrue(server["oauth"].get("scope"))
         self.assertEqual(
             servers["gws-gmail"]["oauth"]["scope"].split(),
             ["https://www.googleapis.com/auth/gmail.readonly"],

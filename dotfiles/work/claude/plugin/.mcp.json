@@ -33,7 +33,17 @@
       "args": [
         "server",
         "start",
-        "--read-only"
+        "--read-only",
+        "--namespace",
+        "kusto",
+        "--namespace",
+        "subscription",
+        "--namespace",
+        "group",
+        "--namespace",
+        "resourcehealth",
+        "--namespace",
+        "monitor"
       ],
       "env": {
         "HOME": "${HOME}/.azure/prod",
@@ -50,7 +60,17 @@
         "azmcp",
         "server",
         "start",
-        "--read-only"
+        "--read-only",
+        "--namespace",
+        "kusto",
+        "--namespace",
+        "subscription",
+        "--namespace",
+        "group",
+        "--namespace",
+        "resourcehealth",
+        "--namespace",
+        "monitor"
       ],
       "env": {
         "HOME": "${HOME}/.azure/dev",

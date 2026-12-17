@@ -18,6 +18,7 @@
       "mcp__plugin_profile-skills_mixpanel__Duplicate-*",
       "mcp__plugin_profile-skills_mixpanel__Edit-*",
       "mcp__plugin_profile-skills_mixpanel__Bulk-Edit-*",
+      "mcp__plugin_profile-skills_mixpanel__Fill-*",
       "mcp__plugin_profile-skills_mixpanel__Rename-*",
       "mcp__plugin_profile-skills_mixpanel__Dismiss-*",
       "mcp__plugin_profile-skills_mixpanel__Merge-*",

@@ -19,7 +19,7 @@ MISE_BREW_CASK_OPT_APPDIR = "{{ env.HOME }}/Applications"
 "npm:@azure/mcp" = "3.0.3"
 "npm:@azure-devops/mcp" = { version = "2.11.1", allow_builds = ["keytar"] }
 "npm:figma-developer-mcp" = "0.13.2"
-# Bridges header-authenticated remote MCPs into agy, which passes serverUrl headers literally.
+# Bridges header- and localhost-OAuth remote MCPs (Krew, Slack, Google Workspace) into agy.
 "npm:mcp-remote" = "0.18.3"
 "github:grafana/mcp-grafana" = "2.7.0"
 

@@ -90,6 +90,7 @@ if (process.argv[2] !== "--worker") {
 			);
 			assert.equal(oauth.clientSecret, process.env.GWS_MCP_CLIENT_SECRET);
 			assert.equal(oauth.callbackPort, 8080);
+			assert.ok(oauth.scope, `${name} must declare an explicit OAuth scope`);
 			if (name === "gws-gmail")
 				assert.equal(
 					oauth.scope,

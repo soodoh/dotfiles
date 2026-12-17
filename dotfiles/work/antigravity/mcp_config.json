@@ -1,80 +1,158 @@
 {
   "mcpServers": {
     "mixpanel": {
-      "serverUrl": "https://mcp.mixpanel.com/mcp",
+      "url": "https://mcp.mixpanel.com/mcp",
       "disabled": true,
-      "enabledTools": [
-        "Get-Annotation",
-        "Get-Audit-Log",
-        "Get-Automation",
-        "Get-Automation-Run-History",
-        "Get-Business-Context",
-        "Get-Cohort",
-        "Get-Custom-Property",
-        "Get-Dashboard",
-        "Get-Events",
-        "Get-Experiment",
-        "Get-Experiment-Results-Interpretation-Guidance",
-        "Get-Experiment-Setup-Guidance",
-        "Get-Feature-Flag",
-        "Get-Feature-Flag-Lifecycle-Guidance",
-        "Get-Feature-Flag-Setup-Guidance",
-        "Get-Issues",
-        "Get-Lexicon-URL",
-        "Get-Live-Events",
-        "Get-Lookup-Table",
-        "Get-Metric",
-        "Get-Project-Token",
-        "Get-Projects",
-        "Get-Property-Values",
-        "Get-Query-Schema",
-        "Get-Report",
-        "Get-Tracking-Plan",
-        "Get-User-Replays-Data",
-        "List-Annotations",
-        "List-Automations",
-        "List-Cohorts",
-        "List-Dashboards",
-        "List-Experiments",
-        "List-Feature-Flags",
-        "List-Metrics",
-        "List-Organizations",
-        "List-Properties",
-        "List-Tracking-Plans",
-        "Search-Entities",
-        "Search-Prior-Experiments",
-        "Describe-Cohort-Schema",
-        "Explain-Experiment-Health-Check",
-        "Run-Query",
-        "Display-Query",
-        "Run-Experiment-Pre-Launch-Checks",
-        "Find-Duplicate-Groups"
+      "disabledTools": [
+        "Bulk-Edit-Events",
+        "Bulk-Edit-Properties",
+        "Create-Annotation",
+        "Create-Cohort",
+        "Create-Custom-Property",
+        "Create-Dashboard",
+        "Create-Experiment",
+        "Create-Feature-Flag",
+        "Create-Lookup-Table",
+        "Create-Metric",
+        "Create-Tag",
+        "Create-Tracking-Plan",
+        "Delete-Annotation",
+        "Delete-Cohort",
+        "Delete-Dashboard",
+        "Delete-Tag",
+        "Delete-Tracking-Plan",
+        "Dismiss-Duplicate-Group",
+        "Dismiss-Issues",
+        "Duplicate-Dashboard",
+        "Edit-Event",
+        "Edit-Property",
+        "Fill-Event-Metadata",
+        "Merge-Group",
+        "Rename-Tag",
+        "Update-Annotation",
+        "Update-Business-Context",
+        "Update-Cohort",
+        "Update-Custom-Property",
+        "Update-Dashboard",
+        "Update-Experiment",
+        "Update-Feature-Flag",
+        "Update-Lookup-Table",
+        "Update-Metric",
+        "Update-Tracking-Plan"
       ]
     },
     "glean": {
-      "serverUrl": "https://docusign-prod-be.glean.com/mcp/default"
-    },
-    "slack": {
-      "serverUrl": "https://llm-hub.docusignhq.com/slack/mcp"
-    },
-    "krew": {
-      "command": "sh",
-      "args": [
-        "-c",
-        "exec mcp-remote https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp --transport http-only --header 'Authorization:Bearer ${KREW_DEVELOPER_KEY}' --header 'Krew-Require-Approval:false'"
+      "url": "https://docusign-prod-be.glean.com/mcp/default",
+      "disabledTools": [
+        "code_search"
       ]
     },
-    "heimdall": {
-      "serverUrl": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall/mcp",
-      "enabledTools": [
-        "heimdall-query"
+    "slack": {
+      "command": "mcp-remote",
+      "args": [
+        "https://mcp.slack.com/mcp",
+        "3881",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"600065862099.11377879108135\"}"
+      ]
+    },
+    "gws-calendar": {
+      "command": "mcp-remote",
+      "args": [
+        "https://calendarmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly\"}"
+      ]
+    },
+    "gws-gmail": {
+      "command": "mcp-remote",
+      "args": [
+        "https://gmailmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/gmail.readonly\"}"
+      ]
+    },
+    "gws-docs": {
+      "command": "mcp-remote",
+      "args": [
+        "https://docsmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/documents\"}"
+      ]
+    },
+    "gws-sheets": {
+      "command": "mcp-remote",
+      "args": [
+        "https://sheetsmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/spreadsheets\"}"
+      ]
+    },
+    "gws-slides": {
+      "command": "mcp-remote",
+      "args": [
+        "https://slidesmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/presentations\"}"
+      ]
+    },
+    "krew": {
+      "command": "mcp-remote",
+      "args": [
+        "https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp",
+        "--no-oauth",
+        "--transport",
+        "http-only",
+        "--header",
+        "Authorization: Bearer ${KREW_DEVELOPER_KEY}",
+        "--header",
+        "Krew-Require-Approval: false"
       ]
     },
     "azure": {
       "command": "sh",
       "args": [
         "-c",
-        "h=$HOME; HOME=$h/.azure/prod AZURE_CONFIG_DIR=$h/.azure/prod/.azure exec azmcp server start --read-only"
+        "h=$HOME; HOME=$h/.azure/prod AZURE_CONFIG_DIR=$h/.azure/prod/.azure exec azmcp server start --read-only --namespace kusto --namespace subscription --namespace group --namespace resourcehealth --namespace monitor"
       ],
       "env": {
         "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
@@ -84,7 +162,7 @@
       "command": "sh",
       "args": [
         "-c",
-        "unset AZURE_SUBSCRIPTION_ID; h=$HOME; HOME=$h/.azure/dev AZURE_CONFIG_DIR=$h/.azure/dev/.azure exec azmcp server start --read-only"
+        "unset AZURE_SUBSCRIPTION_ID; h=$HOME; HOME=$h/.azure/dev AZURE_CONFIG_DIR=$h/.azure/dev/.azure exec azmcp server start --read-only --namespace kusto --namespace subscription --namespace group --namespace resourcehealth --namespace monitor"
       ],
       "env": {
         "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"

@@ -77,7 +77,8 @@ class ClaudeSettingsTests(unittest.TestCase):
             permissions = settings(profile)["permissions"]
             rules = [rule for key in ("ask", "deny") for rule in permissions.get(key, [])
                      if rule.startswith("mcp__")]
-            self.assertTrue(rules, profile)
+            if profile == "work":
+                self.assertTrue(rules, profile)
             prefixes = {f"mcp__plugin_{plugin}_{server}__"
                         for plugin, names in servers.items() for server in names}
             for rule in rules:

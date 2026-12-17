@@ -1,3 +1,7 @@
+# Personal services
+
+Read `~/.agents/ynab.md` before making any YNAB mutation. It defines the shared YNAB write workflow for Pi, Claude, and agy.
+
 # Subagent code review
 
 Read-only `reviewer` subagents in Pi have no shell or `git` tool, and `watchdog_diff` only inspects uncommitted working-tree changes. When reviewing a committed range (`<base>...HEAD`) with `reviewer` subagents:

@@ -11,21 +11,7 @@
   },
   "permissions": {
     "defaultMode": "bypassPermissions",
-    "ask": [
-      "mcp__plugin_profile-skills_ynab__create_*",
-      "mcp__plugin_profile-skills_ynab__update_*",
-      "mcp__plugin_profile-skills_ynab__delete_*",
-      "mcp__plugin_profile-skills_ynab__approve_transactions",
-      "mcp__plugin_profile-skills_ynab__reassign_payee_transactions",
-      "mcp__plugin_profile-skills_ynab__ynab_write_tool_execute",
-      "mcp__plugin_profile-skills_ynab__import_transactions",
-      "mcp__plugin_profile-skills_ynab__move_category_budget",
-      "mcp__plugin_profile-skills_ynab__resume_operation",
-      "mcp__plugin_profile-skills_ynab__merge_category",
-      "mcp__plugin_profile-skills_ynab__retire_category",
-      "mcp__plugin_profile-skills_ynab__prepare_split_for_matching",
-      "mcp__plugin_profile-skills_ynab__undo_operation"
-    ]
+    "ask": []
   },
   "statusLine": {
     "type": "command",

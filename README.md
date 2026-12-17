@@ -268,8 +268,8 @@ usage snapshot, even for a provider (such as LLM Hub) the bar does not show, in 
 case there is no usage number.
 
 Bypass mode runs tools without routine approval prompts; auto mode is disabled.
-Deny and `ask` rules still apply, so Mixpanel mutations stay blocked on work and
-YNAB mutations still require explicit approval. Pass `--permission-mode default`
+Deny rules still apply, so Mixpanel mutations and Glean/TWG code search stay blocked on work;
+personal YNAB writes run without harness prompts and follow the shared `dotfiles/personal/agents/ynab.md` workflow. Pass `--permission-mode default`
 for the same connectors with routine approvals. In Fish, `command cc` still runs the C compiler.
 
 `~/.claude/settings.json` is a regular file that Claude Code, Herdr, Moshi, and
@@ -325,9 +325,8 @@ update install the native Herdr pane-state and Moshi notification hooks into
 **MCP access**
 
 - Both profiles reuse the Context7 key from mise. Personal also uses the pinned,
-  write-enabled YNAB server. Preview the exact changes and approve the mutation
-  prompt; reads and previews do not prompt. When updating YNAB, review its
-  mutation catalog against the `ask` rules in `dotfiles/personal/claude/settings.json`.
+  write-enabled YNAB server; all three harnesses share the write workflow in
+  `dotfiles/personal/agents/ynab.md` without harness-level `ask` prompts.
 - MCP servers ship in plugins loaded through `CLAUDE_CODE_PLUGIN_DIRS`: Context7 in
   `dotfiles/common/claude/plugin/.mcp.json`, the rest in each profile plugin's
   `.mcp.json`. Their tools are named `mcp__plugin_<plugin>_<server>__<tool>`
@@ -404,24 +403,31 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   `dotfiles/{personal,work}/antigravity/settings.json` owns `model`, so every
   bootstrap resets agy to the profile's default.
 - **Permissions.** `toolPermission: "always-proceed"` matches Claude's bypass mode;
-  `ask` and `deny` rules still apply in the TUI (not in `agy -p`). agy matches MCP
-  rules by exact tool name only (`create_*` matches nothing), so personal's YNAB
-  `ask` rules list every write tool; recheck them against the server's tool list
-  when YNAB updates. Work limits Mixpanel to its read tools with `enabledTools`.
+  `ask` and `deny` rules still apply in the TUI (not in `agy -p`). Personal YNAB
+  writes run without `ask` prompts (following the shared `dotfiles/personal/agents/ynab.md`
+  workflow). Work hides Glean's `code_search` and Mixpanel's mutation tools with
+  `disabledTools` (which applies in both TUI and `-p` mode).
 - **MCP servers** merge from `dotfiles/common/antigravity/mcp_config.json`
   (Context7, through its stdio server so the key comes from the environment) and
   the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`, which
   T3 Code also symlinks into each Antigravity instance. agy
-  does not expand `${VAR}`; stdio servers inherit agy's environment, and a value
-  that needs one goes through `sh -c` (Azure, Grafana, Azure DevOps). Glean and
-  Slack authorize from `/mcp` (agy's OAuth redirect is fixed to
-  `antigravity.google`, so Slack goes through LLM Hub's proxy and asks you to sign in
-  again about once a day). The Google Workspace servers are not configured: their
-  OAuth client allows only the localhost callback Claude and Pi use.
+  does not expand `${VAR}`; stdio servers inherit agy's environment, shell-wrapped
+  servers expand their own env vars (Azure, Grafana, Azure DevOps), and
+  `mcp-remote` bridges Krew (`--no-oauth` + `Krew-Require-Approval: false`), direct
+  Slack (`mcp.slack.com` on port 3881), and all five Google Workspace servers (port
+  8080, matching Pi and Claude's explicit OAuth scopes) while expanding `${VAR}`
+  in-process. Because all five Google Workspace servers share callback port 8080,
+  sign into them one at a time on a fresh machine (once tokens are cached under
+  `~/.mcp-auth`, they start together cleanly). ACM owns the `1ds` Heimdall server
+  (`ds-heimdall-1ds`) for both Claude and agy; only Pi keeps a manual `heimdall`
+  entry pointing at the same `/heimdall-queries/mcp` endpoint. Azure and Azure Test
+  narrow `azmcp` via `--namespace` to the same six tools across all three harnesses.
 - **Skills and rules** are Claude's: the profile catalog is linked into
   `~/.gemini/antigravity-cli/skills`, and `~/.gemini/GEMINI.md` is the profile's
-  Claude rule (both symlinked by T3 Code as well). Harness-specific skills
-  (`review-and-fix`, `heimdall-loop`) and ACM's 1DS skills have no agy copy.
+  shared rule (`dotfiles/personal/agents/ynab.md` or `dotfiles/work/agents/work-services.md`,
+  symlinked by T3 Code as well). ACM's `update:acm` also installs the `1ds` plugin
+  (skills, agents, and `ds-heimdall-1ds` MCP) into `~/.gemini/config/plugins/1ds`.
+  Harness-specific skills (`review-and-fix`, `heimdall-loop`) have no agy copy.
 - **Hooks and statusline.** `configure:agy-hooks` (bootstrap and update) installs
   Herdr entries into `~/.gemini/config/hooks.json` beside aidev-track's,
   and writes a local Herdr `agy.toml` detection override so pending background tasks
