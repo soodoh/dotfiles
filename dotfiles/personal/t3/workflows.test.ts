@@ -3876,6 +3876,8 @@ interface FakeGhState {
   lockedIssues?: number[];
   /** Issues whose label removals fail while additions still land. */
   failLabelRemovalFor?: number[];
+  /** Labels the repo doesn't define: like real `gh`, an edit naming one fails as a whole. */
+  missingRepoLabels?: string[];
   linkedSubIssues?: Record<string, number[]>;
   relations: Record<
     string,
@@ -4055,6 +4057,15 @@ if (args[0] === "issue" && (args[1] === "edit" || args[1] === "comment") && (sta
 if (args[0] === "issue" && args[1] === "edit" && args.includes("--remove-label") && (state.failLabelRemovalFor || []).includes(Number(args[2]))) {
   save();
   process.stderr.write("HTTP 502\\n");
+  process.exit(1);
+}
+
+const missingLabel = args[0] === "issue" && args[1] === "edit"
+  ? getFlagValues("--remove-label").find((l) => (state.missingRepoLabels || []).includes(l))
+  : undefined;
+if (missingLabel) {
+  save();
+  process.stderr.write("failed to update issue: '" + missingLabel + "' not found\\n");
   process.exit(1);
 }
 
@@ -7485,6 +7496,24 @@ describe("t3 workflows issue-path retries and routing", () => {
         assert.match(triageComments().at(-1)!.body, /needs human attention/);
         // A human re-queueing it with needs-triage starts a fresh retry budget.
         assert.equal(storeMap.has(failureKey), false);
+      },
+    );
+  });
+
+  it("clears needs-triage and agent-working even when the repo lacks another label triage removes", async () => {
+    const repo = "soodoh/openbudget";
+    const state = ghState([issueIn(repo, 94, ["needs-triage", "retro"])]);
+    state.missingRepoLabels = ["spec:split", "triage-failed"];
+    await withFakeWorkflowHarness(
+      state,
+      { onAgentTry: () => triageResult("ready-for-agent") },
+      async ({ readGh, startedRuns, runWorkflow }) => {
+        const registry: WorkflowRegistry = { implement: { name: "implement", version: 1 } };
+        const triage = registerTriageWorkflow(registry);
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 94 })).outcome, "completed");
+        // A stale agent-working claim makes implement skip, and the dispatcher never re-triages it.
+        assert.deepEqual([...readGh().issues["94"]!.labels].sort(), ["ready-for-agent", "retro"]);
+        assert.deepEqual(startedRuns.map((r) => r.workflow), ["implement"]);
       },
     );
   });

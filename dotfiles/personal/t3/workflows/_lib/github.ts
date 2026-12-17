@@ -563,10 +563,12 @@ export function editIssueLabels(
     const toAdd = [...new Set(options.add ?? [])].filter((l) => l.length > 0);
 
     // Removals are best-effort and isolated from additions so a missing removed label never blocks adds.
-    if (toRemove.length > 0) {
-      const removeArgs = ["issue", "edit", String(number), "-R", repo];
-      for (const label of toRemove) removeArgs.push("--remove-label", label);
-      yield* runGh(removeArgs, { allowFailure: true });
+    // One call per label: `gh` rejects a whole edit when any named label is missing from the repo,
+    // which would silently leave claim labels like `agent-working` behind.
+    for (const label of toRemove) {
+      yield* runGh(["issue", "edit", String(number), "-R", repo, "--remove-label", label], {
+        allowFailure: true,
+      });
     }
 
     if (toAdd.length > 0) {
