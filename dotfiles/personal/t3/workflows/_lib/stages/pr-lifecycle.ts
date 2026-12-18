@@ -27,6 +27,7 @@ import {
   findOpenPrForIssue,
   findSupersedingMergedPr,
   getFailedChecksSummary,
+  getHeadChecks,
   getParentSpecStatus,
   getPrMergeCommitSha,
   getPrState,
@@ -331,6 +332,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     headSha: Schema.String,
     baseRubricDir: Schema.optional(Schema.String),
     baseRubricFiles: Schema.optional(Schema.Array(Schema.String)),
+  });
+
+  const ReviewCiCheckSchema = Schema.Struct({
+    name: Schema.String,
+    state: Schema.String,
+    bucket: Schema.optional(Schema.String),
+    link: Schema.optional(Schema.String),
   });
 
   const FixOutcomeSchema = Schema.Struct({
@@ -1003,6 +1011,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                     }),
                   );
 
+                  const ciChecks = yield* step(
+                    `read-review-checks-${round}${suffix}`,
+                    { returns: Schema.Array(ReviewCiCheckSchema) },
+                    getHeadChecks(policy.repo, pr.number),
+                  );
+
                   const attempt = yield* runAgentWithFallback({
                     name: `review-${round}${suffix}`,
                     tier: "strong",
@@ -1025,6 +1039,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                             ? { dir: reviewWorktree.baseRubricDir, files: reviewWorktree.baseRubricFiles }
                             : undefined,
                         history: { reviewNumber, ledger: ledgerBefore },
+                        ciChecks,
                       },
                     ),
                     returns: ReviewOutcomeSchema,

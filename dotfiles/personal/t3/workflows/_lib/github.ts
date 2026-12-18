@@ -1492,6 +1492,38 @@ export function extractFailedJobLogExcerpt(
   return excerpt.length > maxChars ? excerpt.slice(excerpt.length - maxChars) : excerpt;
 }
 
+/** One check run from `gh pr checks --json name,state,bucket,link`. */
+export interface ReviewCiCheck {
+  readonly name: string;
+  readonly state: string;
+  readonly bucket?: string;
+  readonly link?: string;
+}
+
+/**
+ * Every check run on the PR's current head (`gh pr checks`), for the review brief. Best effort: a
+ * failed or unparseable lookup yields no checks rather than blocking the review.
+ */
+export function getHeadChecks(
+  repo: string,
+  prNumber: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<ReviewCiCheck>> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["pr", "checks", String(prNumber), "-R", repo, "--json", "name,state,bucket,link"],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return [];
+    try {
+      const parsed = JSON.parse(res.stdout) as ReadonlyArray<ReviewCiCheck>;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((c) => typeof c?.name === "string" && typeof c.state === "string");
+    } catch {
+      return [];
+    }
+  });
+}
+
 export function getFailedChecksSummary(
   repo: string,
   prNumber: number,

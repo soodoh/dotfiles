@@ -8,7 +8,13 @@ import {
   type RepoPolicy,
   WORKFLOW_LABELS,
 } from "./config.ts";
-import type { GhComment, GhIssueSummary, GhIssueWithComments, GhPrSummary } from "./github.ts";
+import type {
+  GhComment,
+  GhIssueSummary,
+  GhIssueWithComments,
+  GhPrSummary,
+  ReviewCiCheck,
+} from "./github.ts";
 import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
 
@@ -377,6 +383,20 @@ export interface ReviewBriefExtras {
   readonly baseRubric?: { readonly dir: string; readonly files: ReadonlyArray<string> };
   /** Earlier reviews of this PR. Without a ledger this is the PR's first review. */
   readonly history?: { readonly reviewNumber: number; readonly ledger?: ReviewLedger };
+  /** Check runs CI reported for the reviewed head SHA, so the read-only reviewer need not guess them. */
+  readonly ciChecks?: ReadonlyArray<ReviewCiCheck>;
+}
+
+function buildCiChecksSection(headSha: string, checks: ReadonlyArray<ReviewCiCheck>): string {
+  if (checks.length === 0) return "";
+  const lines = checks.map(
+    (c) => `- ${c.name}: ${c.state}${c.bucket ? ` (${c.bucket})` : ""}${c.link ? ` (${c.link})` : ""}`,
+  );
+  return `
+
+### CI Checks (head ${headSha.slice(0, 12)})
+CI already ran these checks on the reviewed head. A passing check settles claims about whether its command succeeds: do not re-run it or doubt it, and do not raise a finding that it would fail. Only a failed or missing check leaves that open.
+${lines.join("\n")}`;
 }
 
 /**
@@ -510,6 +530,7 @@ export function buildReviewBrief(
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
   const elevatedSection = buildElevatedPathsSection(extras.elevatedFiles ?? []);
   const historySection = buildReviewHistorySection(pr.baseRefName, extras.history);
+  const ciChecksSection = buildCiChecksSection(resolvedHeadSha, extras.ciChecks ?? []);
   const plainDiffStep = `set \`REVIEW_DIR=$(mktemp -d /tmp/code-review.XXXXXX)\` and write \`git diff origin/${pr.baseRefName}...HEAD\` to \`REVIEW_DIR/pr.diff\`.`;
   const diffStep = rubric.diffScriptCommand
     ? `If the base branch has \`${REVIEW_DIFF_SCRIPT}\`, run \`${rubric.diffScriptCommand}\` and use the \`OUT_DIR\` it prints as \`REVIEW_DIR\`. It splits the diff into \`prod.diff\` and \`tests.diff\` (with \`index.txt\` line ranges and \`stat.txt\`) and leaves out the generated paths it prints as \`EXCLUDED\`; tell sub-agents what was excluded. Otherwise, ${plainDiffStep}`
@@ -532,7 +553,7 @@ ${rubric.section}
 ### Sub-agent Review Inputs
 Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or \`gh\`). They can still read files in this worktree, which is the PR head, but they cannot produce the diff or fetch the spec. Before starting any sub-agent, write those into one directory, \`REVIEW_DIR\`:
 1. **Diff.** ${diffStep}${isRenovate ? ` This is a Renovate PR: also write the lockfile changes (\`git diff origin/${pr.baseRefName}...HEAD -- <lockfile>\`) to \`REVIEW_DIR/lockfiles.diff\`, since \`review-diff.sh\` excludes them.` : ""}
-2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.
+2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${ciChecksSection ? " Also write the `### CI Checks` section to `REVIEW_DIR/spec.md`, so the sub-agents see which checks already passed." : ""}
 3. **File listings.** Write \`git ls-files\` to \`REVIEW_DIR/files.txt\` (the files at the PR head) and \`git ls-tree -r --name-only origin/${pr.baseRefName}\` to \`REVIEW_DIR/base-files.txt\` (the files on the base branch). Sub-agents cannot list directories or search, so these are how they learn which files exist.
 4. **Hand-off.** Give every sub-agent (standards and spec) the \`REVIEW_DIR\` path, the list of files in it (including \`files.txt\` and \`base-files.txt\`), and the base-branch rubric paths (never the worktree copies of the skill or standards docs). Tell them to read changed files directly from this worktree (deleted files appear only in the diff, and the harness-loaded files reset to base, listed under Review Rubric, only in the diff) and to read files only, without a shell. Tell them to use the file listings instead of starting nested agents to list directories, and to report a repo-wide claim they cannot verify (such as "no X references remain") as a question for the main agent in their final report, instead of pausing to ask mid-run.
 Do not accept sub-agent claims that depend on a shell they lacked; re-check any claim you cannot trace to a file they could read. Remove \`REVIEW_DIR\` after aggregating the reports.
@@ -548,7 +569,7 @@ URL: ${pr.url}
 Author: ${pr.author}
 Base: ${pr.baseRefName} <- Head: ${pr.headRefName} (${resolvedHeadSha.slice(0, 12)})
 Changed files (${changedFiles.length}):
-${changedFiles.map((f) => `- ${f}`).join("\n")}
+${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
 ### PR Description
 ${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;

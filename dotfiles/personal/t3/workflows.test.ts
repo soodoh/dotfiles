@@ -958,6 +958,44 @@ describe("t3 workflows config & guardrails", () => {
     assert.doesNotMatch(ordinary, /### Elevated-risk paths/);
   });
 
+  it("lists each head-SHA CI check's conclusion in the review brief and routes it to spec.md", () => {
+    const policy = getRepoPolicy("dotfiles")!;
+    const pr = {
+      number: 493,
+      title: "feat(agents): add CI checks to review brief",
+      body: "Closes #493",
+      url: "https://github.com/soodoh/dotfiles/pull/493",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/493",
+      headRefOid: "0123456789abcdef0123456789abcdef01234567",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-18T00:00:00Z",
+      labels: [],
+    };
+    const withChecks = buildReviewBrief(policy, pr, ["README.md"], "", false, pr.headRefOid, {
+      ciChecks: [
+        { name: "check-docs", state: "SUCCESS", bucket: "pass", link: "https://github.com/soodoh/dotfiles/actions/runs/1/job/11" },
+        { name: "bun test", state: "SKIPPED", bucket: "skipping" },
+      ],
+    });
+    const section = withChecks.slice(withChecks.indexOf("### CI Checks (head 0123456789ab)"));
+    assert.ok(section.startsWith("### CI Checks (head 0123456789ab)"));
+    assert.match(section, /- check-docs: SUCCESS \(pass\) \(https:\/\/github\.com\/soodoh\/dotfiles\/actions\/runs\/1\/job\/11\)/);
+    assert.match(section, /- bun test: SKIPPED \(skipping\)/);
+    // The reviewer is told what a passing check settles and to hand the section to sub-agents.
+    assert.match(withChecks, /passing check settles/);
+    assert.match(withChecks, /`### CI Checks` section[^\n]*`REVIEW_DIR\/spec\.md`/);
+
+    const without = buildReviewBrief(policy, pr, ["README.md"], "", false);
+    assert.doesNotMatch(without, /### CI Checks/);
+    const empty = buildReviewBrief(policy, pr, ["README.md"], "", false, pr.headRefOid, { ciChecks: [] });
+    assert.doesNotMatch(empty, /### CI Checks/);
+  });
+
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
     const openbudget = getRepoPolicy("openbudget")!;
     const samplePr = {
