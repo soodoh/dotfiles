@@ -708,6 +708,127 @@ describe("Antigravity", () => {
 		);
 	});
 
+	function writeCliAuth(
+		root: string,
+		settings: Record<string, unknown>,
+		onboarding?: Record<string, unknown>,
+	) {
+		const cliDir = join(root, ".gemini", "antigravity-cli");
+		mkdirSync(cliDir, { recursive: true });
+		writeFileSync(join(cliDir, "settings.json"), JSON.stringify(settings));
+		if (onboarding) {
+			const cacheDir = join(cliDir, "cache");
+			mkdirSync(cacheDir, { recursive: true });
+			writeFileSync(
+				join(cacheDir, "onboarding.json"),
+				JSON.stringify(onboarding),
+			);
+		}
+		return cliDir;
+	}
+
+	test("enterprise weekly budget includes agy CLI transcripts only while CLI is on enterprise auth", async () => {
+		const h = setup({
+			providers: ["antigravity"],
+			env: {},
+			settings: budget,
+			routes: {},
+		});
+		writeT3Settings(h.root, {
+			antigravity: {
+				driver: "antigravity",
+				displayName: "Antigravity (Work)",
+				enabled: true,
+				config: {
+					authMethod: "oauth-business",
+					gcpProject: "gemini-enterprise-poc",
+				},
+			},
+		});
+		const workDir = profileDir(h.root, "antigravity");
+		writeToken(workDir, "work@docusign.example");
+		// $9.00 in T3 Code (2M input = $6, 0.2M output = $3).
+		writeTranscript(workDir, "t3-conv", [
+			{
+				created_at: "2026-12-03T18:00:00Z",
+				model: "gemini-4-neon-high",
+				input_tokens: 2_000_000,
+				output_tokens: 200_000,
+				cache_read_tokens: 0,
+			},
+		]);
+		// $15.00 in ~/.gemini/antigravity-cli (1M output on gemini-4-neon = $15).
+		const cliDir = writeCliAuth(
+			h.root,
+			{ gcp: { project: "gemini-enterprise-poc", location: "global" } },
+			{ previousAuthMethod: "gcp" },
+		);
+		writeTranscript(cliDir, "cli-conv", [
+			{
+				created_at: "2026-12-04T18:00:00Z",
+				model: "gemini-4-neon-high",
+				input_tokens: 0,
+				output_tokens: 1_000_000,
+				cache_read_tokens: 0,
+			},
+		]);
+
+		const combined = (await h.service.refresh()).providers[0];
+		expect(combined?.usedPercent).toBeCloseTo(24, 6);
+		expect(combined?.popup).toContainEqual({
+			kind: "detail",
+			title: "Spent",
+			value: "$24.00 of $100.00",
+		});
+
+		// Switching agy CLI to consumer auth must exclude CLI transcripts even if
+		// settings.json still carries a stale gcp.project.
+		writeCliAuth(
+			h.root,
+			{ gcp: { project: "gemini-enterprise-poc", location: "global" } },
+			{ previousAuthMethod: "consumer" },
+		);
+		h.advance(5 * 60_000);
+		const t3Only = (await h.service.refresh({ force: true })).providers[0];
+		expect(t3Only?.usedPercent).toBeCloseTo(9, 6);
+		expect(t3Only?.popup).toContainEqual({
+			kind: "detail",
+			title: "Spent",
+			value: "$9.00 of $100.00",
+		});
+
+		// Without T3 Code settings, a standalone enterprise agy CLI still tracks
+		// its weekly budget instead of falling back to personal `agy usage`.
+		const standalone = setup({
+			providers: ["antigravity"],
+			env: {},
+			settings: budget,
+			routes: {},
+		});
+		const standaloneCli = writeCliAuth(
+			standalone.root,
+			{ gcp: { project: "gemini-enterprise-poc", location: "global" } },
+			{ previousAuthMethod: "gcp" },
+		);
+		writeTranscript(standaloneCli, "cli-only", [
+			{
+				created_at: "2026-12-04T18:00:00Z",
+				model: "gemini-4-neon-high",
+				input_tokens: 1_000_000,
+				output_tokens: 0,
+				cache_read_tokens: 0,
+			},
+		]);
+		const standaloneView = (await standalone.service.refresh()).providers[0];
+		expect(standaloneView?.auth).toBe("ok");
+		expect(standaloneView?.usedPercent).toBeCloseTo(3, 6);
+		expect(standaloneView?.popup).toContainEqual({
+			kind: "detail",
+			title: "Spent",
+			value: "$3.00 of $100.00",
+		});
+	});
+
 	test("personal profile falls back to default-home `agy usage` and reports local sign-in prompts", async () => {
 		let signedIn = false;
 		const seenEnvs: Record<string, string | undefined>[] = [];

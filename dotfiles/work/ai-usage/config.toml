@@ -6,8 +6,8 @@ providers = ["copilot", "anthropic", "antigravity"]
 
 # Docusign caps licensed Antigravity use per person: $100 a week, reset at
 # midnight Pacific between Monday and Tuesday. Spend is computed locally from
-# T3 Code's Enterprise instance transcripts; the Personal instance keeps
-# Google's quota from `agy usage`.
+# T3 Code's Enterprise instance and Enterprise `agy` CLI transcripts; the
+# Personal instance keeps Google's quota from `agy usage`.
 [antigravity.weekly_budget]
 usd_per_week = 100
 week_starts = "tuesday"

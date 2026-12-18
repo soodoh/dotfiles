@@ -422,6 +422,9 @@ type LocalAntigravityAccount = {
 	kind: "enterprise" | "personal";
 	label?: string;
 	acpDir?: string;
+	gcpProject?: string;
+	/** Brain directories whose transcripts count toward an enterprise budget. */
+	brainDirs: string[];
 	tokenPath?: string;
 	hasToken: boolean;
 	/** Fall back to default `$HOME` (macOS Keychain) when no T3 token file exists. */
@@ -446,14 +449,51 @@ function t3UserDataDir(env: Env): string {
 	return join(env.T3CODE_HOME || join(home, ".t3"), "userdata");
 }
 
+function defaultCliDir(env: Env): string {
+	return join(env.HOME || homedir(), ".gemini", "antigravity-cli");
+}
+
+function defaultCliAuth(cliDir: string): {
+	kind?: "enterprise" | "personal" | "other";
+	gcpProject?: string;
+} {
+	const settings = readJsonFile(join(cliDir, "settings.json"));
+	const onboarding = readJsonFile(join(cliDir, "cache", "onboarding.json"));
+	const gcpProject =
+		isRecord(settings) && isRecord(settings.gcp)
+			? nonEmptyString(settings.gcp.project)
+			: undefined;
+	const authType =
+		isRecord(settings) && isRecord(settings.auth)
+			? nonEmptyString(settings.auth.type)
+			: undefined;
+	const previousAuth = isRecord(onboarding)
+		? nonEmptyString(onboarding.previousAuthMethod)
+		: undefined;
+	if (authType === "oauth-business" || previousAuth === "gcp") {
+		return { kind: "enterprise", gcpProject };
+	}
+	if (authType === "oauth-personal" || previousAuth === "consumer") {
+		return { kind: "personal", gcpProject };
+	}
+	if (previousAuth) {
+		return { kind: "other", gcpProject };
+	}
+	if (gcpProject) {
+		return { kind: "enterprise", gcpProject };
+	}
+	return {};
+}
+
 function profileHash(instanceId: string): string {
 	return new Bun.CryptoHasher("sha256").update(instanceId).digest("hex");
 }
 
 /**
  * Discover local Antigravity accounts from T3 Code's `settings.json` provider
- * instances, falling back to a single default-home `agy` sign-in when T3 Code
- * has no configured Antigravity instances.
+ * instances and the default `agy` CLI home (`~/.gemini/antigravity-cli`),
+ * falling back to a single default-home `agy` sign-in when T3 Code has no
+ * configured Antigravity instances.
  */
 export function discoverAntigravityAccounts(
 	env: Env,
@@ -482,10 +522,16 @@ export function discoverAntigravityAccounts(
 				isRecord(profileSettings) && isRecord(profileSettings.auth)
 					? nonEmptyString(profileSettings.auth.type)
 					: undefined;
+			const profileGcp =
+				isRecord(profileSettings) && isRecord(profileSettings.gcp)
+					? nonEmptyString(profileSettings.gcp.project)
+					: undefined;
 			const authMethod =
 				nonEmptyString(config.authMethod) ?? profileAuth ?? "oauth-personal";
 			if (authMethod !== "oauth-personal" && authMethod !== "oauth-business")
 				continue;
+			const kind = authMethod === "oauth-business" ? "enterprise" : "personal";
+			const gcpProject = nonEmptyString(config.gcpProject) ?? profileGcp;
 			const tokenPath = join(acpDir, "antigravity-oauth-token");
 			const hasToken = existsSync(tokenPath);
 			const label =
@@ -494,11 +540,46 @@ export function discoverAntigravityAccounts(
 				id;
 			accounts.push({
 				id,
-				kind: authMethod === "oauth-business" ? "enterprise" : "personal",
+				kind,
 				label,
 				acpDir,
+				gcpProject,
+				brainDirs: kind === "enterprise" ? [join(acpDir, "brain")] : [],
 				tokenPath,
 				hasToken,
+				fallbackDefaultHome: false,
+			});
+		}
+	}
+	const cliDir = defaultCliDir(env);
+	const cli = defaultCliAuth(cliDir);
+	if (cli.kind === "enterprise") {
+		const cliBrain = join(cliDir, "brain");
+		const enterprise = accounts.filter(
+			(account) => account.kind === "enterprise",
+		);
+		const matched =
+			(cli.gcpProject
+				? enterprise.find((account) => account.gcpProject === cli.gcpProject)
+				: undefined) ??
+			(enterprise.length === 1 &&
+			(!enterprise[0]?.gcpProject || !cli.gcpProject)
+				? enterprise[0]
+				: undefined);
+		if (matched) {
+			matched.brainDirs.push(cliBrain);
+			matched.hasToken = true;
+		} else if (enterprise.length === 0) {
+			const cliTokenPath = join(cliDir, "antigravity-oauth-token");
+			accounts.push({
+				id: "antigravity-cli",
+				kind: "enterprise",
+				label:
+					tokenEmail(cliTokenPath) ??
+					(accounts.length > 0 ? "agy CLI" : undefined),
+				gcpProject: cli.gcpProject,
+				brainDirs: [cliBrain],
+				hasToken: true,
 				fallbackDefaultHome: false,
 			});
 		}
@@ -508,6 +589,7 @@ export function discoverAntigravityAccounts(
 			{
 				id: "personal",
 				kind: "personal",
+				brainDirs: [],
 				hasToken: false,
 				fallbackDefaultHome: true,
 			},
@@ -556,8 +638,7 @@ async function readEnterprise(
 			"Set [antigravity.weekly_budget] to track licensed spend",
 		);
 	const week = budgetWeek(ctx.now, budget);
-	const brainDirs = account.acpDir ? [join(account.acpDir, "brain")] : [];
-	const used = scanTranscriptSpend(brainDirs, week.start, week.end);
+	const used = scanTranscriptSpend(account.brainDirs, week.start, week.end);
 	if (!account.hasToken && used.requests === 0) {
 		throw new AuthError("Sign in to Antigravity in T3 Code");
 	}
