@@ -808,8 +808,6 @@ class MiseConfigurationTests(unittest.TestCase):
                         for destination, source in expected_dotfiles.items():
                             if destination.startswith("~/.claude/") or destination == "~/.pi/agent/skills":
                                 continue  # Skill catalogs are tested separately against an existing home.
-                            if destination.startswith("~/.gemini/") and isinstance(source, dict):
-                                continue  # agy's merged settings and skill links are not single links.
                             if destination == "~/.t3/workflows":
                                 continue  # T3 workflow symlink-each entries are tested separately against an existing home.
                             if isinstance(source, dict) and source.get("merge"):
@@ -845,6 +843,13 @@ class MiseConfigurationTests(unittest.TestCase):
                             else:
                                 path = source["source"] if isinstance(source, dict) else source
                                 self.assertEqual(target.resolve(), (ROOT / path).resolve())
+                        agy_skills = home / ".gemini/config/skills"
+                        profile_skills = ROOT / f"dotfiles/{profile}/agents/skills"
+                        for skill in profile_skills.glob("*/SKILL.md"):
+                            deployed = agy_skills / skill.parent.name / skill.name
+                            self.assertTrue(deployed.is_file(), deployed)
+                            self.assertFalse(deployed.is_symlink(), deployed)
+                            self.assertEqual(deployed.read_bytes(), skill.read_bytes())
                         for destination in excluded:
                             if destination.startswith("~/"):
                                 self.assertFalse(

@@ -381,8 +381,8 @@ On an already configured Mac (use `work` on the work Mac):
 
 ```bash
 mise --env personal install http:agy npm:@upstash/context7-mcp
-mise --env personal dot apply '~/.gemini/antigravity-cli/settings.json' \
-  '~/.gemini/config/mcp_config.json' '~/.gemini/antigravity-cli/skills' '~/.gemini/GEMINI.md'
+mise --env personal dot apply --prune '~/.gemini/antigravity-cli/settings.json' \
+  '~/.gemini/config/mcp_config.json' '~/.gemini/config/skills' '~/.gemini/GEMINI.md'
 mise --env personal run configure:agy-hooks
 ```
 
@@ -422,10 +422,14 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   (`ds-heimdall-1ds`) for both Claude and agy; only Pi keeps a manual `heimdall`
   entry pointing at the same `/heimdall-queries/mcp` endpoint. Azure and Azure Test
   narrow `azmcp` via `--namespace` to the same six tools across all three harnesses.
-- **Skills and rules** are Claude's: the profile catalog is linked into
-  `~/.gemini/antigravity-cli/skills`, and `~/.gemini/GEMINI.md` is the profile's
-  shared rule (`dotfiles/personal/agents/ynab.md` or `dotfiles/work/agents/work-services.md`,
-  symlinked by T3 Code as well). ACM's `update:acm` also installs the `1ds` plugin
+- **Skills and rules** are Claude's: the profile catalog is copied as regular files
+  into `~/.gemini/config/skills` via `[dotfile_groups.agy-skills]` (agy blocks
+  `read_file` on symlinks pointing outside `~/.gemini/`), and `~/.gemini/GEMINI.md`
+  is copied from the profile's shared rule (`dotfiles/personal/agents/ynab.md` or
+  `dotfiles/work/agents/work-services.md`, symlinked by T3 Code as well). Pass
+  `--prune` to `mise dot apply` (or `--prune-dotfiles` to `mise bootstrap`, wired
+  into `mise run upgrade`) to remove copies of deleted or renamed skills. ACM's
+  `update:acm` also installs the `1ds` plugin
   (skills, agents, and `ds-heimdall-1ds` MCP) into `~/.gemini/config/plugins/1ds`.
   Harness-specific skills (`review-and-fix`, `heimdall-loop`) have no agy copy.
 - **Hooks and statusline.** `configure:agy-hooks` (bootstrap and update) installs
@@ -578,7 +582,7 @@ selects the profile, so no `--env` is needed:
 mise run upgrade
 ```
 
-This runs `mise bootstrap --upgrade --yes`, offers to refresh the managed Tailscale
+This runs `mise bootstrap --upgrade --prune-dotfiles --yes`, offers to refresh the managed Tailscale
 daemon if its source binary changed, and runs `brew update` when Homebrew is
 installed so cleanup sees current tap metadata. Plain `mise bootstrap --upgrade`
 does not refresh the daemon or Homebrew's local taps. `mise run cleanup` also

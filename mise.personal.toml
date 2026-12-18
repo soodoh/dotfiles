@@ -36,13 +36,19 @@
 "~/.pi/agent/skills" = { source = "dotfiles/personal/pi/agent/skills", mode = "symlink-each", manifest = "git" }
 "~/.claude/rules/dotfiles-profile.md" = "dotfiles/personal/agents/ynab.md"
 # agy: the profile's model catalog, default model, MCP servers, and permission rules
-# merge over the common layer; skills and global rules match Claude's.
+# merge over the common layer; skills and global rules match Claude's, copied as
+# regular files because agy blocks read_file on symlinks leaving ~/.gemini/.
 "~/.gemini/antigravity-cli/settings.json/shared" = { source = "dotfiles/personal/antigravity/settings.json", merge = true }
 "~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/personal/antigravity/mcp_config.json", merge = true }
-"~/.gemini/antigravity-cli/skills" = { source = "dotfiles/personal/agents/skills", mode = "symlink-each", manifest = "git" }
-"~/.gemini/GEMINI.md" = "dotfiles/personal/agents/ynab.md"
+"~/.gemini/GEMINI.md" = { source = "dotfiles/personal/agents/ynab.md", mode = "copy" }
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/personal/t3/settings.json", merge = true }
 "~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/personal/t3/client-settings.json", merge = true }
 # The headless home-lab server runs the personal T3 Workflows.
 "~/.t3/workflows" = { source = "dotfiles/personal/t3/workflows", mode = "symlink-each", manifest = "git", variants = [{ os = "linux" }] }
+
+[dotfile_groups.agy-skills]
+root = "dotfiles/personal/agents/skills"
+target = "~/.gemini/config/skills"
+mode = "copy"
+manifest = "git"

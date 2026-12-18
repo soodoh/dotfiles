@@ -162,14 +162,20 @@ fi
 "~/.pi/agent/skills" = { source = "dotfiles/work/pi/agent/skills", mode = "symlink-each", manifest = "git" }
 "~/.claude/rules/dotfiles-profile.md" = "dotfiles/work/agents/work-services.md"
 # agy: the profile's model catalog, default model, MCP servers, and permission rules
-# merge over the common layer; skills and global rules match Claude's.
+# merge over the common layer; skills and global rules match Claude's, copied as
+# regular files because agy blocks read_file on symlinks leaving ~/.gemini/.
 "~/.gemini/antigravity-cli/settings.json/shared" = { source = "dotfiles/work/antigravity/settings.json", merge = true }
 "~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/work/antigravity/mcp_config.json", merge = true }
-"~/.gemini/antigravity-cli/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
-"~/.gemini/GEMINI.md" = "dotfiles/work/agents/work-services.md"
+"~/.gemini/GEMINI.md" = { source = "dotfiles/work/agents/work-services.md", mode = "copy" }
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/work/t3/settings.json", merge = true }
 "~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/work/t3/client-settings.json", merge = true }
+
+[dotfile_groups.agy-skills]
+root = "dotfiles/work/agents/skills"
+target = "~/.gemini/config/skills"
+mode = "copy"
+manifest = "git"
 
 [tasks."configure:claude-workspace"]
 description = "Register one Google Workspace server with Claude's native OAuth credential store"
