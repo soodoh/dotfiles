@@ -1,5 +1,7 @@
+# Space inserts text, so bind it only where typing happens; vi normal mode
+# keeps its own (unbound) space. Enter executes in every mode.
+bind --mode insert " " __abbr_tips_bind_space
 for mode in default insert
-    bind --mode $mode " " __abbr_tips_bind_space
     bind --mode $mode \n __abbr_tips_bind_newline
     bind --mode $mode \r __abbr_tips_bind_newline
 end

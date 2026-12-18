@@ -1,7 +1,8 @@
 function __abbr_tips_clean -d "Clean plugin variables and functions"
-    bind --erase \n
-    bind --erase \r
-    bind --erase " "
+    for mode in default insert
+        bind --erase --mode $mode \n \r
+    end
+    bind --erase --mode insert " "
     set --erase __abbr_tips_used
     set --erase __abbr_tips_run_once
     set --erase __ABBR_TIPS_VALUES
