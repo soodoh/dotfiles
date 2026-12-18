@@ -145,7 +145,7 @@ export function buildEscalationChoices(
  * Repos whose `mergePolicy` was `manual` before merge gating became risk-assessed. A run whose
  * diff inspection was journaled then still asks a human, as it did when it was written.
  */
-export const LEGACY_MANUAL_POLICY_REPOS: ReadonlyArray<string> = ["dotfiles", "hame"];
+export const LEGACY_MANUAL_POLICY_REPOS: ReadonlyArray<string> = ["dotfiles", "stead"];
 
 export interface ReviewRisk {
   readonly level: "low" | "medium" | "high";

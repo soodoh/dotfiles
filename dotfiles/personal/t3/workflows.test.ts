@@ -215,15 +215,15 @@ async function runAsyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): Promise<A> 
 }
 
 describe("t3 workflows config & guardrails", () => {
-  it("pauses openfit, openbudget, and openstudy; enables auto-merge hame and dotfiles without dotfiles auto-triage or meta-retro", () => {
+  it("pauses openfit, openbudget, and openstudy; enables auto-merge stead and dotfiles without dotfiles auto-triage or meta-retro", () => {
     const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["hame", "dotfiles"]);
+    assert.deepEqual(enabled, ["stead", "dotfiles"]);
 
     const retroRepos = getRetroRepos().map((r) => r.id);
-    assert.deepEqual(retroRepos, ["hame"]);
+    assert.deepEqual(retroRepos, ["stead"]);
 
     const archReviewRepos = getArchReviewRepos().map((r) => r.id);
-    assert.deepEqual(archReviewRepos, ["hame"]);
+    assert.deepEqual(archReviewRepos, ["stead"]);
 
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
@@ -237,13 +237,13 @@ describe("t3 workflows config & guardrails", () => {
       assert.equal(getRepoPolicy(id)?.enabled, false, `expected ${id} to be paused`);
     }
 
-    const hame = getRepoPolicy("hame")!;
-    assert.equal(hame.repo, "soodoh/hame");
-    assert.equal(hame.autoTriage, true);
-    assert.equal(hame.mergePolicy, "auto");
-    assert.deepEqual(hame.verificationChecks, ["bun run lint"]);
+    const stead = getRepoPolicy("stead")!;
+    assert.equal(stead.repo, "soodoh/stead");
+    assert.equal(stead.autoTriage, true);
+    assert.equal(stead.mergePolicy, "auto");
+    assert.deepEqual(stead.verificationChecks, ["bun run lint"]);
 
-    for (const id of ["openfit", "openbudget", "openstudy", "hame", "dotfiles"]) {
+    for (const id of ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]) {
       assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
     }
     assert.equal(MANAGED_REPOS.length, 5);
@@ -7630,7 +7630,7 @@ describe("t3 workflows issue-path retries and routing", () => {
       ]),
       {
         onAgentTry: (name) => {
-          assert.equal(name.startsWith("retro-agent-hame"), true, `unexpected agent ${name}`);
+          assert.equal(name.startsWith("retro-agent-stead"), true, `unexpected agent ${name}`);
           return {
             outcome: "done",
             thread: { threadId: "t-retro" },
@@ -7651,9 +7651,9 @@ describe("t3 workflows issue-path retries and routing", () => {
       async ({ readGh, storeMap, startedRuns, runWorkflow }) => {
         for (let i = 0; i < 10; i++) {
           const createdAt = new Date(Date.parse("2026-12-14T00:00:00Z") + i * 60_000).toISOString();
-          storeMap.set(`run-notes/hame/${createdAt}_run-pr-${i}`, {
+          storeMap.set(`run-notes/stead/${createdAt}_run-pr-${i}`, {
             runId: `run-pr-${i}`,
-            repo: "soodoh/hame",
+            repo: "soodoh/stead",
             stage: "pr",
             targetRef: `PR #${i}`,
             outcome: "merged",
@@ -7667,7 +7667,7 @@ describe("t3 workflows issue-path retries and routing", () => {
           implement: { name: "implement", version: 1 },
         };
         const retro = registerRetroWorkflow(registry);
-        const res = await withOnlyRepoEnabled("hame", () =>
+        const res = await withOnlyRepoEnabled("stead", () =>
           runWorkflow(retro, { scheduledAt: "2026-12-15T08:41:00Z" }),
         );
         assert.equal(res.outcome, "completed");

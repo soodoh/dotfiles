@@ -311,7 +311,7 @@ function projectPath(name: string): string {
  * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
  * to resume.
  *
- * `hame` has no application code yet (docs, ADRs, vendored skills), so its lint-only
+ * `stead` has no application code yet (docs, ADRs, vendored skills), so its lint-only
  * `verificationChecks` and CI cover what it holds. Add build/test checks to both before
  * the Rust client lands, or auto-merge will ship code that CI never compiled.
  *
@@ -401,9 +401,9 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     extraElevatedPaths: [],
   },
   {
-    id: "hame",
-    repo: "soodoh/hame",
-    projectPath: projectPath("hame"),
+    id: "stead",
+    repo: "soodoh/stead",
+    projectPath: projectPath("stead"),
     defaultBranch: "main",
     enabled: true,
     autoTriage: true,
