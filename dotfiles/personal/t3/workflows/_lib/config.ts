@@ -311,9 +311,9 @@ function projectPath(name: string): string {
  * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
  * to resume.
  *
- * `stead` has no application code yet (docs, ADRs, vendored skills), so its lint-only
- * `verificationChecks` and CI cover what it holds. Add build/test checks to both before
- * the Rust client lands, or auto-merge will ship code that CI never compiled.
+ * `stead` verifies with `mise run check`, the same entry point its Linux PR CI runs. Its
+ * recorded protocol and harness fixtures are elevated so a re-recording is risk-assessed;
+ * TUI `insta` snapshots are not.
  *
  * `dotfiles` is the `retro` target for cross-repo workflow/prompt/skill improvements.
  *
@@ -412,8 +412,8 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
-    verificationChecks: ["bun run lint"],
-    extraElevatedPaths: [],
+    verificationChecks: ["mise run check"],
+    extraElevatedPaths: ["fixtures/protocol/", "crates/stead-harness/fixtures/"],
   },
   {
     id: "dotfiles",
