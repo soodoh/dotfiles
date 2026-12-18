@@ -868,6 +868,16 @@ describe("t3 workflows config & guardrails", () => {
     }
     assert.match(subAgentInputs(true), /lockfiles\.diff/);
     assert.doesNotMatch(subAgentInputs(false), /lockfiles\.diff/);
+
+    // Without a shell they cannot list directories or grep; they need the PR-head and base file lists.
+    for (const section of [subAgentInputs(false), subAgentInputs(true)]) {
+      assert.match(section, /`git ls-files` to `REVIEW_DIR\/files\.txt`/);
+      assert.match(section, /`git ls-tree -r --name-only origin\/main` to `REVIEW_DIR\/base-files\.txt`/);
+      const handOff = section.slice(section.indexOf("**Hand-off.**"));
+      assert.match(handOff, /files\.txt/);
+      assert.match(handOff, /base-files\.txt/);
+      assert.match(handOff, /question for the main agent/);
+    }
   });
 
   it("has the reviewer read its rubric and diff script from the base branch, never the PR head it grades", () => {
