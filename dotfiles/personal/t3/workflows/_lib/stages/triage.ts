@@ -10,10 +10,11 @@ import {
   commentOnIssue,
   editIssueLabels,
   getIssueRelations,
+  listIssueComments,
   listOpenIssues,
   listOpenPrs,
   loadLiveTriageState,
-  viewIssue,
+  viewIssueWithComments,
 } from "../github.ts";
 import { buildTriageBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
@@ -123,6 +124,16 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     labels: Schema.Array(Schema.String),
     updatedAt: Schema.String,
     createdAt: Schema.String,
+    comments: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        author: Schema.String,
+        body: Schema.String,
+        createdAt: Schema.String,
+        url: Schema.String,
+        isMinimized: Schema.optional(Schema.Boolean),
+      }),
+    ),
   });
 
   return workflow(
@@ -147,7 +158,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       const initialIssue = yield* step(
         "load-issue",
         { returns: IssueSnapshotSchema, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
-        viewIssue(policy.repo, payload.issueNumber),
+        viewIssueWithComments(policy.repo, payload.issueNumber),
       );
 
       yield* subject(initialIssue.url);
@@ -263,13 +274,14 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
                   );
                   if (!ownsClaim) {
                     const state = yield* loadLiveTriageState(policy.repo, payload.issueNumber);
+                    const comments = yield* listIssueComments(policy.repo, payload.issueNumber);
                     return {
-                      issue: state.issue,
+                      issue: { ...state.issue, comments },
                       subIssueCount: state.subIssueCount,
                       ownsClaim: false,
                     };
                   }
-                  const live = yield* viewIssue(policy.repo, payload.issueNumber);
+                  const live = yield* viewIssueWithComments(policy.repo, payload.issueNumber);
                   if (live.state !== "OPEN" || live.labels.includes(WORKFLOW_LABELS.needsTriage)) {
                     return { issue: live, subIssueCount: 0, ownsClaim: true };
                   }
