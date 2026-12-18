@@ -241,7 +241,7 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(stead.repo, "soodoh/stead");
     assert.equal(stead.autoTriage, true);
     assert.equal(stead.mergePolicy, "auto");
-    assert.deepEqual(stead.verificationChecks, ["bun run lint"]);
+    assert.deepEqual(stead.verificationChecks, ["mise run check"]);
 
     for (const id of ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]) {
       assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
@@ -410,6 +410,12 @@ describe("t3 workflows config & guardrails", () => {
     for (const wiring of ["mise.personal.toml", "mise.linux.toml", "mise.lock.py", "dotfiles/linux/t3/settings.json"]) {
       assert.ok(isElevatedPath(wiring, dotfiles), wiring);
     }
+    // stead: a re-recorded protocol or harness fixture changes what the tests prove, so the
+    // reviewer must assess it; churny TUI snapshots stay routine.
+    const stead = getRepoPolicy("stead")!;
+    assert.ok(isElevatedPath("fixtures/protocol/handshake.json", stead));
+    assert.ok(isElevatedPath("crates/stead-harness/fixtures/claude/turn.jsonl", stead));
+    assert.equal(isElevatedPath("crates/stead-cli/src/snapshots/thread__list.snap", stead), false);
 
     // Elevated paths match literally (exact file or `/`-terminated prefix): a glob would silently
     // match nothing and drop the risk assessment for the files it was meant to cover.
