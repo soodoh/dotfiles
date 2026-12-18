@@ -140,6 +140,13 @@ defaults write com.apple.finder NewWindowTargetPath -string "file://${HOME}/Proj
 "~/.config/aerospace" = "dotfiles/macos/aerospace"
 "~/.config/sketchybar" = "dotfiles/macos/sketchybar"
 "~/.colima/default/colima.yaml" = "dotfiles/macos/colima/colima.yaml"
+# ssh itself selects Bitwarden's agent, so processes that never run mise activate
+# (agent shells, GUI git, launchd jobs) authenticate too. A block keeps
+# machine-local hosts in the rest of the file.
+"~/.ssh/config/bitwarden-agent" = { block = '''
+Host *
+  IdentityAgent ~/.bitwarden-ssh-agent.sock
+''' }
 "~/.config/ghostty" = "dotfiles/common/ghostty"
 "~/.config/herdr/config.toml" = { source = "dotfiles/macos/herdr/config.toml.tera", mode = "template" }
 # Credentials are macOS workstation-only; a checkout alone or Linux machine loads none.

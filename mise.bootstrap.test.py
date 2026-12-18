@@ -814,6 +814,13 @@ class MiseConfigurationTests(unittest.TestCase):
                                 continue  # T3 workflow symlink-each entries are tested separately against an existing home.
                             if isinstance(source, dict) and source.get("merge"):
                                 continue  # Merged settings are tested against runtime files separately.
+                            if isinstance(source, dict) and "block" in source:
+                                # Edit targets end with "/<id>"; reapplying must not duplicate the block.
+                                file_path, block_id = destination.rsplit("/", 1)
+                                text = (home / file_path.removeprefix("~/")).read_text()
+                                self.assertEqual(text.count(f">>> mise:{block_id} >>>"), 1, destination)
+                                self.assertIn(source["block"], text)
+                                continue
                             target = home / destination.removeprefix("~/")
                             if isinstance(source, dict) and source.get("mode", "symlink") != "symlink":
                                 if source["mode"] == "copy":
