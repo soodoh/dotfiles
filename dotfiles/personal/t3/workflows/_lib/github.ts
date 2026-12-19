@@ -646,6 +646,8 @@ export function createIssue(
     readonly title: string;
     readonly body: string;
     readonly labels?: ReadonlyArray<string>;
+    /** GitHub milestone title. */
+    readonly milestone?: string;
   },
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string }> {
   return Effect.gen(function* () {
@@ -662,6 +664,9 @@ export function createIssue(
     ];
     for (const label of labels) {
       args.push("--label", label);
+    }
+    if (input.milestone) {
+      args.push("--milestone", input.milestone);
     }
 
     const res = yield* runGhWithMissingLabelCreation(
@@ -2227,5 +2232,65 @@ export function prepareReviewWorktree(
 export function clearWorkingLabel(repo: string, issueNumber: number): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
     yield* editIssueLabels(repo, issueNumber, { remove: [WORKFLOW_LABELS.agentWorking] });
+  });
+}
+
+export interface MilestoneGateIndex {
+  /** GitHub milestone titles in the repo (any state). */
+  readonly milestones: ReadonlyArray<string>;
+  /** Issues titled `M<n> accepted…`, the milestone gates. */
+  readonly gates: ReadonlyArray<{
+    readonly number: number;
+    readonly title: string;
+    readonly state: string;
+  }>;
+}
+
+/**
+ * Loads the repo's milestones and its `M<n> accepted` gate issues for `to-tickets` milestone
+ * gating. Fails (rather than returning an empty index) so a GitHub error never creates tickets
+ * without their gates.
+ */
+export function loadMilestoneGateIndex(repo: string): T3WorkflowTypes.Effect<MilestoneGateIndex> {
+  return Effect.gen(function* () {
+    const ms = yield* runGh(
+      ["api", `repos/${repo}/milestones?state=all&per_page=100`, "--jq", "[.[].title]"],
+      { allowFailure: true },
+    );
+    if (ms.exitCode !== 0) {
+      return yield* Effect.fail(new Error(`Failed to list milestones in ${repo}: ${ms.stderr.trim()}`));
+    }
+    const gatesRes = yield* runGh(
+      [
+        "issue",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "all",
+        "--search",
+        "accepted in:title",
+        "--limit",
+        "200",
+        "--json",
+        "number,title,state",
+      ],
+      { allowFailure: true },
+    );
+    if (gatesRes.exitCode !== 0) {
+      return yield* Effect.fail(
+        new Error(`Failed to list milestone gates in ${repo}: ${gatesRes.stderr.trim()}`),
+      );
+    }
+    const milestones = JSON.parse(ms.stdout || "[]") as ReadonlyArray<string>;
+    const issues = JSON.parse(gatesRes.stdout || "[]") as ReadonlyArray<{
+      number: number;
+      title: string;
+      state: string;
+    }>;
+    return {
+      milestones,
+      gates: issues.filter((i) => /^M\d+ accepted\b/i.test(i.title)),
+    };
   });
 }

@@ -29,6 +29,13 @@ export interface RepoPolicy {
    * prefixes ending in `/` (no globs). See `isElevatedPath`.
    */
   readonly extraElevatedPaths: ReadonlyArray<string>;
+  /**
+   * Opt-in milestone gating for `to-tickets`. Each drafted ticket names its `M<n>` milestone; on
+   * approval the ticket gets the GitHub milestone whose title starts with `M<n>`, is blocked by the
+   * open `M<n-1> accepted` gate issue, and becomes a blocker of its own `M<n> accepted` gate. This
+   * keeps later-milestone work out of the dispatcher's frontier until the owner closes the gate.
+   */
+  readonly milestoneGates?: boolean;
   /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */
   readonly skillsDir?: string;
 }
@@ -414,6 +421,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["mise run check"],
     extraElevatedPaths: ["fixtures/protocol/", "crates/stead-harness/fixtures/"],
+    milestoneGates: true,
   },
   {
     id: "dotfiles",

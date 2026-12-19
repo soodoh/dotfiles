@@ -8,6 +8,8 @@ import {
   type GhIssueSummary,
   getIssueRelations,
   listOpenIssues,
+  loadMilestoneGateIndex,
+  type MilestoneGateIndex,
   viewIssue,
 } from "../github.ts";
 import { buildToTicketsPlanBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
@@ -216,6 +218,96 @@ export function resolveChildTicketBlockers(input: {
   ];
 }
 
+export interface MilestoneGating {
+  /** GitHub milestone title to set on the ticket. */
+  readonly milestoneTitle: string;
+  /** Open gate of the previous milestone, which blocks the ticket. */
+  readonly previousGate: number | null;
+  /** Open gate of the ticket's own milestone, which the ticket blocks. */
+  readonly ownGate: number | null;
+}
+
+/** `M2`, `m2`, `M2 Local daily driver` -> 2. */
+export function parseMilestoneOrdinal(value: string | undefined): number | null {
+  const match = /^M(\d+)\b/i.exec((value ?? "").trim());
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Resolves each draft's `M<n>` milestone against the repo's GitHub milestones and `M<n> accepted`
+ * gate issues. Errors (a missing or unknown milestone, or a ticket blocked by a ticket in a later
+ * milestone, which would deadlock on the gates) stop ticket creation instead of creating tickets
+ * that skip their gates.
+ */
+export function planMilestoneGating(
+  drafts: ReadonlyArray<{
+    readonly draftId: string;
+    readonly blockedBy: ReadonlyArray<string>;
+    readonly milestone?: string;
+  }>,
+  index: MilestoneGateIndex,
+):
+  | { readonly ok: true; readonly byDraft: ReadonlyMap<string, MilestoneGating> }
+  | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
+  const titleByOrdinal = new Map<number, string>();
+  for (const title of index.milestones) {
+    const n = parseMilestoneOrdinal(title);
+    if (n !== null && !titleByOrdinal.has(n)) titleByOrdinal.set(n, title);
+  }
+  const openGateByOrdinal = new Map<number, number>();
+  for (const gate of index.gates) {
+    const n = parseMilestoneOrdinal(gate.title);
+    if (n !== null && gate.state.toUpperCase() === "OPEN" && !openGateByOrdinal.has(n)) {
+      openGateByOrdinal.set(n, gate.number);
+    }
+  }
+
+  const errors: string[] = [];
+  const ordinalByDraft = new Map<string, number>();
+  for (const draft of drafts) {
+    const n = parseMilestoneOrdinal(draft.milestone);
+    if (n === null) {
+      errors.push(`${draft.draftId} has no \`M<n>\` milestone`);
+    } else if (!titleByOrdinal.has(n)) {
+      errors.push(`${draft.draftId} names M${n}, but the repo has no milestone titled M${n}`);
+    } else {
+      ordinalByDraft.set(draft.draftId, n);
+    }
+  }
+  for (const draft of drafts) {
+    const own = ordinalByDraft.get(draft.draftId);
+    if (own === undefined) continue;
+    for (const dep of draft.blockedBy) {
+      const depOrdinal = ordinalByDraft.get(dep);
+      if (depOrdinal !== undefined && depOrdinal > own) {
+        errors.push(`${draft.draftId} (M${own}) is blocked by ${dep} (M${depOrdinal}), a later milestone`);
+      }
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+
+  const byDraft = new Map<string, MilestoneGating>();
+  for (const [draftId, n] of ordinalByDraft) {
+    const milestoneTitle = titleByOrdinal.get(n);
+    if (milestoneTitle === undefined) continue;
+    byDraft.set(draftId, {
+      milestoneTitle,
+      previousGate: openGateByOrdinal.get(n - 1) ?? null,
+      ownGate: openGateByOrdinal.get(n) ?? null,
+    });
+  }
+  return { ok: true, byDraft };
+}
+
+/** Adds the previous milestone's open gate to a ticket's blockers. */
+export function withGateBlocker(
+  blockers: ReadonlyArray<number>,
+  gating: MilestoneGating | undefined,
+): ReadonlyArray<number> {
+  const gate = gating?.previousGate ?? null;
+  return gate === null || blockers.includes(gate) ? blockers : [...blockers, gate];
+}
+
 export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store } = T3;
 
@@ -228,6 +320,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     // Optional so plans journaled before these fields still decode.
     estimatedAddedLines: Schema.optional(Schema.Number),
     schemaMigration: Schema.optional(Schema.Boolean),
+    /** `M<n>`, required when the repo policy enables `milestoneGates`. */
+    milestone: Schema.optional(Schema.String),
   });
 
   const TicketPlanSchema = Schema.Struct({
@@ -237,6 +331,29 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
   });
 
   const ExistingChildSchema = Schema.Struct({ number: Schema.Number, title: Schema.String });
+
+  const MilestoneGateIndexSchema = Schema.Struct({
+    milestones: Schema.Array(Schema.String),
+    gates: Schema.Array(
+      Schema.Struct({ number: Schema.Number, title: Schema.String, state: Schema.String }),
+    ),
+  });
+
+  // Milestone gating is re-resolved after approval, since gates can close while the ask waits.
+  const loadGating = (
+    policy: NonNullable<ReturnType<typeof getRepoPolicy>>,
+    stepName: string,
+    drafts: Parameters<typeof planMilestoneGating>[0],
+  ) =>
+    Effect.gen(function* () {
+      if (!policy.milestoneGates) return null;
+      const index = yield* step(
+        stepName,
+        { returns: MilestoneGateIndexSchema },
+        loadMilestoneGateIndex(policy.repo),
+      );
+      return planMilestoneGating(drafts, index);
+    });
 
   const IssueSnapshotSchema = Schema.Struct({
     number: Schema.Number,
@@ -365,6 +482,28 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       }
 
       const plan = draftAttempt.value;
+
+      const draftGating = yield* loadGating(policy, "load-milestone-gates", plan.tickets);
+      if (draftGating && !draftGating.ok) {
+        yield* step(
+          "mark-milestone-gating-failed",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `### Ticket Breakdown Not Created\n\nThis repo gates tickets by milestone, and the drafted breakdown can't be gated:\n\n${draftGating.errors.map((e) => `- ${e}`).join("\n")}\n\nTag every piece of the spec with its \`M<n>\` milestone (and make sure that GitHub milestone exists), then re-run \`to-tickets\`.`,
+            );
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
+            });
+            yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+          }),
+        );
+        return yield* stop(`to-tickets milestone gating failed: ${draftGating.errors.join("; ")}`);
+      }
+
       // Drafts that repeat an open child are skipped deterministically; surface that up front.
       const duplicateDrafts = findDuplicateDrafts(plan.tickets, existingChildren);
       const newTicketCount = plan.tickets.length - duplicateDrafts.size;
@@ -379,7 +518,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             if (dup) {
               return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
             }
-            return `- **${t.draftId}**: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`;
+            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`;
           })
           .join("\n");
 
@@ -500,6 +639,27 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         return yield* stop(`every drafted slice for spec #${issue.number} already has a ticket`);
       }
 
+      const createGating = yield* loadGating(policy, "load-milestone-gates-before-create", plan.tickets);
+      if (createGating && !createGating.ok) {
+        yield* step(
+          "mark-milestone-gating-failed-before-create",
+          { returns: Schema.Void },
+          Effect.gen(function* () {
+            yield* commentOnIssue(
+              policy.repo,
+              issue.number,
+              `### Ticket Breakdown Not Created\n\nThe approved breakdown can no longer be gated by milestone:\n\n${createGating.errors.map((e) => `- ${e}`).join("\n")}\n\nFix the milestones, then re-run \`to-tickets\`.`,
+            );
+            yield* editIssueLabels(policy.repo, issue.number, {
+              add: [WORKFLOW_LABELS.readyForHuman],
+              remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWaiting],
+            });
+          }),
+        );
+        return yield* stop(`to-tickets milestone gating failed: ${createGating.errors.join("; ")}`);
+      }
+      const gatingByDraft = createGating?.byDraft;
+
       const orderedTickets = serializeMigrationDrafts(orderDraftTickets(plan.tickets));
       const idMap = new Map<string, number>();
       const created: Array<{
@@ -519,6 +679,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           continue;
         }
         const labels = buildChildTicketLabels(ticket, parentBeforeCreate.labels);
+        const gating = gatingByDraft?.get(ticket.draftId);
         const createdIssue = yield* step(
           `create-sub-issue-${idx}`,
           {
@@ -531,17 +692,21 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             title: ticket.title,
             body: formatChildTicketBody(ticket.body, issue.number),
             labels,
+            milestone: gating?.milestoneTitle,
           }),
         );
         idMap.set(ticket.draftId, createdIssue.number);
 
-        const blockerNumbers = resolveChildTicketBlockers({
-          ticketBlockedBy: ticket.blockedBy,
-          idMap,
-          parentNumber: issue.number,
-          childNumber: createdIssue.number,
-          parentOpenBlockers: parentBeforeCreate.openBlockers,
-        });
+        const blockerNumbers = withGateBlocker(
+          resolveChildTicketBlockers({
+            ticketBlockedBy: ticket.blockedBy,
+            idMap,
+            parentNumber: issue.number,
+            childNumber: createdIssue.number,
+            parentOpenBlockers: parentBeforeCreate.openBlockers,
+          }),
+          gating,
+        );
 
         const quarantineKey = `quarantined-child/${policy.repo}#${createdIssue.number}`;
         yield* step(
@@ -570,6 +735,16 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             }
           }),
         );
+
+        const ownGate = gating?.ownGate ?? null;
+        if (ownGate !== null) {
+          // The milestone's gate waits for this ticket, so closing the gate means its work is done.
+          yield* step(
+            `block-gate-on-sub-issue-${idx}`,
+            { returns: Schema.Void },
+            addSubIssueAndBlockers(policy.repo, 0, ownGate, [createdIssue.number]),
+          );
+        }
 
         created.push({
           draftId: ticket.draftId,
