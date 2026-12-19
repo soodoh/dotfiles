@@ -11,6 +11,7 @@ import {
   loadMilestoneGateIndex,
   type MilestoneGateIndex,
   viewIssue,
+  viewIssueWithComments,
 } from "../github.ts";
 import { buildToTicketsPlanBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
@@ -365,6 +366,16 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     labels: Schema.Array(Schema.String),
     updatedAt: Schema.String,
     createdAt: Schema.String,
+    comments: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        author: Schema.String,
+        body: Schema.String,
+        createdAt: Schema.String,
+        url: Schema.String,
+        isMinimized: Schema.optional(Schema.Boolean),
+      }),
+    ),
   });
 
   return workflow(
@@ -389,7 +400,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       const issue = yield* step(
         "load-spec",
         { returns: IssueSnapshotSchema },
-        viewIssue(policy.repo, payload.issueNumber),
+        viewIssueWithComments(policy.repo, payload.issueNumber),
       );
       yield* subject(issue.url);
 

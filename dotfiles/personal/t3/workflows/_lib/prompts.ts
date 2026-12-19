@@ -72,7 +72,7 @@ Retro findings are inferred from run notes and can rest on a wrong premise. Befo
 
 export function buildTriageBrief(
   policy: RepoPolicy,
-  issue: GhIssueSummary,
+  issue: GhIssueWithComments,
   authorTrusted: boolean,
   overlap: TriageOverlapContext = { siblings: [], openPrs: [], parentSpec: null },
 ): string {
@@ -107,12 +107,14 @@ URL: ${issue.url}
 Author: ${issue.author}
 Labels: ${issue.labels.join(", ") || "(none)"}
 
-${issue.body || "(empty body)"}`;
+${issue.body || "(empty body)"}
+
+${formatIssueCommentSections(policy, issue)}`;
 }
 
 export function buildToTicketsPlanBrief(
   policy: RepoPolicy,
-  issue: GhIssueSummary,
+  issue: GhIssueWithComments,
   existingChildren: ReadonlyArray<TicketRef> = [],
 ): string {
   return `${UNATTENDED_PREAMBLE}
@@ -141,7 +143,9 @@ ${formatTicketList(existingChildren)}
 ### Spec Issue #${issue.number}: ${issue.title}
 URL: ${issue.url}
 
-${issue.body || "(empty body)"}`;
+${issue.body || "(empty body)"}
+
+${formatIssueCommentSections(policy, issue)}`;
 }
 
 function buildVisualTestingGuidance(
@@ -304,14 +308,16 @@ function renderRecentCommentsWithinBudget(
   return chronological.join("\n\n");
 }
 
-export function formatLinkedIssueContext(
+/**
+ * The issue's trusted-author comments, newest kept within the prompt budget. A long spec can
+ * continue in its first comment, so stage briefs render these under the body.
+ */
+function formatIssueCommentSections(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
-  options?: { readonly maxCommentChars?: number },
+  maxCommentChars: number = MAX_LINKED_ISSUE_COMMENTS_CHARS,
 ): string {
-  const maxCommentChars = options?.maxCommentChars ?? MAX_LINKED_ISSUE_COMMENTS_CHARS;
   const ghCommentsCmd = `gh issue view ${issue.number} -R ${policy.repo} --comments`;
-  const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
   const relevantComments = issue.comments.filter(
     (comment) =>
       !comment.isMinimized &&
@@ -322,9 +328,9 @@ export function formatLinkedIssueContext(
 
   if (relevantComments.length === 0) {
     if (issue.comments.length === 0) {
-      return `${header}\n\n_(No triage Agent Brief or issue comments.)_`;
+      return `_(No triage Agent Brief or issue comments.)_`;
     }
-    return `${header}\n\n_(${issue.comments.length} comment(s) from untrusted authors, or minimized, empty, or workflow-status comments, omitted; run \`${ghCommentsCmd}\` to inspect.)_`;
+    return `_(${issue.comments.length} comment(s) from untrusted authors, or minimized, empty, or workflow-status comments, omitted; run \`${ghCommentsCmd}\` to inspect.)_`;
   }
 
   let latestBriefIdx = -1;
@@ -341,7 +347,7 @@ export function formatLinkedIssueContext(
       maxCommentChars,
       ghCommentsCmd,
     );
-    return `${header}\n\n##### Issue Comments\n${renderedComments}`;
+    return `##### Issue Comments\n${renderedComments}`;
   }
 
   const briefComment = relevantComments[latestBriefIdx]!;
@@ -354,7 +360,7 @@ export function formatLinkedIssueContext(
     latestBriefIdx > 0
       ? `_(${latestBriefIdx} earlier comment(s) superseded by the Triage Agent Brief; run \`${ghCommentsCmd}\` for full thread.)_\n\n`
       : "";
-  const sections = [header, `##### Triage Agent Brief\n${supersededNote}${boundedBrief}`];
+  const sections = [`##### Triage Agent Brief\n${supersededNote}${boundedBrief}`];
 
   const followUps = relevantComments.slice(latestBriefIdx + 1);
   if (followUps.length > 0) {
@@ -376,6 +382,15 @@ export function formatLinkedIssueContext(
   }
 
   return sections.join("\n\n");
+}
+
+export function formatLinkedIssueContext(
+  policy: RepoPolicy,
+  issue: GhIssueWithComments,
+  options?: { readonly maxCommentChars?: number },
+): string {
+  const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
+  return `${header}\n\n${formatIssueCommentSections(policy, issue, options?.maxCommentChars)}`;
 }
 
 export interface ReviewBriefExtras {
