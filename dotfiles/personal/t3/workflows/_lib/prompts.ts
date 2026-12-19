@@ -204,6 +204,7 @@ ${checks}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
+- When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale.
 ${visualGuidance}
 
 ### Issue #${issue.number}: ${issue.title}
