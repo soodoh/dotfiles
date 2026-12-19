@@ -126,7 +126,12 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Mark complex architectural tickets with \`strongTier: true\`.
 - Size each ticket to a soft target: ${TICKET_SIZE_TARGET}. Split a slice that would clearly exceed it, and give each ticket an \`estimatedAddedLines\` estimate on that basis.
 - Set \`schemaMigration: true\` on every ticket that adds a database schema migration. The workflow chains those tickets in plan order with \`blockedBy\`, so their migrations land one at a time.
-- Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.
+- Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.${
+  policy.milestoneGates
+    ? `
+- This repo gates tickets by milestone. Set \`milestone\` on EVERY ticket to the \`M<n>\` (for example \`"M2"\`) that the spec assigns to that piece of work. A ticket may only be \`blockedBy\` tickets in the same or an earlier milestone. The workflow sets the GitHub milestone, blocks each ticket on the previous milestone's \`M<n-1> accepted\` gate issue, and makes it a blocker of its own milestone's gate, so do not add gate issues to \`blockedBy\` yourself.`
+    : ""
+}
 - Return the full structured ticket plan so the operator can approve it before issues are created.
 
 ### Already-ticketed slices
