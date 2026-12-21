@@ -21,7 +21,7 @@ MISE_BREW_CASK_OPT_APPDIR = "{{ env.HOME }}/Applications"
 "npm:figma-developer-mcp" = "0.13.3"
 # Bridges header- and localhost-OAuth remote MCPs (Krew, Slack, Google Workspace) into agy.
 "npm:mcp-remote" = "0.19.0"
-"github:grafana/mcp-grafana" = "2.7.0"
+"github:grafana/mcp-grafana" = "2.10.0"
 
 # MSF GKE contexts use Google Cloud authentication. Pin official SDK archives
 # to avoid the bundled vfox plugin's Python helper issue.
