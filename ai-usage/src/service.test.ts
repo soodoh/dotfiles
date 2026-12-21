@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tryLock } from "./lock";
+import { defaultRunCommand } from "./service";
 import {
 	CPA,
 	CPA_ENV,
@@ -1021,5 +1022,19 @@ describe("reset", () => {
 				row.action?.type === "reset" ? [row.action.id] : [],
 			),
 		).toEqual(["credit_2"]);
+	});
+});
+
+describe("defaultRunCommand", () => {
+	test("kills a command that ignores SIGTERM instead of waiting on it", async () => {
+		const started = Date.now();
+		// The shell ignores SIGTERM and its `sleep` child keeps the pipes open.
+		await expect(
+			defaultRunCommand(["sh", "-c", "trap '' TERM; sleep 8"], {
+				env: { PATH: process.env.PATH },
+				timeoutMs: 100,
+			}),
+		).rejects.toThrow("sh timed out");
+		expect(Date.now() - started).toBeLessThan(4_000);
 	});
 });

@@ -45,8 +45,15 @@ export type ServiceOptions = {
 };
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+/** How long a timed-out command may ignore SIGTERM before SIGKILL. */
+const KILL_GRACE_MS = 2_000;
 
-async function defaultRunCommand(
+/**
+ * Runs a provider CLI under a hard deadline. A command that ignores SIGTERM
+ * (as `agy` can) is killed, and once it exits its output is abandoned, so a
+ * stuck command can never hold the refresh lock.
+ */
+export async function defaultRunCommand(
 	cmd: string[],
 	options: { env: Env; cwd?: string; timeoutMs?: number },
 ): Promise<CommandResult> {
@@ -62,25 +69,38 @@ async function defaultRunCommand(
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	let timedOut = false;
-	const timer = setTimeout(() => {
-		timedOut = true;
+	const kill = (signal?: NodeJS.Signals) => {
 		try {
-			proc.kill();
+			proc.kill(signal);
 		} catch {
 			// Already exited.
 		}
-	}, timeoutMs);
+	};
+	let timedOut = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let killTimer: ReturnType<typeof setTimeout> | undefined;
+	const output = Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	// Inherited pipes can outlive a killed command; the race stops waiting on them.
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			timedOut = true;
+			kill();
+			killTimer = setTimeout(() => kill("SIGKILL"), KILL_GRACE_MS);
+			void proc.exited.then(() => reject(new Error(`${cmd[0]} timed out`)));
+		}, timeoutMs);
+	});
+	output.catch(() => {});
 	try {
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-			proc.exited,
-		]);
+		const [stdout, stderr, exitCode] = await Promise.race([output, deadline]);
 		if (timedOut) throw new Error(`${cmd[0]} timed out`);
 		return { exitCode, stdout, stderr };
 	} finally {
 		clearTimeout(timer);
+		clearTimeout(killTimer);
 	}
 }
 
