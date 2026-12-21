@@ -107,7 +107,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 # the updater manifest names the current one. The archive's binary is renamed
 # to the command name Herdr recognizes.
 [tools."http:agy"]
-version = "1.5.31-6688508300099584"
+version = "1.6.1-5833254750781440"
 strip_components = 0
 rename_exe = "agy"
 version_list_url = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json"
