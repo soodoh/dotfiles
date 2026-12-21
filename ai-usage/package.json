@@ -3,7 +3,7 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"packageManager": "bun@1.4.5",
+	"packageManager": "bun@1.5.0",
 	"description": "Single-owner AI subscription usage service rendered by Sketchybar and read by agent statuslines.",
 	"bin": {
 		"ai-usage": "./src/cli.ts"
