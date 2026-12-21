@@ -18,7 +18,7 @@ MISE_BREW_CASK_OPT_APPDIR = "{{ env.HOME }}/Applications"
 "aqua:hashicorp/terraform" = "1.17.3"
 "npm:@azure/mcp" = "3.0.3"
 "npm:@azure-devops/mcp" = { version = "2.11.1", allow_builds = ["keytar"] }
-"npm:figma-developer-mcp" = "0.13.2"
+"npm:figma-developer-mcp" = "0.13.3"
 # Bridges header- and localhost-OAuth remote MCPs (Krew, Slack, Google Workspace) into agy.
 "npm:mcp-remote" = "0.19.0"
 "github:grafana/mcp-grafana" = "2.7.0"

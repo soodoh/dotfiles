@@ -275,7 +275,7 @@ version = "3.0.3"
 backend = "npm:@azure/mcp"
 
 [[tools."npm:figma-developer-mcp"]]
-version = "0.13.2"
+version = "0.13.3"
 backend = "npm:figma-developer-mcp"
 
 [[tools."npm:mcp-remote"]]
