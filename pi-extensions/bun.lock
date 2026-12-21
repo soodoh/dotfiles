@@ -6,7 +6,7 @@
       "name": "pi-extensions",
       "dependencies": {
         "@juicesharp/rpiv-ask-user-question": "2.16.0",
-        "@router-for-me/pi-cliproxyapi-provider": "1.5.2",
+        "@router-for-me/pi-cliproxyapi-provider": "1.5.3",
         "pi-subagents": "0.90.0",
         "pi-vim": "0.16.0",
         "pi-web-access": "0.49.0",
@@ -202,7 +202,7 @@
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.1", "", {}, "sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA=="],
 
-    "@router-for-me/pi-cliproxyapi-provider": ["@router-for-me/pi-cliproxyapi-provider@1.5.2", "", { "peerDependencies": { "@earendil-works/pi-ai": "*", "@earendil-works/pi-coding-agent": ">=0.82.0" } }, "sha512-FReoDZTBnNYConvX8ZG8WUEK7kebQay0Pa+CTr+N9h4hKKhDID/L7TGSlPlC9nJd8MBxybSEBfSFYxElH0ldIQ=="],
+    "@router-for-me/pi-cliproxyapi-provider": ["@router-for-me/pi-cliproxyapi-provider@1.5.3", "", { "peerDependencies": { "@earendil-works/pi-ai": "*", "@earendil-works/pi-coding-agent": ">=0.82.0" } }, "sha512-ZCe9emptgRHp7DYgmdYbxl2ZNUBP/oCu1w/V1jb8gP2vpNIfb06C/f32BECkaPI2MZkS+yx7j/FfN00rLNg4aQ=="],
 
     "@silvia-odwyer/photon-node": ["@silvia-odwyer/photon-node@0.3.4", "", {}, "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA=="],
 
