@@ -178,6 +178,7 @@ export class UsageService {
 			cliproxy,
 			previous: state.providers[id],
 			force,
+			timeZone: this.timeZone,
 		};
 	}
 
@@ -260,6 +261,31 @@ export class UsageService {
 		}
 	}
 
+	/** Once per account and distinct warning, while numbers are still shown. */
+	private reportWarnings(
+		id: ProviderId,
+		before: ProviderState["data"],
+		after: ProviderState["data"],
+	): void {
+		if (!this.shown(id)) return;
+		const was = new Map(
+			(before?.accounts ?? []).map((a) => [a.id, a.warning?.id]),
+		);
+		const sent = new Set<string>();
+		for (const account of after?.accounts ?? []) {
+			const warning = account.warning;
+			if (
+				warning &&
+				!account.disabled &&
+				was.get(account.id) !== warning.id &&
+				!sent.has(warning.message)
+			) {
+				sent.add(warning.message);
+				this.notify(id, warning.message);
+			}
+		}
+	}
+
 	private async refreshOne(
 		id: ProviderId,
 		state: UsageState,
@@ -299,6 +325,7 @@ export class UsageService {
 		try {
 			const data = await provider.fetch(ctx);
 			this.reportSignIns(id, current.data, data);
+			this.reportWarnings(id, current.data, data);
 			current.data = data;
 			current.fetchedAt = now;
 			current.failures = 0;

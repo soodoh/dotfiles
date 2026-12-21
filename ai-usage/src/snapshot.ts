@@ -583,12 +583,24 @@ export function providerBriefParts(
 			: accounts.filter((account) => !account.disabled && !account.signIn);
 	const shown = enabled.length > 0 ? enabled : accounts;
 	if (shown.length === 1) {
-		return briefPartsFor(shown[0], "ok", f, stale, shown[0]?.disabled);
+		return briefPartsFor(
+			shown[0],
+			"ok",
+			f,
+			stale || shown[0]?.warning !== undefined,
+			shown[0]?.disabled,
+		);
 	}
 	const groups = shown.map((account) =>
 		account.signIn
 			? [{ text: "!", ...(account.disabled ? { dim: true } : {}) }]
-			: briefPartsFor(account, "ok", f, false, account.disabled),
+			: briefPartsFor(
+					account,
+					"ok",
+					f,
+					account.warning !== undefined,
+					account.disabled,
+				),
 	);
 	const parts = groups.flatMap((group, index) =>
 		index < groups.length - 1
@@ -650,6 +662,9 @@ function accountRows(
 			value: `Lookup failed: ${account.problem}${last}`,
 		});
 	}
+	if (account.warning) {
+		rows.push({ kind: "note", value: account.warning.message });
+	}
 	const empty =
 		account.windows.length === 0 &&
 		!account.balance &&
@@ -688,7 +703,11 @@ function statusFor(
 		return stale
 			? "Disabled in CLIProxyAPI · Stale data"
 			: "Disabled in CLIProxyAPI";
-	if (accounts.some((account) => account.signIn || account.problem))
+	if (
+		accounts.some(
+			(account) => account.signIn || account.problem || account.warning,
+		)
+	)
 		return "Some accounts need attention";
 	if (accounts.some((account) => account.disabled))
 		return stale
@@ -733,6 +752,7 @@ function accountStatusFor(account: AccountData, stale: boolean): string {
 	}
 	if (account.signIn) return "Sign-in needed in CLIProxyAPI";
 	if (account.problem) return "Lookup failed";
+	if (account.warning) return "Partial data";
 	return stale ? "Stale data" : "Current";
 }
 
@@ -899,7 +919,13 @@ export function buildSnapshot(options: {
 							id: account.id,
 							compact: account.signIn
 								? { kind: "text", text: LOCK, level: "dim" }
-								: compactFor(account, "ok", accountStale, f, account.disabled),
+								: compactFor(
+										account,
+										"ok",
+										accountStale || account.warning !== undefined,
+										f,
+										account.disabled,
+									),
 							popup: accountPopupFor(id, account, state, accountStale, f),
 						};
 					})

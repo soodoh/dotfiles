@@ -80,6 +80,11 @@ export type ProviderData = {
 	copilot?: CopilotQuota;
 	/** Extra popover rows a provider reports beyond its windows and balance. */
 	details?: { title: string; value: string }[];
+	/**
+	 * The numbers are shown but may be incomplete (for example, a local log
+	 * format changed). Notifies once per distinct `id`.
+	 */
+	warning?: { id: string; message: string };
 };
 
 /** One upstream account, e.g. a CLIProxyAPI credential or an API key. */
@@ -98,7 +103,11 @@ export type AccountData = ProviderData & {
 	problem?: string;
 };
 
-export type ProviderResult = { accounts: AccountData[] };
+export type ProviderResult = {
+	accounts: AccountData[];
+	/** Provider-private data carried to its next refresh; never rendered. */
+	cache?: unknown;
+};
 
 export type AuthProblem = {
 	reason: string;

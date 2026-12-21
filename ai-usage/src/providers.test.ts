@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,8 +17,15 @@ import {
 	budgetWeek,
 	normalizeAntigravityModel,
 	parseAntigravityQuota,
-	scanTranscriptSpend,
+	readTurns,
+	sumTurns,
 } from "./providers/antigravity";
+import {
+	type AgySession,
+	attributeTurn,
+	parseAgyLog,
+	updateAgyLedger,
+} from "./providers/antigravity-logs";
 import { parseCopilotUsage } from "./providers/copilot";
 import {
 	parseLiteLlmBudgetExceeded,
@@ -550,7 +563,7 @@ describe("Antigravity local transcript spend", () => {
 	test("prices uncached, cached, and output tokens within the budget week only", () => {
 		const root = mkdtempSync(join(tmpdir(), "agy-spend-"));
 		try {
-			const logs = join(root, "conv-1", ".system_generated", "logs");
+			const logs = join(root, "brain", "conv-1", ".system_generated", "logs");
 			mkdirSync(logs, { recursive: true });
 			const start = Date.parse("2026-12-01T08:00:00Z");
 			const end = Date.parse("2026-12-08T08:00:00Z");
@@ -581,14 +594,249 @@ describe("Antigravity local transcript spend", () => {
 						output_tokens: 100,
 						cache_read_tokens: 0,
 					}),
+					// Errored turns carry no tokens and are not a format change.
+					JSON.stringify({
+						created_at: "2026-12-03T13:00:00Z",
+						model: "gemini-4-neon-high",
+						status: "ERROR",
+					}),
 					// Malformed trailing line: skipped.
 					"{partial",
 				].join("\n"),
 			);
-			const spend = scanTranscriptSpend([root], start, end);
+			const { turns, malformed } = readTurns(root, start, end);
+			expect(turns.map((turn) => turn.conversation)).toEqual([
+				"conv-1",
+				"conv-1",
+			]);
+			expect(malformed).toBe(0);
+			const spend = sumTurns(turns);
 			expect(spend.requests).toBe(2);
 			expect(spend.unpricedRequests).toBe(1);
 			expect(spend.usd).toBeCloseTo(10.8, 6);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("a completed turn without token counts signals a transcript format change", () => {
+		const root = mkdtempSync(join(tmpdir(), "agy-spend-"));
+		try {
+			const logs = join(root, "brain", "conv-1", ".system_generated", "logs");
+			mkdirSync(logs, { recursive: true });
+			writeFileSync(
+				join(logs, "transcript.jsonl"),
+				JSON.stringify({
+					created_at: "2026-12-02T12:00:00Z",
+					model: "gemini-4-neon-high",
+					status: "DONE",
+					usage: { input: 1000, output: 100 },
+				}),
+			);
+			const week = budgetWeek(Date.parse("2026-12-03T00:00:00Z"), {
+				weekStartsOn: 2,
+				timeZone: "America/Los_Angeles",
+			});
+			expect(readTurns(root, week.start, week.end)).toEqual({
+				turns: [],
+				malformed: 1,
+			});
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("Antigravity process logs", () => {
+	const A = "11111111-1111-4111-8111-111111111111";
+	const B = "22222222-2222-4222-8222-222222222222";
+	const file = (name: string, mtime: string) => ({
+		dir: "/agy",
+		path: `/agy/log/${name}`,
+		size: 1,
+		mtimeMs: Date.parse(mtime),
+	});
+	const signIn = (method: string, project = "") =>
+		`server_oauth.go:322] applyAuthResult: email=me@example.com, authMethod=${method}, quotaProject=${project}`;
+
+	test("reads the sign-in, version, and conversations from local-time glog lines", () => {
+		const session = parseAgyLog(
+			[
+				"I1218 12:27:08.101765      27 server.go:3502] Starting language server process with pid 42137",
+				"I1218 12:27:08.102773      27 server.go:3578] Language server version: 1.5.31",
+				`I1218 12:27:08.421479     428 ${signIn("gcp", "gemini-enterprise-poc")}`,
+				`I1218 12:27:33.421990    2112 server.go:1456] Created conversation ${A} (backend=BACKEND_TYPE_UNSPECIFIED)`,
+				// Subagents only ever appear through their update stream.
+				`I1218 12:30:00.000000    2112 server.go:1486] Starting conversation update stream for ${B}`,
+				"I1218 12:27:34.193364    2210 http_helpers.go:844] URL: https://businessaicode.googleapis.com/v1beta/projects/p/locations/global:streamGenerateContent?alt=sse ResponseID: x",
+			].join("\n"),
+			file("cli-20261218_122708.log", "2026-12-18T21:00:00Z"),
+			"America/Los_Angeles",
+		);
+		expect(session.version).toBe("1.5.31");
+		// 12:27:08 Pacific is 20:27:08 UTC.
+		expect(new Date(session.start).toISOString()).toBe(
+			"2026-12-18T20:27:08.000Z",
+		);
+		expect(session.identities).toEqual([
+			{
+				method: "gcp",
+				project: "gemini-enterprise-poc",
+				at: Date.parse("2026-12-18T20:27:08Z"),
+			},
+		]);
+		expect(session.conversations).toEqual([A, B]);
+		expect(session.requests).toBe(1);
+		expect(session.problems).toEqual([]);
+	});
+
+	test("a log that runs past New Year dates its January lines in the next year", () => {
+		const session = parseAgyLog(
+			[
+				`I1231 23:59:00.000000 1 ${signIn("consumer")}`,
+				`I0101 00:01:00.000000 1 server.go:1] Created conversation ${A}`,
+			].join("\n"),
+			file("cli-20261231_235900.log", "2027-01-01T00:01:00Z"),
+			"UTC",
+		);
+		expect(new Date(session.end).toISOString()).toBe(
+			"2027-01-01T00:01:00.000Z",
+		);
+	});
+
+	test("a short command without model requests needs no sign-in line", () => {
+		const session = parseAgyLog(
+			"I1217 11:09:45.304646 222 server.go:6692] Auth succeeded, refreshing features and managers",
+			file("cli-20261217_110945.log", "2026-12-17T11:10:00Z"),
+			"UTC",
+		);
+		expect(session.problems).toEqual([]);
+	});
+
+	test("reports each sign that the log format changed", () => {
+		const checks = (lines: string[]) =>
+			parseAgyLog(
+				lines.join("\n"),
+				file("cli-20261218_122708.log", "2026-12-18T13:00:00Z"),
+				"UTC",
+			).problems.map((problem) => problem.check);
+		const request =
+			"I1218 12:27:34.193364 1 http.go:1] URL: https://x.example/v1:streamGenerateContent";
+		const created = `I1218 12:27:33.421990 1 server.go:1] Created conversation ${A}`;
+		// Renamed sign-in fields.
+		expect(
+			checks([
+				"I1218 12:27:08.421479 1 server_oauth.go:1] applyAuthResult: principal=me, authMethod=gcp",
+				created,
+				request,
+			]),
+		).toEqual(["sign-in"]);
+		// Sign-in line gone entirely.
+		expect(checks([created, request])).toEqual(["sign-in"]);
+		// A sign-in method the parser does not know.
+		expect(
+			checks([`I1218 12:27:08.421479 1 ${signIn("workforce")}`, created]),
+		).toEqual(["auth-method"]);
+		// Model requests but no recognizable conversation line.
+		expect(
+			checks([
+				`I1218 12:27:08.421479 1 ${signIn("gcp", "p")}`,
+				`I1218 12:27:33.421990 1 server.go:1] Opened cascade ${A}`,
+				request,
+			]),
+		).toEqual(["conversations"]);
+		// Timestamps in a new layout.
+		expect(
+			checks([
+				`2026-12-18T12:27:08Z INFO ${signIn("gcp", "p")}`,
+				`2026-12-18T12:27:33Z INFO Created conversation ${A}`,
+			]),
+		).toEqual(["timestamps"]);
+	});
+
+	const session = (
+		overrides: Partial<AgySession> & Pick<AgySession, "start" | "end">,
+	): AgySession => ({
+		dir: "/agy",
+		file: `/agy/log/cli-${overrides.start}.log`,
+		size: 1,
+		mtimeMs: overrides.end,
+		identities: [],
+		conversations: [],
+		requests: 1,
+		problems: [],
+		...overrides,
+	});
+
+	test("a conversation resumed under another sign-in bills each turn to its own process", () => {
+		const at = (iso: string) => Date.parse(iso);
+		const enterprise = session({
+			start: at("2026-12-18T13:37:00Z"),
+			end: at("2026-12-18T13:50:00Z"),
+			identities: [
+				{ method: "gcp", project: "p", at: at("2026-12-18T13:37:01Z") },
+			],
+			conversations: [A],
+		});
+		const personal = session({
+			start: at("2026-12-18T14:02:00Z"),
+			end: at("2026-12-18T14:30:00Z"),
+			identities: [{ method: "consumer", at: at("2026-12-18T14:02:01Z") }],
+			conversations: [A],
+		});
+		const identity = (iso: string) => {
+			const found = attributeTurn([enterprise, personal], A, at(iso), 0);
+			return found.kind === "logged" ? found.identity?.method : found.kind;
+		};
+		expect(identity("2026-12-18T13:40:00Z")).toBe("gcp");
+		expect(identity("2026-12-18T14:10:00Z")).toBe("consumer");
+		// Between processes: no log covers the turn.
+		expect(identity("2026-12-18T13:55:00Z")).toBe("unlogged");
+	});
+
+	test("an unnamed conversation is a format signal only in processes that began after the ledger", () => {
+		const running = session({
+			start: Date.parse("2026-12-18T12:00:00Z"),
+			end: Date.parse("2026-12-18T13:00:00Z"),
+			identities: [{ method: "gcp", at: Date.parse("2026-12-18T12:00:01Z") }],
+			conversations: [A],
+		});
+		const turn = Date.parse("2026-12-18T12:30:00Z");
+		expect(attributeTurn([running], B, turn, running.start).kind).toBe(
+			"unclaimed",
+		);
+		// Its own process may have been pruned before the ledger began.
+		expect(attributeTurn([running], B, turn, running.start + 1).kind).toBe(
+			"unlogged",
+		);
+	});
+
+	test("the ledger keeps a session after agy deletes its log", () => {
+		const root = mkdtempSync(join(tmpdir(), "agy-ledger-"));
+		try {
+			const logDir = join(root, "log");
+			mkdirSync(logDir, { recursive: true });
+			const log = join(logDir, "cli-20261204_100000.log");
+			writeFileSync(
+				log,
+				[
+					`I1204 10:00:00.000000 1 ${signIn("gcp", "p")}`,
+					`I1204 10:00:05.000000 1 server.go:1] Created conversation ${A}`,
+				].join("\n"),
+			);
+			const written = new Date("2026-12-04T10:00:05Z");
+			utimesSync(log, written, written);
+			const now = Date.parse("2026-12-06T12:00:00Z");
+			const first = updateAgyLedger([root], undefined, now, "UTC");
+			expect(first.sessions.map((item) => item.conversations)).toEqual([[A]]);
+			rmSync(log);
+			const later = updateAgyLedger([root], first, now + 60_000, "UTC");
+			expect(later.since).toBe(now);
+			expect(later.sessions).toEqual(first.sessions);
+			// Sessions older than any budget week needs are dropped.
+			expect(
+				updateAgyLedger([root], later, now + 30 * 86_400_000, "UTC").sessions,
+			).toEqual([]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

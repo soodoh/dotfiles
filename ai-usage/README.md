@@ -18,14 +18,14 @@ credential, substituting its token server-side, so no provider token is stored
 on this Mac. Every CLIProxyAPI account of a provider appears, including
 disabled ones (shown dimmed and annotated in their popover).
 
-| Provider      | Accounts                                                             | Shows                                                                                                                                          | Resets         |
-| ------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| `copilot`     | CLIProxyAPI `copilot` credentials                                    | Premium quota % used, days to monthly reset                                                                                                    | —              |
-| `openai`      | CLIProxyAPI `codex` credentials                                      | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                                                       | List and spend |
-| `anthropic`   | CLIProxyAPI `claude` credentials                                     | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                                                        | List and spend |
-| `openrouter`  | OpenRouter keys in CLIProxyAPI's `openai-compatibility`              | Credits left                                                                                                                                   | —              |
-| `llm-hub`     | `LLM_HUB_API_KEY` from mise secrets + `base_url`                     | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies                                        | —              |
-| `antigravity` | Local T3 Code Antigravity instances (or default `agy` OAuth sign-in) | Enterprise: % of a weekly dollar budget (from local T3 Code and `agy` CLI transcripts); personal: Google's quota pools from `agy usage --json` | —              |
+| Provider      | Accounts                                                   | Shows                                                                                                                                                         | Resets         |
+| ------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `copilot`     | CLIProxyAPI `copilot` credentials                          | Premium quota % used, days to monthly reset                                                                                                                   | —              |
+| `openai`      | CLIProxyAPI `codex` credentials                            | Reported windows (5-hour, weekly…) % used, days to weekly reset, credits                                                                                      | List and spend |
+| `anthropic`   | CLIProxyAPI `claude` credentials                           | 5-hour over weekly % used with time to each reset, model-scoped weeklies in the popover                                                                       | List and spend |
+| `openrouter`  | OpenRouter keys in CLIProxyAPI's `openai-compatibility`    | Credits left                                                                                                                                                  | —              |
+| `llm-hub`     | `LLM_HUB_API_KEY` from mise secrets + `base_url`           | % of budget used and days to reset (key budget, else your team-member budget); spend if neither applies                                                       | —              |
+| `antigravity` | Local T3 Code Antigravity instances and `agy` CLI sign-ins | Enterprise: % of a weekly dollar budget (local T3 Code and `agy` CLI turns, attributed by agy's logs); personal: Google's quota pools from `agy usage --json` | —              |
 
 Copilot is the exception to server-side substitution: CLIProxyAPI's `$TOKEN$`
 for Copilot is the short-lived Copilot API token, which GitHub's quota endpoint
@@ -45,14 +45,34 @@ from the macOS Keychain):
 
 - **Licensed enterprise** (`oauth-business`): the organization caps each person
   in dollars per week, which Google does not report (its quota is the project's
-  shared pool). Spend is computed locally from the instance's
-  `antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` files—plus
-  `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`
-  when `agy` CLI is signed into Enterprise—within `[antigravity.weekly_budget]`,
+  shared pool). Spend is computed locally within `[antigravity.weekly_budget]`
+  from every agy data directory's
+  `brain/*/.system_generated/logs/transcript.jsonl` files (the CLI's
+  `~/.gemini/antigravity-cli` and each T3 Code profile's `antigravity-acp`),
   pricing each turn's uncached input, cached input, and output tokens. The bar
   shows % of the weekly cap (uncapped, since spend can pass the limit before it
-  is enforced), and the popover adds spent, left, request count, and unpriced
-  requests.
+  is enforced), and the popover adds spent, left, request count, unpriced
+  requests, and spend no log ties to an account.
+
+  Transcripts record no account, and the CLI's directory serves whichever
+  account is signed in, so each turn is attributed through agy's own process
+  logs (`<data dir>/log/*.log`): each `agy` or T3 Code `agy acp` process logs its
+  sign-in (`applyAuthResult: … authMethod=gcp|consumer, quotaProject=…`) and the
+  conversations it ran, subagents included. A turn bills the sign-in of the
+  process that named its conversation and was running at the time, so a
+  conversation resumed under another account splits by turn, and the client
+  (CLI or T3 Code) does not matter. agy keeps only its newest logs, so each is
+  summarized once into a ledger in `state.json` (kept 15 days) that outlives
+  it. A turn no log covers takes its T3 Code profile's configured sign-in, else
+  the only one its directory's logs ever showed, else counts as not attributed.
+
+  The log format is undocumented. Signs that it changed—a process that ran
+  model requests without a recognizable sign-in or conversation line, an
+  unknown sign-in method, unrecognized timestamps, a turn a running process
+  never named, or a completed transcript turn without token counts—mark the
+  Enterprise account with `!` while it keeps showing the spend it could place,
+  add the reason (with the agy version and log file) to its popover, and notify
+  once per problem and agy version.
 - **Personal** (`oauth-personal`): stages a private copy of the instance's
   `antigravity-oauth-token` (or falls back to the default `agy` Keychain login
   when no T3 Code token exists on a single-account personal workstation) and

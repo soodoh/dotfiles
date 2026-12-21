@@ -10,11 +10,26 @@ import {
 	statSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { WeeklyBudget } from "../config";
+import { money } from "../format";
 import { AuthError, HttpError } from "../http";
 import { finite, isRecord, nonEmptyString, timestamp } from "../store";
 import type { ProviderData, UsageWindow, WindowKind } from "../types";
+import {
+	type AgyCheck,
+	type AgyIdentity,
+	type AgyLedger,
+	type AgyProblem,
+	type AgySession,
+	attributeTurn,
+	currentIdentity,
+	identitiesOf,
+	sameIdentity,
+	updateAgyLedger,
+	zonedInstant,
+	zonedParts,
+} from "./antigravity-logs";
 import {
 	type Env,
 	type Provider,
@@ -202,45 +217,6 @@ export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 
 const DAY_MS = 86_400_000;
 
-function zonedParts(ms: number, timeZone: string) {
-	const parts = Object.fromEntries(
-		new Intl.DateTimeFormat("en-US", {
-			timeZone,
-			hourCycle: "h23",
-			weekday: "short",
-			year: "numeric",
-			month: "numeric",
-			day: "numeric",
-			hour: "numeric",
-			minute: "numeric",
-			second: "numeric",
-		})
-			.formatToParts(ms)
-			.map((part) => [part.type, part.value]),
-	);
-	return {
-		weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(
-			parts.weekday ?? "",
-		),
-		wall: Date.UTC(
-			Number(parts.year),
-			Number(parts.month) - 1,
-			Number(parts.day),
-			Number(parts.hour),
-			Number(parts.minute),
-			Number(parts.second),
-		),
-	};
-}
-
-/** The instant a zone's wall clock shows midnight of a calendar day. */
-function zonedMidnight(day: number, timeZone: string): number {
-	const offset = (ms: number) =>
-		zonedParts(ms, timeZone).wall - Math.floor(ms / 1000) * 1000;
-	const guess = day - offset(day);
-	return day - offset(guess);
-}
-
 /**
  * The budget week containing `now`: from midnight of its first weekday in the
  * configured zone (daylight saving included) to the next one.
@@ -254,8 +230,8 @@ export function budgetWeek(
 	const first =
 		today - ((local.weekday - budget.weekStartsOn + 7) % 7) * DAY_MS;
 	return {
-		start: zonedMidnight(first, budget.timeZone),
-		end: zonedMidnight(first + 7 * DAY_MS, budget.timeZone),
+		start: zonedInstant(first, budget.timeZone),
+		end: zonedInstant(first + 7 * DAY_MS, budget.timeZone),
 	};
 }
 
@@ -330,91 +306,111 @@ function nonNegInt(value: unknown): number {
 		: 0;
 }
 
+const TOKEN_FIELDS = [
+	"input_tokens",
+	"output_tokens",
+	"cache_read_tokens",
+	"cache_creation_tokens",
+] as const;
+
+/** One model turn; `usd` is undefined when its model has no rate. */
+export type Turn = { conversation: string; at: number; usd?: number };
+
 /**
- * Sum local spend from Antigravity `transcript.jsonl` files inside each brain
- * directory for model steps within `[sinceMs, untilMs)`.
+ * Model turns within `[sinceMs, untilMs)` from each conversation's
+ * `<data dir>/brain/<id>/.system_generated/logs/transcript.jsonl`.
  *
- * Each `PLANNER_RESPONSE` line logs `input_tokens` (uncached), `cache_read_tokens`,
- * `output_tokens`, and `created_at`. Conversations whose transcript has not
- * changed since `sinceMs` are skipped without reading.
+ * Each `PLANNER_RESPONSE` line logs `input_tokens` (uncached),
+ * `cache_read_tokens`, `output_tokens`, and `created_at`. Errored and
+ * cancelled turns carry no tokens; a completed one without tokens or a time
+ * counts as `malformed`, a sign the transcript format changed. Conversations
+ * whose transcript has not changed since `sinceMs` are skipped without reading.
  */
-export function scanTranscriptSpend(
-	brainDirs: string[],
+export function readTurns(
+	dataDir: string,
 	sinceMs: number,
 	untilMs: number,
-): LocalSpend {
-	let usd = 0;
-	let requests = 0;
-	let unpricedRequests = 0;
-	for (const brainDir of brainDirs) {
-		if (!existsSync(brainDir)) continue;
-		let entries: string[];
+): { turns: Turn[]; malformed: number } {
+	const turns: Turn[] = [];
+	let malformed = 0;
+	const brainDir = join(dataDir, "brain");
+	let entries: string[];
+	try {
+		entries = readdirSync(brainDir);
+	} catch {
+		return { turns, malformed };
+	}
+	for (const entry of entries) {
+		const transcript = join(
+			brainDir,
+			entry,
+			".system_generated",
+			"logs",
+			"transcript.jsonl",
+		);
+		let content: string;
 		try {
-			entries = readdirSync(brainDir);
+			if (statSync(transcript).mtimeMs < sinceMs) continue;
+			content = readFileSync(transcript, "utf8");
 		} catch {
 			continue;
 		}
-		for (const entry of entries) {
-			const transcript = join(
-				brainDir,
-				entry,
-				".system_generated",
-				"logs",
-				"transcript.jsonl",
-			);
-			let mtimeMs: number;
+		for (const line of content.split("\n")) {
+			if (!line.trim()) continue;
+			let record: unknown;
 			try {
-				mtimeMs = statSync(transcript).mtimeMs;
+				record = JSON.parse(line);
 			} catch {
 				continue;
 			}
-			if (mtimeMs < sinceMs) continue;
-			let content: string;
-			try {
-				content = readFileSync(transcript, "utf8");
-			} catch {
+			if (!isRecord(record)) continue;
+			const model = nonEmptyString(record.model);
+			if (!model) continue;
+			const completed = record.status === undefined || record.status === "DONE";
+			const createdAt = timestamp(record.created_at);
+			if (createdAt === undefined) {
+				if (completed) malformed += 1;
 				continue;
 			}
-			for (const line of content.split("\n")) {
-				if (!line.trim()) continue;
-				let record: unknown;
-				try {
-					record = JSON.parse(line);
-				} catch {
-					continue;
-				}
-				if (!isRecord(record)) continue;
-				const model = nonEmptyString(record.model);
-				if (!model) continue;
-				const createdAt = timestamp(record.created_at);
-				if (
-					createdAt === undefined ||
-					createdAt < sinceMs ||
-					createdAt >= untilMs
-				)
-					continue;
-				const input = nonNegInt(record.input_tokens);
-				const output = nonNegInt(record.output_tokens);
-				const cacheRead = nonNegInt(record.cache_read_tokens);
-				const cacheWrite = nonNegInt(record.cache_creation_tokens);
-				if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0)
-					continue;
-				requests += 1;
-				const rate = MODEL_RATES[normalizeAntigravityModel(model)];
-				if (!rate) {
-					unpricedRequests += 1;
-					continue;
-				}
-				usd +=
-					(input * rate.input +
-						output * rate.output +
-						cacheRead * rate.cacheRead +
-						cacheWrite * (rate.cacheWrite ?? rate.input)) /
-					1_000_000;
+			if (createdAt < sinceMs || createdAt >= untilMs) continue;
+			if (!TOKEN_FIELDS.some((field) => typeof record[field] === "number")) {
+				if (completed) malformed += 1;
+				continue;
 			}
+			const input = nonNegInt(record.input_tokens);
+			const output = nonNegInt(record.output_tokens);
+			const cacheRead = nonNegInt(record.cache_read_tokens);
+			const cacheWrite = nonNegInt(record.cache_creation_tokens);
+			if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0)
+				continue;
+			const rate = MODEL_RATES[normalizeAntigravityModel(model)];
+			turns.push({
+				conversation: entry,
+				at: createdAt,
+				...(rate
+					? {
+							usd:
+								(input * rate.input +
+									output * rate.output +
+									cacheRead * rate.cacheRead +
+									cacheWrite * (rate.cacheWrite ?? rate.input)) /
+								1_000_000,
+						}
+					: {}),
+			});
 		}
 	}
-	return { usd, requests, unpricedRequests };
+	return { turns, malformed };
+}
+
+export function sumTurns(turns: Turn[]): LocalSpend {
+	let usd = 0;
+	let unpricedRequests = 0;
+	for (const turn of turns) {
+		if (turn.usd === undefined) unpricedRequests += 1;
+		else usd += turn.usd;
+	}
+	return { usd, requests: turns.length, unpricedRequests };
 }
 
 type LocalAntigravityAccount = {
@@ -423,8 +419,6 @@ type LocalAntigravityAccount = {
 	label?: string;
 	acpDir?: string;
 	gcpProject?: string;
-	/** Brain directories whose transcripts count toward an enterprise budget. */
-	brainDirs: string[];
 	tokenPath?: string;
 	hasToken: boolean;
 	/** Fall back to default `$HOME` (macOS Keychain) when no T3 token file exists. */
@@ -449,14 +443,29 @@ function t3UserDataDir(env: Env): string {
 	return join(env.T3CODE_HOME || join(home, ".t3"), "userdata");
 }
 
+function t3ProfilesDir(env: Env): string {
+	return join(t3UserDataDir(env), "providers", "antigravity");
+}
+
 function defaultCliDir(env: Env): string {
 	return join(env.HOME || homedir(), ".gemini", "antigravity-cli");
 }
 
-function defaultCliAuth(cliDir: string): {
-	kind?: "enterprise" | "personal" | "other";
-	gcpProject?: string;
-} {
+function identityOf(
+	kind: "enterprise" | "personal",
+	gcpProject?: string,
+): AgyIdentity {
+	return kind === "enterprise"
+		? { method: "gcp", ...(gcpProject ? { project: gcpProject } : {}) }
+		: { method: "consumer" };
+}
+
+/**
+ * The CLI's sign-in according to its settings: only a fallback before any
+ * of its logs exist, since `gcp.project` stays set after switching to a
+ * personal sign-in.
+ */
+function cliSettingsIdentity(cliDir: string): AgyIdentity | undefined {
 	const settings = readJsonFile(join(cliDir, "settings.json"));
 	const onboarding = readJsonFile(join(cliDir, "cache", "onboarding.json"));
 	const gcpProject =
@@ -470,126 +479,192 @@ function defaultCliAuth(cliDir: string): {
 	const previousAuth = isRecord(onboarding)
 		? nonEmptyString(onboarding.previousAuthMethod)
 		: undefined;
-	if (authType === "oauth-business" || previousAuth === "gcp") {
-		return { kind: "enterprise", gcpProject };
-	}
-	if (authType === "oauth-personal" || previousAuth === "consumer") {
-		return { kind: "personal", gcpProject };
-	}
-	if (previousAuth) {
-		return { kind: "other", gcpProject };
-	}
-	if (gcpProject) {
-		return { kind: "enterprise", gcpProject };
-	}
-	return {};
+	if (authType === "oauth-business" || previousAuth === "gcp")
+		return identityOf("enterprise", gcpProject);
+	if (authType === "oauth-personal" || previousAuth === "consumer")
+		return identityOf("personal");
+	if (previousAuth) return undefined;
+	return gcpProject ? identityOf("enterprise", gcpProject) : undefined;
 }
 
 function profileHash(instanceId: string): string {
 	return new Bun.CryptoHasher("sha256").update(instanceId).digest("hex");
 }
 
-/**
- * Discover local Antigravity accounts from T3 Code's `settings.json` provider
- * instances and the default `agy` CLI home (`~/.gemini/antigravity-cli`),
- * falling back to a single default-home `agy` sign-in when T3 Code has no
- * configured Antigravity instances.
- */
-export function discoverAntigravityAccounts(
-	env: Env,
-): LocalAntigravityAccount[] {
-	const userdata = t3UserDataDir(env);
-	const settings = readJsonFile(join(userdata, "settings.json"));
+type T3Instance = {
+	id: string;
+	enabled: boolean;
+	displayName?: string;
+	acpDir: string;
+	kind?: "enterprise" | "personal";
+	gcpProject?: string;
+};
+
+/** T3 Code's Antigravity provider instances, enabled or not. */
+function t3Instances(env: Env): T3Instance[] {
+	const settings = readJsonFile(join(t3UserDataDir(env), "settings.json"));
 	const instances =
 		isRecord(settings) && isRecord(settings.providerInstances)
 			? settings.providerInstances
-			: undefined;
-	const accounts: LocalAntigravityAccount[] = [];
-	if (instances) {
-		for (const [id, value] of Object.entries(instances)) {
-			if (!isRecord(value) || value.driver !== "antigravity") continue;
-			if (value.enabled === false) continue;
-			const acpDir = join(
-				userdata,
-				"providers",
-				"antigravity",
-				profileHash(id),
-				"antigravity-acp",
-			);
-			const config = isRecord(value.config) ? value.config : {};
-			const profileSettings = readJsonFile(join(acpDir, "settings.json"));
-			const profileAuth =
-				isRecord(profileSettings) && isRecord(profileSettings.auth)
-					? nonEmptyString(profileSettings.auth.type)
-					: undefined;
-			const profileGcp =
-				isRecord(profileSettings) && isRecord(profileSettings.gcp)
-					? nonEmptyString(profileSettings.gcp.project)
-					: undefined;
-			const authMethod =
-				nonEmptyString(config.authMethod) ?? profileAuth ?? "oauth-personal";
-			if (authMethod !== "oauth-personal" && authMethod !== "oauth-business")
-				continue;
-			const kind = authMethod === "oauth-business" ? "enterprise" : "personal";
-			const gcpProject = nonEmptyString(config.gcpProject) ?? profileGcp;
-			const tokenPath = join(acpDir, "antigravity-oauth-token");
-			const hasToken = existsSync(tokenPath);
-			const label =
-				(hasToken ? tokenEmail(tokenPath) : undefined) ??
-				nonEmptyString(value.displayName) ??
-				id;
-			accounts.push({
+			: {};
+	return Object.entries(instances).flatMap(([id, value]): T3Instance[] => {
+		if (!isRecord(value) || value.driver !== "antigravity") return [];
+		const acpDir = join(t3ProfilesDir(env), profileHash(id), "antigravity-acp");
+		const config = isRecord(value.config) ? value.config : {};
+		const profileSettings = readJsonFile(join(acpDir, "settings.json"));
+		const profileAuth =
+			isRecord(profileSettings) && isRecord(profileSettings.auth)
+				? nonEmptyString(profileSettings.auth.type)
+				: undefined;
+		const profileGcp =
+			isRecord(profileSettings) && isRecord(profileSettings.gcp)
+				? nonEmptyString(profileSettings.gcp.project)
+				: undefined;
+		const authMethod =
+			nonEmptyString(config.authMethod) ?? profileAuth ?? "oauth-personal";
+		return [
+			{
 				id,
-				kind,
-				label,
+				enabled: value.enabled !== false,
+				displayName: nonEmptyString(value.displayName),
 				acpDir,
-				gcpProject,
-				brainDirs: kind === "enterprise" ? [join(acpDir, "brain")] : [],
-				tokenPath,
-				hasToken,
-				fallbackDefaultHome: false,
-			});
-		}
+				kind:
+					authMethod === "oauth-business"
+						? "enterprise"
+						: authMethod === "oauth-personal"
+							? "personal"
+							: undefined,
+				gcpProject: nonEmptyString(config.gcpProject) ?? profileGcp,
+			},
+		];
+	});
+}
+
+type DataDir = {
+	dir: string;
+	/** The sign-in its turns run under when no log says otherwise. */
+	configured?: AgyIdentity;
+	cli: boolean;
+};
+
+/**
+ * Every agy data directory with turns or logs: the CLI's, and each T3 Code
+ * profile's, including disabled or removed instances, whose past turns still
+ * count this week.
+ */
+function agyDataDirs(env: Env, instances: T3Instance[]): DataDir[] {
+	const dirs: DataDir[] = [{ dir: defaultCliDir(env), cli: true }];
+	const byDir = new Map(instances.map((item) => [item.acpDir, item]));
+	let hashes: string[] = [];
+	try {
+		hashes = readdirSync(t3ProfilesDir(env));
+	} catch {
+		// No T3 Code profiles.
 	}
+	for (const hash of hashes) {
+		const dir = join(t3ProfilesDir(env), hash, "antigravity-acp");
+		if (!existsSync(dir)) continue;
+		const instance = byDir.get(dir);
+		dirs.push({
+			dir,
+			cli: false,
+			...(instance?.kind
+				? { configured: identityOf(instance.kind, instance.gcpProject) }
+				: {}),
+		});
+	}
+	return dirs;
+}
+
+/** The enterprise account an Enterprise sign-in bills: same project, else the only one. */
+function enterpriseAccountFor(
+	identity: AgyIdentity,
+	accounts: LocalAntigravityAccount[],
+): LocalAntigravityAccount | undefined {
+	if (identity.method !== "gcp") return undefined;
+	const enterprise = accounts.filter(
+		(account) => account.kind === "enterprise",
+	);
+	const exact = identity.project
+		? enterprise.find((account) => account.gcpProject === identity.project)
+		: undefined;
+	if (exact) return exact;
+	const only = enterprise.length === 1 ? enterprise[0] : undefined;
+	return only && (!only.gcpProject || !identity.project) ? only : undefined;
+}
+
+/**
+ * Discover local Antigravity accounts from T3 Code's `settings.json` provider
+ * instances and the `agy` CLI's sign-ins (from its logs this week and its
+ * current one), falling back to a single default-home `agy` sign-in when
+ * neither has an account.
+ */
+export function discoverAntigravityAccounts(
+	env: Env,
+	ledger?: AgyLedger,
+	since = 0,
+): LocalAntigravityAccount[] {
+	const accounts: LocalAntigravityAccount[] = [];
+	for (const instance of t3Instances(env)) {
+		if (!instance.enabled || !instance.kind) continue;
+		const tokenPath = join(instance.acpDir, "antigravity-oauth-token");
+		const hasToken = existsSync(tokenPath);
+		accounts.push({
+			id: instance.id,
+			kind: instance.kind,
+			label:
+				(hasToken ? tokenEmail(tokenPath) : undefined) ??
+				instance.displayName ??
+				instance.id,
+			acpDir: instance.acpDir,
+			gcpProject: instance.gcpProject,
+			tokenPath,
+			hasToken,
+			fallbackDefaultHome: false,
+		});
+	}
+	// The CLI bills whichever account it is signed into, so each Enterprise
+	// sign-in it used this week (or holds now) needs an account to count toward.
 	const cliDir = defaultCliDir(env);
-	const cli = defaultCliAuth(cliDir);
-	if (cli.kind === "enterprise") {
-		const cliBrain = join(cliDir, "brain");
-		const enterprise = accounts.filter(
-			(account) => account.kind === "enterprise",
-		);
-		const matched =
-			(cli.gcpProject
-				? enterprise.find((account) => account.gcpProject === cli.gcpProject)
-				: undefined) ??
-			(enterprise.length === 1 &&
-			(!enterprise[0]?.gcpProject || !cli.gcpProject)
-				? enterprise[0]
-				: undefined);
+	const cliSessions = (ledger?.sessions ?? []).filter(
+		(session) => session.dir === cliDir,
+	);
+	const current = currentIdentity(cliSessions) ?? cliSettingsIdentity(cliDir);
+	const cliEnterprise = identitiesOf(
+		cliSessions.filter((session) => session.end >= since),
+	);
+	if (current && !cliEnterprise.some((item) => sameIdentity(item, current)))
+		cliEnterprise.push(current);
+	for (const identity of cliEnterprise) {
+		if (identity.method !== "gcp") continue;
+		const signedIn = current !== undefined && sameIdentity(current, identity);
+		const matched = enterpriseAccountFor(identity, accounts);
 		if (matched) {
-			matched.brainDirs.push(cliBrain);
-			matched.hasToken = true;
-		} else if (enterprise.length === 0) {
-			const cliTokenPath = join(cliDir, "antigravity-oauth-token");
-			accounts.push({
-				id: "antigravity-cli",
-				kind: "enterprise",
-				label:
-					tokenEmail(cliTokenPath) ??
-					(accounts.length > 0 ? "agy CLI" : undefined),
-				gcpProject: cli.gcpProject,
-				brainDirs: [cliBrain],
-				hasToken: true,
-				fallbackDefaultHome: false,
-			});
+			if (signedIn) matched.hasToken = true;
+			continue;
 		}
+		const id = accounts.some((account) => account.id === "antigravity-cli")
+			? `antigravity-cli-${(identity.project ?? "default").replace(/[^A-Za-z0-9_-]/g, "-")}`.slice(
+					0,
+					64,
+				)
+			: "antigravity-cli";
+		accounts.push({
+			id,
+			kind: "enterprise",
+			label:
+				tokenEmail(join(cliDir, "antigravity-oauth-token")) ??
+				(accounts.length > 0 ? "agy CLI" : undefined),
+			gcpProject: identity.project,
+			hasToken: signedIn,
+			fallbackDefaultHome: false,
+		});
 	}
 	if (accounts.length === 0) {
 		return [
 			{
 				id: "personal",
 				kind: "personal",
-				brainDirs: [],
 				hasToken: false,
 				fallbackDefaultHome: true,
 			},
@@ -605,6 +680,122 @@ export function discoverAntigravityAccounts(
 		accounts[0].fallbackDefaultHome = true;
 	}
 	return accounts;
+}
+
+type EnterpriseSpend = {
+	byAccount: Map<string, LocalSpend>;
+	/** Turns no log or configuration ties to an account. */
+	unattributed: LocalSpend;
+	problems: AgyProblem[];
+};
+
+/** The one sign-in a data directory's logs have ever shown, if only one. */
+function soleIdentity(sessions: AgySession[]): AgyIdentity | undefined {
+	const identities = identitiesOf(sessions);
+	return identities.length === 1 ? identities[0] : undefined;
+}
+
+/**
+ * This week's Enterprise spend per account, turn by turn: a turn bills the
+ * sign-in of the agy process that ran it, whichever client (CLI or T3 Code)
+ * that was. A turn no log covers takes its directory's configured sign-in
+ * (T3 Code profiles), else the only one its logs ever showed.
+ */
+function enterpriseSpend(
+	dirs: DataDir[],
+	accounts: LocalAntigravityAccount[],
+	ledger: AgyLedger,
+	week: { start: number; end: number },
+): EnterpriseSpend {
+	const turnsByAccount = new Map<string, Turn[]>();
+	const unattributed: Turn[] = [];
+	const problems: AgyProblem[] = [];
+	for (const { dir, configured, cli } of dirs) {
+		const sessions = ledger.sessions.filter((session) => session.dir === dir);
+		for (const session of sessions) {
+			if (session.end >= week.start && session.start < week.end)
+				problems.push(...session.problems);
+		}
+		const version = [...sessions]
+			.reverse()
+			.find((session) => session.version)?.version;
+		const fallback =
+			configured ??
+			soleIdentity(sessions) ??
+			(cli && sessions.length === 0 ? cliSettingsIdentity(dir) : undefined);
+		const { turns, malformed } = readTurns(dir, week.start, week.end);
+		if (malformed > 0) {
+			problems.push({
+				check: "transcript",
+				detail: `${malformed} completed model turns have no token counts or time`,
+				...(version ? { version } : {}),
+			});
+		}
+		let unclaimed = 0;
+		let unclaimedIn: AgySession | undefined;
+		for (const turn of turns) {
+			const found = attributeTurn(
+				sessions,
+				turn.conversation,
+				turn.at,
+				ledger.since,
+			);
+			if (found.kind === "unclaimed") {
+				unclaimed += 1;
+				unclaimedIn ??= found.session;
+			}
+			const identity =
+				(found.kind === "logged" ? found.identity : undefined) ?? fallback;
+			if (!identity) {
+				unattributed.push(turn);
+				continue;
+			}
+			const account = enterpriseAccountFor(identity, accounts);
+			if (!account) continue;
+			const list = turnsByAccount.get(account.id) ?? [];
+			list.push(turn);
+			turnsByAccount.set(account.id, list);
+		}
+		if (unclaimed > 0 && unclaimedIn) {
+			problems.push({
+				check: "conversations",
+				detail: `${unclaimed} model turns ran while it was running, but no log names their conversation`,
+				file: basename(unclaimedIn.file),
+				...(unclaimedIn.version ? { version: unclaimedIn.version } : {}),
+			});
+		}
+	}
+	return {
+		byAccount: new Map(
+			[...turnsByAccount].map(([id, turns]) => [id, sumTurns(turns)]),
+		),
+		unattributed: sumTurns(unattributed),
+		problems,
+	};
+}
+
+const CHECK_ORDER: AgyCheck[] = [
+	"sign-in",
+	"auth-method",
+	"timestamps",
+	"conversations",
+	"transcript",
+];
+
+/** One warning for every sign the agy format changed, worst first. */
+export function formatWarning(problems: AgyProblem[]): ProviderData["warning"] {
+	const sorted = [...problems].sort(
+		(a, b) => CHECK_ORDER.indexOf(a.check) - CHECK_ORDER.indexOf(b.check),
+	);
+	const top = sorted[0];
+	if (!top) return undefined;
+	const agy = top.version ? `agy ${top.version}` : "agy";
+	const where = top.file ? `${top.file} ` : "";
+	const more = problems.length > 1 ? ` (+${problems.length - 1} more)` : "";
+	return {
+		id: `${top.check}@${top.version ?? "unknown"}`,
+		message: `${agy} format changed: ${where}${top.detail}${more}. Spend may be undercounted until ai-usage's agy parser is updated.`,
+	};
 }
 
 const STRIPPED_AGY_ENV = new Set([
@@ -628,17 +819,21 @@ function agyUsageEnv(baseEnv: Env, isolatedHome?: string): Env {
 }
 
 async function readEnterprise(
-	ctx: ProviderContext,
 	account: LocalAntigravityAccount,
+	budget: WeeklyBudget | undefined,
+	week: { start: number; end: number } | undefined,
+	spend: EnterpriseSpend | undefined,
 ): Promise<ProviderData> {
-	const budget = ctx.settings.weeklyBudget;
-	if (!budget)
+	if (!budget || !week || !spend)
 		throw new HttpError(
 			422,
 			"Set [antigravity.weekly_budget] to track licensed spend",
 		);
-	const week = budgetWeek(ctx.now, budget);
-	const used = scanTranscriptSpend(account.brainDirs, week.start, week.end);
+	const used = spend.byAccount.get(account.id) ?? {
+		usd: 0,
+		requests: 0,
+		unpricedRequests: 0,
+	};
 	if (!account.hasToken && used.requests === 0) {
 		throw new AuthError("Sign in to Antigravity in T3 Code");
 	}
@@ -654,6 +849,14 @@ async function readEnterprise(
 			value: `${used.unpricedRequests.toLocaleString("en-US")} requests`,
 		});
 	}
+	const { unattributed } = spend;
+	if (unattributed.requests > 0) {
+		details.push({
+			title: "Not attributed",
+			value: `${money(unattributed.usd)} · ${unattributed.requests.toLocaleString("en-US")} requests`,
+		});
+	}
+	const warning = formatWarning(spend.problems);
 	return {
 		plan: "Gemini Enterprise",
 		windows: [
@@ -674,6 +877,7 @@ async function readEnterprise(
 			resetAt: week.end,
 		},
 		details,
+		...(warning ? { warning } : {}),
 	};
 }
 
@@ -753,11 +957,32 @@ export const antigravity: Provider = {
 		};
 	},
 	async fetch(ctx) {
-		const accounts = discoverAntigravityAccounts(ctx.env);
-		return readAccounts(ctx, accounts, (account) =>
+		const timeZone =
+			ctx.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+		const instances = t3Instances(ctx.env);
+		const dirs = agyDataDirs(ctx.env, instances);
+		const ledger = updateAgyLedger(
+			dirs.map((item) => item.dir),
+			ctx.previous?.data?.cache,
+			ctx.now,
+			timeZone,
+		);
+		const budget = ctx.settings.weeklyBudget;
+		const week = budget ? budgetWeek(ctx.now, budget) : undefined;
+		const accounts = discoverAntigravityAccounts(
+			ctx.env,
+			ledger,
+			week?.start ?? ctx.now - 7 * DAY_MS,
+		);
+		const spend =
+			week && accounts.some((account) => account.kind === "enterprise")
+				? enterpriseSpend(dirs, accounts, ledger, week)
+				: undefined;
+		const result = await readAccounts(ctx, accounts, (account) =>
 			account.kind === "enterprise"
-				? readEnterprise(ctx, account)
+				? readEnterprise(account, budget, week, spend)
 				: readPersonal(ctx, account),
 		);
+		return { ...result, cache: ledger };
 	},
 };

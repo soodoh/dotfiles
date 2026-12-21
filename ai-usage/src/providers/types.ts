@@ -35,6 +35,8 @@ export type ProviderContext = {
 	cliproxy?: Cliproxy;
 	previous?: ProviderState;
 	force: boolean;
+	/** The workstation's IANA time zone, which local logs are written in. */
+	timeZone?: string;
 };
 
 export type Availability =

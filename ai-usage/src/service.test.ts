@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tryLock } from "./lock";
 import { defaultRunCommand } from "./service";
@@ -728,7 +734,46 @@ describe("Antigravity", () => {
 		return cliDir;
 	}
 
-	test("enterprise weekly budget includes agy CLI transcripts only while CLI is on enterprise auth", async () => {
+	const CONV = {
+		work: "11111111-1111-4111-8111-111111111111",
+		personal: "22222222-2222-4222-8222-222222222222",
+		subagent: "33333333-3333-4333-8333-333333333333",
+	};
+
+	/** An agy process log; times are UTC, the test service's zone. */
+	function writeAgyLog(
+		dataDir: string,
+		name: string,
+		lines: [iso: string, text: string][],
+	) {
+		const logDir = join(dataDir, "log");
+		mkdirSync(logDir, { recursive: true });
+		const path = join(logDir, name);
+		const glog = (iso: string) => {
+			const d = new Date(iso);
+			const two = (n: number) => String(n).padStart(2, "0");
+			return `I${two(d.getUTCMonth() + 1)}${two(d.getUTCDate())} ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}:${two(d.getUTCSeconds())}.000000      42 server.go:1]`;
+		};
+		writeFileSync(
+			path,
+			lines.map(([iso, text]) => `${glog(iso)} ${text}`).join("\n"),
+		);
+		const last = new Date(lines.at(-1)?.[0] ?? NOW);
+		utimesSync(path, last, last);
+		return path;
+	}
+	const version = "Language server version: 1.5.31";
+	const signedIn = (method: string, project = "") =>
+		`applyAuthResult: email=me@example.com, authMethod=${method}, quotaProject=${project}`;
+	const turn = (iso: string, outputTokens: number) => ({
+		created_at: iso,
+		model: "gemini-4-neon-high",
+		input_tokens: 0,
+		output_tokens: outputTokens,
+		cache_read_tokens: 0,
+	});
+
+	test("enterprise spend counts each agy CLI turn under the account its process was signed into", async () => {
 		const h = setup({
 			providers: ["antigravity"],
 			env: {},
@@ -748,7 +793,7 @@ describe("Antigravity", () => {
 		});
 		const workDir = profileDir(h.root, "antigravity");
 		writeToken(workDir, "work@docusign.example");
-		// $9.00 in T3 Code (2M input = $6, 0.2M output = $3).
+		// $9.00 in T3 Code (2M input = $6, 0.2M output = $3), with no log of its own.
 		writeTranscript(workDir, "t3-conv", [
 			{
 				created_at: "2026-12-03T18:00:00Z",
@@ -758,45 +803,59 @@ describe("Antigravity", () => {
 				cache_read_tokens: 0,
 			},
 		]);
-		// $15.00 in ~/.gemini/antigravity-cli (1M output on gemini-4-neon = $15).
-		const cliDir = writeCliAuth(
-			h.root,
-			{ gcp: { project: "gemini-enterprise-poc", location: "global" } },
-			{ previousAuthMethod: "gcp" },
-		);
-		writeTranscript(cliDir, "cli-conv", [
-			{
-				created_at: "2026-12-04T18:00:00Z",
-				model: "gemini-4-neon-high",
-				input_tokens: 0,
-				output_tokens: 1_000_000,
-				cache_read_tokens: 0,
-			},
+		// The CLI's settings still name the Enterprise project after switching
+		// to a personal sign-in; only its logs say which account ran each turn.
+		const cliDir = writeCliAuth(h.root, {
+			gcp: { project: "gemini-enterprise-poc", location: "global" },
+		});
+		const enterpriseLog = writeAgyLog(cliDir, "cli-20261204_170000.log", [
+			["2026-12-04T17:00:00Z", version],
+			["2026-12-04T17:00:01Z", signedIn("gcp", "gemini-enterprise-poc")],
+			["2026-12-04T17:00:05Z", `Created conversation ${CONV.work}`],
+			[
+				"2026-12-04T17:10:00Z",
+				`Starting conversation update stream for ${CONV.subagent}`,
+			],
+			["2026-12-04T18:30:00Z", "Shutting down"],
+		]);
+		writeAgyLog(cliDir, "cli-20261205_090000.log", [
+			["2026-12-05T09:00:00Z", version],
+			["2026-12-05T09:00:01Z", signedIn("consumer")],
+			["2026-12-05T09:00:05Z", `Created conversation ${CONV.personal}`],
+			// The Enterprise conversation resumed under the personal sign-in.
+			["2026-12-05T09:30:00Z", `Streaming conversation ${CONV.work}`],
+			["2026-12-05T10:00:00Z", "Shutting down"],
+		]);
+		// Enterprise: 1M output ($15) + subagent 0.2M ($3). Personal: the rest.
+		writeTranscript(cliDir, CONV.work, [
+			turn("2026-12-04T18:00:00Z", 1_000_000),
+			turn("2026-12-05T09:31:00Z", 4_000_000),
+		]);
+		writeTranscript(cliDir, CONV.subagent, [
+			turn("2026-12-04T17:11:00Z", 200_000),
+		]);
+		writeTranscript(cliDir, CONV.personal, [
+			turn("2026-12-05T09:01:00Z", 2_000_000),
 		]);
 
-		const combined = (await h.service.refresh()).providers[0];
-		expect(combined?.usedPercent).toBeCloseTo(24, 6);
-		expect(combined?.popup).toContainEqual({
+		const spent = async () =>
+			(await h.service.refresh({ force: true })).providers[0]?.popup;
+		expect(await spent()).toContainEqual({
 			kind: "detail",
 			title: "Spent",
-			value: "$24.00 of $100.00",
+			value: "$27.00 of $100.00",
 		});
 
-		// Switching agy CLI to consumer auth must exclude CLI transcripts even if
-		// settings.json still carries a stale gcp.project.
-		writeCliAuth(
-			h.root,
-			{ gcp: { project: "gemini-enterprise-poc", location: "global" } },
-			{ previousAuthMethod: "consumer" },
-		);
+		// agy prunes old logs; the ledger still knows which account ran them.
+		rmSync(enterpriseLog);
 		h.advance(5 * 60_000);
-		const t3Only = (await h.service.refresh({ force: true })).providers[0];
-		expect(t3Only?.usedPercent).toBeCloseTo(9, 6);
-		expect(t3Only?.popup).toContainEqual({
+		const afterPrune = await spent();
+		expect(afterPrune).toContainEqual({
 			kind: "detail",
 			title: "Spent",
-			value: "$9.00 of $100.00",
+			value: "$27.00 of $100.00",
 		});
+		expect(h.notifications).toEqual([]);
 
 		// Without T3 Code settings, a standalone enterprise agy CLI still tracks
 		// its weekly budget instead of falling back to personal `agy usage`.
@@ -828,6 +887,64 @@ describe("Antigravity", () => {
 			title: "Spent",
 			value: "$3.00 of $100.00",
 		});
+	});
+
+	test("a changed agy log format keeps the spend it can place, marks it, and notifies once", async () => {
+		const h = setup({
+			providers: ["antigravity"],
+			env: {},
+			settings: budget,
+			routes: {},
+		});
+		writeT3Settings(h.root, {
+			antigravity: {
+				driver: "antigravity",
+				enabled: true,
+				config: { authMethod: "oauth-business" },
+			},
+		});
+		const workDir = profileDir(h.root, "antigravity");
+		writeToken(workDir, "work@docusign.example");
+		writeTranscript(workDir, "t3-conv", [
+			turn("2026-12-03T18:00:00Z", 600_000),
+		]);
+		const cliDir = join(h.root, ".gemini", "antigravity-cli");
+		// A future agy renamed the sign-in fields.
+		writeAgyLog(cliDir, "cli-20261204_170000.log", [
+			["2026-12-04T17:00:00Z", version],
+			["2026-12-04T17:00:01Z", "applyAuthResult: principal=me, mode=gcp"],
+			["2026-12-04T17:00:05Z", `Created conversation ${CONV.work}`],
+			["2026-12-04T18:30:00Z", "Shutting down"],
+		]);
+		writeTranscript(cliDir, CONV.work, [
+			turn("2026-12-04T18:00:00Z", 1_000_000),
+		]);
+
+		const view = (await h.service.refresh()).providers[0];
+		// Only T3 Code's $9.00 can be placed; it stays visible, marked.
+		expect(view?.compact).toEqual({
+			kind: "text",
+			text: "9% (1d20h) !",
+			level: "ok",
+		});
+		expect(view?.brief).toBe("9% !");
+		for (const row of [
+			{ kind: "status", title: "Partial data" },
+			{ kind: "detail", title: "Spent", value: "$9.00 of $100.00" },
+			{ kind: "detail", title: "Not attributed", value: "$15.00 · 1 requests" },
+		] as const) {
+			expect(view?.popup).toContainEqual(row);
+		}
+		const message =
+			'agy 1.5.31 format changed: cli-20261204_170000.log unrecognized sign-in line "applyAuthResult: principal=me, mode=gcp". Spend may be undercounted until ai-usage\'s agy parser is updated.';
+		expect(view?.popup).toContainEqual({ kind: "note", value: message });
+		expect(h.notifications).toEqual([
+			`Antigravity needs attention: ${message}`,
+		]);
+
+		h.advance(5 * 60_000);
+		await h.service.refresh({ force: true });
+		expect(h.notifications).toHaveLength(1);
 	});
 
 	test("personal profile falls back to default-home `agy usage` and reports local sign-in prompts", async () => {
