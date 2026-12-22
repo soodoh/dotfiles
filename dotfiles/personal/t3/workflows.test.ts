@@ -814,8 +814,7 @@ describe("t3 workflows config & guardrails", () => {
       "2026-12-14T00:16:45.6410000Z Cleaning up orphan processes",
       "",
     ].join("\r\n");
-    const apiCommand =
-      "gh api --allow-escape-sequences repos/soodoh/openfit/actions/jobs/222/logs";
+    const apiArgs = "api --allow-escape-sequences repos/soodoh/openfit/actions/jobs/222/logs";
 
     // `view` and `api` are what each log call does: print `stdout`, then exit with `exitCode`.
     const summarize = async (
@@ -840,7 +839,7 @@ const args = process.argv.slice(2).join(" ");
 const replies = {
   "pr checks 154 -R soodoh/openfit --json name,state,bucket,link": ${JSON.stringify({ exitCode: 0, stdout: JSON.stringify(checks) })},
   "run view --repo soodoh/openfit --job 222 --log-failed": ${JSON.stringify(view)},
-  ${JSON.stringify(apiCommand.slice(3))}: ${JSON.stringify(api)},
+  ${JSON.stringify(apiArgs)}: ${JSON.stringify(api)},
 };
 const reply = replies[args] ?? { exitCode: 2, stdout: "" };
 process.stdout.write(reply.stdout);
@@ -882,7 +881,7 @@ process.exitCode = reply.exitCode;
         stdout: '{"message":"Not Found","status":"404"}',
       });
       assert.match(summary, /Lint \(job 222\)\nLog unavailable/);
-      assert.ok(summary.includes(apiCommand), summary);
+      assert.ok(summary.includes(`gh ${apiArgs}`), summary);
       assert.doesNotMatch(summary, /Not Found/);
     });
   });
