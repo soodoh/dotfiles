@@ -229,7 +229,11 @@ Bypass-permissions mode is each profile's default.
   environment or, outside a mise shell, from `mise exec`. The helper outranks the
   claude.ai sign-in for model requests. Each profile's `settings.json` sets the
   Opus/Sonnet/Haiku aliases (used by subagents and background tasks): the
-  subscription's `claude-*` ids on personal, `copilot/…` ids on work. Its
+  subscription's `claude-*` ids on personal, `copilot/…` ids on work. At each turn
+  the `model-router` mod repoints those aliases at the active model's provider, using
+  the picker's rows, so subagents and Web Search (which runs on Haiku) follow a
+  `/model` switch. An alias typed at `/model` therefore stays on the current provider;
+  pick a row to change provider. Its
   `/model` picker is a curated list that replaces the built-in
   one: labels are plain model names (`Opus`, not a provider-qualified id) and each row's description names
   the upstream (`GitHub Copilot`, `Claude subscription`); Fable is subscription-only.

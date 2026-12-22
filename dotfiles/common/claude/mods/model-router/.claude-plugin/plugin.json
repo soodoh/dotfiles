@@ -1,5 +1,5 @@
 {
   "name": "model-router",
   "version": "0.1.0",
-  "description": "Run a subagent on the exact model its prompt's leading 'Model: <id>' line names"
+  "description": "Keep model aliases on the active model's provider, and run a subagent on the exact model its prompt's leading 'Model: <id>' line names"
 }

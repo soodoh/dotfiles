@@ -373,6 +373,7 @@ bash dotfiles/work/bootstrap-repositories.test.sh
 bash dotfiles/work/gost-tailscale-control.test.sh
 python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
+claude plugin test dotfiles/common/claude/mods/model-router
 python3 dotfiles/common/pi/settings.test.py
 python3 dotfiles/common/antigravity/settings.test.py
 node --test dotfiles/personal/t3/workflows.test.ts
