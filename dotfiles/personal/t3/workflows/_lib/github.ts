@@ -96,6 +96,7 @@ export interface ReviewWorktree {
   readonly baseRubricFiles?: ReadonlyArray<string>;
   /** `<dir>/INDEX.txt`, listing the base branch's `reviewIndexPaths` files; absent when none. */
   readonly baseRubricIndex?: string;
+  readonly parentSpecs?: ReviewParentSpecs;
 }
 
 export const MAX_PUBLISH_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB (well under GitHub's 100 MiB hard limit)
@@ -319,7 +320,8 @@ export function isWorkflowOwnedBranch(branch: string): boolean {
   return branch.startsWith("t3/");
 }
 
-function normalizeTicketTitle(title: string): string {
+/** A title reduced to its lowercase letters and digits, for comparing titles. */
+export function normalizeTicketTitle(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
@@ -466,6 +468,41 @@ export function listOpenIssuesByLabelViaRest(
       .filter((i) => !i.pull_request)
       .map((i) => ({ number: i.number, title: i.title, url: i.html_url }));
   });
+}
+
+export interface RecentIssue {
+  readonly title: string;
+  readonly body: string;
+  readonly author: string;
+  readonly isOpen: boolean;
+}
+
+/**
+ * The newest issues in any state, from the REST list, which does not lag behind a creation like the
+ * search index. The page of 100 also counts pull requests. A failed lookup yields null.
+ */
+export function tryListNewestIssuesViaRest(
+  repo: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<RecentIssue> | null> {
+  return tryGhJson<
+    ReadonlyArray<{
+      readonly title: string;
+      readonly body?: string | null;
+      readonly state: string;
+      readonly user?: { readonly login?: string } | null;
+      readonly pull_request?: unknown;
+    }>,
+    ReadonlyArray<RecentIssue>
+  >(["api", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`], (raw) =>
+    raw
+      .filter((i) => !i.pull_request)
+      .map((i) => ({
+        title: i.title,
+        body: i.body ?? "",
+        author: i.user?.login ?? "",
+        isOpen: i.state.toLowerCase() === "open",
+      })),
+  );
 }
 
 export function listRecentClosedIssues(
@@ -702,6 +739,10 @@ export function closeIssue(
   });
 }
 
+/**
+ * Creates an issue. With `bestEffort`, a failed creation yields an empty `url` instead of failing the
+ * caller; GitHub may still have created the issue.
+ */
 export function createIssue(
   repo: string,
   input: {
@@ -711,6 +752,7 @@ export function createIssue(
     /** GitHub milestone title. */
     readonly milestone?: string;
   },
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string }> {
   return Effect.gen(function* () {
     const labels = [...new Set(input.labels ?? [])].filter((l) => l.length > 0);
@@ -736,7 +778,9 @@ export function createIssue(
       args,
       labels,
       `Failed to create issue in ${repo}`,
+      { bestEffort },
     );
+    if (res.exitCode !== 0) return { number: 0, url: "" };
 
     const url = res.stdout.trim().split("\n").pop()?.trim() ?? "";
     const match = /\/issues\/(\d+)$/.exec(url);
@@ -1031,6 +1075,14 @@ export function getOpenBlockerNumbers(
   });
 }
 
+/** The linked issues' parent specs as the review brief reports them. */
+export interface ReviewParentSpecs {
+  /** Specs written to files under `parentSpecDirFor`. */
+  readonly files: ReadonlyArray<{ readonly number: number; readonly path: string }>;
+  /** One sentence for each parent spec that could not be provided. */
+  readonly gaps: ReadonlyArray<string>;
+}
+
 export interface ParentSpecStatus {
   readonly number: number;
   readonly title: string;
@@ -1051,6 +1103,17 @@ export function getParentSpecStatus(
   childNumber: number,
   justClosedNumbers: ReadonlyArray<number> = [],
 ): T3WorkflowTypes.Effect<ParentSpecStatus | null> {
+  return Effect.gen(function* () {
+    return (yield* tryGetParentSpecStatus(repo, childNumber, justClosedNumbers)) ?? null;
+  });
+}
+
+/** `getParentSpecStatus`, but a failed lookup yields `undefined`, unlike `null` for no parent. */
+export function tryGetParentSpecStatus(
+  repo: string,
+  childNumber: number,
+  justClosedNumbers: ReadonlyArray<number> = [],
+): T3WorkflowTypes.Effect<ParentSpecStatus | null | undefined> {
   return Effect.gen(function* () {
     const [owner, name] = repo.split("/");
     if (!owner || !name) return null;
@@ -1095,7 +1158,7 @@ export function getParentSpecStatus(
       ],
       { allowFailure: true },
     );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    if (res.exitCode !== 0 || !res.stdout.trim()) return undefined;
     try {
       const parsed = JSON.parse(res.stdout) as {
         readonly data?: {
@@ -1150,7 +1213,7 @@ export function getParentSpecStatus(
         allSubIssuesClosed,
       };
     } catch {
-      return null;
+      return undefined;
     }
   });
 }
@@ -1366,18 +1429,13 @@ export function listOpenPrs(
   });
 }
 
-/** Run `gh <kind> view` and parse the result; a failed or empty lookup yields null instead of failing the caller. */
-function tryViewJson<Raw, T>(
-  kind: "pr" | "issue",
-  repo: string,
-  number: number,
-  fields: string,
+/** Run `gh` and parse its JSON; a failed or empty lookup yields null instead of failing the caller. */
+function tryGhJson<Raw, T>(
+  args: ReadonlyArray<string>,
   normalize: (raw: Raw) => T,
 ): T3WorkflowTypes.Effect<T | null> {
   return Effect.gen(function* () {
-    const res = yield* runGh([kind, "view", String(number), "-R", repo, "--json", fields], {
-      allowFailure: true,
-    });
+    const res = yield* runGh(args, { allowFailure: true });
     if (res.exitCode !== 0 || !res.stdout.trim()) return null;
     try {
       return normalize(JSON.parse(res.stdout) as Raw);
@@ -1385,6 +1443,16 @@ function tryViewJson<Raw, T>(
       return null;
     }
   });
+}
+
+function tryViewJson<Raw, T>(
+  kind: "pr" | "issue",
+  repo: string,
+  number: number,
+  fields: string,
+  normalize: (raw: Raw) => T,
+): T3WorkflowTypes.Effect<T | null> {
+  return tryGhJson([kind, "view", String(number), "-R", repo, "--json", fields], normalize);
 }
 
 export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
@@ -2418,6 +2486,11 @@ export function baseRubricDirFor(worktreePath: string): string {
   return `${path.resolve(worktreePath)}-base-rubric`;
 }
 
+/** Sibling of a review worktree that holds the linked issues' parent specs, one file each. */
+export function parentSpecDirFor(worktreePath: string): string {
+  return `${path.resolve(worktreePath)}-parent-specs`;
+}
+
 /**
  * Copies the review rubric (code-review skill, repo standards docs and `reviewRubricPaths`,
  * review-diff script) from the base branch into `rubricDir`, so a PR cannot rewrite the rules it
@@ -2535,6 +2608,7 @@ export function cleanupReviewWorktree(
     yield* Effect.sync(() => {
       fs.rmSync(resolvedTarget, { recursive: true, force: true });
       fs.rmSync(baseRubricDirFor(resolvedTarget), { recursive: true, force: true });
+      fs.rmSync(parentSpecDirFor(resolvedTarget), { recursive: true, force: true });
     });
     yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
   });
