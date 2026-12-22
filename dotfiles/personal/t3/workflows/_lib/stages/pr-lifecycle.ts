@@ -29,7 +29,6 @@ import {
   extractClosingIssueNumbers,
   failedCheckNames,
   findMergeBlocker,
-  findOpenPrForIssue,
   findSupersedingMergedPr,
   getFailedChecksSummary,
   getHeadChecks,
@@ -54,6 +53,10 @@ import {
   viewIssueWithComments,
   viewPr,
   waitForChecksRegistration,
+  listOpenPrs,
+  loadIssueRelationsBatch,
+  prLinksIssue,
+  type GhIssueSummary,
 } from "../github.ts";
 import {
   buildFixBrief,
@@ -1979,6 +1982,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 1000,
               );
               const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
+              const unblockCandidates: GhIssueSummary[] = [];
               for (const candidate of readyIssues) {
                 if (candidate.state !== "OPEN") continue;
                 // Specs go to `to-tickets`, which isn't milestone-gated.
@@ -1994,11 +1998,22 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 if (candidate.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
                 const parentSpecNum = extractParentSpecNumber(candidate.body);
                 if (parentSpecNum !== null && inFlightParentSpecs.has(parentSpecNum)) continue;
-                const relations = yield* tryGetIssueRelations(policy.repo, candidate.number);
+                unblockCandidates.push(candidate);
+              }
+
+              // One query for every candidate; only an issue it couldn't read is looked up on its own.
+              const batchRelations = yield* loadIssueRelationsBatch(
+                policy.repo,
+                unblockCandidates.map((candidate) => candidate.number),
+              );
+              const openPrs = unblockCandidates.length > 0 ? yield* listOpenPrs(policy.repo, 50) : [];
+              for (const candidate of unblockCandidates) {
+                const relations =
+                  batchRelations.get(candidate.number) ??
+                  (yield* tryGetIssueRelations(policy.repo, candidate.number));
                 if (!relations) continue;
                 if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
-                const existing = yield* findOpenPrForIssue(policy.repo, candidate.number);
-                if (existing) continue;
+                if (openPrs.some((open) => prLinksIssue(open, candidate.number))) continue;
 
                 const isSpec = candidate.labels.includes(WORKFLOW_LABELS.spec);
                 const nextWorkflow = isSpec ? registry.toTickets : registry.implement;
