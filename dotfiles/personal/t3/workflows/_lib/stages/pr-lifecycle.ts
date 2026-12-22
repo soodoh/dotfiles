@@ -222,7 +222,14 @@ export function loadLinkedIssuesForReview(
 /** Automatic merge retries per round after a refusal from pending or abandoned checks. */
 export const MAX_STALLED_CHECK_RETRIES = 2;
 
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
+/**
+ * Version 2 waits for every head check to settle before review and before merge. Version 1 is the
+ * body without those gates, registered until its runs finish: T3 replays a run from the top, so a
+ * check read its journal never recorded would run live, and could start a fix agent ahead of the
+ * owner's recorded answer.
+ */
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 = 2) {
+  const settleGates = version === 2;
   const {
     workflow,
     step,
@@ -406,7 +413,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
   return workflow(
     "pr-lifecycle",
     {
-      version: 1,
+      version,
       payload: PrTargetPayloadSchema(),
       resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 32,
@@ -658,7 +665,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               return yield* stop(`timed out waiting for CI checks on PR #${pr.number}`);
             }
             const standing = waited.value;
+            // Version 1 journaled no check reads: it acts on the wait's standing alone.
             if (
+              !settleGates ||
               standing.state !== "open" ||
               standing.mergeability === "conflicting" ||
               pr.mergeable === "CONFLICTING"
@@ -692,6 +701,58 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               yield* sleep(`checks-pending-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
             }
           }
+        });
+
+      /**
+       * Re-runs Actions jobs GitHub abandoned without a runner, which no CI fix can repair, and
+       * settles again, up to MAX_STALLED_CHECK_RETRIES times. Returns where the checks then stand;
+       * checks that are not failing come back untouched.
+       */
+      const recoverAbandonedChecks = (
+        label: string,
+        initial: {
+          readonly standing: T3WorkflowTypes.PullRequestStanding;
+          readonly assessment: HeadChecksAssessment;
+        },
+      ) =>
+        Effect.gen(function* () {
+          let settled = initial;
+          let attempts = 0;
+          for (let poll = 0; attempts < MAX_STALLED_CHECK_RETRIES && poll < CHECKS_SETTLE_POLLS; poll++) {
+            const { standing, assessment } = settled;
+            const failing =
+              standing.state === "open" &&
+              standing.mergeability !== "conflicting" &&
+              pr.mergeable !== "CONFLICTING" &&
+              (standing.checks === "failing" || assessment === "failing");
+            if (!failing) break;
+            const stalled = yield* step(
+              `rerun-abandoned-${label}-${poll}`,
+              {
+                returns: Schema.Struct({
+                  pending: Schema.Number,
+                  rerunRunIds: Schema.Array(Schema.String),
+                  refused: Schema.Number,
+                }),
+              },
+              rerunAbandonedChecks(policy.repo, pr.number),
+            );
+            if (stalled.rerunRunIds.length > 0) {
+              attempts++;
+              yield* step(
+                `rerun-registration-${label}-${poll}`,
+                { returns: Schema.Void },
+                waitForChecksRegistration(),
+              );
+            } else {
+              if (stalled.refused === 0) break;
+              // A refusal while other jobs of the run are still going costs no attempt.
+              if (stalled.pending === 0) attempts++;
+              yield* sleep(`rerun-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
+            }
+            settled = yield* settleChecks(`rerun-${label}-${poll}`, false);
+          }
+          return settled;
         });
 
       for (let round = 1; round <= maxTotalLoops; round++) {
@@ -806,7 +867,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
-        const { standing, assessment: checksAssessment } = yield* settleChecks(`${round}`, true);
+        let headChecks = yield* settleChecks(`${round}`, true);
+        if (settleGates) headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks);
+        const { standing, assessment: checksAssessment } = headChecks;
         if (standing.state !== "open") {
           return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
         }
@@ -1550,10 +1613,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             return yield* stopHeadMoved(beforeMerge.headSha, "after review");
           }
           // Checks can start or re-queue while a human weighs the merge ask; never merge on them.
-          const gate = yield* settleChecks(`merge-${round}`, false);
-          if (gate.assessment === "failing") {
-            maxTotalLoops++;
-            continue;
+          if (settleGates) {
+            const settled = yield* settleChecks(`merge-${round}`, false);
+            const gate = yield* recoverAbandonedChecks(`merge-${round}`, settled);
+            if (gate.assessment === "failing") {
+              maxTotalLoops++;
+              continue;
+            }
           }
           const mergeAttempt = yield* step.try(
             `merge-pr-${round}`,

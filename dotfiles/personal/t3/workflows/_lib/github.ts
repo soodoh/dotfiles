@@ -1491,6 +1491,8 @@ export interface StalledChecks {
   readonly pending: number;
   /** Workflow runs whose failed jobs were re-run because a job never got a runner. */
   readonly rerunRunIds: ReadonlyArray<string>;
+  /** Runs with an abandoned job whose re-run GitHub refused, as it does while the run is going. */
+  readonly refused: number;
 }
 
 /**
@@ -1516,10 +1518,11 @@ export function rerunAbandonedChecks(
     }
     const pending = checks.filter((c) => c.bucket === "pending").length;
     const rerunRunIds = new Set<string>();
+    const refusedRunIds = new Set<string>();
     for (const check of checks) {
       if (check.bucket !== "fail" && check.bucket !== "cancel") continue;
       const match = /\/actions\/runs\/(\d+)\/job\/(\d+)\b/.exec(check.link ?? "");
-      if (!match || rerunRunIds.has(match[1]!)) continue;
+      if (!match || rerunRunIds.has(match[1]!) || refusedRunIds.has(match[1]!)) continue;
       const jobRes = yield* runGh(
         [
           "api",
@@ -1540,9 +1543,9 @@ export function rerunAbandonedChecks(
       const rerun = yield* runGh(["run", "rerun", match[1]!, "-R", repo, "--failed"], {
         allowFailure: true,
       });
-      if (rerun.exitCode === 0) rerunRunIds.add(match[1]!);
+      (rerun.exitCode === 0 ? rerunRunIds : refusedRunIds).add(match[1]!);
     }
-    return { pending, rerunRunIds: [...rerunRunIds] };
+    return { pending, rerunRunIds: [...rerunRunIds], refused: refusedRunIds.size };
   });
 }
 
@@ -1674,7 +1677,7 @@ export function getFailedChecksSummary(
         readonly link?: string;
       }>;
       const failed = checks.filter(
-        (c) => c.bucket === "fail" || c.state === "FAILURE" || c.state === "ERROR",
+        (c) => isFailedCheck(c) || c.state === "FAILURE" || c.state === "ERROR",
       );
       if (failed.length === 0) return "No failing checks reported.";
 

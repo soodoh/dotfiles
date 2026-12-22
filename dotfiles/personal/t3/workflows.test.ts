@@ -3015,7 +3015,7 @@ describe("t3 workflows arch-review change signals & serialization", () => {
 });
 
 describe("t3 workflow loader contract", () => {
-  it("loads agent-workflows.ts under Node type-stripping and registers all 9 unique workflows", async () => {
+  it("loads agent-workflows.ts under Node type-stripping and registers every workflow, keeping pr-lifecycle version 1 for old runs", async () => {
     const registered: Array<{
       readonly name: string;
       readonly version: number;
@@ -3085,14 +3085,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 9);
-      assert.equal(mod.default.length, 9);
+      assert.equal(registered.length, 10);
+      assert.equal(mod.default.length, 10);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "retro",
         "smoke",
@@ -3103,7 +3104,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 9);
+      assert.equal(keys.size, 10);
+      assert.ok(keys.has("pr-lifecycle@1") && keys.has("pr-lifecycle@2"));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -4501,6 +4503,11 @@ if (args[0] === "pr" && args[1] === "checks") {
 }
 
 if (args[0] === "run" && args[1] === "rerun") {
+  if (Object.values(state.prChecks || {}).flat().some((c) => c.bucket === "pending")) {
+    save();
+    process.stderr.write("cannot be rerun; This workflow is already running\\n");
+    process.exit(1);
+  }
   state.rerunRuns = [...(state.rerunRuns || []), String(args[2])];
   if (state.clearRefusalOnRerun) {
     delete state.mergeRefusals;
@@ -7768,8 +7775,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           state.mergeRefusals = {
             "650": "X Pull request soodoh/openbudget#650 is not mergeable: the base branch policy prohibits the merge.",
           };
-          // The failure only shows once GitHub refuses the merge; a failed check at review time would
-          // go to the CI fix instead.
+          // The failure only shows once GitHub refuses the merge, past both settle gates.
           state.prChecks = { "650": [{ name: "CI gate", state: "SUCCESS", bucket: "pass" }] };
           state.checksOnRefusedMerge = {
             "650": [
@@ -7974,6 +7980,147 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.equal(mergesWhenSettled, 0);
           assert.equal(mergeCount(readGh()), 1);
           assert.equal(readGh().prs!["650"]!.state, "MERGED");
+        },
+      );
+    });
+
+    const job = (name: string, id: number, state: string, bucket: string) => ({
+      name,
+      state,
+      bucket,
+      link: `https://github.com/soodoh/openbudget/actions/runs/77/job/${id}`,
+    });
+    const abandoned = job("Test (macos-latest)", 88, "CANCELLED", "cancel");
+    const failedGate = job("CI gate", 91, "FAILURE", "fail");
+
+    for (const when of ["before review", "while another job is queued", "at the merge gate"] as const) {
+      it(`re-runs a job abandoned without a runner ${when}, with no fix agent or ask`, async () => {
+        const agents: string[] = [];
+        const origSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+          origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
+        const abandon = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+          const state = readGh();
+          state.prChecks = {
+            "650":
+              when === "while another job is queued"
+                ? [abandoned, queued("Lint")]
+                : [abandoned, failedGate],
+          };
+          state.abandonedJobs = ["88"];
+          state.clearRefusalOnRerun = true;
+          writeGh(state);
+        };
+        try {
+          await withFakeWorkflowHarness(
+            emptyGh({}),
+            {
+              onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+              onSleep: (_name, readGh, writeGh) =>
+                setChecks(readGh, writeGh, [abandoned, failedGate]),
+              onAgentTry: (name, _opts, readGh, writeGh) => {
+                agents.push(name);
+                if (when === "at the merge gate") abandon(readGh, writeGh);
+                return {
+                  outcome: "done",
+                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              },
+              onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+            },
+            async ({ readGh, writeGh, runWorkflow }) => {
+              const { publishPrHead } = prRepo(readGh, writeGh);
+              publishPrHead();
+              if (when !== "at the merge gate") abandon(readGh, writeGh);
+
+              const result = await runWorkflow(
+                registerPrLifecycleWorkflow({}),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+              );
+              assert.equal(result.outcome, "completed");
+              assert.equal(agents.length, 1);
+              assert.match(agents[0]!, /^review/);
+              assert.deepEqual(readGh().rerunRuns, ["77"]);
+              assert.equal(mergeCount(readGh()), 1);
+            },
+          );
+        } finally {
+          globalThis.setTimeout = origSetTimeout;
+        }
+      });
+    }
+
+    it("names a cancelled check in the CI fix brief", async () => {
+      let fixBrief = "";
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (_name, agentOpts) => {
+            fixBrief ||= String(agentOpts.brief);
+            return { outcome: "failed", reason: "no fix in this test" };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const { publishPrHead } = prRepo(readGh, writeGh);
+          publishPrHead();
+          setChecks(readGh, writeGh, [{ name: "Deploy preview", state: "CANCELLED", bucket: "cancel" }]);
+          await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          assert.match(fixBrief, /- Deploy preview: CANCELLED/);
+        },
+      );
+    });
+
+    it("honours the recorded merge answer of a version 1 run while a check is failing", async () => {
+      const journal = new Map<string, unknown>();
+      const agents: string[] = [];
+      let answer: string | undefined;
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name) => {
+            agents.push(name);
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name) => {
+            assert.equal(name, "escalate-merge-1-1");
+            if (!answer) throw new Error("parked");
+            return { _tag: "Some", value: { choice: answer } };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const { publishPrHead } = prRepo(readGh, writeGh);
+          publishPrHead();
+          const state = readGh();
+          state.mergeRefusals = { "650": "Required status check is expected." };
+          // Failing throughout: the old body goes by the wait's standing, so it never acts on this.
+          state.prChecks = { "650": [failedGate] };
+          writeGh(state);
+          const run = () =>
+            runWorkflow(
+              registerPrLifecycleWorkflow({}, 1),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-1",
+              { journal, pauseOnThrow: true },
+            );
+
+          await assert.rejects(run(), /parked/);
+          answer = "hold";
+          const result = await run();
+          assert.equal(result.outcome, "stopped");
+          assert.match((result as { reason: string }).reason, /handed off to human/);
+          assert.equal(agents.length, 1);
         },
       );
     });
