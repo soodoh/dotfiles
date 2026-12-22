@@ -5,6 +5,7 @@ import {
   parsePrNumberFromRunKey,
   WORKFLOW_LABELS,
 } from "../config.ts";
+import { deliverPendingFollowUps, isAwaitingFollowUps } from "../follow-ups.ts";
 import {
   extractLinkedIssueNumbers,
   findRecentMergeClosingIssue,
@@ -210,6 +211,14 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 }
               }
 
+              // Before any issue is dispatched below, so a new implement brief includes the comments.
+              for (const issueNumber of yield* deliverPendingFollowUps(
+                policy,
+                registry.prLifecycle,
+                openPrNumbers,
+              )) {
+                heldIssues.add(issueNumber);
+              }
             }
 
             // 2. Issues ready for agent (`ready-for-agent`): specs -> to-tickets, tasks -> implement.
@@ -280,6 +289,8 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               // Between a merge and the linked issue closing, no open PR claims the issue.
               if (!recentMergedPrs) recentMergedPrs = yield* listRecentMergedPrs(policy.repo, 50);
               if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
+              // A PR can merge after `deliverPendingFollowUps` saw it open.
+              if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
 
               yield* start(
                 target,

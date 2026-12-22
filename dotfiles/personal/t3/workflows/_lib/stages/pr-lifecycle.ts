@@ -17,6 +17,13 @@ import {
   REVIEW_LIMIT,
 } from "../config.ts";
 import {
+  deliverFollowUps,
+  type FollowUp,
+  FollowUpsSchema,
+  isAwaitingFollowUps,
+  saveFollowUps,
+} from "../follow-ups.ts";
+import {
   addPrLabelsBestEffort,
   assessHeadChecks,
   type GhPrSummary,
@@ -343,6 +350,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     ),
     /** The option the reviewer recommends for a `human` verdict, shown in the merge ask. */
     recommendedOption: Schema.optional(Schema.String),
+    /** Facts other open tickets need, posted on them when the PR merges. */
+    followUps: Schema.optional(FollowUpsSchema()),
   });
 
   const DispositionStatusSchema = Schema.Literals(["fixed", "disputed", "out_of_scope"]);
@@ -420,6 +429,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         Schema.Struct({ id: Schema.String, status: DispositionStatusSchema, evidence: Schema.String }),
       ),
     ),
+    /** As in `ReviewOutcomeSchema`. */
+    followUps: Schema.optional(FollowUpsSchema()),
   });
 
   const LastPassSchema = Schema.Struct({
@@ -631,6 +642,24 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             ...common,
             ...freshFixTarget(`${input.branchSlug}-retry`),
           });
+        });
+
+      /**
+       * Keeps an agent's follow-ups until the PR merges. An external author's diff could steer what
+       * its reviewer writes, and a handoff is posted from the trusted account, so those are dropped.
+       */
+      const keepFollowUps = (
+        source: string,
+        stage: "fix" | "review",
+        followUps: ReadonlyArray<FollowUp> | undefined,
+      ) =>
+        Effect.gen(function* () {
+          if (!followUps || followUps.length === 0 || (!trustedAuthor && !renovateAuthor)) return;
+          yield* step(
+            `save-follow-ups-${source}`,
+            { returns: Schema.Void },
+            saveFollowUps(policy, pr.number, stage, followUps),
+          );
         });
 
       const prRef = { project: policy.projectPath, url: pr.url };
@@ -1047,6 +1076,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
+          yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value.followUps);
           continue;
         }
 
@@ -1155,6 +1185,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
+          yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value.followUps);
 
           yield* step(
             `note-ci-fix-${round}`,
@@ -1419,6 +1450,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 fixRounds: ciFixesUsed + reviewFixesUsed,
               }),
             );
+            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value.followUps);
           }
         }
 
@@ -1553,6 +1585,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
+            yield* keepFollowUps(`review-fix-${round}`, "fix", reviewFix.value.followUps);
             continue;
           }
         }
@@ -1706,6 +1739,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
+            yield* keepFollowUps(`owner-fix-${round}`, "fix", ownerFix.value.followUps);
             maxTotalLoops++;
             continue;
           }
@@ -1969,6 +2003,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
         }
 
+        // Before the unblock step, which starts the tickets these comments are for. A failure never
+        // blocks the merge's cleanup: the notes stay stored, which holds those tickets until the
+        // dispatcher delivers them.
+        yield* step.try(
+          `post-follow-ups-${round}`,
+          { returns: Schema.Array(Schema.Number) },
+          deliverFollowUps(policy, pr),
+        );
+
         yield* step(
           `post-merge-unblock-${round}`,
           { returns: Schema.Void },
@@ -2098,6 +2141,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 if (activeRuns.some((r) => isActiveStatus(r.status))) {
                   continue;
                 }
+                // Any merged PR's notes, not only this one's.
+                if (yield* isAwaitingFollowUps(policy, candidate.number)) continue;
                 yield* start(
                   nextWorkflow,
                   {
