@@ -62,7 +62,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:jdx/usage" = "7.6.1"
 "aqua:atuinsh/atuin" = "18.29.0"
 "aqua:jesseduffield/lazygit" = "0.68.0"
-"aqua:starship/starship" = "1.28.0"
+"aqua:starship/starship" = "1.28.1"
 "aqua:ajeetdsouza/zoxide" = "0.11.0"
 "aqua:herdrdev/herdr" = { version = "0.9.5", os = ["macos"] }
 "aqua:sxyazi/yazi" = "26.9.1"
@@ -223,7 +223,8 @@ case "$(uname -s):${MISE_ENV:-}" in
   Darwin:personal|Darwin:work) ;;
   *) printf 'error: choose a macOS profile with --env\n' >&2; exit 64 ;;
 esac
-mise --env "$MISE_ENV" bootstrap --upgrade --prune-dotfiles --yes
+# --raw: mise's progress display otherwise redraws over sudo's password prompt.
+mise --raw --env "$MISE_ENV" bootstrap --upgrade --prune-dotfiles --yes
 python3 dotfiles/common/mise/tailscale_macos.py --refresh
 # Native brew cleanup uses Homebrew's local taps, not mise's package metadata.
 if command -v brew >/dev/null 2>&1; then
