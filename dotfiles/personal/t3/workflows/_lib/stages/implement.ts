@@ -1,4 +1,5 @@
 import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS, REPO_WORK_LIMIT } from "../config.ts";
+import { FollowUpsSchema, saveFollowUps } from "../follow-ups.ts";
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
@@ -65,6 +66,8 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
     question: Schema.optional(Schema.String),
     blockerIssueNumbers: Schema.optional(Schema.Array(Schema.Number)),
     runNotes: Schema.String,
+    /** Facts other open tickets need, posted on them when this PR merges. */
+    followUps: Schema.optional(FollowUpsSchema()),
   });
 
   const IssueSnapshotSchema = Schema.Struct({
@@ -504,6 +507,15 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           body: prBody,
         }),
       );
+
+      const followUps = result.followUps ?? [];
+      if (followUps.length > 0) {
+        yield* step(
+          "save-follow-ups",
+          { returns: Schema.Void },
+          saveFollowUps(policy, pr.number, "implement", followUps),
+        );
+      }
 
       // Give the new head's workflow runs time to register, so the lifecycle's checks wait never
       // sees an empty check list on a PR whose CI has not started yet.

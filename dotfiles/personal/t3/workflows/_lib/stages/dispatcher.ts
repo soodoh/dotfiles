@@ -5,6 +5,7 @@ import {
   parsePrNumberFromRunKey,
   WORKFLOW_LABELS,
 } from "../config.ts";
+import { deliverPendingFollowUps } from "../follow-ups.ts";
 import {
   extractLinkedIssueNumbers,
   findOpenPrForIssue,
@@ -209,6 +210,8 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 }
               }
 
+              // Before any issue is dispatched below, so a new implement brief includes the comments.
+              yield* deliverPendingFollowUps(policy, registry.prLifecycle, openPrNumbers);
             }
 
             // 2. Issues ready for agent (`ready-for-agent`): specs -> to-tickets, tasks -> implement.
