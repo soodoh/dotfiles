@@ -583,7 +583,7 @@ Return \`verdict: "human"\` with the concrete reason when an elevated change:
 Otherwise, a reasonable and well-tested change to these paths may pass.`;
 }
 
-/** Fix rounds and base merges never update the description (`REVIEW_FIX_SECTION` forbids it). */
+/** The workflow writes a PR description once; later fix rounds and base merges leave it as is. */
 const STALE_DESCRIPTION_NOTE =
   "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
