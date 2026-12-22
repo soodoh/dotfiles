@@ -17,6 +17,11 @@ declare namespace T3WorkflowTypes {
     readonly Type: A;
   }
 
+  /** Marks a `Struct` field as an optional key (`Schema.optional`). */
+  export interface OptionalCodec<A = unknown> extends SchemaCodec<A | undefined> {
+    readonly "~optional": true;
+  }
+
   export interface AgentModelOption {
     readonly id: string;
     readonly value: string | boolean;
@@ -199,9 +204,17 @@ declare const Schema: {
   readonly Unknown: T3WorkflowTypes.SchemaCodec<unknown>;
   Struct: <Fields extends Record<string, T3WorkflowTypes.SchemaCodec<any>>>(
     fields: Fields,
-  ) => T3WorkflowTypes.SchemaCodec<{
-    readonly [K in keyof Fields]: Fields[K]["Type"];
-  }>;
+  ) => T3WorkflowTypes.SchemaCodec<
+    {
+      readonly [K in keyof Fields as Fields[K] extends T3WorkflowTypes.OptionalCodec<any>
+        ? never
+        : K]: Fields[K]["Type"];
+    } & {
+      readonly [K in keyof Fields as Fields[K] extends T3WorkflowTypes.OptionalCodec<any>
+        ? K
+        : never]?: Fields[K]["Type"];
+    }
+  >;
   Array: <A>(item: T3WorkflowTypes.SchemaCodec<A>) => T3WorkflowTypes.SchemaCodec<ReadonlyArray<A>>;
   Literals: <const L extends ReadonlyArray<string>>(
     literals: L,
@@ -210,9 +223,8 @@ declare const Schema: {
   Union: <const M extends ReadonlyArray<T3WorkflowTypes.SchemaCodec<any>>>(
     members: M,
   ) => T3WorkflowTypes.SchemaCodec<M[number]["Type"]>;
-  optional: <A>(
-    item: T3WorkflowTypes.SchemaCodec<A>,
-  ) => T3WorkflowTypes.SchemaCodec<A | undefined>;
+  /** An optional key: `Struct` types it as `key?:`, as Effect's `Schema.optional` decodes it. */
+  optional: <A>(item: T3WorkflowTypes.SchemaCodec<A>) => T3WorkflowTypes.OptionalCodec<A>;
   Record: <K extends string, V>(
     key: T3WorkflowTypes.SchemaCodec<K>,
     value: T3WorkflowTypes.SchemaCodec<V>,
