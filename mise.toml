@@ -97,7 +97,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:oxlint" = "1.98.0"
 "npm:prettier" = "3.10.3"
 "npm:pyright" = "1.1.414"
-"npm:t3" = "0.1.16"
+"npm:t3" = "0.1.17"
 "npm:typescript-language-server" = "6.1.0"
 "npm:vim-language-server" = "2.3.1"
 "npm:vscode-langservers-extracted" = "4.10.0"

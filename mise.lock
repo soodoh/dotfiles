@@ -1764,7 +1764,7 @@ version = "1.1.414"
 backend = "npm:pyright"
 
 [[tools."npm:t3"]]
-version = "0.1.16"
+version = "0.1.17"
 backend = "npm:t3"
 
 [[tools."npm:typescript-language-server"]]
