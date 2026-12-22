@@ -427,6 +427,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "bun run db:check",
       "bun run typecheck",
       "bun run test:run",
+      "bun run test:smoke",
     ],
     extraElevatedPaths: [],
   },
