@@ -1083,7 +1083,12 @@ process.exitCode = reply.exitCode;
     const crop = blocks.find((b) => b.includes("-vf crop="))!;
 
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "png-brief-"));
-    const run = (script: string) => execFileSync("bash", ["-c", script], { cwd: repo, encoding: "utf8", stdio: "pipe" });
+    const run = (script: string) => execFileSync("bash", ["-c", script], {
+        cwd: repo,
+        encoding: "utf8",
+        stdio: "pipe",
+        env: { ...process.env, TMPDIR: repo }, // the commands' `mktemp -d` output goes with the repo
+      });
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
@@ -1134,7 +1139,6 @@ process.exitCode = reply.exitCode;
         encoding: "utf8",
       });
       assert.equal(size.trim(), "58,40");
-      fs.rmSync(path.dirname(out), { recursive: true, force: true });
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
