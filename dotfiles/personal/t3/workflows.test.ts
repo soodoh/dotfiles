@@ -54,6 +54,7 @@ import {
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
   extractLinkedIssueNumbers,
+  extractReferencedNumbers,
   extractWorkflowPrIssueNumbers,
   findBlockedPublishArtifacts,
   findRecentMergeClosingIssue,
@@ -1207,6 +1208,9 @@ process.exitCode = reply.exitCode;
     );
 
     // Without a linked issue the description is the whole spec, so it stays unqualified.
+    const dependenciesOnly = buildReviewBrief(policy, pr, ["README.md"], "#### Unmerged dependencies\n- #38: Terms (OPEN)", false);
+    assert.ok(!dependenciesOnly.includes(note), "no linked issue to call the spec");
+
     const unlinked = buildReviewBrief(policy, pr, ["README.md"], "", false);
     assert.ok(unlinked.endsWith("\n\n### PR Description\nAdds migration 0047."));
     assert.ok(!unlinked.includes(note));
@@ -1614,6 +1618,22 @@ process.exitCode = reply.exitCode;
     );
   });
 
+  it("collects same-repo issue and PR references from a PR body", () => {
+    const repos = ["soodoh/stead", "soodoh/hame"];
+    const body = [
+      "Records the decisions from [Thread model](https://github.com/soodoh/hame/issues/25#issuecomment-9).",
+      "Builds on https://github.com/soodoh/stead/pull/38 and PRs #39, #40 (#41). Again #25.",
+      "Not this repo: other/repo#1, https://github.com/other/repo/issues/2,",
+      "[#3](https://redirect.github.com/other/repo/issues/3), https://example.com/page#4, &#8203;",
+      "Not references: `#5`, <!-- #6 -->, #7abc, ## 8, \\#10, [section](#11-setup)",
+      "Stacked on #42/#43 and #44-#45.",
+      "```",
+      "#9",
+      "```",
+    ].join("\n");
+    assert.deepEqual(extractReferencedNumbers(body, repos), [25, 38, 39, 40, 41, 42, 43, 44, 45]);
+  });
+
   it("fetches linked issues and comments together via gh issue view and builds review context in pr-lifecycle", async () => {
     const openbudget = getRepoPolicy("openbudget")!;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-gh-stub-"));
@@ -1679,6 +1699,29 @@ const payloads = {
     ]
   }
 };
+for (const [number, kind, state, title, login = "soodoh"] of [
+  [32, "issues", "CLOSED", "Workflow definitions: format and engine"],
+  [38, "pull", "OPEN", "Define thread terms"],
+  [39, "pull", "MERGED", "Already merged"],
+  [41, "issues", "OPEN", "Second referenced"],
+  [42, "issues", "OPEN", "Third referenced"],
+  [43, "issues", "OPEN", "Fourth referenced"],
+  [44, "issues", "OPEN", "Outsider issue", "random-user"],
+  [45, "pull", "OPEN", "Outsider PR", "random-user"],
+]) {
+  payloads[number] = {
+    number, title, state,
+    body: "Body of #" + number + ".",
+    url: "https://github.com/soodoh/stead/" + kind + "/" + number,
+    author: { login },
+    labels: [{ name: "arch-review" }],
+    updatedAt: "2026-12-10T09:00:00Z",
+    createdAt: "2026-12-10T08:30:00Z",
+    comments: [{ id: "c" + number, author: { login: "soodoh" }, body: "## Answer\\nDecision for #" + number + ".",
+      createdAt: "2026-12-10T08:40:00Z", url: "u", isMinimized: false }],
+  };
+}
+if (!payloads[num]) process.exit(1);
 process.stdout.write(JSON.stringify(payloads[num]));
 `,
       { mode: 0o755 },
@@ -1774,6 +1817,54 @@ process.stdout.write(JSON.stringify(payloads[num]));
         const jsonFields = call[call.indexOf("--json") + 1]?.split(",") ?? [];
         assert.ok(jsonFields.includes("comments"), `expected comments in ${call.join(" ")}`);
       }
+
+      // A referenced issue (under the repo's former name) is spec context, but not one the PR closes.
+      const stead = getRepoPolicy("stead")!;
+      const pr = (body: string, author = "soodoh") => ({ number: 40, body, author });
+      const referenced = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [], pr("Records the decision from [x](https://github.com/soodoh/hame/issues/32)")),
+      );
+      assert.match(referenced.context, /^#### #32: Workflow definitions.* referenced \(not closed by this PR\)$/m);
+      assert.match(referenced.context, /Body of #32\./);
+      assert.match(referenced.context, /Decision for #32\./);
+      // Its labels must not steer the merge-time handling of this PR's own issues.
+      assert.deepEqual(referenced.labels, []);
+
+      const dependent = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [298], pr("Closes #298. Needs #38 and #39; see #40, #999.")),
+      );
+      assert.match(dependent.context, /^#### Unmerged dependencies\n- #38: Define thread terms \(OPEN\)$/m);
+      assert.doesNotMatch(dependent.context, /Already merged|Body of #38|#40\b|referenced \(not closed/);
+      assert.match(dependent.context, /Linked but not loaded[^\n]*: #999$/m);
+
+      // Referenced issues have their own cap, so they never crowd out the closed ones.
+      const many = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [298], pr("Closes #298. From #32, #41, #42, #43.")),
+      );
+      assert.match(many.context, /Original #298 body\./);
+      assert.match(many.context, /Body of #42\./);
+      assert.doesNotMatch(many.context, /Body of #43\./);
+      assert.match(many.context, /Linked but not loaded[^\n]*: #43$/m);
+
+      // Anyone can open an issue or PR here, and a mention must not carry their text to an agent.
+      const outsider = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [], pr("Unrelated to #44; after #45. From #32, #41, #42.")),
+      );
+      assert.doesNotMatch(outsider.context, /Outsider|Body of #4[45]|Decision for #4[45]/);
+      assert.match(outsider.context, /^- #45 .*untrusted author.*\(OPEN\)$/m);
+      assert.match(outsider.context, /untrusted author, so not spec\): #44$/m);
+      // The skipped issue takes none of the referenced cap.
+      assert.match(outsider.context, /Body of #42\./);
+
+      // Closed issues over the cap are named rather than silently cut.
+      const overflow = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 41]));
+      assert.match(overflow.context, /Linked but not loaded[^\n]*: #41$/m);
+
+      // Renovate bodies quote upstream changelogs, whose numbers are not this repo's.
+      const renovate = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [], pr("Release notes: fixes a crash (#32)", "app/renovate")),
+      );
+      assert.equal(renovate.context, "");
     } finally {
       process.env.PATH = previousPath;
       g.Effect = previousEffect;
