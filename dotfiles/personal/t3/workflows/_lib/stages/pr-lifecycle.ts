@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   maybeStartArchReviewIfDue,
   recordArchReviewMergeEvent,
@@ -18,9 +21,11 @@ import {
 } from "../config.ts";
 import {
   deliverFollowUps,
-  type FollowUp,
   FollowUpsSchema,
   isAwaitingFollowUps,
+  listRecordedNewIssues,
+  NewIssuesSchema,
+  type OutOfScopeFindings,
   saveFollowUps,
 } from "../follow-ups.ts";
 import {
@@ -53,10 +58,14 @@ import {
   listPrComments,
   listRecentMergedPrs,
   mergePrAtHead,
+  parentSpecDirFor,
   prepareReviewWorktree,
   pushAndCreatePr,
   rerunAbandonedChecks,
+  type ReviewParentSpecs,
   tryGetIssueRelations,
+  tryGetParentSpecStatus,
+  tryViewIssueWithComments,
   tryViewPr,
   viewIssue,
   viewIssueWithComments,
@@ -73,6 +82,7 @@ import {
   buildReviewBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  formatParentSpec,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
@@ -267,6 +277,58 @@ type MergeResult =
   | { readonly outcome: "next_round" };
 
 /**
+ * Writes the parent spec of each linked issue beside the review worktree. A parent spec is too long
+ * to inline, and review sub-agents have no shell to fetch it. A failed lookup is reported as a gap.
+ */
+function writeParentSpecsForReview(
+  policy: RepoPolicy,
+  linkedNumbers: ReadonlyArray<number>,
+  worktreePath: string,
+): T3WorkflowTypes.Effect<ReviewParentSpecs> {
+  return Effect.gen(function* () {
+    const parents = new Set<number>();
+    const gaps: string[] = [];
+    for (const num of linkedNumbers.slice(0, 3)) {
+      const parent = yield* tryGetParentSpecStatus(policy.repo, num);
+      let parentNumber = parent?.number;
+      if (parentNumber === undefined) {
+        const issue = yield* tryViewIssueWithComments(policy.repo, num);
+        parentNumber = (issue && extractParentSpecNumber(issue.body)) ?? undefined;
+        // `null` is a definite "no parent"; a failed read of either source is not.
+        if (parentNumber === undefined && (parent === undefined || !issue)) {
+          gaps.push(`The parent spec of #${num} could not be looked up.`);
+        }
+      }
+      // Written even when the PR closes it too: the inlined copy can drop its continuations.
+      if (parentNumber !== undefined) parents.add(parentNumber);
+    }
+
+    const dir = parentSpecDirFor(worktreePath);
+    yield* Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const files: Array<{ number: number; path: string }> = [];
+    for (const number of parents) {
+      const spec = yield* tryViewIssueWithComments(policy.repo, number);
+      if (!spec) {
+        gaps.push(`Parent spec #${number} could not be loaded.`);
+        continue;
+      }
+      // Any ticket author can name a spec in the body. `spec:split` marks one that was trusted.
+      if (!isTrustedIssueAuthor(spec, policy) && !spec.labels.includes(WORKFLOW_LABELS.specSplit)) {
+        gaps.push(`Parent spec #${number} was not loaded: its author is not trusted.`);
+        continue;
+      }
+      const file = path.join(dir, `${number}.md`);
+      yield* Effect.sync(() => {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(file, formatParentSpec(policy, spec));
+      });
+      files.push({ number, path: file });
+    }
+    return { files, gaps };
+  });
+}
+
+/**
  * Version 2 waits for every head check to settle before review and before merge. Version 3 also
  * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
  * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
@@ -365,6 +427,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     recommendedOption: Schema.optional(Schema.String),
     /** Facts other open tickets need, posted on them when the PR merges. */
     followUps: Schema.optional(FollowUpsSchema()),
+    /** Existing defects no ticket covers, filed as issues when the PR merges. */
+    newIssues: Schema.optional(NewIssuesSchema()),
   });
 
   const DispositionStatusSchema = Schema.Literals(["fixed", "disputed", "out_of_scope"]);
@@ -416,6 +480,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     baseRubricDir: Schema.optional(Schema.String),
     baseRubricFiles: Schema.optional(Schema.Array(Schema.String)),
     baseRubricIndex: Schema.optional(Schema.String),
+    parentSpecs: Schema.optional(
+      Schema.Struct({
+        files: Schema.Array(Schema.Struct({ number: Schema.Number, path: Schema.String })),
+        gaps: Schema.Array(Schema.String),
+      }),
+    ),
   });
 
   const ReviewCiCheckSchema = Schema.Struct({
@@ -443,8 +513,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         Schema.Struct({ id: Schema.String, status: DispositionStatusSchema, evidence: Schema.String }),
       ),
     ),
-    /** As in `ReviewOutcomeSchema`. */
+    /** Both as in `ReviewOutcomeSchema`. */
     followUps: Schema.optional(FollowUpsSchema()),
+    newIssues: Schema.optional(NewIssuesSchema()),
   });
 
   const LastPassSchema = Schema.Struct({
@@ -659,22 +730,30 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         });
 
       /**
-       * Keeps an agent's follow-ups until the PR merges. An external author's diff could steer what
-       * its reviewer writes, and a handoff is posted from the trusted account, so those are dropped.
+       * Keeps an agent's follow-ups and new issues until the PR merges. An external author's diff could
+       * steer what its reviewer writes, and both are posted from the trusted account, so those are dropped.
        */
       const keepFollowUps = (
         source: string,
         stage: "fix" | "review",
-        followUps: ReadonlyArray<FollowUp> | undefined,
+        found: OutOfScopeFindings,
       ) =>
         Effect.gen(function* () {
-          if (!followUps || followUps.length === 0 || (!trustedAuthor && !renovateAuthor)) return;
+          if (!trustedAuthor && !renovateAuthor) return;
+          if (!found.followUps?.length && !found.newIssues?.length) return;
           yield* step(
             `save-follow-ups-${source}`,
             { returns: Schema.Void },
-            saveFollowUps(policy, pr.number, stage, followUps),
+            saveFollowUps(policy, pr.number, stage, found),
           );
         });
+
+      const loadRecordedNewIssues = (source: string) =>
+        step(
+          `load-recorded-new-issues-${source}`,
+          { returns: Schema.Array(Schema.String) },
+          listRecordedNewIssues(policy, pr.number),
+        );
 
       const prRef = { project: policy.projectPath, url: pr.url };
       const passStoreKey = `pr-pass/${policy.id}/${pr.number}`;
@@ -1074,6 +1153,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
           const conflictDetails =
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
+          const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
           const conflictFix = yield* withCodingSlot(
             policy.id,
             runFixAgent({
@@ -1082,7 +1162,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
               branchSlug: `pr-${pr.number}-conflict-${round}`,
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
-              brief: buildFixBrief(policy, pr, "conflict", conflictDetails),
+              brief: buildFixBrief(policy, pr, "conflict", conflictDetails, { recordedNewIssues }),
             }),
           );
 
@@ -1119,7 +1199,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
-          yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value.followUps);
+          yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value);
           continue;
         }
 
@@ -1183,6 +1263,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           yield* saveFixBudget(`save-fix-budget-ci-${round}`);
           const ciFixDetails = ciOperatorNote ? `${ciDetails}\n\nOperator note: ${ciOperatorNote}` : ciDetails;
           ciOperatorNote = "";
+          const recordedNewIssues = yield* loadRecordedNewIssues(`ci-${round}`);
           const ciFix = yield* withCodingSlot(
             policy.id,
             runFixAgent({
@@ -1191,7 +1272,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               seed: `${policy.repo}#${pr.number}:ci:${round}`,
               branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
               title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
-              brief: buildFixBrief(policy, pr, "ci", ciFixDetails),
+              brief: buildFixBrief(policy, pr, "ci", ciFixDetails, { recordedNewIssues }),
             }),
           );
 
@@ -1228,7 +1309,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
-          yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value.followUps);
+          yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
 
           yield* step(
             `note-ci-fix-${round}`,
@@ -1336,6 +1417,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           } else {
             const reviewNumber = (ledgerBefore?.reviews ?? 0) + 1;
             const preferredReviewer = PROVIDER_ROUTE_IDS.find((id) => id === ledgerBefore?.reviewerProvider);
+            const recordedNewIssues = yield* loadRecordedNewIssues(`review-${round}`);
             const runReview = (suffix: string, seed: string) =>
               within(
                 "agent-pool:review",
@@ -1344,10 +1426,19 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   const reviewWorktree = yield* step(
                     `prepare-review-worktree-${round}${suffix}`,
                     { returns: ReviewWorktreeSchema },
-                    prepareReviewWorktree(policy, pr, {
-                      runId: run.id,
-                      round,
-                      expectedHeadSha: inspection.headSha,
+                    // Loaded in this step: a new one would break the replay of in-flight runs.
+                    Effect.gen(function* () {
+                      const worktree = yield* prepareReviewWorktree(policy, pr, {
+                        runId: run.id,
+                        round,
+                        expectedHeadSha: inspection.headSha,
+                      });
+                      const parentSpecs = yield* writeParentSpecsForReview(
+                        policy,
+                        linkedNumbers,
+                        worktree.worktreePath,
+                      );
+                      return { ...worktree, parentSpecs };
                     }),
                   );
 
@@ -1380,6 +1471,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                             : undefined,
                         history: { reviewNumber, ledger: ledgerBefore },
                         ciChecks,
+                        recordedNewIssues,
+                        parentSpecs: reviewWorktree.parentSpecs,
                       },
                     ),
                     returns: ReviewOutcomeSchema,
@@ -1471,6 +1564,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             });
             ledger = updatedLedger;
 
+            // Before the ledger is saved: a new run on this head reuses the saved review, which carries
+            // neither of these.
+            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value);
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },
@@ -1505,7 +1601,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 fixRounds: ciFixesUsed + reviewFixesUsed,
               }),
             );
-            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value.followUps);
           }
         }
 
@@ -1581,6 +1676,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               .join("\n\n");
             const reviewFixDetails = `${reviewSummary}\n\n${findingsText}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
+            const recordedNewIssues = yield* loadRecordedNewIssues(`review-fix-${round}`);
             const reviewFix = yield* withCodingSlot(
               policy.id,
               runFixAgent({
@@ -1592,6 +1688,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 brief: buildFixBrief(policy, pr, "review", reviewFixDetails, {
                   linkedIssueContext,
                   ownerPrComments: reviewOwnerComments,
+                  recordedNewIssues,
                 }),
                 fresh: freshStrongFix,
               }),
@@ -1640,7 +1737,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
-            yield* keepFollowUps(`review-fix-${round}`, "fix", reviewFix.value.followUps);
+            yield* keepFollowUps(`review-fix-${round}`, "fix", reviewFix.value);
             continue;
           }
         }
@@ -1734,6 +1831,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return yield* stop("cannot run unattended fix on external PR");
             }
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
+            const recordedNewIssues = yield* loadRecordedNewIssues(`owner-fix-${round}`);
             const ownerFix = yield* withCodingSlot(
               policy.id,
               runFixAgent({
@@ -1745,6 +1843,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 brief: buildFixBrief(policy, pr, "owner", mergeDecision.value.reason, {
                   linkedIssueContext,
                   ownerPrComments: ownerFixComments,
+                  recordedNewIssues,
                 }),
               }),
             );
@@ -1796,7 +1895,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
-            yield* keepFollowUps(`owner-fix-${round}`, "fix", ownerFix.value.followUps);
+            yield* keepFollowUps(`owner-fix-${round}`, "fix", ownerFix.value);
             maxTotalLoops++;
             continue;
           }
