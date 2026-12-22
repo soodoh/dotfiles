@@ -452,6 +452,17 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "bun run test:run",
       "bun run test:smoke",
     ],
+    visualTesting: {
+      compareCommands: [
+        "bash apps/web/scripts/visual-test.sh components",
+        "bash apps/web/scripts/visual-test.sh app",
+      ],
+      updateHint: "bash apps/web/scripts/visual-test.sh {components|app} --update <filter>",
+      referencePaths: [
+        "apps/web/visual/components/__screenshots__/",
+        "apps/web/e2e/visual/__screenshots__/",
+      ],
+    },
     extraElevatedPaths: [],
     reviewRubricPaths: [
       "apps/web/TESTING.md",
