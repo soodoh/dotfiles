@@ -4474,6 +4474,8 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
   mergeRefusals?: Record<string, string>;
+  /** Rows the next `gh pr checks` reads of a PR return, one entry each, before `prChecks` applies. */
+  nextPrChecks?: Record<string, Array<Array<{ name: string; state: string; bucket: string }>>>;
   /** `gh pr checks` rows per PR; a PR with no entry has one passing check. */
   prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
   /** Actions job ids GitHub abandoned without a runner. */
@@ -4782,7 +4784,11 @@ if (args[0] === "pr" && args[1] === "merge") {
 
 if (args[0] === "pr" && args[1] === "checks") {
   save();
-  const rows = (state.prChecks || {})[String(args[2])] ?? [{ name: "ci", state: "SUCCESS", bucket: "pass" }];
+  const queued = (state.nextPrChecks || {})[String(args[2])];
+  const rows = queued && queued.length > 0
+    ? queued.shift()
+    : (state.prChecks || {})[String(args[2])] ?? [{ name: "ci", state: "SUCCESS", bucket: "pass" }];
+  save();
   process.stdout.write(JSON.stringify(rows));
   process.exit(0);
 }
@@ -8214,20 +8220,21 @@ describe("t3 workflows PR review convergence and budgets", () => {
     );
   });
 
+  const pass = (name: string) => ({ name, state: "SUCCESS", bucket: "pass" });
+  const setChecks = (
+    readGh: () => FakeGhState,
+    writeGh: (next: FakeGhState) => void,
+    checks: NonNullable<FakeGhState["prChecks"]>[string],
+  ) => {
+    const state = readGh();
+    state.prChecks = { "650": checks };
+    writeGh(state);
+  };
+
   describe("settling head checks", () => {
-    const pass = (name: string) => ({ name, state: "SUCCESS", bucket: "pass" });
     const queued = (name: string) => ({ name, state: "QUEUED", bucket: "pending" });
     const mergeCount = (state: FakeGhState) =>
       state.calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge").length;
-    const setChecks = (
-      readGh: () => FakeGhState,
-      writeGh: (next: FakeGhState) => void,
-      checks: NonNullable<FakeGhState["prChecks"]>[string],
-    ) => {
-      const state = readGh();
-      state.prChecks = { "650": checks };
-      writeGh(state);
-    };
 
     it("starts no review until a queued check finishes, and lists every finished check in the review brief", async () => {
       const sleeps: string[] = [];
@@ -8534,7 +8541,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
   });
 
   describe("never merging over a failed check", () => {
-    const pass = (name: string) => ({ name, state: "SUCCESS", bucket: "pass" });
     const fail = (name: string) => ({ name, state: "FAILURE", bucket: "fail" });
     const cancelled = (name: string) => ({ name, state: "CANCELLED", bucket: "cancel" });
     const pending = (name: string) => ({ name, state: "IN_PROGRESS", bucket: "pending" });
@@ -8551,6 +8557,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly ciBudgetSpent?: boolean;
       readonly refuseMerge?: Checks;
       readonly duringStalledWait?: Checks;
+      /** Runs on each merge gate's checks wait; returns the standing's PR state. */
+      readonly atMergeGate?: (state: FakeGhState) => "open" | "merged";
       readonly answer?: (ask: Ask, setChecks: (checks: Checks) => void) => string | undefined;
     }) => {
       const agents: string[] = [];
@@ -8558,6 +8566,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       let outcome = "";
       let merges = 0;
       let merged = false;
+      let waits = 0;
       await withFakeWorkflowHarness(
         emptyGh({}),
         {
@@ -8568,16 +8577,18 @@ describe("t3 workflows PR review convergence and budgets", () => {
               state.prChecks = { "650": scenario.duringStalledWait };
               writeGh(state);
             }
-            return { state: "open", checks: "passing", mergeability: "mergeable" };
+            let prState = "open";
+            // With a passing review, every second wait is a merge gate.
+            if (scenario.atMergeGate && ++waits % 2 === 0) {
+              prState = scenario.atMergeGate(state);
+              writeGh(state);
+            }
+            return { state: prState, checks: "passing", mergeability: "mergeable" };
           },
           onAgentTry: (name, _opts, readGh, writeGh) => {
             agents.push(name);
             if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
-            if (scenario.duringReview) {
-              const state = readGh();
-              state.prChecks = { "650": scenario.duringReview };
-              writeGh(state);
-            }
+            if (scenario.duringReview) setChecks(readGh, writeGh, scenario.duringReview);
             return {
               outcome: "done",
               value: { verdict: scenario.verdict ?? "pass", summary: "Reviewed.", findings: [], runNotes: "" },
@@ -8589,11 +8600,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             asks.push(ask);
             // A lifecycle that never stops asking fails the test instead of hanging it.
             assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
-            const choice = scenario.answer?.(ask, (checks) => {
-              const state = readGh();
-              state.prChecks = { "650": checks };
-              writeGh(state);
-            });
+            const choice = scenario.answer?.(ask, (checks) => setChecks(readGh, writeGh, checks));
             return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
           },
         },
@@ -8684,6 +8691,40 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.ok(fixes(auto.agents).length > 0, auto.agents.join(","));
     });
 
+    it("waits a bounded number of rounds for a check that starts just before the merge, then asks", async () => {
+      // The settle gate reads passing checks and the read in the merging step finds one running.
+      const startsAfterGate = (state: FakeGhState) => {
+        state.nextPrChecks = { "650": [[pass("CI gate")], [pending("CI gate")]] };
+        return "open" as const;
+      };
+      let gates = 0;
+      const once = await drive({
+        atMergeGate: (state) => (++gates === 1 ? startsAfterGate(state) : "open"),
+      });
+      assert.equal(once.outcome, "completed");
+      assert.equal(once.merges, 1);
+      assert.deepEqual(once.agents, ["review-1"]);
+      assert.deepEqual(once.askNames, []);
+
+      const always = await drive({ atMergeGate: startsAfterGate });
+      assert.equal(always.merges, 0);
+      assert.deepEqual(always.askNames, ["escalate-merge-3-1"]);
+      assert.match(always.asks[0]!.title, /Checks are still running: CI gate/);
+    });
+
+    it("cleans up a PR that turns out to be merged despite a failed check", async () => {
+      const run = await drive({
+        atMergeGate: (state) => {
+          state.prs!["650"]!.state = "MERGED";
+          state.prChecks = { "650": [fail("CI gate")] };
+          return "merged";
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.equal(run.merges, 0);
+      assert.deepEqual(run.agents, ["review-1"]);
+    });
+
     const failedDuringReview = [pass("Typecheck"), fail("CI gate"), cancelled("Visual / app")];
 
     it("names failed checks in the merge ask and merges over them only on the explicit override", async () => {
@@ -8700,6 +8741,20 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.match(JSON.stringify(ask!.data.failedChecks), /CI gate.*Visual \/ app/);
       assert.equal(run.outcome, "completed");
       assert.equal(run.merges, 1);
+      assert.deepEqual(run.agents, ["review-1"]);
+    });
+
+    it("keeps the override through an operator's retry of a refused merge", async () => {
+      const run = await drive({
+        verdict: "human",
+        duringReview: failedDuringReview,
+        refuseMerge: failedDuringReview,
+        answer: (ask) =>
+          ask.name === "approve-merge-1" ? "merge_failed_checks" : ask.name === "escalate-merge-1-1" ? "retry" : undefined,
+      });
+      // The fake GitHub refuses both merge calls, so the second one is the retry over the same failures.
+      assert.deepEqual(run.askNames, ["approve-merge-1", "escalate-merge-1-1", "escalate-merge-1-2"]);
+      assert.equal(run.merges, 2);
       assert.deepEqual(run.agents, ["review-1"]);
     });
 

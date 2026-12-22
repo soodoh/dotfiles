@@ -1641,6 +1641,13 @@ export function failedCheckNames(checks: ReadonlyArray<ReviewCiCheck>): Readonly
   return [...new Set(checks.filter(isFailedCheck).map((check) => check.name))];
 }
 
+function uncoveredFailures(
+  failed: ReadonlyArray<string>,
+  overridden: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  return failed.filter((name) => !overridden.includes(name));
+}
+
 export interface MergeBlocker {
   readonly kind: "failing" | "pending" | "unreadable";
   readonly names: ReadonlyArray<string>;
@@ -1656,7 +1663,7 @@ export function findMergeBlocker(
   overridden: ReadonlyArray<string> = [],
 ): MergeBlocker | null {
   if (checks.length === 0) return { kind: "unreadable", names: [] };
-  const failed = failedCheckNames(checks).filter((name) => !overridden.includes(name));
+  const failed = uncoveredFailures(failedCheckNames(checks), overridden);
   if (failed.length > 0) return { kind: "failing", names: failed };
   const pending = checks.filter(isPendingCheck).map((check) => check.name);
   return pending.length > 0 ? { kind: "pending", names: pending } : null;
@@ -1679,9 +1686,10 @@ export function assessHeadChecks(
   overridden: ReadonlyArray<string> = [],
 ): HeadChecksAssessment {
   const failed = failedCheckNames(checks);
-  // A failing standing is excused only when the override names every failed check it can stand for.
-  const excused = failed.length > 0 && failed.every((name) => overridden.includes(name));
-  if (!excused && (standing === "failing" || failed.length > 0)) return "failing";
+  // A failing standing with no failed check listed cannot be covered by an override.
+  if (uncoveredFailures(failed, overridden).length > 0 || (standing === "failing" && failed.length === 0)) {
+    return "failing";
+  }
   if (standing === "pending" || checks.some(isPendingCheck)) return "pending";
   if (standing === "none" && checks.length === 0 && registrationOpen) return "registering";
   return "settled";

@@ -230,6 +230,8 @@ export function loadLinkedIssuesForReview(
 
 /** Automatic merge retries per round after a refusal from pending or abandoned checks. */
 export const MAX_STALLED_CHECK_RETRIES = 2;
+/** Extra rounds per run for checks that start between the settle gate and the merge. */
+const MAX_PENDING_MERGE_ROUNDS = 2;
 
 type MergeResult =
   | { readonly outcome: "merged" }
@@ -787,8 +789,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           return settled;
         });
 
-      // Rounds spent on a check that started between the settle gate and the merge.
-      let pendingAtMerge = 0;
+      let pendingMergeRounds = 0;
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
@@ -1681,7 +1682,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
           /**
            * The only way this round merges. The checks are read inside the merging step, so every
-           * try, including a step retry or a resumed run, sees them as they stand.
+           * try, including a step retry or a resumed run, sees them as they stand. A `next_round`
+           * result has already raised the loop limit for that round.
            */
           const attemptMerge = (stepName: string) =>
             Effect.gen(function* () {
@@ -1701,8 +1703,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 Effect.gen(function* () {
                   const checks = yield* getHeadChecks(policy.repo, pr.number);
                   const blocker = findMergeBlocker(checks, overriddenChecks);
-                  if (!blocker) yield* merge;
-                  return blocker;
+                  if (!blocker) {
+                    yield* merge;
+                    return null;
+                  }
+                  // An earlier try can have merged and still errored; that merge needs its cleanup.
+                  return (yield* getPrState(policy.repo, pr.number)) === "MERGED" ? null : blocker;
                 }),
               );
               if (attempt.outcome === "failed") {
@@ -1715,7 +1721,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               const waitForPending =
                 blocker.kind === "pending" &&
                 overriddenChecks.length === 0 &&
-                pendingAtMerge++ < MAX_STALLED_CHECK_RETRIES;
+                pendingMergeRounds < MAX_PENDING_MERGE_ROUNDS;
+              if (waitForPending) pendingMergeRounds++;
               if (blocker.kind === "failing" || waitForPending) {
                 maxTotalLoops++;
                 return { outcome: "next_round" } satisfies MergeResult;
