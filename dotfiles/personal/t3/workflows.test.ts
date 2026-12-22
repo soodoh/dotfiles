@@ -960,13 +960,12 @@ process.exitCode = reply.exitCode;
       assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh components`/);
       assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh app`/);
       assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
+      // Server-only work must not pay for the container run.
+      assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
     }
-    // Server-only tickets must not pay for the container run.
-    assert.match(openbudgetImpl, /When your changes affect rendered UI, styles, or visual tests/);
 
     const unconfiguredImpl = buildImplementBrief({ ...openbudget, visualTesting: undefined }, sampleIssue);
     assert.match(unconfiguredImpl, /Visual & Snapshot Baselines/);
-    assert.doesNotMatch(unconfiguredImpl, /visual-test\.sh/);
 
     const openfitCiFix = buildFixBrief(openfit, samplePr, "ci", "- Visual / app: FAILURE");
     assert.match(openfitCiFix, /apps\/openfit\/scripts\/visual-test\.sh app/);

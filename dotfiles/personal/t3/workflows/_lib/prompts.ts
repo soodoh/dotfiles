@@ -206,7 +206,7 @@ function buildVisualTestingGuidance(
     const triggerNote =
       stage === "implement"
         ? "When your changes affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:"
-        : "When a visual/snapshot CI check failed (or your fix changes rendered UI), run the visual compare checks in the foreground:";
+        : "When a visual/snapshot CI check failed, or your changes (including a base-branch merge) affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:";
 
     return `
 ### Visual Regression & Screenshot Baselines
