@@ -17,6 +17,7 @@ import {
 } from "../config.ts";
 import {
   addPrLabelsBestEffort,
+  assessHeadChecks,
   checkPrePublishGuards,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
@@ -32,7 +33,9 @@ import {
   getPrMergeCommitSha,
   getPrState,
   inspectPrDiff,
+  type HeadChecksAssessment,
   isCommitOnRemoteBranch,
+  isPendingCheck,
   isPrDiffEmpty,
   listOpenIssues,
   listPrComments,
@@ -90,6 +93,12 @@ import {
 import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
 export type EscalationKind = "conflict" | "ci" | "review" | "merge";
+
+/** Polls (20s each) for checks to register on a head before a repo with none counts as having no CI. */
+const CHECKS_REGISTRATION_POLLS = 6;
+/** Durable sleeps between re-checks when the checks wait returns while a check is still unfinished. */
+const CHECKS_SETTLE_POLLS = 30;
+const CHECKS_SETTLE_SLEEP = "3 minutes";
 
 /**
  * One line for an ask title from a failed `gh pr merge`: GitHub's own refusal, without the command
@@ -209,8 +218,22 @@ export function loadLinkedIssuesForReview(
 }
 
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store, pullRequests } =
-    T3;
+  const {
+    workflow,
+    step,
+    ask,
+    within,
+    title,
+    tags,
+    subject,
+    stop,
+    skip,
+    start,
+    runs,
+    store,
+    pullRequests,
+    sleep,
+  } = T3;
 
   const PrSnapshotSchema = Schema.Struct({
     number: Schema.Number,
@@ -612,6 +635,62 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         return step(name, { returns: Schema.Void }, store.entry(fixBudgetKey, FixBudgetSchema).set(budget));
       };
 
+      /**
+       * Waits until every check on the PR's head has reached a terminal state, so review and merge
+       * never rely on CI that is still queued or running. A failing or cancelled check, a conflict,
+       * or a PR that is no longer open ends the wait early for the caller to route. Only a new head
+       * (`awaitRegistration`) waits for checks to register; by the merge gate none means no CI. `label` keeps
+       * step names distinct per call site and poll, so a replayed run reads its own journal.
+       */
+      const settleChecks = (label: string, awaitRegistration: boolean) =>
+        Effect.gen(function* () {
+          let registrationPolls = 0;
+          for (let poll = 0; ; poll++) {
+            const waited = yield* pullRequests.wait(
+              poll === 0 ? `wait-checks-${label}` : `wait-checks-${label}-${poll}`,
+              prRef,
+              { until: "checks", timeout: "90 minutes" },
+            );
+            if (Option.isNone(waited)) {
+              return yield* stop(`timed out waiting for CI checks on PR #${pr.number}`);
+            }
+            const standing = waited.value;
+            if (
+              standing.state !== "open" ||
+              standing.mergeability === "conflicting" ||
+              pr.mergeable === "CONFLICTING"
+            ) {
+              return { standing, assessment: "settled" as HeadChecksAssessment };
+            }
+
+            const headChecks = yield* step(
+              `read-settle-checks-${label}-${poll}`,
+              { returns: Schema.Array(ReviewCiCheckSchema) },
+              getHeadChecks(policy.repo, pr.number),
+            );
+            const assessment = assessHeadChecks(
+              standing.checks,
+              headChecks,
+              awaitRegistration && registrationPolls < CHECKS_REGISTRATION_POLLS,
+            );
+            if (assessment === "settled" || assessment === "failing") return { standing, assessment };
+
+            if (poll >= CHECKS_SETTLE_POLLS) {
+              return yield* stop(`CI checks on PR #${pr.number} were still ${assessment} after waiting`);
+            }
+            if (assessment === "registering") {
+              registrationPolls++;
+              yield* step(
+                `await-checks-registration-${label}-${poll}`,
+                { returns: Schema.Void },
+                waitForChecksRegistration(),
+              );
+            } else {
+              yield* sleep(`checks-pending-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
+            }
+          }
+        });
+
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
           pr = yield* step(
@@ -719,15 +798,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
-        const standingOpt = yield* pullRequests.wait(`wait-checks-${round}`, prRef, {
-          until: "checks",
-          timeout: "90 minutes",
-        });
-
-        if (Option.isNone(standingOpt)) {
-          return yield* stop(`timed out waiting for CI checks on PR #${pr.number}`);
-        }
-        const standing = standingOpt.value;
+        const { standing, assessment: checksAssessment } = yield* settleChecks(`${round}`, true);
         if (standing.state !== "open") {
           return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
         }
@@ -816,7 +887,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         }
 
         // 3. Handle failing CI checks.
-        if (standing.checks === "failing") {
+        if (standing.checks === "failing" || checksAssessment === "failing") {
           const ciDetails = yield* step(
             `read-failed-checks-${round}`,
             { returns: Schema.String },
@@ -1470,6 +1541,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           if (beforeMerge.headSha !== inspection.headSha) {
             return yield* stopHeadMoved(beforeMerge.headSha, "after review");
           }
+          // Checks can start or re-queue while a human weighs the merge ask; never merge on them.
+          const gate = yield* settleChecks(`merge-${round}`, false);
+          if (gate.assessment === "failing") {
+            maxTotalLoops++;
+            continue;
+          }
           const mergeAttempt = yield* step.try(
             `merge-pr-${round}`,
             { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
@@ -1491,6 +1568,20 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                 return yield* stopHeadMoved(afterMergeErr.headRefOid, "during merge");
               }
               if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
+                continue;
+              }
+              // GitHub refuses a merge while required checks are pending: wait for them in the next
+              // round (its review is cached for this head) instead of asking a human.
+              const refusedWhilePending = yield* step(
+                `read-refusal-checks-${round}`,
+                { returns: Schema.Boolean },
+                Effect.gen(function* () {
+                  const checks = yield* getHeadChecks(policy.repo, pr.number);
+                  return checks.some(isPendingCheck);
+                }),
+              );
+              if (refusedWhilePending) {
+                maxTotalLoops++;
                 continue;
               }
               // Any other refusal (a ruleset or branch-protection requirement, a GitHub outage) needs

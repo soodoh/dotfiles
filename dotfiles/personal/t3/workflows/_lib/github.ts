@@ -1537,6 +1537,47 @@ export function getHeadChecks(
   });
 }
 
+const PENDING_CHECK_STATES = new Set([
+  "QUEUED",
+  "IN_PROGRESS",
+  "PENDING",
+  "WAITING",
+  "REQUESTED",
+  "EXPECTED",
+]);
+
+/** Whether a check has not reached a terminal state (queued, running, or waiting to start). */
+export function isPendingCheck(check: ReviewCiCheck): boolean {
+  if (check.bucket !== undefined && check.bucket !== "") return check.bucket === "pending";
+  return PENDING_CHECK_STATES.has(check.state.toUpperCase());
+}
+
+/** Whether a check ended in a state that blocks merging: it failed or was cancelled. */
+export function isFailedCheck(check: ReviewCiCheck): boolean {
+  return check.bucket === "fail" || check.bucket === "cancel";
+}
+
+/**
+ * Where a PR head's checks stand before review or merge:
+ * - `failing`: a check failed or was cancelled (route to the CI fix, even while others still run);
+ * - `pending`: a check is still queued or running, so CI results cannot be relied on yet;
+ * - `registering`: no check has registered on a new head, and `registrationOpen` says to keep
+ *   waiting for them; once that window closes a repo with no CI counts as `settled`;
+ * - `settled`: every registered check reached a terminal state.
+ */
+export type HeadChecksAssessment = "failing" | "pending" | "registering" | "settled";
+
+export function assessHeadChecks(
+  standing: "passing" | "failing" | "pending" | "none",
+  checks: ReadonlyArray<ReviewCiCheck>,
+  registrationOpen: boolean,
+): HeadChecksAssessment {
+  if (standing === "failing" || checks.some(isFailedCheck)) return "failing";
+  if (standing === "pending" || checks.some(isPendingCheck)) return "pending";
+  if (standing === "none" && checks.length === 0 && registrationOpen) return "registering";
+  return "settled";
+}
+
 export function getFailedChecksSummary(
   repo: string,
   prNumber: number,

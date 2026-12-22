@@ -43,6 +43,7 @@ import {
   REVIEW_RUBRIC_DOCS,
 } from "./workflows/_lib/config.ts";
 import {
+  assessHeadChecks,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
   extractClosingIssueNumbers,
@@ -1003,6 +1004,32 @@ describe("t3 workflows config & guardrails", () => {
     assert.doesNotMatch(without, /### CI Checks/);
     const empty = buildReviewBrief(policy, pr, ["README.md"], "", false, pr.headRefOid, { ciChecks: [] });
     assert.doesNotMatch(empty, /### CI Checks/);
+  });
+
+  it("holds review and merge until every head check is terminal, and does not hang repos without CI", () => {
+    const check = (name: string, state: string, bucket?: string) => ({ name, state, ...(bucket ? { bucket } : {}) });
+    // The stead evidence: Lint and Supply chain done, both Test jobs and the CI gate not yet.
+    const midRun = [
+      check("Lint", "SUCCESS", "pass"),
+      check("Supply chain", "SUCCESS", "pass"),
+      check("Test (ubuntu-latest)", "IN_PROGRESS", "pending"),
+      check("Test (macos-latest)", "QUEUED", "pending"),
+      check("CI gate", "PENDING", "pending"),
+    ];
+    assert.equal(assessHeadChecks("passing", midRun, false), "pending");
+    assert.equal(assessHeadChecks("pending", [], false), "pending");
+    // A check without a bucket is judged by its state.
+    assert.equal(assessHeadChecks("passing", [check("Test", "QUEUED")], false), "pending");
+    assert.equal(assessHeadChecks("passing", [check("Test", "SUCCESS", "pass")], false), "settled");
+    // A failed or cancelled check routes to the CI fix even while others still run.
+    assert.equal(assessHeadChecks("pending", [...midRun, check("Lint", "FAILURE", "fail")], false), "failing");
+    assert.equal(assessHeadChecks("pending", [check("Test", "CANCELLED", "cancel")], false), "failing");
+    assert.equal(assessHeadChecks("failing", [], false), "failing");
+    // A brand-new head has no checks yet: wait for them to register, but only for a bounded window.
+    assert.equal(assessHeadChecks("none", [], true), "registering");
+    assert.equal(assessHeadChecks("none", [], false), "settled");
+    // `gh` failing to list checks must not stall a PR the wait already reports as passing.
+    assert.equal(assessHeadChecks("passing", [], true), "settled");
   });
 
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
@@ -3670,6 +3697,7 @@ describe("t3 workflows writable worktree provisioning", () => {
           prHeadOid: driftedPrSha,
         }),
       );
+      fs.writeFileSync(path.join(tmpRoot, "checks-mode"), "failing");
       const fakeBinDir = path.join(tmpRoot, "bin");
       fs.mkdirSync(fakeBinDir, { recursive: true });
       const fakeGhPath = path.join(fakeBinDir, "gh");
@@ -3721,7 +3749,9 @@ if (args[0] === "issue" && args[1] === "view") {
     }));
   }
 } else if (args[0] === "pr" && args[1] === "checks") {
-  process.stdout.write(JSON.stringify([{ name: "ci", state: "FAILURE", bucket: "fail" }]));
+  // Lists what the last checks wait reported, as GitHub would.
+  const failing = fs.readFileSync(${JSON.stringify(path.join(tmpRoot, "checks-mode"))}, "utf8") === "failing";
+  process.stdout.write(JSON.stringify([failing ? { name: "ci", state: "FAILURE", bucket: "fail" } : { name: "ci", state: "SUCCESS", bucket: "pass" }]));
 } else if (args[0] === "pr" && args[1] === "create") {
   process.stdout.write("https://github.com/soodoh/openbudget/pull/501\\n");
 }
@@ -3918,6 +3948,7 @@ g.T3 = {
     wait: () => {
       waitRound++;
       const checks = waitRound === 1 ? "failing" : "passing";
+      fs.writeFileSync(${JSON.stringify(path.join(tmpRoot, "checks-mode"))}, checks);
       return {
         [Symbol.iterator]: function* () {
           return { _tag: "Some", value: { state: "open", checks, mergeability: "mergeable", url: "https://github.com/soodoh/openbudget/pull/500" } };
@@ -4047,6 +4078,8 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
   mergeRefusals?: Record<string, string>;
+  /** What `gh pr checks` lists for a PR; unset PRs list nothing, like a gh lookup that failed. */
+  prChecks?: Record<string, Array<{ name: string; state: string; bucket?: string }>>;
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
   /** Issues whose label removals fail while additions still land. */
@@ -4302,6 +4335,13 @@ if (args[0] === "pr" && args[1] === "list") {
     .map(toRawPr);
   save();
   process.stdout.write(JSON.stringify(list));
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "checks") {
+  const checks = (state.prChecks || {})[String(args[2])];
+  save();
+  process.stdout.write(JSON.stringify(checks || {}));
   process.exit(0);
 }
 
@@ -7551,6 +7591,178 @@ describe("t3 workflows PR review convergence and budgets", () => {
         }
       },
     );
+  });
+
+  describe("settling head checks", () => {
+    const pass = (name: string) => ({ name, state: "SUCCESS", bucket: "pass" });
+    const queued = (name: string) => ({ name, state: "QUEUED", bucket: "pending" });
+    const mergeCount = (state: FakeGhState) =>
+      state.calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge").length;
+    const setChecks = (
+      readGh: () => FakeGhState,
+      writeGh: (next: FakeGhState) => void,
+      checks: NonNullable<FakeGhState["prChecks"]>[string],
+    ) => {
+      const state = readGh();
+      state.prChecks = { "650": checks };
+      writeGh(state);
+    };
+
+    it("starts no review until a queued check finishes, and lists every finished check in the review brief", async () => {
+      const sleeps: string[] = [];
+      const reviewBriefs: string[] = [];
+      let checksAtReview: FakeGhState["prChecks"] | undefined;
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          // The wait reports the PR as passing while the macOS job is still queued.
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onSleep: (name, readGh, writeGh) => {
+            sleeps.push(name);
+            if (sleeps.length === 2) {
+              setChecks(readGh, writeGh, [pass("Test (macos-latest)"), pass("CI gate")]);
+            }
+          },
+          onAgentTry: (name, agentOpts, readGh) => {
+            checksAtReview = readGh().prChecks;
+            reviewBriefs.push(String(agentOpts.brief));
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const { publishPrHead } = prRepo(readGh, writeGh);
+          publishPrHead();
+          setChecks(readGh, writeGh, [pass("Lint"), queued("Test (macos-latest)"), queued("CI gate")]);
+
+          const result = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          assert.equal(result.outcome, "completed");
+          assert.deepEqual(sleeps, ["checks-pending-sleep-1-0", "checks-pending-sleep-1-1"]);
+          assert.equal(reviewBriefs.length, 1);
+          assert.ok(checksAtReview!["650"]!.every((c) => c.bucket === "pass"));
+          assert.match(reviewBriefs[0]!, /- Test \(macos-latest\): SUCCESS \(pass\)/);
+          assert.match(reviewBriefs[0]!, /- CI gate: SUCCESS \(pass\)/);
+        },
+      );
+    });
+
+    it("waits for checks that start after review before merging, instead of escalating a refused merge", async () => {
+      const sleeps: string[] = [];
+      let mergesWhenSettled = -1;
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onSleep: (name, readGh, writeGh) => {
+            sleeps.push(name);
+            mergesWhenSettled = mergeCount(readGh());
+            setChecks(readGh, writeGh, [pass("Test (macos-latest)"), pass("CI gate")]);
+          },
+          // A re-run queues a check while the review is running.
+          onAgentTry: (name, _opts, readGh, writeGh) => {
+            setChecks(readGh, writeGh, [pass("Lint"), queued("CI gate")]);
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const { publishPrHead } = prRepo(readGh, writeGh);
+          publishPrHead();
+          setChecks(readGh, writeGh, [pass("Lint"), pass("CI gate")]);
+
+          const result = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          assert.equal(result.outcome, "completed");
+          assert.deepEqual(sleeps, ["checks-pending-sleep-merge-1-0"]);
+          // No merge was attempted while a check was pending; exactly one lands afterwards.
+          assert.equal(mergesWhenSettled, 0);
+          assert.equal(mergeCount(readGh()), 1);
+          assert.equal(readGh().prs!["650"]!.state, "MERGED");
+        },
+      );
+    });
+
+    it("gives a PR whose checks never register a bounded wait, then treats the repo as having no CI", async () => {
+      const origSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
+      try {
+        await withFakeWorkflowHarness(
+          emptyGh({}),
+          {
+            onPrWait: () => ({ state: "open", checks: "none", mergeability: "mergeable" }),
+            onAgentTry: (name) => ({
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            }),
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            const { publishPrHead } = prRepo(readGh, writeGh);
+            publishPrHead();
+
+            const result = await runWorkflow(
+              registerPrLifecycleWorkflow({}),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-1",
+            );
+            assert.equal(result.outcome, "completed");
+            assert.equal(readGh().prs!["650"]!.state, "MERGED");
+            // Six registration polls before review plus one read per wait: a bounded, finite wait.
+            const checkReads = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "checks");
+            assert.ok(checkReads.length >= 7 && checkReads.length <= 12, `${checkReads.length} reads`);
+          },
+        );
+      } finally {
+        globalThis.setTimeout = origSetTimeout;
+      }
+    });
+
+    it("routes a failed check to the CI fix without waiting for the rest to finish", async () => {
+      const launches: string[] = [];
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onSleep: (name) => assert.fail(`unexpected sleep ${name}`),
+          onAgentTry: (name) => {
+            launches.push(name);
+            return { outcome: "failed", reason: "gave up" };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const { publishPrHead } = prRepo(readGh, writeGh);
+          publishPrHead();
+          setChecks(readGh, writeGh, [
+            { name: "Lint", state: "FAILURE", bucket: "fail" },
+            queued("Test (macos-latest)"),
+          ]);
+
+          const result = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          assert.deepEqual(result, { outcome: "stopped", reason: "CI fix failed on round 1" });
+          assert.ok(launches.every((name) => name.startsWith("fix-ci-")), launches.join(","));
+          assert.equal(mergeCount(readGh()), 0);
+        },
+      );
+    });
   });
 });
 
