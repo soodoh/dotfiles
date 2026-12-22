@@ -6,6 +6,7 @@ import {
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
   type RepoPolicy,
+  verificationCommand,
   WORKFLOW_LABELS,
 } from "./config.ts";
 import type {
@@ -177,6 +178,9 @@ ${compareList}
 - If a snapshot/screenshot diff is unintentional or shows a defect, fix the code instead of re-baselining.`;
 }
 
+const TEST_SLOT_NOTE =
+  "- Start every full test suite run through `test-slot.sh` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.";
+
 export function buildImplementBrief(
   policy: RepoPolicy,
   issue: GhIssueSummary,
@@ -189,7 +193,7 @@ export function buildImplementBrief(
 ): string {
   const checks =
     policy.verificationChecks.length > 0
-      ? policy.verificationChecks.map((c) => `- \`${c}\``).join("\n")
+      ? policy.verificationChecks.map((c) => `- \`${verificationCommand(c)}\``).join("\n")
       : "- Run the repository's documented lint/test checks.";
   const visualGuidance = buildVisualTestingGuidance(policy, "implement");
 
@@ -203,6 +207,7 @@ ${readSkill(policy, "implement")}, plus the \`tdd\` skill, to implement this iss
 - **NEVER run \`git push\`, \`gh pr create\`, or \`gh pr merge\`.** The workflow runs deterministic pre-publish guards and pushes/opens the PR for you.
 - Before finishing, run all verification checks in the foreground and make sure they pass:
 ${checks}
+${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - \`prTitle\` is a Conventional Commit whose subject starts with a lowercase verb (\`feat(fx): add Frankfurter rates\`). If the repo has a \`commitlint.config.*\`, check it with \`${PR_TITLE_LINT_COMMAND}\`.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
@@ -741,7 +746,7 @@ export function buildFixBrief(
 ): string {
   const checks =
     policy.verificationChecks.length > 0
-      ? policy.verificationChecks.map((c) => `- \`${c}\``).join("\n")
+      ? policy.verificationChecks.map((c) => `- \`${verificationCommand(c)}\``).join("\n")
       : "- Run relevant repository lint/test checks.";
   const visualGuidance =
     trigger === "ci" || trigger === "review" ? buildVisualTestingGuidance(policy, "fix") : "";
@@ -758,6 +763,7 @@ Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in thi
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}
+${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ### Trigger Details (${trigger})
