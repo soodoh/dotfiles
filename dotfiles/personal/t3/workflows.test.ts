@@ -54,6 +54,7 @@ import {
   findRecentMergeClosingIssue,
   findSupersedingMergedPr,
   findTicketWithSameTitle,
+  getFailedChecksSummary,
   inspectPrDiff,
   isCoreDumpPath,
   parseGitLsTreeSizes,
@@ -798,6 +799,92 @@ describe("t3 workflows config & guardrails", () => {
       "CI\tPost\t2026-12-14T00:16:45.641Z Cleaning up orphan processes",
     ].join("\n");
     assert.equal(extractFailedJobLogExcerpt(noErrorLog), "assertion failed in home.spec.ts");
+  });
+
+  describe("failed job logs while sibling jobs are still running", () => {
+    // The jobs API returns the whole job log: no job/step columns, and post-job cleanup included.
+    const rawApiLog = [
+      "\uFEFF2026-12-14T00:16:20.1000000Z Current runner version: '2.335.1'",
+      "2026-12-14T00:16:41.2000000Z ##[group]Run bun run lint",
+      "2026-12-14T00:16:41.2100000Z ##[endgroup]",
+      "2026-12-14T00:16:43.5840000Z \u001b[31msrc/app.ts:3:7 error no-unused-vars\u001b[39m",
+      "2026-12-14T00:16:43.9630000Z ##[error]Process completed with exit code 1.",
+      "2026-12-14T00:16:45.4710000Z Post job cleanup.",
+      "2026-12-14T00:16:45.5200000Z [command]/usr/bin/git version",
+      "2026-12-14T00:16:45.6410000Z Cleaning up orphan processes",
+      "",
+    ].join("\r\n");
+    const apiCommand =
+      "gh api --allow-escape-sequences repos/soodoh/openfit/actions/jobs/222/logs";
+
+    // `view` and `api` are what each log call does: print `stdout`, then exit with `exitCode`.
+    const summarize = async (
+      view: { exitCode: number; stdout: string },
+      api: { exitCode: number; stdout: string },
+    ): Promise<string> => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-job-log-"));
+      const previousPath = process.env.PATH;
+      const checks = [
+        {
+          name: "Lint",
+          state: "FAILURE",
+          bucket: "fail",
+          link: "https://github.com/soodoh/openfit/actions/runs/111/job/222",
+        },
+        { name: "Docker Playwright E2E", state: "IN_PROGRESS", bucket: "pending" },
+      ];
+      fs.writeFileSync(
+        path.join(tmpDir, "gh"),
+        `#!/usr/bin/env node
+const args = process.argv.slice(2).join(" ");
+const replies = {
+  "pr checks 154 -R soodoh/openfit --json name,state,bucket,link": ${JSON.stringify({ exitCode: 0, stdout: JSON.stringify(checks) })},
+  "run view --repo soodoh/openfit --job 222 --log-failed": ${JSON.stringify(view)},
+  ${JSON.stringify(apiCommand.slice(3))}: ${JSON.stringify(api)},
+};
+const reply = replies[args] ?? { exitCode: 2, stdout: "" };
+process.stdout.write(reply.stdout);
+process.exitCode = reply.exitCode;
+`,
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${tmpDir}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        return await runRealEffect(() => getFailedChecksSummary("soodoh/openfit", 154));
+      } finally {
+        process.env.PATH = previousPath;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // gh refuses `--log-failed` until the whole workflow run completes.
+    const refused = { exitCode: 1, stdout: "" };
+
+    for (const [label, view] of [
+      ["refuses", refused],
+      ["prints nothing", { exitCode: 0, stdout: "" }],
+    ] as const) {
+      it(`excerpts the jobs API log when gh run view ${label}`, async () => {
+        const summary = await summarize(view, { exitCode: 0, stdout: rawApiLog });
+        assert.ok(
+          summary.endsWith(
+            "src/app.ts:3:7 error no-unused-vars\n##[error]Process completed with exit code 1.\n```",
+          ),
+          summary,
+        );
+      });
+    }
+
+    it("says the log was unavailable and how to fetch it when both calls fail", async () => {
+      // A failing `gh api` prints the error body on stdout.
+      const summary = await summarize(refused, {
+        exitCode: 1,
+        stdout: '{"message":"Not Found","status":"404"}',
+      });
+      assert.match(summary, /Lint \(job 222\)\nLog unavailable/);
+      assert.ok(summary.includes(apiCommand), summary);
+      assert.doesNotMatch(summary, /Not Found/);
+    });
   });
 
   it("wires visual-baseline guidance into implement, fix, and review briefs across repos", () => {

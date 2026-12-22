@@ -1649,15 +1649,26 @@ export function getFailedChecksSummary(
       for (const check of toInspect) {
         const jobId = extractGitHubActionsJobId(check.link);
         if (!jobId) continue;
-        const logRes = yield* runGh(
+        // `gh run view` refuses a finished job's log while any other job in its run is still going;
+        // the jobs API serves it as soon as the job ends.
+        const apiArgs = [
+          "api",
+          "--allow-escape-sequences",
+          `repos/${repo}/actions/jobs/${jobId}/logs`,
+        ];
+        const logOptions = { allowFailure: true, timeoutMs: 20_000 };
+        let logRes = yield* runGh(
           ["run", "view", "--repo", repo, "--job", jobId, "--log-failed"],
-          { allowFailure: true, timeoutMs: 20_000 },
+          logOptions,
         );
-        if (logRes.exitCode !== 0 || !logRes.stdout.trim()) continue;
-        const excerpt = extractFailedJobLogExcerpt(logRes.stdout);
-        if (excerpt) {
-          excerpts.push(`#### ${check.name} (job ${jobId})\n\`\`\`\n${excerpt}\n\`\`\``);
+        if (logRes.exitCode !== 0 || !logRes.stdout.trim()) {
+          logRes = yield* runGh(apiArgs, logOptions);
         }
+        const excerpt = logRes.exitCode === 0 ? extractFailedJobLogExcerpt(logRes.stdout) : "";
+        const body = excerpt
+          ? `\`\`\`\n${excerpt}\n\`\`\``
+          : `Log unavailable. Fetch it with \`gh ${apiArgs.join(" ")}\`.`;
+        excerpts.push(`#### ${check.name} (job ${jobId})\n${body}`);
       }
 
       if (excerpts.length === 0) return summaryLines.join("\n");
