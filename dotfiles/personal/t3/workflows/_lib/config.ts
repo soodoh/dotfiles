@@ -453,6 +453,11 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "bun run test:smoke",
     ],
     extraElevatedPaths: [],
+    reviewRubricPaths: [
+      "apps/web/TESTING.md",
+      "apps/web/src/lib/migration/README.md",
+      "docs/agents/",
+    ],
   },
   {
     id: "openstudy",
