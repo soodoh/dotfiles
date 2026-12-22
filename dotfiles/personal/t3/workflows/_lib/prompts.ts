@@ -131,7 +131,7 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.${
   policy.milestoneGates
     ? `
-- This repo gates tickets by milestone. Set \`milestone\` on EVERY ticket to the \`M<n>\` (for example \`"M2"\`) that the spec assigns to that piece of work. A ticket may only be \`blockedBy\` tickets in the same or an earlier milestone. The workflow sets the GitHub milestone, blocks each ticket on the previous milestone's \`M<n-1> accepted\` gate issue, and makes it a blocker of its own milestone's gate, so do not add gate issues to \`blockedBy\` yourself.`
+- This repo gates tickets by milestone. Set \`milestone\` on EVERY ticket to the \`M<n>\` (for example \`"M2"\`) that the spec assigns to that piece of work. A ticket may only be \`blockedBy\` tickets in the same or an earlier milestone. The workflow sets the GitHub milestone and the dispatcher holds each ticket while the previous milestone's \`M<n-1> accepted\` gate issue is open, so do not add gate issues to \`blockedBy\` yourself.`
     : ""
 }
 - Return the full structured ticket plan so the operator can approve it before issues are created.

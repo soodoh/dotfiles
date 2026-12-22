@@ -23,7 +23,7 @@ import {
 } from "../github.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
-import { extractParentSpecNumber } from "./to-tickets.ts";
+import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 import { isTriageBackedOff, triageFailureKey, TriageFailureSchema } from "./triage.ts";
 
 export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
@@ -70,7 +70,8 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
           let stalePrCancelled = 0;
 
           for (const policy of enabledRepos) {
-            const openIssues = yield* listOpenIssues(policy.repo, undefined, 50);
+            // Wide enough to reach every ready ticket: a spec split can add a few hundred at once.
+            const openIssues = yield* listOpenIssues(policy.repo, undefined, 1000);
             const liveIssuesByNumber = new Map<number, GhIssueSummary>();
 
             // 1. Issues needing triage (`needs-triage` OR newly opened without a workflow/wayfinder label or
@@ -221,8 +222,14 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 issue.state === "OPEN" && issue.labels.includes(WORKFLOW_LABELS.readyForAgent),
             );
             let recentMergedPrs: ReadonlyArray<MergedPrSummary> | undefined;
+            const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
             for (const issue of readyIssues) {
               if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
+              // Before any per-issue GitHub call: most tickets wait on a milestone gate. Specs go to
+              // `to-tickets`, which isn't gated (see triage), so only implementable tickets are held.
+              if (!issue.labels.includes(WORKFLOW_LABELS.spec) && isHeldByMilestoneGate(issue, gates)) {
+                continue;
+              }
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;

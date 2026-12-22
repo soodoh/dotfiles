@@ -119,7 +119,8 @@ import {
   planMilestoneGating,
   resolveChildTicketBlockers,
   serializeMigrationDrafts,
-  withGateBlocker,
+  isHeldByMilestoneGate,
+  openPreviousMilestoneGate,
 } from "./workflows/_lib/stages/to-tickets.ts";
 import {
   decideTriageFailure,
@@ -1656,27 +1657,37 @@ describe("to-tickets milestone gating", () => {
       index,
     );
     assert.ok(plan.ok);
-    // M1 work starts at once: M0's gate is closed, and it blocks M1's gate.
+    // M1 work starts at once: M0's gate is closed.
     assert.deepEqual(plan.byDraft.get("T1"), {
       milestoneTitle: "M1 Walking skeleton",
       previousGate: null,
-      ownGate: 98,
     });
     // M2 work waits for M1's gate even though its in-spec blocker is all it names.
     assert.deepEqual(plan.byDraft.get("T2"), {
       milestoneTitle: "M2 Local daily driver",
       previousGate: 98,
-      ownGate: 99,
     });
     // M5 has no gate of its own; it waits for M4's.
     assert.deepEqual(plan.byDraft.get("T3"), {
       milestoneTitle: "M5 Switch-off",
       previousGate: 101,
-      ownGate: null,
     });
-    assert.deepEqual(withGateBlocker([346], plan.byDraft.get("T2")), [346, 98]);
-    assert.deepEqual(withGateBlocker([98], plan.byDraft.get("T2")), [98]);
-    assert.deepEqual(withGateBlocker([], plan.byDraft.get("T1")), []);
+  });
+
+  it("holds a ticket while its previous milestone's gate is open, without blocked_by edges", () => {
+    assert.equal(openPreviousMilestoneGate("M1 Walking skeleton", index), null);
+    assert.equal(openPreviousMilestoneGate("M2 Local daily driver", index), 98);
+    assert.equal(openPreviousMilestoneGate("M5 Switch-off", index), 101);
+    assert.equal(openPreviousMilestoneGate(undefined, index), null);
+
+    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton" }, index), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver" }, index), true);
+    assert.equal(isHeldByMilestoneGate({}, index), false);
+    // A repo without milestone gates never holds anything.
+    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver" }, undefined), false);
+    // When GitHub can't be read, every ticket with a milestone waits rather than skip a gate.
+    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton" }, "unknown"), true);
+    assert.equal(isHeldByMilestoneGate({}, "unknown"), false);
   });
 
   it("refuses a breakdown that would skip or deadlock on the gates", () => {

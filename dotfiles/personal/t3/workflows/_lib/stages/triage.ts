@@ -30,7 +30,12 @@ import {
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
-import { extractParentSpecNumber, findOpenSpecChildren } from "./to-tickets.ts";
+import {
+  extractParentSpecNumber,
+  findOpenSpecChildren,
+  isHeldByMilestoneGate,
+  loadDispatchGates,
+} from "./to-tickets.ts";
 
 /** Consecutive failed triage runs before the issue goes to a human, and the first retry delay. */
 export const TRIAGE_FAILURE_RETRY = {
@@ -124,6 +129,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     labels: Schema.Array(Schema.String),
     updatedAt: Schema.String,
     createdAt: Schema.String,
+    milestone: Schema.optional(Schema.String),
     comments: Schema.Array(
       Schema.Struct({
         id: Schema.String,
@@ -501,7 +507,19 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
             },
             getIssueRelations(policy.repo, issue.number),
           );
-          if (postRelations.openBlockers.length === 0 && postRelations.subIssueCount === 0) {
+          // Milestone gates are enforced by the dispatcher, not `blocked_by`; a spec goes to
+          // `to-tickets`, which isn't gated, so only hold implementable tickets here.
+          const held = result.isSpec
+            ? false
+            : yield* step(
+                "check-milestone-gate",
+                { returns: Schema.Boolean },
+                Effect.gen(function* () {
+                  const gates = yield* loadDispatchGates(policy);
+                  return isHeldByMilestoneGate(issue, gates);
+                }),
+              );
+          if (!held && postRelations.openBlockers.length === 0 && postRelations.subIssueCount === 0) {
             yield* step(
               "chain-next-stage",
               { returns: Schema.Void },

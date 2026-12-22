@@ -222,10 +222,8 @@ export function resolveChildTicketBlockers(input: {
 export interface MilestoneGating {
   /** GitHub milestone title to set on the ticket. */
   readonly milestoneTitle: string;
-  /** Open gate of the previous milestone, which blocks the ticket. */
+  /** Open gate of the previous milestone; the dispatcher holds the ticket while it is open. */
   readonly previousGate: number | null;
-  /** Open gate of the ticket's own milestone, which the ticket blocks. */
-  readonly ownGate: number | null;
 }
 
 /** `M2`, `m2`, `M2 Local daily driver` -> 2. */
@@ -294,19 +292,56 @@ export function planMilestoneGating(
     byDraft.set(draftId, {
       milestoneTitle,
       previousGate: openGateByOrdinal.get(n - 1) ?? null,
-      ownGate: openGateByOrdinal.get(n) ?? null,
     });
   }
   return { ok: true, byDraft };
 }
 
-/** Adds the previous milestone's open gate to a ticket's blockers. */
-export function withGateBlocker(
-  blockers: ReadonlyArray<number>,
-  gating: MilestoneGating | undefined,
-): ReadonlyArray<number> {
-  const gate = gating?.previousGate ?? null;
-  return gate === null || blockers.includes(gate) ? blockers : [...blockers, gate];
+/**
+ * The open `M<n-1> accepted` gate that holds a ticket in milestone `M<n>`, or `null` when the
+ * ticket has no `M<n>` milestone or the previous milestone has no open gate. Gates are enforced
+ * here (by the dispatcher and `to-tickets`' own queueing) rather than as `blocked_by` edges,
+ * because GitHub caps an issue at 100 blocking relations.
+ */
+export function openPreviousMilestoneGate(
+  milestoneTitle: string | undefined,
+  index: MilestoneGateIndex,
+): number | null {
+  const n = parseMilestoneOrdinal(milestoneTitle);
+  if (n === null) return null;
+  for (const gate of index.gates) {
+    if (parseMilestoneOrdinal(gate.title) === n - 1 && gate.state.toUpperCase() === "OPEN") {
+      return gate.number;
+    }
+  }
+  return null;
+}
+
+/**
+ * Gate state for holding tickets: `undefined` for a repo without `milestoneGates`, `"unknown"`
+ * when GitHub couldn't be read (hold every ticket that has a milestone), else the gate index.
+ */
+export type DispatchGates = MilestoneGateIndex | "unknown" | undefined;
+
+/** Loads `DispatchGates` once per repo per pass. */
+export function loadDispatchGates(policy: {
+  readonly repo: string;
+  readonly milestoneGates?: boolean;
+}): T3WorkflowTypes.Effect<DispatchGates> {
+  return Effect.gen(function* () {
+    if (!policy.milestoneGates) return undefined;
+    return (yield* tryLoadMilestoneGateIndex(policy.repo)) ?? "unknown";
+  });
+}
+
+/** Whether an open `M<n-1> accepted` gate holds this issue back from implementation. */
+export function isHeldByMilestoneGate(
+  issue: { readonly milestone?: string },
+  gates: DispatchGates,
+): boolean {
+  if (gates === undefined) return false;
+  if (gates === "unknown") return parseMilestoneOrdinal(issue.milestone) !== null;
+  return openPreviousMilestoneGate(issue.milestone, gates) !== null;
 }
 
 export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
@@ -708,16 +743,13 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         );
         idMap.set(ticket.draftId, createdIssue.number);
 
-        const blockerNumbers = withGateBlocker(
-          resolveChildTicketBlockers({
-            ticketBlockedBy: ticket.blockedBy,
-            idMap,
-            parentNumber: issue.number,
-            childNumber: createdIssue.number,
-            parentOpenBlockers: parentBeforeCreate.openBlockers,
-          }),
-          gating,
-        );
+        const blockerNumbers = resolveChildTicketBlockers({
+          ticketBlockedBy: ticket.blockedBy,
+          idMap,
+          parentNumber: issue.number,
+          childNumber: createdIssue.number,
+          parentOpenBlockers: parentBeforeCreate.openBlockers,
+        });
 
         const quarantineKey = `quarantined-child/${policy.repo}#${createdIssue.number}`;
         yield* step(
@@ -747,21 +779,13 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           }),
         );
 
-        const ownGate = gating?.ownGate ?? null;
-        if (ownGate !== null) {
-          // The milestone's gate waits for this ticket, so closing the gate means its work is done.
-          yield* step(
-            `block-gate-on-sub-issue-${idx}`,
-            { returns: Schema.Void },
-            addSubIssueAndBlockers(policy.repo, 0, ownGate, [createdIssue.number]),
-          );
-        }
-
         created.push({
           draftId: ticket.draftId,
           number: createdIssue.number,
           url: createdIssue.url,
-          unblocked: blockerNumbers.length === 0,
+          // A ticket held by its previous milestone's open gate isn't queued; the dispatcher
+          // starts it once the owner closes the gate.
+          unblocked: blockerNumbers.length === 0 && (gating?.previousGate ?? null) === null,
         });
       }
 

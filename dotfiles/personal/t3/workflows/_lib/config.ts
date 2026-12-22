@@ -31,9 +31,10 @@ export interface RepoPolicy {
   readonly extraElevatedPaths: ReadonlyArray<string>;
   /**
    * Opt-in milestone gating for `to-tickets`. Each drafted ticket names its `M<n>` milestone; on
-   * approval the ticket gets the GitHub milestone whose title starts with `M<n>`, is blocked by the
-   * open `M<n-1> accepted` gate issue, and becomes a blocker of its own `M<n> accepted` gate. This
-   * keeps later-milestone work out of the dispatcher's frontier until the owner closes the gate.
+   * approval the ticket gets the GitHub milestone whose title starts with `M<n>`. While the
+   * `M<n-1> accepted` gate issue is open, the dispatcher (and `to-tickets`' own queueing) holds
+   * every `M<n>` ticket, which keeps later-milestone work out of the frontier until the owner closes
+   * the gate. Gates are not `blocked_by` edges: GitHub caps an issue at 100 blocking relations.
    */
   readonly milestoneGates?: boolean;
   /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */

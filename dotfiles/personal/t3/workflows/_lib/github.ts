@@ -30,6 +30,8 @@ export interface GhIssueSummary {
   readonly labels: ReadonlyArray<string>;
   readonly updatedAt: string;
   readonly createdAt: string;
+  /** GitHub milestone title, when the issue has one. */
+  readonly milestone?: string;
 }
 
 export interface GhPrSummary {
@@ -322,6 +324,7 @@ interface RawGhIssue {
   readonly labels?: ReadonlyArray<{ readonly name: string }>;
   readonly updatedAt: string;
   readonly createdAt: string;
+  readonly milestone?: { readonly title?: string } | null;
 }
 
 function normalizeIssue(raw: RawGhIssue): GhIssueSummary {
@@ -335,6 +338,7 @@ function normalizeIssue(raw: RawGhIssue): GhIssueSummary {
     labels: (raw.labels ?? []).map((l) => l.name),
     updatedAt: raw.updatedAt,
     createdAt: raw.createdAt,
+    ...(raw.milestone?.title ? { milestone: raw.milestone.title } : {}),
   };
 }
 
@@ -377,7 +381,7 @@ function normalizePr(raw: RawGhPr): GhPrSummary {
 const PR_JSON_FIELDS =
   "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels";
 
-const ISSUE_JSON_FIELDS = "number,title,body,url,state,author,labels,updatedAt,createdAt";
+const ISSUE_JSON_FIELDS = "number,title,body,url,state,author,labels,updatedAt,createdAt,milestone";
 
 export function listOpenIssues(
   repo: string,
@@ -859,7 +863,7 @@ export function tryLoadLiveTriageState(
         "-R",
         repo,
         "--json",
-        "number,title,body,url,state,author,labels,updatedAt,createdAt",
+        ISSUE_JSON_FIELDS,
       ],
       { allowFailure: true },
     );
@@ -2253,12 +2257,34 @@ export interface MilestoneGateIndex {
  */
 export function loadMilestoneGateIndex(repo: string): T3WorkflowTypes.Effect<MilestoneGateIndex> {
   return Effect.gen(function* () {
+    const attempt = yield* loadMilestoneGateIndexAttempt(repo);
+    if (!attempt.ok) return yield* Effect.fail(new Error(attempt.error));
+    return attempt.value;
+  });
+}
+
+/** Like `loadMilestoneGateIndex`, but yields `null` on a GitHub error instead of failing. */
+export function tryLoadMilestoneGateIndex(
+  repo: string,
+): T3WorkflowTypes.Effect<MilestoneGateIndex | null> {
+  return Effect.gen(function* () {
+    const attempt = yield* loadMilestoneGateIndexAttempt(repo);
+    return attempt.ok ? attempt.value : null;
+  });
+}
+
+function loadMilestoneGateIndexAttempt(
+  repo: string,
+): T3WorkflowTypes.Effect<
+  { readonly ok: true; readonly value: MilestoneGateIndex } | { readonly ok: false; readonly error: string }
+> {
+  return Effect.gen(function* () {
     const ms = yield* runGh(
       ["api", `repos/${repo}/milestones?state=all&per_page=100`, "--jq", "[.[].title]"],
       { allowFailure: true },
     );
     if (ms.exitCode !== 0) {
-      return yield* Effect.fail(new Error(`Failed to list milestones in ${repo}: ${ms.stderr.trim()}`));
+      return { ok: false, error: `Failed to list milestones in ${repo}: ${ms.stderr.trim()}` } as const;
     }
     const gatesRes = yield* runGh(
       [
@@ -2278,19 +2304,32 @@ export function loadMilestoneGateIndex(repo: string): T3WorkflowTypes.Effect<Mil
       { allowFailure: true },
     );
     if (gatesRes.exitCode !== 0) {
-      return yield* Effect.fail(
-        new Error(`Failed to list milestone gates in ${repo}: ${gatesRes.stderr.trim()}`),
-      );
+      return {
+        ok: false,
+        error: `Failed to list milestone gates in ${repo}: ${gatesRes.stderr.trim()}`,
+      } as const;
     }
-    const milestones = JSON.parse(ms.stdout || "[]") as ReadonlyArray<string>;
-    const issues = JSON.parse(gatesRes.stdout || "[]") as ReadonlyArray<{
-      number: number;
-      title: string;
-      state: string;
-    }>;
+    let milestones: ReadonlyArray<string>;
+    let issues: ReadonlyArray<{ number: number; title: string; state: string }>;
+    try {
+      milestones = JSON.parse(ms.stdout || "[]") as ReadonlyArray<string>;
+      issues = JSON.parse(gatesRes.stdout || "[]") as ReadonlyArray<{
+        number: number;
+        title: string;
+        state: string;
+      }>;
+    } catch (error) {
+      return {
+        ok: false,
+        error: `Failed to parse milestones or gates in ${repo}: ${error instanceof Error ? error.message : String(error)}`,
+      } as const;
+    }
     return {
-      milestones,
-      gates: issues.filter((i) => /^M\d+ accepted\b/i.test(i.title)),
-    };
+      ok: true,
+      value: {
+        milestones,
+        gates: issues.filter((i) => /^M\d+ accepted\b/i.test(i.title)),
+      },
+    } as const;
   });
 }

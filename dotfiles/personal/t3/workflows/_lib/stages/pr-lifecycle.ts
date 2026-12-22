@@ -87,7 +87,7 @@ import {
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
-import { extractParentSpecNumber } from "./to-tickets.ts";
+import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
 export type EscalationKind = "conflict" | "ci" | "review" | "merge";
 
@@ -1644,10 +1644,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               const readyIssues = yield* listOpenIssues(
                 policy.repo,
                 WORKFLOW_LABELS.readyForAgent,
-                25,
+                1000,
               );
+              const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
               for (const candidate of readyIssues) {
                 if (candidate.state !== "OPEN") continue;
+                // Specs go to `to-tickets`, which isn't milestone-gated.
+                if (
+                  !candidate.labels.includes(WORKFLOW_LABELS.spec) &&
+                  isHeldByMilestoneGate(candidate, gates)
+                ) {
+                  continue;
+                }
                 if (!isTrustedIssueAuthor(candidate, policy)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
