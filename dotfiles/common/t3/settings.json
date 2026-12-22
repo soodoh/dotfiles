@@ -25,5 +25,9 @@
         }
       ]
     }
+  },
+  "storageCleanup": {
+    "worktreeOnMerge": true,
+    "worktreeOnDelete": true
   }
 }
