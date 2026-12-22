@@ -954,8 +954,19 @@ process.exitCode = reply.exitCode;
     assert.match(openfitImpl, /--update <test-file>/);
 
     const openbudgetImpl = buildImplementBrief(openbudget, sampleIssue);
-    assert.match(openbudgetImpl, /Visual & Snapshot Baselines/);
-    assert.doesNotMatch(openbudgetImpl, /apps\/openfit\/scripts\/visual-test\.sh/);
+    const openbudgetFixes = (["ci", "review", "conflict"] as const).map((trigger) =>
+      buildFixBrief(openbudget, samplePr, trigger, "details"),
+    );
+    for (const brief of [openbudgetImpl, ...openbudgetFixes]) {
+      assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh components`/);
+      assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh app`/);
+      assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
+      // Server-only work must not pay for the container run.
+      assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
+    }
+
+    const unconfiguredImpl = buildImplementBrief({ ...openbudget, visualTesting: undefined }, sampleIssue);
+    assert.match(unconfiguredImpl, /Visual & Snapshot Baselines/);
 
     const openfitCiFix = buildFixBrief(openfit, samplePr, "ci", "- Visual / app: FAILURE");
     assert.match(openfitCiFix, /apps\/openfit\/scripts\/visual-test\.sh app/);

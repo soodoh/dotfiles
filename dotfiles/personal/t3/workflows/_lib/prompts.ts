@@ -206,7 +206,7 @@ function buildVisualTestingGuidance(
     const triggerNote =
       stage === "implement"
         ? "When your changes affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:"
-        : "When a visual/snapshot CI check failed (or your fix changes rendered UI), run the visual compare checks in the foreground:";
+        : "When a visual/snapshot CI check failed, or your changes (including a base-branch merge) affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:";
 
     return `
 ### Visual Regression & Screenshot Baselines
@@ -932,8 +932,8 @@ export function buildFixBrief(
     policy.verificationChecks.length > 0
       ? policy.verificationChecks.map((c) => `- \`${verificationCommand(c)}\``).join("\n")
       : "- Run relevant repository lint/test checks.";
-  const visualGuidance =
-    trigger === "ci" || trigger === "review" ? buildVisualTestingGuidance(policy, "fix") : "";
+  // A conflict fix merges the base branch, which can change rendered UI.
+  const visualGuidance = trigger === "owner" ? "" : buildVisualTestingGuidance(policy, "fix");
 
   return `${UNATTENDED_PREAMBLE}
 
