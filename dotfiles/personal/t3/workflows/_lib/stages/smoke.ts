@@ -4,6 +4,7 @@ import {
   modelForRoute,
   PROVIDER_ROUTE_IDS,
   type ProviderRouteId,
+  ACTIVE_ROUTES,
   ROUTE_CATALOG,
   RouteDecisionSchema,
   selectModelForStage,
@@ -57,7 +58,7 @@ export function registerSmokeWorkflow() {
 
       const routesToTest = payload.provider
         ? ROUTE_CATALOG.filter((r) => r.id === payload.provider)
-        : ROUTE_CATALOG;
+        : ACTIVE_ROUTES;
 
       const results: Array<{
         readonly provider: string;

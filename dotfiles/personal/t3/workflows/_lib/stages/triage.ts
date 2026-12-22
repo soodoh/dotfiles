@@ -4,6 +4,7 @@ import {
   needsAutoTriage,
   resolveTriageRole,
   WORKFLOW_LABELS,
+  TRIAGE_LIMIT,
 } from "../config.ts";
 import {
   addSubIssueAndBlockers,
@@ -241,7 +242,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
 
       const attempt = yield* within(
         "agent-pool:triage",
-        { limit: 2 },
+        { limit: TRIAGE_LIMIT },
         runAgentWithFallback({
           name: "triage-agent",
           tier: "standard",
