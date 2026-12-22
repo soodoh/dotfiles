@@ -435,7 +435,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
 
       // The repo's CI lints the PR title, so lint it before the PR exists.
       const checkTitle = (stepName: string, proposedTitle: string) =>
-        step(
+        T3.step.try(
           stepName,
           {
             returns: PrTitleCheckSchema,
@@ -446,7 +446,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
 
       let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || issue.title);
 
-      if (titleCheck.title === null) {
+      if (titleCheck.outcome === "done" && titleCheck.value.title === null) {
         const retitled = yield* within(
           `repo-work:${policy.id}`,
           { limit: REPO_WORK_LIMIT },
@@ -456,7 +456,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             seed: `${policy.repo}#${issue.number}:implement-retitle`,
             thread,
             threadProvider,
-            brief: buildPrTitleBrief(titleCheck.rejection),
+            brief: buildPrTitleBrief(titleCheck.value.rejection),
             returns: PrTitleReplySchema,
             timeout: "15 minutes",
           }),
@@ -465,12 +465,6 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           thread = retitled.thread;
           titleCheck = yield* checkTitle("check-corrected-pr-title", retitled.value.prTitle);
         }
-        if (titleCheck.title === null) {
-          const reason = `commitlint rejected the PR title:\n\n\`\`\`\n${titleCheck.rejection}\n\`\`\``;
-          yield* blockPublish("report-title-failure", reason);
-          return yield* stop(`no PR title passes commitlint for ${result.branch}`);
-        }
-
         // The agent had the worktree again, so guard whatever the branch holds now.
         const recheck = yield* step(
           "pre-publish-guards-after-retitle",
@@ -482,7 +476,15 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           return yield* stop(`pre-publish guard failed: ${recheck.reason}`);
         }
       }
-      const prTitle = titleCheck.title;
+      if (titleCheck.outcome === "failed" || titleCheck.value.title === null) {
+        const reason =
+          titleCheck.outcome === "failed"
+            ? `could not lint the PR title: ${titleCheck.reason}`
+            : `commitlint rejected the PR title:\n\n\`\`\`\n${titleCheck.value.rejection}\n\`\`\``;
+        yield* blockPublish("report-title-failure", reason);
+        return yield* stop(`no lint-passing PR title for ${result.branch}`);
+      }
+      const prTitle = titleCheck.value.title;
 
       const prBody = `${result.summary}\n\nCloses #${issue.number}${result.runNotes ? `\n\n### Run notes\n${result.runNotes}` : ""}`;
       const pr = yield* step(

@@ -8297,7 +8297,7 @@ describe("t3 workflows issue-path retries and routing", () => {
     const rejected = "feat(investments): Frankfurter FX rates";
     const scenarios = new Map<
       number,
-      { prTitle: string; commits: string[]; config: boolean; retitle?: string; expected: string | null }
+      { prTitle: string; commits: string[]; config: boolean; retitle?: string; detach?: boolean; expected: string | null }
     >([
       // A valid title is used unchanged, even when a commit subject would pass too.
       [101, { config: true, prTitle: "feat(fx): add rates", commits: ["feat(fx): add client"], expected: "feat(fx): add rates" }],
@@ -8308,6 +8308,8 @@ describe("t3 workflows issue-path retries and routing", () => {
       // A title that stays rejected never reaches GitHub.
       [104, { config: true, prTitle: rejected, commits: ["feat(fx): Rates client"], retitle: rejected, expected: null }],
       [105, { config: false, prTitle: rejected, commits: ["feat(fx): add rates client"], expected: rejected }],
+      // Lint that cannot run is no verdict: a human gets it, not a retitle round.
+      [106, { config: true, detach: true, prTitle: "feat(fx): add rates", commits: ["feat(fx): add client"], expected: null }],
     ]);
     const retitleBriefs: string[] = [];
     let current = 0;
@@ -8332,6 +8334,7 @@ describe("t3 workflows issue-path retries and routing", () => {
             git("add", "-A");
             git("commit", "-q", "-m", subject);
           }
+          if (scenario.detach) git("checkout", "-q", "--detach");
           return {
             outcome: "done",
             thread,
@@ -8373,6 +8376,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         }
 
         assert.equal(retitleBriefs.length, 2);
+        assert.match(readGh().comments.find((c) => c.issueNumber === 106)!.body, /could not lint the PR title/);
         assert.match(retitleBriefs[0]!, /subject must not be sentence-case/);
         assert.equal(readGh().issues["104"]!.labels.includes("ready-for-human"), true);
         assert.match(

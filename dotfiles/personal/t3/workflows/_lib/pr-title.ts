@@ -2,7 +2,8 @@ import type { RepoPolicy } from "./config.ts";
 import { runCommand, runGit } from "./exec.ts";
 import { buildBunPathEnv } from "./worktree.ts";
 
-export const PR_TITLE_LINT_COMMAND = `printf '%s\\n' "$title" | bunx --bun commitlint`;
+const COMMITLINT_ARGS = ["--bun", "commitlint"];
+export const PR_TITLE_LINT_COMMAND = `printf '%s\\n' "$title" | bunx ${COMMITLINT_ARGS.join(" ")}`;
 
 const COMMITLINT_CONFIG = /^commitlint\.config\.[cm]?[jt]s$/m;
 const MAX_REJECTION_CHARS = 2_000;
@@ -26,6 +27,7 @@ function findWorktreeForBranch(porcelain: string, branch: string): string | unde
  * Picks the PR title for `branch`. A repo without a commitlint config keeps the proposed title.
  * Otherwise its own commitlint, run in the branch's worktree (where dependencies are installed),
  * has to accept the title; a rejected one gives way to the first commit subject that passes.
+ * Fails when commitlint cannot be run at all.
  * Titles are agent data, so they only ever reach commitlint on stdin.
  */
 export function resolvePrTitle(
@@ -41,21 +43,20 @@ export function resolvePrTitle(
     const worktrees = yield* runGit(policy.projectPath, ["worktree", "list", "--porcelain"]);
     const worktreePath = findWorktreeForBranch(worktrees.stdout, input.branch);
     if (!worktreePath) {
-      return {
-        title: null,
-        rejection: `No worktree has ${input.branch} checked out, so its commitlint cannot run.`,
-      };
+      return yield* Effect.fail(
+        new Error(`No worktree has ${input.branch} checked out, so its commitlint cannot run.`),
+      );
     }
 
     const lint = (title: string) =>
       Effect.gen(function* () {
-        const res = yield* runCommand("bunx", ["--bun", "commitlint"], {
+        const res = yield* runCommand("bunx", COMMITLINT_ARGS, {
           cwd: worktreePath,
           env: buildBunPathEnv(),
           input: `${title}\n`,
           allowFailure: true,
         });
-        // A commitlint that never ran gives no verdict; fail the step so it is retried.
+        // A commitlint that never ran gives no verdict, so it is not a rejection.
         if (res.spawnErrorCode || res.signal) {
           return yield* Effect.fail(
             new Error(`commitlint did not run: ${res.spawnErrorCode ?? res.signal}`),
