@@ -1470,6 +1470,82 @@ export function extractGitHubActionsJobId(link: string | undefined): string | nu
   return match?.[1] ?? null;
 }
 
+/**
+ * A GitHub Actions job that never got a runner: GitHub gives up after 15 minutes and reports it
+ * `cancelled` (or `failure`) with no runner and no steps. Re-running it usually succeeds.
+ */
+export function isAbandonedActionsJob(job: {
+  readonly conclusion: string | null;
+  readonly runnerName: string | null;
+  readonly stepCount: number;
+}): boolean {
+  return (
+    (job.conclusion === "cancelled" || job.conclusion === "failure") &&
+    !job.runnerName &&
+    job.stepCount === 0
+  );
+}
+
+export interface StalledChecks {
+  /** Checks still pending on the PR head. */
+  readonly pending: number;
+  /** Workflow runs whose failed jobs were re-run because a job never got a runner. */
+  readonly rerunRunIds: ReadonlyArray<string>;
+}
+
+/**
+ * Finds checks that block a merge for reasons a wait or a re-run clears: checks still pending, and
+ * Actions jobs abandoned without a runner (re-running each such run's failed jobs). Best effort: a
+ * failed lookup reports nothing stalled, which leaves the refusal to a human.
+ */
+export function rerunAbandonedChecks(
+  repo: string,
+  prNumber: number,
+): T3WorkflowTypes.Effect<StalledChecks> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["pr", "checks", String(prNumber), "-R", repo, "--json", "name,state,bucket,link"],
+      { allowFailure: true },
+    );
+    let checks: ReadonlyArray<{ readonly bucket?: string; readonly link?: string }> = [];
+    try {
+      const parsed = JSON.parse(res.stdout || "[]");
+      if (Array.isArray(parsed)) checks = parsed;
+    } catch {
+      checks = [];
+    }
+    const pending = checks.filter((c) => c.bucket === "pending").length;
+    const rerunRunIds = new Set<string>();
+    for (const check of checks) {
+      if (check.bucket !== "fail" && check.bucket !== "cancel") continue;
+      const match = /\/actions\/runs\/(\d+)\/job\/(\d+)\b/.exec(check.link ?? "");
+      if (!match || rerunRunIds.has(match[1]!)) continue;
+      const jobRes = yield* runGh(
+        [
+          "api",
+          `repos/${repo}/actions/jobs/${match[2]}`,
+          "--jq",
+          "{conclusion, runnerName: .runner_name, stepCount: (.steps | length)}",
+        ],
+        { allowFailure: true },
+      );
+      if (jobRes.exitCode !== 0) continue;
+      let job: { conclusion: string | null; runnerName: string | null; stepCount: number };
+      try {
+        job = JSON.parse(jobRes.stdout);
+      } catch {
+        continue;
+      }
+      if (!isAbandonedActionsJob(job)) continue;
+      const rerun = yield* runGh(["run", "rerun", match[1]!, "-R", repo, "--failed"], {
+        allowFailure: true,
+      });
+      if (rerun.exitCode === 0) rerunRunIds.add(match[1]!);
+    }
+    return { pending, rerunRunIds: [...rerunRunIds] };
+  });
+}
+
 export function extractFailedJobLogExcerpt(
   rawLog: string,
   maxLines = 35,
