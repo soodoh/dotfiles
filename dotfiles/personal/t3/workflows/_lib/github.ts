@@ -414,7 +414,7 @@ export function listOpenIssues(
  * Open issues with `label`, from the REST list. `gh issue list --label` goes through GitHub's search
  * index, which can miss an issue created moments ago.
  */
-export function listOpenIssuesByLabelUnindexed(
+export function listOpenIssuesByLabelViaRest(
   repo: string,
   label: string,
 ): T3WorkflowTypes.Effect<

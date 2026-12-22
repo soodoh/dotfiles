@@ -5313,7 +5313,12 @@ if (args[0] === "api") {
     const fVal = getFlagValues("-F").find((v) => v.startsWith("issue_id=")) || "issue_id=0";
     const blockerNum = Number(fVal.split("=")[1]) - 10000;
     state.relations[childNum] = state.relations[childNum] || { openBlockers: [], subIssueCount: 0 };
-    if (blockerNum > 0 && !state.relations[childNum].openBlockers.includes(blockerNum)) {
+    if (state.relations[childNum].openBlockers.includes(blockerNum)) {
+      save();
+      process.stderr.write("gh: Validation failed: Target issue has already been taken (HTTP 422)\\n");
+      process.exit(1);
+    }
+    if (blockerNum > 0) {
       state.relations[childNum].openBlockers.push(blockerNum);
     }
     save();
@@ -10702,7 +10707,7 @@ describe("t3 workflows arch-review issue filing", () => {
     suppressedIssues: [],
   };
   const candidateTitles = ["Deepen order intake", "Deepen pricing", "Consolidate intake checks"];
-  // The third spec lands on the first one's title, so it must not file or relabel anything.
+  // The third spec lands on the first one's title, and still needs its own issue.
   const specs = [
     { title: "Deepen order intake", route: "implement" },
     { title: "Deepen pricing", route: "implement" },
@@ -10741,17 +10746,26 @@ describe("t3 workflows arch-review issue filing", () => {
     };
   };
 
-  for (const createJournaled of [true, false]) {
-    const when = createJournaled ? "after the create step was journaled" : "before the create step was journaled";
-    it(`reuses the filed issues and finishes wiring them when interrupted ${when}`, async () => {
+  const interruptions: ReadonlyArray<{
+    readonly when: string;
+    readonly failure: Partial<FakeGhState>;
+    readonly createJournaled: boolean;
+  }> = [
+    { when: "wiring a blocker", failure: { failBlockedByFor: [701] }, createJournaled: true },
+    { when: "the create step was journaled", failure: { failBlockedByFor: [701] }, createJournaled: false },
+    // The blocker link already exists when the replay wires it again.
+    { when: "labelling", failure: { lockedIssues: [701] }, createJournaled: false },
+  ];
+
+  for (const { when, failure, createJournaled } of interruptions) {
+    it(`files one issue per spec when interrupted before ${when}`, async () => {
       const initial: FakeGhState = {
         nextIssueNumber: 700,
         issues: {},
         relations: {},
         comments: [],
         calls: [],
-        // Wiring the second issue's blocker fails: both issues exist, one is still unlabelled.
-        failBlockedByFor: [701],
+        ...failure,
       };
 
       await withFakeWorkflowHarness(initial, { onAgentTry }, async ({ readGh, writeGh, runWorkflow }) => {
@@ -10763,7 +10777,8 @@ describe("t3 workflows arch-review issue filing", () => {
             pauseOnThrow: true,
           });
 
-        await assert.rejects(run(), /dependency service unavailable|blocked/i);
+        await assert.rejects(run(), /dependency service unavailable|issue is locked/);
+        assert.deepEqual(Object.keys(readGh().issues), ["700", "701"]);
         assert.equal(readGh().issues["701"]?.labels.includes("ready-for-agent"), false);
 
         if (!createJournaled) {
@@ -10772,17 +10787,27 @@ describe("t3 workflows arch-review issue filing", () => {
           }
         }
         // GitHub's search index, behind `issue list --label`, has not caught up with the new issues.
-        writeGh({ ...readGh(), failBlockedByFor: [], staleListLabels: { "700": [], "701": [] } });
+        writeGh({
+          ...readGh(),
+          failBlockedByFor: [],
+          lockedIssues: [],
+          staleListLabels: { "700": [], "701": [] },
+        });
         await run();
 
         const after = readGh();
-        assert.deepEqual(Object.keys(after.issues), ["700", "701"]);
+        assert.deepEqual(
+          Object.values(after.issues).map((i) => i.title),
+          ["Deepen order intake", "Deepen pricing", "Deepen order intake! (3)"],
+        );
         assert.deepEqual(after.relations["700"]?.openBlockers, []);
         assert.deepEqual(after.relations["701"]?.openBlockers, [700]);
+        assert.deepEqual(after.relations["702"]?.openBlockers, [700, 701]);
         for (const number of ["700", "701"]) {
           assert.equal(after.issues[number]?.labels.includes("ready-for-agent"), true);
-          assert.equal(after.issues[number]?.labels.includes("ready-for-human"), false);
         }
+        assert.equal(after.issues["702"]?.labels.includes("ready-for-human"), true);
+        assert.equal(after.issues["702"]?.labels.includes("ready-for-agent"), false);
       });
     });
   }

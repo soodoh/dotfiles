@@ -19,7 +19,7 @@ import {
   findTicketWithSameTitle,
   getOriginBranchHeadSha,
   listOpenIssues,
-  listOpenIssuesByLabelUnindexed,
+  listOpenIssuesByLabelViaRest,
   listRecentClosedIssues,
   readGitLogNumstatAndAdded,
 } from "../github.ts";
@@ -342,9 +342,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
           }
 
           const spec = specAttempt.value;
-          const specTitle = spec.title.trim() || candidate.title;
-          // Filing reuses an open issue by title, so two specs must never share one.
-          if (!spec.shouldFile || findTicketWithSameTitle(specTitle, specced)) {
+          if (!spec.shouldFile) {
             continue;
           }
 
@@ -359,9 +357,15 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
             spec.isAmbiguous;
           const effectiveRoute: "implement" | "spec" | "human" = needsHuman ? "human" : spec.route;
 
+          // Filing reuses an open issue by title, so two specs must never share one.
+          const specTitle = spec.title.trim() || candidate.title;
+          const title = findTicketWithSameTitle(specTitle, specced)
+            ? `${specTitle} (${i + 1})`
+            : specTitle;
+
           specced.push({
             draftId: candidate.draftId,
-            title: specTitle,
+            title,
             route: effectiveRoute,
             files: effectiveFiles,
             blockedBy: candidate.blockedBy,
@@ -394,7 +398,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
             { returns: Schema.Struct({ number: Schema.Number, url: Schema.String }) },
             Effect.gen(function* () {
               // A run interrupted before this step was journaled has already filed the issue.
-              const openArchIssues = yield* listOpenIssuesByLabelUnindexed(
+              const openArchIssues = yield* listOpenIssuesByLabelViaRest(
                 policy.repo,
                 WORKFLOW_LABELS.archReview,
               );
