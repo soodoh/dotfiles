@@ -508,9 +508,14 @@ function formatOwnerCommentSections(
 export function formatLinkedIssueContext(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
-  options?: { readonly maxCommentChars?: number },
+  options?: {
+    readonly maxCommentChars?: number;
+    /** The PR body links the issue without a closing keyword. */
+    readonly referenced?: boolean;
+  },
 ): string {
-  const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
+  const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
+  const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
   return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
 }
 
@@ -559,6 +564,7 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
 - \`verdict: "human"\` when a genuine human decision, irreversible or policy exception, or a dependency change that no fix can adopt requires operator review. A breaking dependency change that code or config changes can adopt is blocking findings, not \`"human"\`. With \`human\`, set \`humanReason\` (\`product_decision\`, \`breaking_public_contract\`, \`security_or_trust_boundary\`, \`irreversible_data_change\`, \`spec_conflict\`, or \`dependency_major_breaking\`; use \`spec_conflict\` when none fits) and \`recommendedOption\`: the option you recommend, stated so the owner can approve it as written.
 - Owner decisions in Linked Issue Context are settled; never re-raise them.
 - Worked examples in the spec are binding.
+- A term or file that an unmerged dependency (listed in Linked Issue Context) defines is a merge-order note, not a blocking finding.
 - \`verdict: "incomplete"\` with \`gaps\` (what went unreviewed and why) when you could not cover the whole diff: a sub-agent failed or never reported, a tool was missing, or the diff was too large. Never return \`"human"\` for incomplete coverage; the workflow re-runs the review.
 - Merge policy, author trust, CODEOWNERS, and privileged workflow YAML are enforced deterministically: never return \`"human"\` merely because a path is elevated. You must still flag credential or permission risk in code those workflows execute (scripts, tasks, local actions).`;
 
@@ -684,6 +690,8 @@ export function buildReviewBrief(
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
   const elevatedSection = buildElevatedPathsSection(extras.elevatedFiles ?? []);
+  // The context can hold only unmerged dependencies, which are no spec.
+  const hasLinkedIssue = /^#### #\d+: /m.test(linkedIssueContext);
   const historySection = buildReviewHistorySection(
     pr.baseRefName,
     extras.history,
@@ -734,7 +742,7 @@ Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
 ### PR Description
-${linkedIssueContext ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
+${hasLinkedIssue ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
 }
 
 /**

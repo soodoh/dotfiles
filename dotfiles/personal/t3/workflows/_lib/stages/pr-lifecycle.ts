@@ -34,6 +34,7 @@ import {
   commentOnIssue,
   editIssueLabels,
   extractClosingIssueNumbers,
+  extractReferencedNumbers,
   failedCheckNames,
   findMergeBlocker,
   findSupersedingMergedPr,
@@ -57,6 +58,7 @@ import {
   pushAndCreatePr,
   rerunAbandonedChecks,
   tryGetIssueRelations,
+  tryViewIssueWithComments,
   tryViewPr,
   viewIssue,
   viewIssueWithComments,
@@ -230,20 +232,61 @@ export function formatReviewRisk(risk: ReviewRisk | undefined): string {
   return risk ? `**Risk (elevated paths): ${risk.level}.** ${risk.rationale}` : "";
 }
 
+const MAX_LINKED_ISSUES = 3;
+/** Referenced numbers looked up to tell issues from PRs; one `gh` call each. */
+const MAX_REFERENCE_LOOKUPS = 10;
+
+/**
+ * Linked Issue Context for a review: the issues the PR closes, then, given `pr`, the issues its body
+ * only refers to and the referenced PRs still open. `labels` are the closed issues' alone.
+ */
 export function loadLinkedIssuesForReview(
   policy: RepoPolicy,
   linkedNumbers: ReadonlyArray<number>,
+  pr?: Pick<GhPrSummary, "number" | "body" | "author">,
 ): T3WorkflowTypes.Effect<{ readonly context: string; readonly labels: ReadonlyArray<string> }> {
   return Effect.gen(function* () {
-    if (linkedNumbers.length === 0) return { context: "", labels: [] };
     const chunks: string[] = [];
     const labelSet = new Set<string>();
-    for (const num of linkedNumbers.slice(0, 3)) {
+    for (const num of linkedNumbers.slice(0, MAX_LINKED_ISSUES)) {
       const issue = yield* viewIssueWithComments(policy.repo, num);
       chunks.push(formatLinkedIssueContext(policy, issue));
       for (const label of issue.labels) {
         labelSet.add(label);
       }
+    }
+
+    // Renovate bodies quote upstream changelogs, whose numbers are not this repo's.
+    const referenced =
+      pr && !isRenovateBot(pr.author)
+        ? extractReferencedNumbers(pr.body, [policy.repo, ...(policy.formerRepos ?? [])]).filter(
+            (num) => num !== pr.number && !linkedNumbers.includes(num),
+          )
+        : [];
+    let referencedIssues = 0;
+    const unmerged: string[] = [];
+    const notLoaded = referenced.slice(MAX_REFERENCE_LOOKUPS);
+    for (const num of referenced.slice(0, MAX_REFERENCE_LOOKUPS)) {
+      const found = yield* tryViewIssueWithComments(policy.repo, num);
+      if (!found) {
+        notLoaded.push(num);
+      } else if (found.url.includes("/pull/")) {
+        if (found.state === "OPEN") unmerged.push(`- #${found.number}: ${found.title} (${found.state})`);
+      } else if (referencedIssues < MAX_LINKED_ISSUES) {
+        referencedIssues += 1;
+        chunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
+      } else {
+        notLoaded.push(num);
+      }
+    }
+    if (unmerged.length > 0) chunks.push(`#### Unmerged dependencies\n${unmerged.join("\n")}`);
+    if (notLoaded.length > 0) {
+      chunks.push(
+        `Referenced but not loaded (lookup failed or over the limit; \`gh issue view <N> -R ${policy.repo} --comments\` reads one): ${notLoaded
+          .sort((a, b) => a - b)
+          .map((num) => `#${num}`)
+          .join(", ")}`,
+      );
     }
     return { context: chunks.join("\n\n"), labels: [...labelSet] };
   });
@@ -575,7 +618,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       const linkedIssuesInfo = yield* step(
         "load-linked-issues",
         { returns: LinkedIssuesInfoSchema },
-        loadLinkedIssuesForReview(policy, linkedNumbers),
+        loadLinkedIssuesForReview(policy, linkedNumbers, pr),
       );
       let linkedIssueContext =
         typeof linkedIssuesInfo === "string" ? linkedIssuesInfo : linkedIssuesInfo.context;
@@ -937,7 +980,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const refreshedIssues = yield* step(
             `reload-linked-issues-${round}`,
             { returns: LinkedIssuesInfoSchema },
-            loadLinkedIssuesForReview(policy, linkedNumbers),
+            loadLinkedIssuesForReview(policy, linkedNumbers, pr),
           );
           linkedIssueContext =
             typeof refreshedIssues === "string" ? refreshedIssues : refreshedIssues.context;

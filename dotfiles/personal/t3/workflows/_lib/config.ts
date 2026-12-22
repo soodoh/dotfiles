@@ -13,6 +13,8 @@ export interface VisualTestingConfig {
 export interface RepoPolicy {
   readonly id: string;
   readonly repo: string; // owner/name
+  /** Names before a rename; links under them in PR bodies still mean this repo. */
+  readonly formerRepos?: ReadonlyArray<string>;
   readonly projectPath: string;
   readonly defaultBranch: string;
   readonly enabled: boolean;
@@ -449,6 +451,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
   {
     id: "stead",
     repo: "soodoh/stead",
+    formerRepos: ["soodoh/hame"],
     projectPath: projectPath("stead"),
     defaultBranch: "main",
     enabled: true,
