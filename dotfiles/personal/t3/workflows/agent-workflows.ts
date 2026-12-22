@@ -7,6 +7,7 @@
 // without duplicate `(name, version)` registrations.
 
 import { registerArchReviewWorkflow } from "./_lib/stages/arch-review.ts";
+import { registerCleanupWorkflow } from "./_lib/stages/cleanup.ts";
 import { registerDispatcherWorkflow } from "./_lib/stages/dispatcher.ts";
 import { registerImplementWorkflow } from "./_lib/stages/implement.ts";
 import { registerPrLifecycleWorkflow } from "./_lib/stages/pr-lifecycle.ts";
@@ -28,6 +29,7 @@ registry.retro = registerRetroWorkflow(registry);
 registry.archReview = registerArchReviewWorkflow(registry);
 registry.dispatcher = registerDispatcherWorkflow(registry);
 registry.smoke = registerSmokeWorkflow();
+const cleanup = registerCleanupWorkflow();
 
 export default [
   registry.triage,
@@ -39,4 +41,5 @@ export default [
   registry.archReview,
   registry.dispatcher,
   registry.smoke,
+  cleanup,
 ];

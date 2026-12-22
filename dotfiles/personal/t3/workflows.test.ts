@@ -90,6 +90,7 @@ import {
   ACTIVE_ROUTES,
   isActiveRoute,
   ROUTE_CATALOG,
+  holdRouteOnLowDisk,
 } from "./workflows/_lib/routing.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
 import { registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
@@ -145,6 +146,11 @@ import {
   provisionWritableWorktreeAsync,
   removeWritableWorktreeAsync,
 } from "./workflows/_lib/worktree.ts";
+import {
+  cleanupEndedWorktreesAsync,
+  ENDED_WORKTREE_MIN_IDLE_MS,
+  isWorktreePrEnded,
+} from "./workflows/_lib/worktree-cleanup.ts";
 
 function createWorkflowSchemaStub() {
   return {
@@ -2269,6 +2275,24 @@ describe("t3 workflows duplicate-ticket guards", () => {
 });
 
 describe("t3 workflows routing & usage caps", () => {
+  it("holds new agents while the worktrees' disk is low, and only then", () => {
+    const model: T3WorkflowTypes.AgentModel = { instanceId: "claudeAgent", model: "claude" };
+    const available = { primary: model, fallback: null, readings: [] };
+    const gib = 1024 ** 3;
+
+    const held = holdRouteOnLowDisk(available, 2 * gib);
+    assert.equal(held.primary, null);
+    assert.ok((held.waitMs ?? 0) > 0);
+    assert.match(held.waitReason ?? "", /2\.0 GB free/);
+
+    assert.equal(holdRouteOnLowDisk(available, 50 * gib), available);
+    // A disk that can't be read must not stop all work.
+    assert.equal(holdRouteOnLowDisk(available, null), available);
+    // A quota wait keeps its own reason and reset time.
+    const quotaWait = { primary: null, fallback: null, readings: [], waitMs: 5, waitReason: "quota" };
+    assert.equal(holdRouteOnLowDisk(quotaWait, 2 * gib), quotaWait);
+  });
+
   it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Carbon/Neon), and agy Claude", () => {
     const claude = ROUTE_CATALOG.find((r) => r.id === "claudeAgent")!;
     const agy = ROUTE_CATALOG.find((r) => r.id === "antigravity")!;
@@ -3243,7 +3267,7 @@ describe("t3 workflows arch-review change signals & serialization", () => {
 });
 
 describe("t3 workflow loader contract", () => {
-  it("loads agent-workflows.ts under Node type-stripping and registers all 9 unique workflows", async () => {
+  it("loads agent-workflows.ts under Node type-stripping and registers all 10 unique workflows", async () => {
     const registered: Array<{
       readonly name: string;
       readonly version: number;
@@ -3313,12 +3337,13 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 9);
-      assert.equal(mod.default.length, 9);
+      assert.equal(registered.length, 10);
+      assert.equal(mod.default.length, 10);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
+        "cleanup",
         "dispatcher",
         "implement",
         "pr-lifecycle",
@@ -3331,7 +3356,7 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 9);
+      assert.equal(keys.size, 10);
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -3520,6 +3545,88 @@ describe("t3 workflows writable worktree provisioning", () => {
         false,
       );
     });
+  });
+
+  it("removes only ended PRs' worktrees whose work is safely on GitHub", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      fs.writeFileSync(path.join(seedDir, "README.md"), "# Repo\n");
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "docs: readme"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+      runQuiet("git", ["-C", projectDir, "config", "user.name", "Test"]);
+      runQuiet("git", ["-C", projectDir, "config", "user.email", "test@example.com"]);
+
+      const env = { T3CODE_HOME: t3HomeDir };
+      const provision = (branchSlug: string) =>
+        provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          branchSlug,
+          env,
+        });
+      const commit = (worktreePath: string) => {
+        runQuiet("git", ["-C", worktreePath, "commit", "--allow-empty", "-m", "feat: work"]);
+        return runQuiet("git", ["-C", worktreePath, "rev-parse", "HEAD"]).trim();
+      };
+
+      const merged = await provision("issue-1-merged");
+      // Its branch is gone from the remote, as after a squash merge: only the PR still has the commit.
+      const mergedHead = commit(merged.worktreePath);
+      const fixOfClosed = await provision("pr-2-review-1");
+      const open = await provision("issue-3-open");
+      const noPr = await provision("issue-4-no-pr");
+      const dirty = await provision("issue-5-dirty");
+      fs.writeFileSync(path.join(dirty.worktreePath, "notes.md"), "unsaved\n");
+      const unpushed = await provision("issue-6-unpushed");
+      commit(unpushed.worktreePath);
+      const locked = await provision("issue-7-locked");
+      runQuiet("git", ["-C", projectDir, "worktree", "lock", locked.worktreePath]);
+
+      const pr = (number: number, state: string, headRefName: string, headRefOid = "0".repeat(40)) => ({
+        number,
+        state,
+        headRefName,
+        headRefOid,
+      });
+      const prs = [
+        pr(1, "MERGED", merged.branch, mergedHead),
+        pr(2, "CLOSED", "someone/else"),
+        pr(3, "OPEN", open.branch),
+        pr(5, "MERGED", dirty.branch),
+        pr(6, "MERGED", unpushed.branch),
+        pr(7, "MERGED", locked.branch),
+      ];
+      const nowMs = Date.now();
+      assert.deepEqual(
+        await cleanupEndedWorktreesAsync({ projectPath: projectDir, prs, nowMs, env }),
+        [],
+        "a worktree with a recent commit stays",
+      );
+
+      const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
+      const removed = await cleanupEndedWorktreesAsync({ projectPath: projectDir, prs, nowMs: later, env });
+      assert.deepEqual([...removed].sort(), [merged.worktreePath, fixOfClosed.worktreePath].sort());
+      for (const gone of [merged, fixOfClosed]) assert.equal(fs.existsSync(gone.worktreePath), false);
+      for (const kept of [open, noPr, dirty, unpushed, locked]) {
+        assert.equal(fs.existsSync(kept.worktreePath), true, `${kept.branch} must stay`);
+      }
+    });
+  });
+
+  it("keeps a worktree while any PR of its branch is open", () => {
+    const pr = (number: number, state: string) => ({
+      number,
+      state,
+      headRefName: "t3/issue-8-again-abc123",
+      headRefOid: "a",
+    });
+    assert.equal(isWorktreePrEnded("t3/issue-8-again-abc123", [pr(1, "CLOSED"), pr(2, "OPEN")]), false);
+    assert.equal(isWorktreePrEnded("t3/issue-8-again-abc123", [pr(1, "CLOSED"), pr(2, "MERGED")]), true);
   });
 
   it("skips bun install without bun.lock, rolls back failed implement installs, and lets fix worktrees proceed on drifted PR lockfiles", async () => {

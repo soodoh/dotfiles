@@ -71,7 +71,7 @@ function resolveT3HomeDir(env: Record<string, string | undefined>): string {
   return path.resolve(expandHomePath(raw, home));
 }
 
-function resolveT3WorktreesRootDir(env: Record<string, string | undefined> = {}): string {
+export function resolveT3WorktreesRootDir(env: Record<string, string | undefined> = {}): string {
   const home = resolveHomeDir(env);
   const t3Home = resolveT3HomeDir(env);
   const defaultRoot = path.join(t3Home, "worktrees");
