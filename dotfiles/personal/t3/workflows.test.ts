@@ -1061,6 +1061,36 @@ process.exitCode = reply.exitCode;
     }
   });
 
+  it("lets review sub-agents with a shell search read-only, and bans running the PR's code", () => {
+    const pr = {
+      number: 551,
+      title: "refactor: remove the old hooks",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/551",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/551",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["src/a.ts"], "", false);
+    const handOff = brief.split("\n").find((line) => line.startsWith("4. **Hand-off.**"))!;
+
+    const withShell = /With a shell[^.]*\./.exec(handOff)?.[0] ?? "";
+    for (const command of ["git grep", "git show", "git log", "git diff", "rg", "ls"]) {
+      assert.ok(withShell.includes(`\`${command}\``), command);
+    }
+    assert.match(handOff, /Without one[^.]*`REVIEW_DIR` and the file listings/);
+    assert.match(handOff, /leave the worktree, index, and refs unchanged/);
+    assert.match(handOff, /run no script, test, install, or build from the PR/);
+    assert.match(handOff, /Only a sub-agent with no way to search[^.]*question for the main agent/);
+  });
+
   it("has the reviewer read its rubric and diff script from the base branch, never the PR head it grades", () => {
     const dotfiles = getDotfilesRepoPolicy();
     const pr = {

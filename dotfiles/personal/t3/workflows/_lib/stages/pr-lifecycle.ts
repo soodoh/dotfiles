@@ -278,7 +278,7 @@ type MergeResult =
 
 /**
  * Writes the parent spec of each linked issue beside the review worktree. A parent spec is too long
- * to inline, and review sub-agents have no shell to fetch it. A failed lookup is reported as a gap.
+ * to inline, and some review sub-agents have no shell to fetch it. A failed lookup is reported as a gap.
  */
 function writeParentSpecsForReview(
   policy: RepoPolicy,
