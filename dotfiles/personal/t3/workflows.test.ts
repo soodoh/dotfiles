@@ -3539,8 +3539,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 13);
-      assert.equal(mod.default.length, 13);
+      assert.equal(registered.length, 14);
+      assert.equal(mod.default.length, 14);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -3548,6 +3548,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -3561,8 +3562,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 13);
-      assert.ok([1, 2, 3, 4].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 14);
+      assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -5618,6 +5619,26 @@ process.stdout.write("{}\\n");
         wrapAsync(async () => {
           const state = readGh();
           state.comments.push({ issueNumber: Number(/\/pull\/(\d+)/.exec(ref.url)?.[1] ?? 0), body });
+          writeGh(state);
+        }),
+      // Like T3 on GitHub, update-branch merges the base into the PR's branch, and is refused on a
+      // branch that is already current.
+      act: (ref: { url: string }, action: string) =>
+        wrapAsync(async () => {
+          assert.equal(action, "update-branch");
+          const number = /\/pull\/(\d+)/.exec(ref.url)![1]!;
+          const headRefName = readGh().prs![number]!.headRefName;
+          const clone = fs.mkdtempSync(path.join(tmpDir, "update-branch-"));
+          git(["clone", "-q", originDir, clone]);
+          git(["-C", clone, "checkout", "-q", headRefName]);
+          const rev = (ref: string) =>
+            execFileSync("git", ["-C", clone, "rev-parse", ref], { encoding: "utf8" }).trim();
+          const before = rev("HEAD");
+          git(["-C", clone, "merge", "-q", "--no-edit", "origin/main"]);
+          if (rev("HEAD") === before) throw new Error("Could not update-branch the pull request");
+          git(["-C", clone, "push", "-q", "origin", headRefName, `HEAD:refs/pull/${number}/head`]);
+          const state = readGh();
+          state.prs![number]!.headRefOid = rev("HEAD");
           writeGh(state);
         }),
     },
@@ -8264,6 +8285,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         encoding: "utf8",
       }).trim();
     const commit = (file: string, content = `${file}\n`) => {
+      fs.mkdirSync(path.dirname(path.join(projectDir, file)), { recursive: true });
       fs.writeFileSync(path.join(projectDir, file), content);
       git("add", file);
       git("commit", "-q", "-m", `add ${file}`);
@@ -8280,12 +8302,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
       writeGh(state);
       return head;
     };
-    const advanceMain = (file: string) => {
+    const advanceMain = (file: string, content?: string) => {
+      git("fetch", "-q", "origin", "main");
       git("checkout", "-q", "-B", "main", "origin/main");
-      commit(file);
+      const tip = commit(file, content);
       git("push", "-q", "origin", "main");
+      return tip;
     };
-    return { publishPrHead, advanceMain };
+    const contains = (head: string, sha: string) => git("merge-base", head, sha) === sha;
+    return { publishPrHead, advanceMain, contains };
   };
 
   it("spends fix rounds per PR, so a push to a new head neither resets them nor drops an operator grant", async () => {
@@ -9829,6 +9854,269 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.doesNotMatch(requirements, /Early note|Late note/);
       assert.match(background, /Early note\.[\s\S]*Late note\./);
       assert.doesNotMatch(context, /Forged note/);
+    });
+  });
+
+  describe("merging onto a base the checks never ran against", () => {
+    const fail = (name: string) => ({ name, state: "FAILURE", bucket: "fail" });
+    type Repo = ReturnType<typeof prRepo>;
+
+    /**
+     * Runs PR #650, whose checks pass on the main it was published on. The hooks move main (or
+     * anything else) while the review runs, as the run gets its turn to merge, or while an ask is open.
+     */
+    const drive = async (scenario: {
+      readonly version?: 4;
+      readonly verdict?: "pass" | "human";
+      readonly before?: (repo: Repo) => void;
+      readonly duringReview?: (repo: Repo) => void;
+      readonly onMergeTurn?: (repo: Repo, turn: number, state: FakeGhState) => void;
+      readonly answer?: (ask: string, repo: Repo, setState: (change: Partial<FakeGhState>) => void) => string | undefined;
+      /** What the checks turn into while the review runs. */
+      readonly checks?: NonNullable<FakeGhState["prChecks"]>[string];
+      readonly checksAfterUpdate?: NonNullable<FakeGhState["prChecks"]>[string];
+      readonly mergeRefusals?: FakeGhState["mergeRefusals"];
+      /** Restarts the run as if the server died after the branch update but before its step was journaled. */
+      readonly interruptUpdate?: boolean;
+      readonly after?: (repo: Repo, heads: ReadonlyArray<string>) => void;
+    }) => {
+      const agents: string[] = [];
+      const heads: string[] = [];
+      const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
+      let turns = 0;
+      let interrupting = scenario.interruptUpdate === true;
+      let repo!: Repo;
+      let result!: { outcome: string; heads: string[]; mergedHeads: string[]; merged: boolean };
+      const origSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
+      try {
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] }, mergeRefusals: scenario.mergeRefusals },
+          {
+            onPrWait: (readGh, writeGh) => {
+              const head = readGh().prs!["650"]!.headRefOid;
+              if (!heads.includes(head)) heads.push(head);
+              if (interrupting && heads.length > 1) throw new Error("server restarted");
+              if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate);
+              return { state: "open", checks: "passing", mergeability: "mergeable" };
+            },
+            onEnterWithin: (pool, readGh) => {
+              if (pool === "merge:openbudget") scenario.onMergeTurn?.(repo, ++turns, readGh());
+            },
+            onAgentTry: (name, _opts, readGh, writeGh) => {
+              agents.push(name);
+              if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
+              scenario.duringReview?.(repo);
+              if (scenario.checks) setChecks(readGh, writeGh, scenario.checks);
+              return {
+                outcome: "done",
+                value: { verdict: scenario.verdict ?? "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            },
+            onAsk: (name, readGh, writeGh, askOpts) => {
+              asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
+              assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
+              const choice = scenario.answer?.(name, repo, (change) => writeGh({ ...readGh(), ...change }));
+              return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
+            },
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            repo = prRepo(readGh, writeGh);
+            scenario.before?.(repo);
+            repo.publishPrHead();
+            const journal = new Map<string, unknown>();
+            const start = () =>
+              runWorkflow(
+                registerPrLifecycleWorkflow({}, scenario.version),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+                { journal, pauseOnThrow: true },
+              );
+            if (interrupting) {
+              await assert.rejects(start(), /server restarted/);
+              const names = [...journal.keys()];
+              const update = names.indexOf("step.try:update-branch-merge-pr-1");
+              assert.ok(update >= 0, names.join(","));
+              for (const name of names.slice(update)) journal.delete(name);
+              interrupting = false;
+            }
+            const run = await start();
+            const mergeCalls = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge");
+            result = {
+              outcome: run.outcome === "completed" ? "completed" : run.reason,
+              heads,
+              mergedHeads: mergeCalls.map((c) => c.args[c.args.indexOf("--match-head-commit") + 1]!),
+              merged: readGh().prs!["650"]!.state === "MERGED",
+            };
+            scenario.after?.(repo, heads);
+          },
+        );
+      } finally {
+        globalThis.setTimeout = origSetTimeout;
+      }
+      return { ...result, agents, asks, askNames: asks.map((a) => a.name) };
+    };
+
+    it("updates the branch and re-checks it before merging when main gained a source commit", async () => {
+      let sourceCommit = "";
+      let headHasIt = false;
+      const run = await drive({
+        duringReview: (repo) => {
+          sourceCommit = repo.advanceMain("src/ledger.ts");
+        },
+        after: (repo, heads) => {
+          headHasIt = repo.contains(heads.at(-1)!, sourceCommit);
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      // CI was waited for on two heads, and only the one built on the new main merged.
+      assert.equal(run.heads.length, 2);
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+      assert.ok(headHasIt);
+      // The unchanged patch keeps its review.
+      assert.deepEqual(run.agents, ["review-1"]);
+      assert.deepEqual(run.askNames, []);
+    });
+
+    const manifest = (version: string, scripts = "{}") => `{\n  "name": "web",\n  "version": "${version}",\n  "scripts": ${scripts}\n}\n`;
+
+    it("merges without an update when main gained only a release commit", async () => {
+      const run = await drive({
+        before: (repo) => {
+          repo.advanceMain("apps/web/package.json", manifest("0.44.0"));
+          repo.advanceMain("bun.lock", manifest("0.44.0"));
+        },
+        duringReview: (repo) => {
+          repo.advanceMain(".changeset/net-worth.md");
+          repo.advanceMain("apps/web/CHANGELOG.md");
+          repo.advanceMain("apps/web/package.json", manifest("0.45.0"));
+          repo.advanceMain("bun.lock", manifest("0.45.0"));
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.equal(run.heads.length, 1);
+      assert.deepEqual(run.mergedHeads, run.heads);
+    });
+
+    it("updates the branch when a package.json on main changed more than its version", async () => {
+      const run = await drive({
+        before: (repo) => void repo.advanceMain("package.json", manifest("1.0.0")),
+        duringReview: (repo) => void repo.advanceMain("package.json", manifest("1.1.0", '{ "test": "vitest" }')),
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+    });
+
+    it("sends a check that fails on the updated base to the CI fix instead of merging", async () => {
+      const run = await drive({
+        duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+        checksAfterUpdate: [fail("Typecheck")],
+      });
+      assert.equal(run.merged, false);
+      assert.deepEqual(run.mergedHeads, []);
+      assert.ok(run.agents.includes("fix-ci-2"), run.agents.join(","));
+    });
+
+    it("sees a commit that landed while the PR waited for its turn to merge", async () => {
+      const run = await drive({
+        // Another PR of the repo merges while it holds the turn.
+        onMergeTurn: (repo, turn, state) => {
+          assert.equal(state.prs!["650"]!.state, "OPEN");
+          if (turn === 1) repo.advanceMain("src/ledger.ts");
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+    });
+
+    it("asks once main has outrun three updates, and a retry answer grants one more", async () => {
+      const busyMain = (until: number) => (repo: Repo, turn: number) => {
+        if (turn <= until) repo.advanceMain(`src/file-${turn}.ts`);
+      };
+      const held = await drive({ onMergeTurn: busyMain(99) });
+      assert.equal(held.merged, false);
+      assert.equal(held.heads.length, 4);
+      assert.deepEqual(held.askNames, ["escalate-merge-4-1"]);
+      assert.match(held.asks[0]!.title, /main gained changes the checks never ran against \(src\/file-4\.ts\)/);
+
+      const granted = await drive({ onMergeTurn: busyMain(4), answer: () => "retry" });
+      assert.equal(granted.outcome, "completed");
+      assert.deepEqual(granted.askNames, ["escalate-merge-4-1"]);
+      assert.equal(granted.heads.length, 5);
+      assert.deepEqual(granted.mergedHeads, [granted.heads[4]]);
+    });
+
+    it("checks the base again when the operator retries a refused merge", async () => {
+      const run = await drive({
+        mergeRefusals: { "650": "Required status check is expected." },
+        answer: (_ask, repo, setState) => {
+          setState({ mergeRefusals: {} });
+          repo.advanceMain("src/ledger.ts");
+          return "retry";
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.askNames, ["escalate-merge-1-1"]);
+      // GitHub refused the first head; the retry merged only the updated one.
+      assert.equal(run.heads.length, 2);
+      assert.equal(run.mergedHeads.at(-1), run.heads[1]);
+      assert.equal(run.mergedHeads.filter((head) => head === run.heads[1]).length, 1);
+    });
+
+    it("keeps the owner's merge approval through an update that leaves the patch unchanged", async () => {
+      const run = await drive({
+        verdict: "human",
+        answer: (_ask, repo) => {
+          repo.advanceMain("src/ledger.ts");
+          return "merge";
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.askNames, ["approve-merge-1"]);
+      assert.deepEqual(run.agents, ["review-1"]);
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+    });
+
+    it("picks up a branch update that a restart cut off, with the owner's approval intact", async () => {
+      const run = await drive({
+        verdict: "human",
+        interruptUpdate: true,
+        answer: (_ask, repo) => {
+          repo.advanceMain("src/ledger.ts");
+          return "merge";
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.askNames, ["approve-merge-1"]);
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+    });
+
+    it("asks before an update drops the owner's override of failed checks", async () => {
+      const run = await drive({
+        verdict: "human",
+        checks: [pass("Typecheck"), fail("Deploy preview")],
+        answer: (ask, repo) => {
+          if (ask !== "approve-merge-1") return undefined;
+          repo.advanceMain("src/ledger.ts");
+          return "merge_failed_checks";
+        },
+      });
+      assert.equal(run.merged, false);
+      assert.equal(run.heads.length, 1);
+      assert.deepEqual(run.askNames, ["approve-merge-1", "escalate-merge-1-1"]);
+      assert.match(run.asks[1]!.title, /main gained changes/);
+    });
+
+    it("leaves a run journaled on version 4 merging as it did, without a base check or a merge turn", async () => {
+      const run = await drive({
+        version: 4,
+        duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+        onMergeTurn: () => assert.fail("a version 4 run took a merge turn"),
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.mergedHeads, run.heads);
     });
   });
 });

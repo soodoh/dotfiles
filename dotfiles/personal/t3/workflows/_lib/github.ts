@@ -1721,7 +1721,8 @@ function uncoveredFailures(
 }
 
 export interface MergeBlocker {
-  readonly kind: "failing" | "pending" | "unreadable";
+  readonly kind: "failing" | "pending" | "unreadable" | "stale_base";
+  /** Check names, or for `stale_base` the files the base gained. */
   readonly names: ReadonlyArray<string>;
 }
 
@@ -2140,6 +2141,87 @@ function fetchPrRefs(
       prRef,
       fetchedHeadSha: headRes.stdout.trim(),
     };
+  });
+}
+
+/** Whether a release writes this file whatever its content: changesets and changelogs. */
+function isReleaseNoteFile(filePath: string): boolean {
+  return filePath.startsWith(".changeset/") || path.posix.basename(filePath) === "CHANGELOG.md";
+}
+
+/** Files that carry a package's own version next to content that matters to CI. */
+const VERSIONED_FILES: ReadonlyArray<string> = ["package.json", "bun.lock"];
+
+/** Whether a `git diff -U0` of one file changes nothing but `"version": "..."` lines. */
+function isVersionBumpDiff(fileDiff: string): boolean {
+  const firstHunk = fileDiff.search(/^@@ /m);
+  if (firstHunk === -1) return false;
+  const changed = fileDiff.slice(firstHunk).split("\n").filter((line) => /^[+-]/.test(line));
+  return changed.length > 0 && changed.every((line) => /^[+-]\s*"version":\s*"[^"]*",?\s*$/.test(line));
+}
+
+/**
+ * Files the PR's base changed since `headSha` last took it in, leaving out what a release commit
+ * writes. Checks on `headSha` may never have seen them. GitHub does not say which base commit a
+ * pull request's checks merged with, so this counts from the merge base, the newest base commit they
+ * are certain to have included: it can report a commit they did see, never miss one they did not.
+ */
+export function findUntestedBaseFiles(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "number" | "baseRefName" | "headRefOid">,
+  headSha: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
+  return Effect.gen(function* () {
+    const { baseRef } = yield* fetchPrRefs(policy, pr);
+    const mergeBase = (yield* runGit(policy.projectPath, ["merge-base", baseRef, headSha])).stdout.trim();
+    const changed = yield* runGit(policy.projectPath, [
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      mergeBase,
+      baseRef,
+    ]);
+    const untested: string[] = [];
+    for (const filePath of changed.stdout.split("\0").filter(Boolean)) {
+      if (isReleaseNoteFile(filePath)) continue;
+      if (VERSIONED_FILES.includes(path.posix.basename(filePath))) {
+        const fileDiff = yield* runGit(policy.projectPath, [
+          "diff",
+          "-U0",
+          "--no-color",
+          "--no-ext-diff",
+          mergeBase,
+          baseRef,
+          "--",
+          filePath,
+        ]);
+        if (isVersionBumpDiff(fileDiff.stdout)) continue;
+      }
+      untested.push(filePath);
+    }
+    return untested;
+  });
+}
+
+const HEAD_CHANGE_ATTEMPTS = 10;
+const HEAD_CHANGE_INTERVAL_MS = 3_000;
+
+/** The PR's head once it is no longer `oldHeadSha`. GitHub can show a branch update late. */
+export function waitForNewPrHead(
+  repo: string,
+  number: number,
+  oldHeadSha: string,
+): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    for (let attempt = 1; ; attempt++) {
+      const { headRefOid } = yield* viewPr(repo, number);
+      if (headRefOid !== oldHeadSha) return headRefOid;
+      if (attempt >= HEAD_CHANGE_ATTEMPTS) {
+        return yield* Effect.fail(new Error(`PR #${number} still has head ${oldHeadSha.slice(0, 8)}`));
+      }
+      yield* delay(HEAD_CHANGE_INTERVAL_MS);
+    }
   });
 }
 
