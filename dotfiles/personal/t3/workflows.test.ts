@@ -8739,6 +8739,101 @@ describe("t3 workflows issue-path retries and routing", () => {
     );
   });
 
+  it("opens a PR only with a title the repo's commitlint accepts, and leaves repos without a config alone", async () => {
+    const repo = "soodoh/openbudget";
+    const rejected = "feat(investments): Frankfurter FX rates";
+    const scenarios = new Map<
+      number,
+      { prTitle: string; commits: string[]; config: boolean; retitle?: string; detach?: boolean; expected: string | null }
+    >([
+      // A valid title is used unchanged, even when a commit subject would pass too.
+      [101, { config: true, prTitle: "feat(fx): add rates", commits: ["feat(fx): add client"], expected: "feat(fx): add rates" }],
+      // A rejected one gives way to the first commit subject that passes.
+      [102, { config: true, prTitle: rejected, commits: ["feat(fx): Rates client", "feat(fx): add rates client", "fix(fx): address review"], expected: "feat(fx): add rates client" }],
+      // With no passing subject, the implement agent corrects it.
+      [103, { config: true, prTitle: rejected, commits: ["feat(fx): Rates client"], retitle: "feat(investments): add Frankfurter FX rates", expected: "feat(investments): add Frankfurter FX rates" }],
+      // A title that stays rejected never reaches GitHub.
+      [104, { config: true, prTitle: rejected, commits: ["feat(fx): Rates client"], retitle: rejected, expected: null }],
+      [105, { config: false, prTitle: rejected, commits: ["feat(fx): add rates client"], expected: rejected }],
+      // Lint that cannot run is no verdict: a human gets it, not a retitle round.
+      [106, { config: true, detach: true, prTitle: "feat(fx): add rates", commits: ["feat(fx): add client"], expected: null }],
+    ]);
+    const retitleBriefs: string[] = [];
+    let current = 0;
+
+    await withFakeWorkflowHarness(
+      ghState([...scenarios.keys()].map((n) => issueIn(repo, n, ["ready-for-agent"]))),
+      {
+        onAgentTry: (name, opts) => {
+          const scenario = scenarios.get(current)!;
+          const thread = { threadId: `t-${current}` };
+          if (name.startsWith("implement-retitle")) {
+            retitleBriefs.push(String(opts.brief));
+            assert.deepEqual(opts.thread, thread);
+            return { outcome: "done", thread, value: { prTitle: scenario.retitle! } };
+          }
+          const { worktreePath, branch } = opts.workspace as { worktreePath: string; branch: string };
+          const git = (...args: string[]) =>
+            execFileSync("git", ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8" }).trim();
+          if (scenario.config) fs.writeFileSync(path.join(worktreePath, "commitlint.config.ts"), "export default {};\n");
+          for (const [index, subject] of scenario.commits.entries()) {
+            fs.writeFileSync(path.join(worktreePath, `file-${current}-${index}`), "x\n");
+            git("add", "-A");
+            git("commit", "-q", "-m", subject);
+          }
+          if (scenario.detach) git("checkout", "-q", "--detach");
+          return {
+            outcome: "done",
+            thread,
+            value: { outcome: "implemented", branch, headSha: git("rev-parse", "HEAD"), prTitle: scenario.prTitle, summary: "Done.", runNotes: "" },
+          };
+        },
+      },
+      async ({ readGh, runWorkflow }) => {
+        // Stands in for `bunx --bun commitlint`: the title on stdin, and subject-case's verdict and output.
+        const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-fake-bunx-"));
+        fs.writeFileSync(
+          path.join(binDir, "bunx"),
+          `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") !== "--bun commitlint") process.exit(127);
+const title = require("node:fs").readFileSync(0, "utf8").trim();
+if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
+  process.stdout.write("input: " + title + "\\nsubject must not be sentence-case [subject-case]\\n");
+  process.exit(1);
+}
+`,
+          { mode: 0o755 },
+        );
+        process.env.PATH = `${binDir}${path.delimiter}${process.env.PATH}`;
+        try {
+          const implement = registerImplementWorkflow({});
+          for (const [issueNumber, scenario] of scenarios) {
+            current = issueNumber;
+            const before = readGh().calls.length;
+            const result = await runWorkflow(implement, { repo, issueNumber });
+            const titles = readGh()
+              .calls.slice(before)
+              .filter((c) => c.args[0] === "pr" && c.args[1] === "create")
+              .map((c) => c.args[c.args.indexOf("--title") + 1]);
+            assert.deepEqual(titles, scenario.expected === null ? [] : [scenario.expected], `#${issueNumber}`);
+            assert.equal(result.outcome, scenario.expected === null ? "stopped" : "completed", `#${issueNumber}`);
+          }
+        } finally {
+          fs.rmSync(binDir, { recursive: true, force: true });
+        }
+
+        assert.equal(retitleBriefs.length, 2);
+        assert.match(readGh().comments.find((c) => c.issueNumber === 106)!.body, /could not lint the PR title/);
+        assert.match(retitleBriefs[0]!, /subject must not be sentence-case/);
+        assert.equal(readGh().issues["104"]!.labels.includes("ready-for-human"), true);
+        assert.match(
+          readGh().comments.find((c) => c.issueNumber === 104)!.body,
+          /subject must not be sentence-case/,
+        );
+      },
+    );
+  });
+
   it("files retro findings for dotfiles as needs-triage and triages them even though dotfiles has no auto-triage", async () => {
     const dotfiles = "soodoh/dotfiles";
     await withFakeWorkflowHarness(

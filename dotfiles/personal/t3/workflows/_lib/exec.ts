@@ -13,6 +13,8 @@ export interface ExecOptions {
   readonly env?: Record<string, string | undefined>;
   readonly timeoutMs?: number;
   readonly allowFailure?: boolean;
+  /** Written to the command's stdin, which is then closed. */
+  readonly input?: string;
 }
 
 export function runCommandAsync(
@@ -28,7 +30,7 @@ export function runCommandAsync(
           ),
         )
       : process.env;
-    execFile(
+    const child = execFile(
       command,
       [...args],
       {
@@ -64,6 +66,11 @@ export function runCommandAsync(
         );
       },
     );
+    if (options.input !== undefined) {
+      // A command that exits without reading stdin reports through its exit code, not EPIPE.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(options.input);
+    }
   });
 }
 
