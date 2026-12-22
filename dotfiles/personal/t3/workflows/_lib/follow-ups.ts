@@ -31,10 +31,11 @@ interface PendingFollowUps {
 
 export const MAX_FOLLOW_UP_NOTE_CHARS = 1_500;
 const MAX_HANDOFF_NOTES_CHARS = 6_000;
-/** Bounds the comments one PR's agents can cause. */
-const MAX_HANDOFF_TICKETS = 10;
-/** An unknown issue looks like a failed lookup, so neither is retried forever. */
-const MAX_FAILED_DELIVERIES = 5;
+/**
+ * One try per dispatcher poll, so about half an hour. An unknown issue number looks the same as a
+ * failed lookup, so retries must end.
+ */
+const MAX_FAILED_DELIVERIES = 30;
 
 /** The optional `followUps` field of an agent's structured output. */
 export function FollowUpsSchema() {
@@ -59,6 +60,8 @@ function PendingFollowUpsSchema() {
 const pendingPrefix = (policy: RepoPolicy) => `pr-follow-ups/${policy.id}/`;
 const pendingEntry = (policy: RepoPolicy, prNumber: number) =>
   T3.store.entry(`${pendingPrefix(policy)}${prNumber}`, PendingFollowUpsSchema());
+
+const ticketsOf = (notes: PendingFollowUps["notes"]) => [...new Set(notes.map((n) => n.issueNumber))];
 
 /** First line of a handoff comment. Also the marker that keeps one PR from commenting twice. */
 const handoffHeading = (prNumber: number) => `### Handoff from PR #${prNumber}`;
@@ -99,6 +102,8 @@ export function saveFollowUps(
   followUps: ReadonlyArray<FollowUp>,
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
+    // `pushAndCreatePr` yields 0 when it cannot read the new PR's number.
+    if (prNumber <= 0) return;
     const entry = pendingEntry(policy, prNumber);
     const saved = yield* entry.get;
     const notes = Option.isSome(saved) ? [...saved.value.notes] : [];
@@ -142,21 +147,20 @@ function deliverToTicket(
 /**
  * Posts a merged PR's follow-ups, one comment per open ticket in this repo that the PR does not
  * itself close. Never fails on a ticket it cannot comment on: that one stays pending for
- * `deliverPendingFollowUps`. Must be called inside a `step`.
+ * `deliverPendingFollowUps`. Yields the tickets still pending, which should not be started before
+ * they have their comment. Must be called inside a `step`.
  */
 export function deliverFollowUps(
   policy: RepoPolicy,
   pr: Pick<GhPrSummary, "number" | "body" | "headRefName">,
-): T3WorkflowTypes.Effect<void> {
+): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
   return Effect.gen(function* () {
     const entry = pendingEntry(policy, pr.number);
     const saved = yield* entry.get;
-    if (Option.isNone(saved)) return;
+    if (Option.isNone(saved)) return [];
     const pending = saved.value;
     const ownIssues = extractWorkflowPrIssueNumbers(pr);
-    const tickets = [...new Set(pending.notes.map((n) => n.issueNumber))]
-      .filter((issueNumber) => !ownIssues.includes(issueNumber))
-      .slice(0, MAX_HANDOFF_TICKETS);
+    const tickets = ticketsOf(pending.notes).filter((issueNumber) => !ownIssues.includes(issueNumber));
 
     const undelivered: PendingFollowUps["notes"][number][] = [];
     for (const issueNumber of tickets) {
@@ -166,22 +170,25 @@ export function deliverFollowUps(
     const failedDeliveries = pending.failedDeliveries + 1;
     if (undelivered.length === 0 || failedDeliveries >= MAX_FAILED_DELIVERIES) {
       yield* entry.delete;
-      return;
+      return [];
     }
     yield* entry.set({ ...pending, notes: undelivered, failedDeliveries, closed: false });
+    return ticketsOf(undelivered);
   });
 }
 
 /**
  * Delivers the follow-ups of PRs that merged without their lifecycle run posting them: merged by
- * hand after the run stopped, or left over from a failed delivery. Must be called inside a `step`.
+ * hand after the run stopped, or left over from a failed delivery. Yields the tickets whose comment
+ * is still on its way, for the dispatcher to hold back. Must be called inside a `step`.
  */
 export function deliverPendingFollowUps(
   policy: RepoPolicy,
   prLifecycle: T3WorkflowTypes.WorkflowDefinition<any, any>,
   openPrNumbers: ReadonlySet<number>,
-): T3WorkflowTypes.Effect<void> {
+): T3WorkflowTypes.Effect<ReadonlyArray<number>> {
   return Effect.gen(function* () {
+    const undelivered: number[] = [];
     const waiting = yield* T3.store.entries(pendingPrefix(policy), PendingFollowUpsSchema());
     for (const { value: pending } of waiting) {
       const { prNumber } = pending;
@@ -190,16 +197,20 @@ export function deliverPendingFollowUps(
         continue;
       }
       if (pending.closed) continue;
-      // An executing run may be posting these itself right now.
+      // An executing run posts these itself, so read its status afresh rather than rely on the
+      // dispatcher's earlier (and capped) listing: two posters could both miss the other's comment.
       const prRuns = yield* T3.runs({
         workflow: prLifecycle,
         keyPrefix: `pr/${policy.repo}#${prNumber}/`,
         limit: 20,
       });
-      if (prRuns.some((run) => run.status === "running")) continue;
-      const pr = yield* tryViewPr(policy.repo, prNumber);
-      if (pr?.state === "MERGED") yield* deliverFollowUps(policy, pr);
+      const pr = prRuns.some((run) => run.status === "running")
+        ? null
+        : yield* tryViewPr(policy.repo, prNumber);
+      if (!pr) undelivered.push(...ticketsOf(pending.notes));
+      if (pr?.state === "MERGED") undelivered.push(...(yield* deliverFollowUps(policy, pr)));
       if (pr?.state === "CLOSED") yield* pendingEntry(policy, prNumber).set({ ...pending, closed: true });
     }
+    return undelivered;
   });
 }

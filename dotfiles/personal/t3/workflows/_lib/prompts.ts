@@ -3,6 +3,7 @@ import {
   DEFAULT_SKILLS_DIR,
   isRenovateBot,
   isTrustedOperator,
+  isTrustedPrAuthor,
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
   type RepoPolicy,
@@ -691,9 +692,10 @@ Do not accept sub-agent claims that depend on a shell they lacked; re-check any 
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.
-
-${buildFollowUpsGuidance(policy)}
-
+${
+  // The workflow drops follow-ups from reviews of external authors' PRs, so don't ask for them.
+  isRenovate || isTrustedPrAuthor(pr, policy) ? `\n${buildFollowUpsGuidance(policy)}\n` : ""
+}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}

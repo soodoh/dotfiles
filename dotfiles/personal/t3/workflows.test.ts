@@ -9012,11 +9012,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
       value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "", ...(followUps ? { followUps } : {}) },
       thread: { threadId: "t-review" },
     });
-    const dispatch = (runWorkflow: (def: unknown, payload: unknown) => Promise<unknown>) =>
+    const dispatch = (
+      runWorkflow: (def: unknown, payload: unknown) => Promise<unknown>,
+      registry: WorkflowRegistry = { prLifecycle: { name: "pr-lifecycle", version: 3 } },
+    ) =>
       withOnlyRepoEnabled("openbudget", () =>
-        runWorkflow(registerDispatcherWorkflow({ prLifecycle: { name: "pr-lifecycle", version: 3 } }), {
-          scheduledAt: new Date().toISOString(),
-        }),
+        runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
       );
 
     it("posts review and fix follow-ups as one comment per open ticket at merge, and not again on replay", async () => {
@@ -9201,7 +9202,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
     it("retries a ticket that cannot take the comment yet, a bounded number of times, without failing the merge", async () => {
       await withFakeWorkflowHarness(
-        ghWith([ticket(177), ticket(179)]),
+        ghWith([ticket(177, { labels: ["ready-for-agent"] }), ticket(179)]),
         {
           onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
           onAgentTry: () =>
@@ -9210,16 +9211,25 @@ describe("t3 workflows PR review convergence and budgets", () => {
               { issueNumber: 179, note: "For 179." },
             ]),
         },
-        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        async ({ readGh, writeGh, storeMap, startedRuns, runWorkflow }) => {
+          const registry: WorkflowRegistry = {
+            implement: { name: "implement", version: 1 },
+            prLifecycle: { name: "pr-lifecycle", version: 3 },
+          };
           prRepo(readGh, writeGh).publishPrHead();
           const setLocked = (lockedIssues: number[]) => writeGh({ ...readGh(), lockedIssues });
           setLocked([177, 179]);
-          const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1");
+          const res = await runWorkflow(registerPrLifecycleWorkflow(registry), { repo, prNumber: 650 }, "run-1");
           assert.equal(res.outcome, "completed");
           assert.equal(handoffs(readGh()).length, 0);
+          // #177 is ready, but starting it now would brief its agent without the note.
+          await dispatch(runWorkflow, registry);
+          assert.deepEqual(startedRuns, []);
 
           setLocked([179]);
-          for (let poll = 0; poll < 20; poll++) await dispatch(runWorkflow);
+          await dispatch(runWorkflow, registry);
+          assert.deepEqual(startedRuns.map((r) => r.payload), [{ repo, issueNumber: 177, reason: "poll" }]);
+          for (let poll = 0; poll < 40; poll++) await dispatch(runWorkflow);
           assert.deepEqual(handoffs(readGh()).map((c) => c.issueNumber), [177]);
           // #179 stays locked for good, so the dispatcher stops asking GitHub about it.
           assert.deepEqual([...storeMap.keys()].filter((key) => key.startsWith("pr-follow-ups/")), []);

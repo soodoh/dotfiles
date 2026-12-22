@@ -211,7 +211,13 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               }
 
               // Before any issue is dispatched below, so a new implement brief includes the comments.
-              yield* deliverPendingFollowUps(policy, registry.prLifecycle, openPrNumbers);
+              for (const issueNumber of yield* deliverPendingFollowUps(
+                policy,
+                registry.prLifecycle,
+                openPrNumbers,
+              )) {
+                heldIssues.add(issueNumber);
+              }
             }
 
             // 2. Issues ready for agent (`ready-for-agent`): specs -> to-tickets, tasks -> implement.

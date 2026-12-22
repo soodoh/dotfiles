@@ -1928,8 +1928,14 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         }
 
         // Before the unblock step, which starts the tickets these comments are for. A failure never
-        // blocks the merge's cleanup: the dispatcher delivers whatever is still pending.
-        yield* step.try(`post-follow-ups-${round}`, { returns: Schema.Void }, deliverFollowUps(policy, pr));
+        // blocks the merge's cleanup: the dispatcher delivers whatever is still pending, and only
+        // then starts those tickets.
+        const followUpDelivery = yield* step.try(
+          `post-follow-ups-${round}`,
+          { returns: Schema.Array(Schema.Number) },
+          deliverFollowUps(policy, pr),
+        );
+        const awaitingFollowUps = followUpDelivery.outcome === "done" ? followUpDelivery.value : [];
 
         yield* step(
           `post-merge-unblock-${round}`,
@@ -2017,6 +2023,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
               for (const candidate of readyIssues) {
                 if (candidate.state !== "OPEN") continue;
+                if (awaitingFollowUps.includes(candidate.number)) continue;
                 // Specs go to `to-tickets`, which isn't milestone-gated.
                 if (
                   !candidate.labels.includes(WORKFLOW_LABELS.spec) &&
