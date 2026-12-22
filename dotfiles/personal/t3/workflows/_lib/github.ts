@@ -442,6 +442,32 @@ export function listOpenIssues(
   });
 }
 
+/**
+ * Open issues with `label`, from the REST list. `gh issue list --label` goes through GitHub's search
+ * index, which can miss an issue created moments ago.
+ */
+export function listOpenIssuesByLabelViaRest(
+  repo: string,
+  label: string,
+): T3WorkflowTypes.Effect<
+  ReadonlyArray<{ readonly number: number; readonly title: string; readonly url: string }>
+> {
+  return Effect.gen(function* () {
+    const raw = yield* runGhJson<
+      ReadonlyArray<{
+        readonly number: number;
+        readonly title: string;
+        readonly html_url: string;
+        readonly pull_request?: unknown;
+      }>
+    >(["api", `repos/${repo}/issues?state=open&per_page=100&labels=${encodeURIComponent(label)}`]);
+    // The REST list also returns pull requests.
+    return raw
+      .filter((i) => !i.pull_request)
+      .map((i) => ({ number: i.number, title: i.title, url: i.html_url }));
+  });
+}
+
 export function listRecentClosedIssues(
   repo: string,
   label?: string,

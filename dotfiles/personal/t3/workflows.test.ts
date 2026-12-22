@@ -98,6 +98,7 @@ import {
   ROUTE_CATALOG,
   holdRouteOnLowDisk,
 } from "./workflows/_lib/routing.ts";
+import { registerArchReviewWorkflow } from "./workflows/_lib/stages/arch-review.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
 import { buildImplementPrBody, registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
 import {
@@ -5352,6 +5353,20 @@ if (args[0] === "api" && args[1] === "graphql") {
 
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
+  // The REST issue list reads the issues themselves, so it never lags like \`issue list --label\`.
+  const listMatch = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(endpoint);
+  if (listMatch) {
+    const query = new URLSearchParams(listMatch[2]);
+    save();
+    process.stdout.write(JSON.stringify(
+      Object.values(state.issues)
+        .filter((iss) => iss.url.includes("/" + listMatch[1] + "/"))
+        .filter((iss) => iss.state === (query.get("state") || "open").toUpperCase())
+        .filter((iss) => !query.get("labels") || iss.labels.includes(query.get("labels")))
+        .map((iss) => ({ number: iss.number, title: iss.title, html_url: iss.url })),
+    ));
+    process.exit(0);
+  }
   const idMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)$/.exec(endpoint);
   if (idMatch) {
     save();
@@ -5389,7 +5404,12 @@ if (args[0] === "api") {
     const fVal = getFlagValues("-F").find((v) => v.startsWith("issue_id=")) || "issue_id=0";
     const blockerNum = Number(fVal.split("=")[1]) - 10000;
     state.relations[childNum] = state.relations[childNum] || { openBlockers: [], subIssueCount: 0 };
-    if (blockerNum > 0 && !state.relations[childNum].openBlockers.includes(blockerNum)) {
+    if (state.relations[childNum].openBlockers.includes(blockerNum)) {
+      save();
+      process.stderr.write("gh: Validation failed: Target issue has already been taken (HTTP 422)\\n");
+      process.exit(1);
+    }
+    if (blockerNum > 0) {
       state.relations[childNum].openBlockers.push(blockerNum);
     }
     save();
@@ -10757,4 +10777,129 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     assert.match(rendered, /Keep the old flag name/);
     assert.doesNotMatch(rendered, /Agent Review|superseded|delete the tests/);
   });
+});
+
+describe("t3 workflows arch-review issue filing", () => {
+  // The scan is already due, so the run goes straight to speccing and filing.
+  const dueSnapshot = {
+    due: true,
+    reason: "product-churn",
+    fromSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    diff: {
+      changedFiles: ["README.md"],
+      addedFiles: [],
+      changedLines: 500,
+      productCommitCount: 5,
+      topHotspots: [],
+      recentSubjects: [],
+    },
+    completedSpecs: [],
+    suppressedIssues: [],
+  };
+  const candidateTitles = ["Deepen order intake", "Deepen pricing", "Consolidate intake checks"];
+  // The third spec lands on the first one's title, and still needs its own issue.
+  const specs = [
+    { title: "Deepen order intake", route: "implement" },
+    { title: "Deepen pricing", route: "implement" },
+    { title: "Deepen order intake!", route: "human" },
+  ];
+
+  const onAgentTry = (name: string) => {
+    const spec = specs[Number(/^arch-spec-openbudget-(\d+)/.exec(name)?.[1] ?? -1)];
+    return {
+      outcome: "done",
+      thread: { threadId: `t-${name}` },
+      value: spec
+        ? {
+            shouldFile: true,
+            title: spec.title,
+            route: spec.route,
+            hasAdrConflict: false,
+            touchesOneWayDoor: false,
+            isAmbiguous: false,
+            affectedFiles: ["README.md"],
+            body: "## Problem\n\nShallow module.",
+            summary: "",
+          }
+        : {
+            summary: "",
+            candidates: candidateTitles.map((title, i) => ({
+              draftId: `A${i + 1}`,
+              title,
+              strength: "strong",
+              files: ["README.md"],
+              problem: "Shallow.",
+              proposedDeepening: "Deepen.",
+              blockedBy: [],
+            })),
+          },
+    };
+  };
+
+  const interruptions: ReadonlyArray<{
+    readonly when: string;
+    readonly failure: Partial<FakeGhState>;
+    readonly createJournaled: boolean;
+  }> = [
+    { when: "wiring a blocker", failure: { failBlockedByFor: [701] }, createJournaled: true },
+    { when: "the create step was journaled", failure: { failBlockedByFor: [701] }, createJournaled: false },
+    // The blocker link already exists when the replay wires it again.
+    { when: "labelling", failure: { lockedIssues: [701] }, createJournaled: false },
+  ];
+
+  for (const { when, failure, createJournaled } of interruptions) {
+    it(`files one issue per spec when interrupted before ${when}`, async () => {
+      const initial: FakeGhState = {
+        nextIssueNumber: 700,
+        issues: {},
+        relations: {},
+        comments: [],
+        calls: [],
+        ...failure,
+      };
+
+      await withFakeWorkflowHarness(initial, { onAgentTry }, async ({ readGh, writeGh, runWorkflow }) => {
+        const archReview = registerArchReviewWorkflow({});
+        const journal = new Map<string, unknown>([["step:check-due-openbudget", dueSnapshot]]);
+        const run = () =>
+          runWorkflow(archReview, { scheduledAt: "2026-12-22T09:11:00Z" }, "run-arch", {
+            journal,
+            pauseOnThrow: true,
+          });
+
+        await assert.rejects(run(), /dependency service unavailable|issue is locked/);
+        assert.deepEqual(Object.keys(readGh().issues), ["700", "701"]);
+        assert.equal(readGh().issues["701"]?.labels.includes("ready-for-agent"), false);
+
+        if (!createJournaled) {
+          for (const key of [...journal.keys()]) {
+            if (key.startsWith("step:create-arch-issue")) journal.delete(key);
+          }
+        }
+        // GitHub's search index, behind `issue list --label`, has not caught up with the new issues.
+        writeGh({
+          ...readGh(),
+          failBlockedByFor: [],
+          lockedIssues: [],
+          staleListLabels: { "700": [], "701": [] },
+        });
+        await run();
+
+        const after = readGh();
+        assert.deepEqual(
+          Object.values(after.issues).map((i) => i.title),
+          ["Deepen order intake", "Deepen pricing", "Deepen order intake! (3)"],
+        );
+        assert.deepEqual(after.relations["700"]?.openBlockers, []);
+        assert.deepEqual(after.relations["701"]?.openBlockers, [700]);
+        assert.deepEqual(after.relations["702"]?.openBlockers, [700, 701]);
+        for (const number of ["700", "701"]) {
+          assert.equal(after.issues[number]?.labels.includes("ready-for-agent"), true);
+        }
+        assert.equal(after.issues["702"]?.labels.includes("ready-for-human"), true);
+        assert.equal(after.issues["702"]?.labels.includes("ready-for-agent"), false);
+      });
+    });
+  }
 });
