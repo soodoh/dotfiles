@@ -14,6 +14,7 @@ import {
   type MergePolicy,
   type RepoPolicy,
   WORKFLOW_LABELS,
+  REPO_WORK_LIMIT,
 } from "../config.ts";
 import {
   addPrLabelsBestEffort,
@@ -768,7 +769,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
           const conflictFix = yield* within(
             `repo-work:${policy.id}`,
-            { limit: 1 },
+            { limit: REPO_WORK_LIMIT },
             runFixAgent({
               name: `fix-conflict-${round}`,
               tier: "standard",
@@ -853,7 +854,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
           const ciFix = yield* within(
             `repo-work:${policy.id}`,
-            { limit: 1 },
+            { limit: REPO_WORK_LIMIT },
             runFixAgent({
               name: `fix-ci-${round}`,
               tier: "standard",
@@ -1242,7 +1243,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const reviewFix = yield* within(
               `repo-work:${policy.id}`,
-              { limit: 1 },
+              { limit: REPO_WORK_LIMIT },
               runFixAgent({
                 name: freshStrongFix ? `fix-review-${round}-fresh` : `fix-review-${round}`,
                 tier: freshStrongFix ? "strong" : "standard",
@@ -1378,7 +1379,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const ownerFix = yield* within(
               `repo-work:${policy.id}`,
-              { limit: 1 },
+              { limit: REPO_WORK_LIMIT },
               runFixAgent({
                 name: `fix-owner-${round}`,
                 tier: "standard",
