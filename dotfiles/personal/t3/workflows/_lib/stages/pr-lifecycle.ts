@@ -1511,6 +1511,26 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               // runner, clears itself: re-run the abandoned jobs, wait for checks, and merge again
               // before asking anyone.
               let autoMerged = false;
+              // Re-reads the PR around an automatic retry, since it can be merged, closed, pushed to,
+              // or made conflicting meanwhile. Only "open" leaves the reviewed head to merge.
+              const recheckForAutoMerge = (stepName: string, when: string) =>
+                Effect.gen(function* () {
+                  const latest = yield* step(
+                    stepName,
+                    { returns: PrSnapshotSchema },
+                    viewPr(policy.repo, payload.prNumber),
+                  );
+                  if (latest.state === "MERGED") return "merged" as const;
+                  if (latest.state === "CLOSED") {
+                    return yield* stop(`PR #${pr.number} was closed externally`);
+                  }
+                  if (latest.headRefOid !== inspection.headSha) {
+                    return yield* stopHeadMoved(latest.headRefOid, when);
+                  }
+                  return latest.mergeable === "CONFLICTING" && round < maxTotalLoops
+                    ? ("conflicting" as const)
+                    : ("open" as const);
+                });
               for (let auto = 1; auto <= MAX_STALLED_CHECK_RETRIES; auto++) {
                 const stalled = yield* step(
                   `stalled-checks-${round}-${auto}`,
@@ -1534,21 +1554,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   until: "checks",
                   timeout: "90 minutes",
                 });
-                if (Option.isNone(settled) || settled.value.state !== "open") break;
-                const beforeAuto = yield* step(
+                if (Option.isNone(settled)) break;
+                const beforeAuto = yield* recheckForAutoMerge(
                   `verify-before-merge-auto-${round}-${auto}`,
-                  { returns: PrSnapshotSchema },
-                  viewPr(policy.repo, payload.prNumber),
+                  "while checks were re-run",
                 );
-                if (beforeAuto.state === "MERGED") {
-                  autoMerged = true;
+                if (beforeAuto !== "open") {
+                  autoMerged = beforeAuto === "merged";
+                  rerouteToConflictFix = beforeAuto === "conflicting";
                   break;
-                }
-                if (beforeAuto.state === "CLOSED") {
-                  return yield* stop(`PR #${pr.number} was closed externally`);
-                }
-                if (beforeAuto.headRefOid !== inspection.headSha) {
-                  return yield* stopHeadMoved(beforeAuto.headRefOid, "while checks were re-run");
                 }
                 const autoRetry = yield* step.try(
                   `merge-pr-${round}-auto-${auto}`,
@@ -1559,9 +1573,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   autoMerged = true;
                   break;
                 }
+                const afterAuto = yield* recheckForAutoMerge(
+                  `verify-after-merge-auto-${round}-${auto}`,
+                  "during merge",
+                );
+                if (afterAuto !== "open") {
+                  autoMerged = afterAuto === "merged";
+                  rerouteToConflictFix = afterAuto === "conflicting";
+                  break;
+                }
                 refusal = autoRetry.reason;
               }
-              for (let attempt = 1; !autoMerged; attempt++) {
+              for (let attempt = 1; !autoMerged && !rerouteToConflictFix; attempt++) {
                 const decision = yield* ask(`escalate-merge-${round}-${attempt}`, {
                   kind: "escalate",
                   title: `Merge of ${policy.id}#${pr.number} was refused: ${summarizeMergeRefusal(refusal)}`,

@@ -4053,6 +4053,8 @@ interface FakeGhState {
   abandonedJobs?: string[];
   /** Workflow runs `gh run rerun` was called on. */
   rerunRuns?: string[];
+  /** Changes a PR picks up as GitHub refuses its merge, like a push landing mid-merge. */
+  changeOnRefusedMerge?: Record<string, { state?: string; headRefOid?: string; mergeable?: string }>;
   /** A re-run clears every merge refusal and turns the checks green, like a flake passing. */
   clearRefusalOnRerun?: boolean;
   /** Issues whose comments and label edits fail, like a locked issue. */
@@ -4292,7 +4294,7 @@ function toRawPr(pr) {
     headRefName: pr.headRefName,
     headRefOid: pr.headRefOid,
     baseRefName: pr.baseRefName,
-    mergeable: "MERGEABLE",
+    mergeable: pr.mergeable || "MERGEABLE",
     updatedAt: pr.mergedAt || "2026-12-13T12:00:00Z",
     mergedAt: pr.mergedAt || null,
     closedAt: pr.closedAt || pr.mergedAt || null,
@@ -4334,6 +4336,7 @@ if (args[0] === "pr" && args[1] === "merge") {
   }
   const refusal = (state.mergeRefusals || {})[String(args[2])];
   if (refusal) {
+    Object.assign(pr, (state.changeOnRefusedMerge || {})[String(args[2])]);
     save();
     process.stderr.write(refusal + "\\nTo use administrator privileges to immediately merge the pull request, add the \`--admin\` flag.\\n");
     process.exit(1);
@@ -7644,6 +7647,78 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(held.outcome, "stopped");
         assert.deepEqual(asks, ["escalate-merge-1-1"]);
         assert.deepEqual(readGh().rerunRuns, []);
+      },
+    );
+  });
+
+  it("acts on a PR that is merged, closed, pushed to or conflicting around an automatic merge retry", async () => {
+    type Change = NonNullable<FakeGhState["changeOnRefusedMerge"]>[string];
+    const asks: string[] = [];
+    const agents: string[] = [];
+    let duringWait: Change = {};
+    let duringMerge: Change | undefined;
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        // The wait for pending checks is where the outside change lands.
+        onPrWait: (readGh, writeGh) => {
+          const state = readGh();
+          const pr = state.prs!["650"]!;
+          if (!state.mergeRefusals || !state.calls.some((c) => c.args[1] === "checks")) {
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          }
+          Object.assign(pr, duringWait);
+          if (duringMerge) state.changeOnRefusedMerge = { "650": duringMerge };
+          writeGh(state);
+          return { state: pr.state.toLowerCase(), checks: "passing", mergeability: "mergeable" };
+        },
+        onAgentTry: (name) => {
+          agents.push(name);
+          return name.startsWith("review")
+            ? {
+                outcome: "done",
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              }
+            : { outcome: "failed", reason: "no fix in this test" };
+        },
+        onAsk: (name) => {
+          asks.push(name);
+          return { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        const lifecycle = registerPrLifecycleWorkflow({});
+        let runs = 0;
+        const run = async (change: { wait?: Change; merge?: Change }) => {
+          runs++;
+          publishPrHead(`feature ${runs}\n`);
+          const state = readGh();
+          state.mergeRefusals = { "650": "Required status check is expected." };
+          delete state.changeOnRefusedMerge;
+          state.prChecks = { "650": [{ name: "CI gate", state: "IN_PROGRESS", bucket: "pending" }] };
+          state.calls = [];
+          writeGh(state);
+          duringWait = change.wait ?? {};
+          duringMerge = change.merge;
+          asks.length = 0;
+          agents.length = 0;
+          const result = await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, `run-${runs}`);
+          return result.outcome === "completed" ? "completed" : result.reason;
+        };
+
+        for (const when of ["wait", "merge"] as const) {
+          assert.equal(await run({ [when]: { state: "MERGED" } }), "completed", when);
+          assert.deepEqual(asks, [], when);
+          assert.match(await run({ [when]: { state: "CLOSED" } }), /closed externally/, when);
+          assert.deepEqual(asks, [], when);
+          assert.match(await run({ [when]: { headRefOid: "f".repeat(40) } }), /head moved/, when);
+          assert.deepEqual(asks, [], when);
+          await run({ [when]: { mergeable: "CONFLICTING" } });
+          assert.deepEqual(asks, [], when);
+          assert.ok(agents.some((name) => !name.startsWith("review")), `${when}: ${agents}`);
+        }
       },
     );
   });
