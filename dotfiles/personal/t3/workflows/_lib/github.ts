@@ -817,6 +817,78 @@ export function tryGetIssueRelations(
   });
 }
 
+const RELATIONS_BATCH_SIZE = 50;
+
+/**
+ * Relations of many issues for one GraphQL point per batch, where asking per issue costs one each. An
+ * issue missing from the result could not be read, so callers must look it up themselves.
+ */
+export function loadIssueRelationsBatch(
+  repo: string,
+  numbers: ReadonlyArray<number>,
+): T3WorkflowTypes.Effect<ReadonlyMap<number, IssueRelations>> {
+  return Effect.gen(function* () {
+    const relations = new Map<number, IssueRelations>();
+    const [owner, name] = repo.split("/");
+    if (!owner || !name) return relations;
+    for (let start = 0; start < numbers.length; start += RELATIONS_BATCH_SIZE) {
+      const batch = numbers.slice(start, start + RELATIONS_BATCH_SIZE);
+      const fields = batch
+        .map(
+          (n) =>
+            `issue${n}: issue(number: ${n}) { blockedBy(first: 25) { nodes { number state } } subIssuesSummary { total } }`,
+        )
+        .join("\n");
+      const res = yield* runGh(
+        [
+          "api",
+          "graphql",
+          "-H",
+          "GraphQL-Features: issue_dependencies, sub_issues",
+          "-f",
+          `query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`,
+          "-F",
+          `owner=${owner}`,
+          "-F",
+          `name=${name}`,
+        ],
+        { allowFailure: true },
+      );
+      if (res.exitCode !== 0) continue;
+      try {
+        const parsed = JSON.parse(res.stdout) as {
+          readonly data?: {
+            readonly repository?: Readonly<
+              Record<
+                string,
+                {
+                  readonly blockedBy?: {
+                    readonly nodes?: ReadonlyArray<{ readonly number: number; readonly state: string }>;
+                  } | null;
+                  readonly subIssuesSummary?: { readonly total?: number } | null;
+                } | null
+              >
+            > | null;
+          };
+          readonly errors?: ReadonlyArray<unknown>;
+        };
+        if ((parsed.errors?.length ?? 0) > 0) continue;
+        for (const n of batch) {
+          const node = parsed.data?.repository?.[`issue${n}`];
+          if (!node?.blockedBy?.nodes || node.subIssuesSummary?.total === undefined) continue;
+          relations.set(n, {
+            openBlockers: node.blockedBy.nodes.filter((b) => b.state === "OPEN").map((b) => b.number),
+            subIssueCount: node.subIssuesSummary.total,
+          });
+        }
+      } catch {
+        // Unreadable output: these issues are looked up one by one.
+      }
+    }
+    return relations;
+  });
+}
+
 export interface LiveTriageState {
   readonly issue: GhIssueSummary;
   readonly subIssueCount: number;
