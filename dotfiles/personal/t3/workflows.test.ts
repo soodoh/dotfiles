@@ -8859,9 +8859,13 @@ describe("t3 workflows PR review convergence and budgets", () => {
           setChecks: (checks: Rows) => void,
         ) => boolean;
         readonly answer?: (setChecks: (checks: Rows) => void) => string;
+        readonly reason?: string;
+        /** Runs on each checks wait once the operator has answered. */
+        readonly onWaitAfterAnswer?: (setChecks: (checks: Rows) => void) => void;
         readonly ciBudgetSpent?: boolean;
       }) => {
         const agents: string[] = [];
+        const briefs: string[] = [];
         const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
         let sleeps = 0;
         let standing = "failing";
@@ -8871,13 +8875,19 @@ describe("t3 workflows PR review convergence and budgets", () => {
         await withFakeWorkflowHarness(
           emptyGh({}),
           {
-            onPrWait: () => ({ state: "open", checks: standing, mergeability: "mergeable" }),
+            onPrWait: (readGh, writeGh) => {
+              if (asks.length > 0) {
+                scenario.onWaitAfterAnswer?.((checks) => setChecks(readGh, writeGh, checks));
+              }
+              return { state: "open", checks: standing, mergeability: "mergeable" };
+            },
             onSleep: (_name, readGh, writeGh) => {
               assert.ok(++sleeps <= 40, "unbounded wait");
               if (scenario.onSleep?.(sleeps, (checks) => setChecks(readGh, writeGh, checks))) standing = "passing";
             },
-            onAgentTry: (name) => {
+            onAgentTry: (name, opts) => {
               agents.push(name);
+              briefs.push(String((opts as { brief: string }).brief));
               if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
               return {
                 outcome: "done",
@@ -8891,7 +8901,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
               const choice = scenario.answer?.((checks) => setChecks(readGh, writeGh, checks));
               if (!choice) return { _tag: "None" };
               standing = "passing";
-              return { _tag: "Some", value: { choice } };
+              return { _tag: "Some", value: { choice, reason: scenario.reason } };
             },
           },
           async ({ readGh, writeGh, storeMap, runWorkflow }) => {
@@ -8918,7 +8928,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             merges = mergeCount(readGh());
           },
         );
-        return { agents, asks, sleeps, outcome, ciFixesUsed, merges };
+        return { agents, briefs, asks, sleeps, outcome, ciFixesUsed, merges };
       };
       const green = [pass("Test (macos-latest)"), pass("CI gate")];
 
@@ -8993,6 +9003,26 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.deepEqual(run.agents, ["review-2"]);
         assert.equal(run.outcome, "completed");
       });
+
+      for (const [read, unconfirmed] of [
+        ["unreadable", []],
+        ["still running", [queued("CI gate")]],
+      ] as const) {
+        it(`keeps the owner's note for a granted round deferred while checks are ${read}`, async () => {
+          const run = await drive({
+            checks: [failedGate],
+            ciBudgetSpent: true,
+            reason: "pin the runner image",
+            answer: (set) => {
+              set([...unconfirmed]);
+              return "grant_round";
+            },
+            onWaitAfterAnswer: (set) => set([failedGate]),
+          });
+          assert.deepEqual(run.agents, ["fix-ci-2"]);
+          assert.match(run.briefs[0]!, /Operator note: pin the runner image/);
+        });
+      }
 
       it("starts the CI fix once a failed check shows up", async () => {
         const run = await drive({
