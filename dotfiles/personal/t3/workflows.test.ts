@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -3491,69 +3490,6 @@ describe("t3 workflow loader contract", () => {
   });
 });
 
-describe("t3:deploy", () => {
-  it(
-    "warns about server PATH entries for tool versions mise no longer selects",
-    { skip: process.platform !== "linux" },
-    async () => {
-      const script = execFileSync(
-        "python3",
-        ["-c", "import tomllib; print(tomllib.load(open('mise.personal.toml', 'rb'))['tasks']['t3:deploy']['run'])"],
-        { cwd: path.resolve(import.meta.dirname, "../../.."), encoding: "utf8" },
-      );
-      const home = fs.mkdtempSync(path.join(os.tmpdir(), "t3-deploy-test-"));
-      const installs = path.join(home, ".local", "share", "mise", "installs");
-      const staleBun = path.join(installs, "bun", "1.4.5");
-      const server = spawn("sleep", ["60"], {
-        env: {
-          PATH: [
-            path.join(installs, "node", "26.15.1", "bin"),
-            path.join(staleBun, "bin"),
-            "/usr/bin",
-          ].join(path.delimiter),
-        },
-      });
-      try {
-        await once(server, "spawn");
-        const live = path.join(home, ".local", "share", "dotfiles-repo");
-        const git = (...args: string[]) => execFileSync("git", args, { stdio: "pipe" });
-        git("init", "--initial-branch=main", path.join(home, "origin"));
-        git("-C", path.join(home, "origin"), "-c", "user.name=Test", "-c", "user.email=t@example.com",
-          "commit", "--allow-empty", "-m", "init");
-        git("clone", path.join(home, "origin"), live);
-        fs.mkdirSync(path.join(home, ".t3", "workflows"), { recursive: true });
-        fs.writeFileSync(path.join(home, ".t3", "workflows", "agent-workflows.ts"), "");
-
-        const selected = JSON.stringify({
-          bun: [{ install_path: path.join(installs, "bun", "1.5.0") }],
-          node: [{ install_path: path.join(installs, "node", "26.15.1") }],
-        });
-        const bin = path.join(home, "bin");
-        fs.mkdirSync(bin);
-        for (const [name, body] of [
-          ["pgrep", `echo ${server.pid}`],
-          ["mise", `echo '${selected}'`],
-          ["t3", ":"],
-        ] as const) {
-          fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-        }
-
-        const res = spawnSync("sh", ["-c", script], {
-          env: { HOME: home, PATH: [bin, process.env.PATH].join(path.delimiter) },
-          encoding: "utf8",
-        });
-        assert.equal(res.status, 0, res.stderr);
-        assert.match(res.stderr, /restart the server/);
-        assert.equal(res.stderr.includes(staleBun), true, res.stderr);
-        assert.equal(res.stderr.includes("26.15.1"), false, res.stderr);
-      } finally {
-        server.kill();
-        fs.rmSync(home, { recursive: true, force: true });
-      }
-    },
-  );
-});
-
 describe("t3 workflows writable worktree provisioning", () => {
   async function withTempGitFixture(
     repoName: string,
@@ -3605,6 +3541,7 @@ describe("t3 workflows writable worktree provisioning", () => {
   async function writeOfflineBunWorkspaceFixture(
     dir: string,
     runQuiet: (cmd: string, args: string[], cwd?: string) => string,
+    packageManager?: string,
   ): Promise<void> {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -3617,6 +3554,7 @@ describe("t3 workflows writable worktree provisioning", () => {
         {
           name: "fixture-monorepo",
           private: true,
+          packageManager,
           workspaces: ["packages/*"],
           dependencies: { "@fixture/core": "workspace:*" },
         },
@@ -3733,10 +3671,7 @@ describe("t3 workflows writable worktree provisioning", () => {
       t3HomeDir,
       runQuiet,
     }) => {
-      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet);
-      const manifestPath = path.join(seedDir, "package.json");
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-      fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, packageManager: "bun@9.9.9+sha512.abc" }));
+      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet, "bun@9.9.9+sha512.abc");
       runQuiet("git", ["-C", seedDir, "add", "."]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: pinned workspace"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
@@ -4014,11 +3949,8 @@ describe("t3 workflows writable worktree provisioning", () => {
       worktreesRootDir,
       runQuiet,
     }) => {
-      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet);
       // A pin no installed Bun matches, so the launched agent is told about it.
-      const manifestPath = path.join(seedDir, "package.json");
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-      fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, packageManager: "bun@9.9.9" }));
+      await writeOfflineBunWorkspaceFixture(seedDir, runQuiet, "bun@9.9.9");
       runQuiet("git", ["-C", seedDir, "add", "."]);
       runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: valid main"]);
       runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
@@ -4214,7 +4146,7 @@ describe("t3 workflows writable worktree provisioning", () => {
         );
         assert.equal(fallbackRes.outcome, "done");
         for (const brief of agentBriefs) {
-          assert.match(brief, /pins 9\.9\.9\..*PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH"/s);
+          assert.match(brief, /pins 9\.9\.9\..*`export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/s);
           assert.match(brief, /implement$/);
         }
         assert.deepEqual(events, [

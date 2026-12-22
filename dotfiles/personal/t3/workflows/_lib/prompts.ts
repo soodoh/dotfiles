@@ -33,7 +33,7 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined): string {
   if (!staleBun) return brief;
   return `## Stale Bun on PATH
-\`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Run every verification check, and the PR title lint, with \`PATH="$HOME/.local/share/mise/shims:$PATH"\` set for that command.
+\`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Start every shell command that runs a verification check or the PR title lint with \`export PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
 
 ${brief}`;
 }
