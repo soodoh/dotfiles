@@ -212,6 +212,7 @@ ${TEST_SLOT_NOTE}
 - \`prTitle\` is a Conventional Commit whose subject starts with a lowercase verb (\`feat(fx): add Frankfurter rates\`). If the repo has a \`commitlint.config.*\`, check it with \`${PR_TITLE_LINT_COMMAND}\`.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
+- When \`tdd\` asks you to confirm test seams with the user, take them from the ticket's acceptance criteria and the repo's testing docs, list them in \`summary\` with one line each, and proceed.
 - When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale.
 ${visualGuidance}
 

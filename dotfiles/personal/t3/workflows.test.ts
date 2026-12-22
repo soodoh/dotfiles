@@ -2030,6 +2030,29 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // `tdd` waits for the user to confirm test seams, and an unattended implement run has none (#567).
+  it("tells the implement agent how to choose test seams without a user", () => {
+    const issue = {
+      number: 567,
+      title: "Seams",
+      body: "Body",
+      url: "https://github.com/soodoh/dotfiles/issues/567",
+      state: "OPEN",
+      author: "soodoh",
+      labels: [],
+      updatedAt: "2026-12-21T00:00:00Z",
+      createdAt: "2026-12-21T00:00:00Z",
+      comments: [],
+    };
+    for (const policy of MANAGED_REPOS) {
+      assert.match(
+        buildImplementBrief(policy, issue),
+        /confirm test seams with the user, take them from the ticket's acceptance criteria and the repo's testing docs, list them in `summary` with one line each, and proceed/,
+        policy.id,
+      );
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
     const issue = {
       number: 419,
