@@ -31,6 +31,31 @@ export function isActiveStatus(status: T3WorkflowTypes.RunSummary["status"]): bo
   return status === "running" || status === "waiting" || status === "paused";
 }
 
+/** Skips by `implement` and `to-tickets` that end without the issue itself changing. */
+const WAITING_SKIP = /is blocked by #|is held by its milestone gate/;
+
+/**
+ * The key for starting an issue's next run, or null when this state of the issue already had its run.
+ *
+ * Keys name the issue's `updatedAt`, which a closing blocker doesn't change. A run that was skipped
+ * only because the issue had to wait must not use up the key, or the issue would never start. Call
+ * this once the blockers are known to be closed.
+ */
+export function nextIssueRunKey(
+  issueKey: string,
+  existing: ReadonlyArray<T3WorkflowTypes.RunSummary>,
+): string | null {
+  if (existing.some((run) => isActiveStatus(run.status))) return null;
+  const attempts = existing.filter(
+    (run) => run.key === issueKey || run.key.startsWith(`${issueKey}/retry-`),
+  );
+  if (attempts.length === 0) return issueKey;
+  const onlyWaited = attempts.every(
+    (run) => run.status === "skipped" && WAITING_SKIP.test(run.detail ?? ""),
+  );
+  return onlyWaited ? `${issueKey}/retry-${attempts.length}` : null;
+}
+
 function workingClaimKey(repo: string, issueNumber: number): string {
   return `working-claim/${repo}#${issueNumber}`;
 }

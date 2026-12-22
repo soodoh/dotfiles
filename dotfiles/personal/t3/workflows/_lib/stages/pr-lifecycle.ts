@@ -116,7 +116,7 @@ import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
-  isActiveStatus,
+  nextIssueRunKey,
   type PrTargetPayload,
   PrTargetPayloadSchema,
   runAgentWithFallback,
@@ -2367,14 +2367,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 const nextWorkflow = isSpec ? registry.toTickets : registry.implement;
                 if (!nextWorkflow) continue;
                 const stagePrefix = `${isSpec ? "to-tickets" : "implement"}/${policy.repo}#${candidate.number}/`;
-                const activeRuns = yield* runs({
+                const existing = yield* runs({
                   workflow: nextWorkflow,
                   keyPrefix: stagePrefix,
-                  limit: 10,
+                  limit: 50,
                 });
-                if (activeRuns.some((r) => isActiveStatus(r.status))) {
-                  continue;
-                }
+                const key = nextIssueRunKey(`${stagePrefix}${candidate.updatedAt}`, existing);
+                if (!key) continue;
                 // Any merged PR's notes, not only this one's.
                 if (yield* isAwaitingFollowUps(policy, candidate.number)) continue;
                 yield* start(
@@ -2385,7 +2384,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                     reason: `unblocked-by-pr-${pr.number}`,
                   },
                   {
-                    key: `${stagePrefix}${candidate.updatedAt}`,
+                    key,
                     subject: candidate.url,
                   },
                 );

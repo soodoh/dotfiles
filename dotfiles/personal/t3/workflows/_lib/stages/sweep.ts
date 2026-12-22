@@ -14,13 +14,14 @@ import {
 } from "../github.ts";
 import {
   findInFlightToTicketsParents,
+  nextIssueRunKey,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
 import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
 export function registerSweepWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, title, tags, daily, start, Tick } = T3;
+  const { workflow, step, title, tags, daily, runs, start, Tick } = T3;
 
   return workflow(
     "sweep",
@@ -86,32 +87,18 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
 
               const isSpec = issue.labels.includes(WORKFLOW_LABELS.spec);
-              if (isSpec) {
-                if (registry.toTickets) {
-                  yield* start(
-                    registry.toTickets,
-                    { repo: policy.repo, issueNumber: issue.number, reason: "daily-sweep" },
-                    {
-                      key: `to-tickets/${policy.repo}#${issue.number}/${issue.updatedAt}`,
-                      subject: issue.url,
-                    },
-                  );
-                  queuedIssues++;
-                }
-                continue;
-              }
-
-              if (registry.implement) {
-                yield* start(
-                  registry.implement,
-                  { repo: policy.repo, issueNumber: issue.number, reason: "daily-sweep" },
-                  {
-                    key: `implement/${policy.repo}#${issue.number}/${issue.updatedAt}`,
-                    subject: issue.url,
-                  },
-                );
-                queuedIssues++;
-              }
+              const target = isSpec ? registry.toTickets : registry.implement;
+              if (!target) continue;
+              const prefix = `${isSpec ? "to-tickets" : "implement"}/${policy.repo}#${issue.number}/`;
+              const existing = yield* runs({ workflow: target, keyPrefix: prefix, limit: 50 });
+              const key = nextIssueRunKey(`${prefix}${issue.updatedAt}`, existing);
+              if (!key) continue;
+              yield* start(
+                target,
+                { repo: policy.repo, issueNumber: issue.number, reason: "daily-sweep" },
+                { key, subject: issue.url },
+              );
+              queuedIssues++;
             }
 
             // Re-check open trusted/Renovate PRs (e.g. conflicted or waiting after base updates).
