@@ -39,6 +39,16 @@ export interface RepoPolicy {
   readonly milestoneGates?: boolean;
   /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */
   readonly skillsDir?: string;
+  /**
+   * Further review guidance the repo's standards docs point to, on top of `REVIEW_RUBRIC_DOCS`:
+   * literal files, or directory prefixes ending in `/`. Read from the base branch, and elevated.
+   */
+  readonly reviewRubricPaths?: ReadonlyArray<string>;
+  /**
+   * Paths whose base-branch files are only listed for the reviewer (same forms). Defaults to
+   * `DEFAULT_REVIEW_INDEX_PATHS`; elevated too.
+   */
+  readonly reviewIndexPaths?: ReadonlyArray<string>;
 }
 
 export const DEFAULT_SKILLS_DIR = ".agents/skills";
@@ -49,6 +59,19 @@ export const REVIEW_RUBRIC_DOCS: ReadonlyArray<string> = [
   "CODING_STANDARDS.md",
   "GLOSSARY.md",
 ];
+
+export const DEFAULT_REVIEW_INDEX_PATHS: ReadonlyArray<string> = ["docs/adr/"];
+
+export function reviewIndexPaths(policy: Pick<RepoPolicy, "reviewIndexPaths">): ReadonlyArray<string> {
+  return policy.reviewIndexPaths ?? DEFAULT_REVIEW_INDEX_PATHS;
+}
+
+/** Literal matching: an exact file, or a directory prefix ending in `/`. */
+export function matchesRepoPath(filePath: string, patterns: ReadonlyArray<string>): boolean {
+  return patterns.some((pattern) =>
+    pattern.endsWith("/") ? filePath.startsWith(pattern) : filePath === pattern,
+  );
+}
 
 /** Optional repo helper that splits the review diff; executed only from the base branch. */
 export const REVIEW_DIFF_SCRIPT = "scripts/review-diff.sh";
@@ -461,6 +484,11 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     verificationChecks: ["mise run check"],
     extraElevatedPaths: ["fixtures/protocol/", "crates/stead-harness/fixtures/"],
     milestoneGates: true,
+    reviewRubricPaths: [
+      "docs/agents/",
+      ".agents/skills/domain-modeling/",
+      ".agents/skills/writing-for-agents/",
+    ],
   },
   {
     id: "dotfiles",
@@ -679,7 +707,7 @@ export function agentFixBudgets(
 
 /**
  * Elevated-Review Paths: changes here need an explicit reviewer risk assessment (not a human).
- * Matching is literal: exact files, or directory prefixes ending in `/`.
+ * Matching is literal (`matchesRepoPath`). A repo's review rubric and index paths count.
  */
 export function isElevatedPath(filePath: string, policy: RepoPolicy): boolean {
   const normalized = filePath.replace(/^\/+/, "");
@@ -688,9 +716,11 @@ export function isElevatedPath(filePath: string, policy: RepoPolicy): boolean {
   if (DEFAULT_ELEVATED_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
   // The skill catalog holds the reviewer's own `code-review` skill, wherever the repo keeps it.
   if (normalized.startsWith(`${policy.skillsDir ?? DEFAULT_SKILLS_DIR}/`)) return true;
-  return policy.extraElevatedPaths.some((pattern) =>
-    pattern.endsWith("/") ? normalized.startsWith(pattern) : normalized === pattern,
-  );
+  return matchesRepoPath(normalized, [
+    ...policy.extraElevatedPaths,
+    ...(policy.reviewRubricPaths ?? []),
+    ...reviewIndexPaths(policy),
+  ]);
 }
 
 export function findElevatedPaths(

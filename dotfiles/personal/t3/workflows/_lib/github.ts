@@ -14,6 +14,7 @@ import {
   needsAutoTriage,
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
+  reviewIndexPaths,
   type RepoPolicy,
   reviewSkillDir,
   WORKFLOW_LABELS,
@@ -93,6 +94,8 @@ export interface ReviewWorktree {
   readonly baseRubricDir?: string;
   /** Repo-relative rubric paths that exist on the base branch and were copied to `baseRubricDir`. */
   readonly baseRubricFiles?: ReadonlyArray<string>;
+  /** `<dir>/INDEX.txt`, listing the base branch's `reviewIndexPaths` files; absent when none. */
+  readonly baseRubricIndex?: string;
 }
 
 export const MAX_PUBLISH_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB (well under GitHub's 100 MiB hard limit)
@@ -2347,30 +2350,22 @@ export function baseRubricDirFor(worktreePath: string): string {
 }
 
 /**
- * Copies the review rubric (code-review skill, repo standards docs, review-diff script) from the
- * base branch into `rubricDir`, so a PR cannot rewrite the rules it is graded against or plant a
- * script the reviewer runs. Returns the repo-relative paths that exist on base.
+ * Copies the review rubric (code-review skill, repo standards docs and `reviewRubricPaths`,
+ * review-diff script) from the base branch into `rubricDir`, so a PR cannot rewrite the rules it
+ * is graded against or plant a script the reviewer runs. Also lists the base branch's
+ * `reviewIndexPaths` files in `INDEX.txt`, for sub-agents that cannot list directories.
  */
 function materializeBaseRubric(
   policy: RepoPolicy,
   baseRef: string,
   rubricDir: string,
-): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
+): T3WorkflowTypes.Effect<Pick<ReviewWorktree, "baseRubricFiles" | "baseRubricIndex">> {
   return Effect.gen(function* () {
-    const skillDir = reviewSkillDir(policy);
-    const skillFilesRes = yield* runGit(
-      policy.projectPath,
-      ["ls-tree", "-r", "--name-only", baseRef, "--", `${skillDir}/`],
-      { allowFailure: true },
-    );
-    const skillFiles =
-      skillFilesRes.exitCode === 0
-        ? skillFilesRes.stdout
-            .split("\n")
-            .map((s) => s.trim())
-            .filter((s) => s.length > 0)
-        : [];
-    const candidates = [...skillFiles, ...REVIEW_RUBRIC_DOCS, REVIEW_DIFF_SCRIPT];
+    const expanded = yield* listTreePaths(policy.projectPath, baseRef, [
+      `${reviewSkillDir(policy)}/`,
+      ...(policy.reviewRubricPaths ?? []),
+    ]);
+    const candidates = new Set([...expanded, ...REVIEW_RUBRIC_DOCS, REVIEW_DIFF_SCRIPT]);
 
     yield* Effect.sync(() => {
       fs.rmSync(rubricDir, { recursive: true, force: true });
@@ -2390,16 +2385,27 @@ function materializeBaseRubric(
       });
       copied.push(repoPath);
     }
-    return copied;
+
+    const indexed = yield* listTreePaths(policy.projectPath, baseRef, reviewIndexPaths(policy));
+    if (indexed.length === 0) return { baseRubricFiles: copied };
+    const index = path.join(rubricDir, "INDEX.txt");
+    yield* Effect.sync(() => {
+      fs.writeFileSync(index, `${indexed.join("\n")}\n`);
+    });
+    return { baseRubricFiles: copied, baseRubricIndex: index };
   });
 }
 
+/** Files of `ref`, limited to `paths` when given (an empty list matches nothing). */
 function listTreePaths(
   cwd: string,
   ref: string,
+  paths?: ReadonlyArray<string>,
 ): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
   return Effect.gen(function* () {
-    const res = yield* runGit(cwd, ["ls-tree", "-r", "--name-only", "-z", ref]);
+    // Without this guard an empty list would list the whole tree.
+    if (paths && paths.length === 0) return [];
+    const res = yield* runGit(cwd, ["ls-tree", "-r", "--name-only", "-z", ref, "--", ...(paths ?? [])]);
     return res.stdout.split("\0").filter((s) => s.length > 0);
   });
 }
@@ -2562,13 +2568,13 @@ export function prepareReviewWorktree(
     yield* resetHarnessAutoloadFiles(policy, worktreePath, baseRef);
 
     const baseRubricDir = baseRubricDirFor(worktreePath);
-    const baseRubricFiles = yield* materializeBaseRubric(policy, baseRef, baseRubricDir);
+    const rubric = yield* materializeBaseRubric(policy, baseRef, baseRubricDir);
 
     return {
       worktreePath,
       headSha: targetHeadSha,
       baseRubricDir,
-      baseRubricFiles,
+      ...rubric,
     };
   });
 }
