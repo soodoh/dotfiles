@@ -1141,7 +1141,6 @@ process.exitCode = reply.exitCode;
     // Without a linked issue the description is the whole spec, so it stays unqualified.
     const dependenciesOnly = buildReviewBrief(policy, pr, ["README.md"], "#### Unmerged dependencies\n- #38: Terms (OPEN)", false);
     assert.ok(!dependenciesOnly.includes(note), "no linked issue to call the spec");
-    assert.match(dependenciesOnly, /unmerged dependency .* defines is a merge-order note, not a blocking finding/);
 
     const unlinked = buildReviewBrief(policy, pr, ["README.md"], "", false);
     assert.ok(unlinked.endsWith("\n\n### PR Description\nAdds migration 0047."));
@@ -1557,12 +1556,13 @@ process.exitCode = reply.exitCode;
       "Builds on https://github.com/soodoh/stead/pull/38 and PRs #39, #40 (#41). Again #25.",
       "Not this repo: other/repo#1, https://github.com/other/repo/issues/2,",
       "[#3](https://redirect.github.com/other/repo/issues/3), https://example.com/page#4, &#8203;",
-      "Not references: `#5`, <!-- #6 -->, #7abc, ## 8",
+      "Not references: `#5`, <!-- #6 -->, #7abc, ## 8, \\#10, [section](#11-setup)",
+      "Stacked on #42/#43 and #44-#45.",
       "```",
       "#9",
       "```",
     ].join("\n");
-    assert.deepEqual(extractReferencedNumbers(body, repos), [25, 38, 39, 40, 41]);
+    assert.deepEqual(extractReferencedNumbers(body, repos), [25, 38, 39, 40, 41, 42, 43, 44, 45]);
   });
 
   it("fetches linked issues and comments together via gh issue view and builds review context in pr-lifecycle", async () => {

@@ -232,7 +232,8 @@ export function formatReviewRisk(risk: ReviewRisk | undefined): string {
   return risk ? `**Risk (elevated paths): ${risk.level}.** ${risk.rationale}` : "";
 }
 
-const MAX_LINKED_ISSUES = 3;
+/** Cap on closed issues and, separately, on referenced ones. */
+const MAX_ISSUES_PER_KIND = 3;
 /** Referenced numbers looked up to tell issues from PRs; one `gh` call each. */
 const MAX_REFERENCE_LOOKUPS = 10;
 
@@ -248,7 +249,7 @@ export function loadLinkedIssuesForReview(
   return Effect.gen(function* () {
     const chunks: string[] = [];
     const labelSet = new Set<string>();
-    for (const num of linkedNumbers.slice(0, MAX_LINKED_ISSUES)) {
+    for (const num of linkedNumbers.slice(0, MAX_ISSUES_PER_KIND)) {
       const issue = yield* viewIssueWithComments(policy.repo, num);
       chunks.push(formatLinkedIssueContext(policy, issue));
       for (const label of issue.labels) {
@@ -272,7 +273,7 @@ export function loadLinkedIssuesForReview(
         notLoaded.push(num);
       } else if (found.url.includes("/pull/")) {
         if (found.state === "OPEN") unmerged.push(`- #${found.number}: ${found.title} (${found.state})`);
-      } else if (referencedIssues < MAX_LINKED_ISSUES) {
+      } else if (referencedIssues < MAX_ISSUES_PER_KIND) {
         referencedIssues += 1;
         chunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
       } else {
