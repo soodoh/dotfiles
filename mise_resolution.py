@@ -68,6 +68,8 @@ def isolated_mise_env(
                 global_config_file or (stage / ".empty.toml")
             ),
             "MISE_SYSTEM_CONFIG_FILE": str(stage / ".empty.toml"),
+            # Keep staged configs out of the real tracked-configs, which prune reads.
+            "MISE_STATE_DIR": str(stage / ".mise-state"),
             "MISE_ENV": "",
             "MISE_SAFE": "1",
             "MISE_TRUSTED_CONFIG_PATHS": str(stage),
