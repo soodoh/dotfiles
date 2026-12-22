@@ -105,6 +105,9 @@ import {
   normalizeFindings,
   recordFixRound,
   recordReview,
+  formatLedger,
+  formatReviewComment,
+  newlyClosedIds,
   reviewContextKey,
   type ReviewFinding,
   type ReviewLedger,
@@ -7551,6 +7554,26 @@ describe("t3 workflows PR review convergence and budgets", () => {
     // An old dispute does not stick to a finding that was resolved and later comes back.
     const resolvedThenBack = review(review(disputed, [], "h2"), [finding("R1-1")], "h3");
     assert.deepEqual(decide(resolvedThenBack, 1), { action: "fix" });
+  });
+
+  it("does not record an advisory finding the next review omits as resolved", () => {
+    const first = review(undefined, [finding("R1-1"), finding("R1-2", "advisory")], "h1");
+    const second = review(first, [], "h2");
+    const comment = formatReviewComment({
+      verdict: "pass",
+      summary: "s",
+      riskLine: "",
+      findings: [],
+      ...newlyClosedIds(first, second),
+    });
+    assert.match(comment, /\*\*Resolved since the last review:\*\* R1-1$/m);
+    assert.match(comment, /\*\*No longer reported:\*\* R1-2$/m);
+
+    // Later reviewers still get its text, and a further omission neither resolves it nor repeats the notice.
+    const third = review(second, [], "h3");
+    assert.match(formatLedger(third), /scenario R1-2/);
+    assert.match(formatLedger(third), /^Resolved earlier: R1-1$/m);
+    assert.deepEqual(newlyClosedIds(second, third), { resolvedIds: [], notReportedIds: [] });
   });
 
   it("hands later reviewers the open findings and the fixer's claims, scoped to the fix delta", () => {

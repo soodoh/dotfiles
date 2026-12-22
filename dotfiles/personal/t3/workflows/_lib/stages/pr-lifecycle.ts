@@ -68,7 +68,7 @@ import {
   formatFinding,
   formatLedger,
   formatReviewComment,
-  newlyResolvedIds,
+  newlyClosedIds,
   normalizeFindings,
   type PrFixBudget,
   recordFixRound,
@@ -306,7 +306,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
         line: Schema.optional(Schema.Number),
         scenario: Schema.String,
         fix: Schema.String,
-        status: Schema.Literals(["open", "resolved"]),
+        status: Schema.Literals(["open", "resolved", "not_reported"]),
         firstReview: Schema.Number,
         fixAttempts: Schema.Number,
         disposition: Schema.optional(
@@ -1165,7 +1165,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
                   summary: reviewSummary,
                   riskLine: formatReviewRisk(risk),
                   findings,
-                  resolvedIds: newlyResolvedIds(ledgerBefore, updatedLedger),
+                  ...newlyClosedIds(ledgerBefore, updatedLedger),
                 }),
               ),
             );
