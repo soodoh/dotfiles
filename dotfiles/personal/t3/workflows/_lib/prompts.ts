@@ -24,6 +24,7 @@ import type {
   GhIssueWithComments,
   GhPrSummary,
   ReviewCiCheck,
+  ReviewParentSpecs,
 } from "./github.ts";
 import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
@@ -538,7 +539,15 @@ export function formatLinkedIssueContext(
   return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
 }
 
+/** A parent spec as a standalone document: body and trusted comments, oldest first. */
+export function formatParentSpec(policy: RepoPolicy, issue: GhIssueWithComments): string {
+  const header = `# Parent spec #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
+  return `${header}\n\n${formatIssueCommentSections(policy, issue, { mode: "spec" })}\n`;
+}
+
 export interface ReviewBriefExtras {
+  /** The linked issues' parent specs, written beside the review worktree. */
+  readonly parentSpecs?: ReviewParentSpecs;
   /** Elevated-Review Paths among the changed files; each needs an explicit risk assessment. */
   readonly elevatedFiles?: ReadonlyArray<string>;
   /**
@@ -716,6 +725,27 @@ Return \`verdict: "human"\` with the concrete reason when an elevated change:
 Otherwise, a reasonable and well-tested change to these paths may pass.`;
 }
 
+function buildParentSpecSection(parentSpecs: ReviewParentSpecs | undefined): string {
+  if (!parentSpecs) return "";
+  const { files, gaps } = parentSpecs;
+  const lines = [
+    ...files.map(
+      (spec) =>
+        `- \`${spec.path}\` is parent spec #${spec.number}. Read the sections the ticket names before grading the Spec axis, and pass the path to the spec sub-agent.`,
+    ),
+    ...gaps.map((gap) => `- ${gap} Say in your summary that it was not checked.`),
+  ];
+  if (lines.length === 0) return "";
+  const scopeNote =
+    files.length > 0
+      ? "\nThe ticket sets the scope: spec behaviour assigned to another ticket is not a missing requirement of this PR."
+      : "";
+  return `
+
+### Parent Spec
+${lines.join("\n")}${scopeNote}`;
+}
+
 /** The workflow writes a PR description once; later fix rounds and base merges leave it as is. */
 const STALE_DESCRIPTION_NOTE =
   "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
@@ -769,7 +799,7 @@ Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or
 2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${ciChecksSection ? " Also write the `### CI Checks` section to `REVIEW_DIR/spec.md`, so the sub-agents see which checks already passed." : ""}
 3. **File listings.** Write \`git ls-files\` to \`REVIEW_DIR/files.txt\` (the files at the PR head) and \`git ls-tree -r --name-only origin/${pr.baseRefName}\` to \`REVIEW_DIR/base-files.txt\` (the files on the base branch). Sub-agents cannot list directories or search, so these are how they learn which files exist.
 4. **Hand-off.** Give every sub-agent (standards and spec) the \`REVIEW_DIR\` path, the list of files in it (including \`files.txt\` and \`base-files.txt\`), and the base-branch rubric paths (never the worktree copies of the skill or standards docs).${indexHandOff} Tell them to read changed files directly from this worktree (deleted files appear only in the diff, and the harness-loaded files reset to base, listed under Review Rubric, only in the diff) and to read files only, without a shell. Tell them to use the file listings instead of starting nested agents to list directories, and to report a repo-wide claim they cannot verify (such as "no X references remain") as a question for the main agent in their final report, instead of pausing to ask mid-run.
-Do not accept sub-agent claims that depend on a shell they lacked; re-check any claim you cannot trace to a file they could read. Remove \`REVIEW_DIR\` after aggregating the reports.
+Do not accept sub-agent claims that depend on a shell they lacked; re-check any claim you cannot trace to a file they could read. Remove \`REVIEW_DIR\` after aggregating the reports.${buildParentSpecSection(extras.parentSpecs)}
 
 ### Visual & Snapshot Diffs
 - When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show origin/${pr.baseRefName}:<path>\` against the PR file) rather than treating binary image diffs as opaque.

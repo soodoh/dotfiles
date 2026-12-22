@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   maybeStartArchReviewIfDue,
   recordArchReviewMergeEvent,
@@ -55,10 +58,14 @@ import {
   listPrComments,
   listRecentMergedPrs,
   mergePrAtHead,
+  parentSpecDirFor,
   prepareReviewWorktree,
   pushAndCreatePr,
   rerunAbandonedChecks,
+  type ReviewParentSpecs,
   tryGetIssueRelations,
+  tryGetParentSpecStatus,
+  tryViewIssueWithComments,
   tryViewPr,
   viewIssue,
   viewIssueWithComments,
@@ -75,6 +82,7 @@ import {
   buildReviewBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  formatParentSpec,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
@@ -277,6 +285,59 @@ type MergeResult =
  * so a check read its journal never recorded would run live, and could start a fix agent ahead of
  * the owner's recorded answer.
  */
+/**
+ * Writes the parent spec of each linked issue beside the review worktree. A parent spec is too long
+ * to inline, and review sub-agents have no shell to fetch it. A failed lookup is reported as a gap.
+ */
+function writeParentSpecsForReview(
+  policy: RepoPolicy,
+  linkedNumbers: ReadonlyArray<number>,
+  worktreePath: string,
+): T3WorkflowTypes.Effect<ReviewParentSpecs> {
+  return Effect.gen(function* () {
+    const loaded = linkedNumbers.slice(0, 3);
+    const parents = new Set<number>();
+    const gaps: string[] = [];
+    for (const num of loaded) {
+      const parent = yield* tryGetParentSpecStatus(policy.repo, num);
+      let parentNumber = parent?.number;
+      if (parentNumber === undefined) {
+        const issue = yield* tryViewIssueWithComments(policy.repo, num);
+        parentNumber = (issue && extractParentSpecNumber(issue.body)) ?? undefined;
+        // `null` is a definite "no parent"; a failed read of either source is not.
+        if (parentNumber === undefined && (parent === undefined || !issue)) {
+          gaps.push(`The parent spec of #${num} could not be looked up.`);
+        }
+      }
+      // A spec the PR closes is already inlined in Linked Issue Context.
+      if (parentNumber !== undefined && !loaded.includes(parentNumber)) parents.add(parentNumber);
+    }
+
+    const dir = parentSpecDirFor(worktreePath);
+    yield* Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const files: Array<{ number: number; path: string }> = [];
+    for (const number of parents) {
+      const spec = yield* tryViewIssueWithComments(policy.repo, number);
+      if (!spec) {
+        gaps.push(`Parent spec #${number} could not be loaded.`);
+        continue;
+      }
+      // Any ticket author can name a spec in the body. `spec:split` marks one that was trusted.
+      if (!isTrustedIssueAuthor(spec, policy) && !spec.labels.includes(WORKFLOW_LABELS.specSplit)) {
+        gaps.push(`Parent spec #${number} was not loaded: its author is not trusted.`);
+        continue;
+      }
+      const file = path.join(dir, `${number}.md`);
+      yield* Effect.sync(() => {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(file, formatParentSpec(policy, spec));
+      });
+      files.push({ number, path: file });
+    }
+    return { files, gaps };
+  });
+}
+
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 = 5) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -420,6 +481,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     baseRubricDir: Schema.optional(Schema.String),
     baseRubricFiles: Schema.optional(Schema.Array(Schema.String)),
     baseRubricIndex: Schema.optional(Schema.String),
+    parentSpecs: Schema.optional(
+      Schema.Struct({
+        files: Schema.Array(Schema.Struct({ number: Schema.Number, path: Schema.String })),
+        gaps: Schema.Array(Schema.String),
+      }),
+    ),
   });
 
   const ReviewCiCheckSchema = Schema.Struct({
@@ -1360,10 +1427,19 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   const reviewWorktree = yield* step(
                     `prepare-review-worktree-${round}${suffix}`,
                     { returns: ReviewWorktreeSchema },
-                    prepareReviewWorktree(policy, pr, {
-                      runId: run.id,
-                      round,
-                      expectedHeadSha: inspection.headSha,
+                    // Loaded in this step: a new one would break the replay of in-flight runs.
+                    Effect.gen(function* () {
+                      const worktree = yield* prepareReviewWorktree(policy, pr, {
+                        runId: run.id,
+                        round,
+                        expectedHeadSha: inspection.headSha,
+                      });
+                      const parentSpecs = yield* writeParentSpecsForReview(
+                        policy,
+                        linkedNumbers,
+                        worktree.worktreePath,
+                      );
+                      return { ...worktree, parentSpecs };
                     }),
                   );
 
@@ -1397,6 +1473,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                         history: { reviewNumber, ledger: ledgerBefore },
                         ciChecks,
                         recordedNewIssues,
+                        parentSpecs: reviewWorktree.parentSpecs,
                       },
                     ),
                     returns: ReviewOutcomeSchema,

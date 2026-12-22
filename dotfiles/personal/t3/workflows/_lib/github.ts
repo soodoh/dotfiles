@@ -96,6 +96,7 @@ export interface ReviewWorktree {
   readonly baseRubricFiles?: ReadonlyArray<string>;
   /** `<dir>/INDEX.txt`, listing the base branch's `reviewIndexPaths` files; absent when none. */
   readonly baseRubricIndex?: string;
+  readonly parentSpecs?: ReviewParentSpecs;
 }
 
 export const MAX_PUBLISH_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB (well under GitHub's 100 MiB hard limit)
@@ -1045,6 +1046,14 @@ export function getOpenBlockerNumbers(
   });
 }
 
+/** The linked issues' parent specs as the review brief reports them. */
+export interface ReviewParentSpecs {
+  /** Specs written to files under `parentSpecDirFor`. */
+  readonly files: ReadonlyArray<{ readonly number: number; readonly path: string }>;
+  /** One sentence for each parent spec that could not be provided. */
+  readonly gaps: ReadonlyArray<string>;
+}
+
 export interface ParentSpecStatus {
   readonly number: number;
   readonly title: string;
@@ -1065,6 +1074,17 @@ export function getParentSpecStatus(
   childNumber: number,
   justClosedNumbers: ReadonlyArray<number> = [],
 ): T3WorkflowTypes.Effect<ParentSpecStatus | null> {
+  return Effect.gen(function* () {
+    return (yield* tryGetParentSpecStatus(repo, childNumber, justClosedNumbers)) ?? null;
+  });
+}
+
+/** `getParentSpecStatus`, but a failed lookup yields `undefined`, unlike `null` for no parent. */
+export function tryGetParentSpecStatus(
+  repo: string,
+  childNumber: number,
+  justClosedNumbers: ReadonlyArray<number> = [],
+): T3WorkflowTypes.Effect<ParentSpecStatus | null | undefined> {
   return Effect.gen(function* () {
     const [owner, name] = repo.split("/");
     if (!owner || !name) return null;
@@ -1109,7 +1129,7 @@ export function getParentSpecStatus(
       ],
       { allowFailure: true },
     );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    if (res.exitCode !== 0 || !res.stdout.trim()) return undefined;
     try {
       const parsed = JSON.parse(res.stdout) as {
         readonly data?: {
@@ -1164,7 +1184,7 @@ export function getParentSpecStatus(
         allSubIssuesClosed,
       };
     } catch {
-      return null;
+      return undefined;
     }
   });
 }
@@ -1408,6 +1428,19 @@ function tryViewJson<Raw, T>(
 
 export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {
   return tryViewJson<RawGhPr, GhPrSummary>("pr", repo, number, PR_JSON_FIELDS, normalizePr);
+}
+
+export function tryViewIssueWithComments(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<GhIssueWithComments | null> {
+  return tryViewJson<
+    RawGhIssue & { readonly comments?: ReadonlyArray<RawGhComment> },
+    GhIssueWithComments
+  >("issue", repo, number, `${ISSUE_JSON_FIELDS},comments`, (raw) => ({
+    ...normalizeIssue(raw),
+    comments: normalizeComments(raw.comments),
+  }));
 }
 
 export function tryViewIssue(
@@ -2423,6 +2456,11 @@ export function baseRubricDirFor(worktreePath: string): string {
   return `${path.resolve(worktreePath)}-base-rubric`;
 }
 
+/** Sibling of a review worktree that holds the linked issues' parent specs, one file each. */
+export function parentSpecDirFor(worktreePath: string): string {
+  return `${path.resolve(worktreePath)}-parent-specs`;
+}
+
 /**
  * Copies the review rubric (code-review skill, repo standards docs and `reviewRubricPaths`,
  * review-diff script) from the base branch into `rubricDir`, so a PR cannot rewrite the rules it
@@ -2540,6 +2578,7 @@ export function cleanupReviewWorktree(
     yield* Effect.sync(() => {
       fs.rmSync(resolvedTarget, { recursive: true, force: true });
       fs.rmSync(baseRubricDirFor(resolvedTarget), { recursive: true, force: true });
+      fs.rmSync(parentSpecDirFor(resolvedTarget), { recursive: true, force: true });
     });
     yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
   });
