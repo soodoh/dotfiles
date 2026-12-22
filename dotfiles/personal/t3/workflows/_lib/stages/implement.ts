@@ -30,6 +30,7 @@ import {
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
+import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
 /**
  * When implement returns no publishable changes, the issue may already be done (a racing run,
@@ -72,6 +73,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
     labels: Schema.Array(Schema.String),
     updatedAt: Schema.String,
     createdAt: Schema.String,
+    milestone: Schema.optional(Schema.String),
   });
 
   const PrePublishSchema = Schema.Struct({
@@ -146,6 +148,18 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       }
       if (relations.openBlockers.length > 0) {
         return yield* skip(`issue #${issue.number} is blocked by #${relations.openBlockers.join(", #")}`);
+      }
+
+      const heldByGate = yield* step(
+        "check-milestone-gate",
+        { returns: Schema.Boolean },
+        Effect.gen(function* () {
+          const gates = yield* loadDispatchGates(policy);
+          return isHeldByMilestoneGate(issue, gates);
+        }),
+      );
+      if (heldByGate) {
+        return yield* skip(`issue #${issue.number} is held by its milestone gate`);
       }
 
       const existingPr = yield* step(

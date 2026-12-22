@@ -863,7 +863,7 @@ export function tryLoadLiveTriageState(
         "-R",
         repo,
         "--json",
-        "number,title,body,url,state,author,labels,updatedAt,createdAt",
+        ISSUE_JSON_FIELDS,
       ],
       { allowFailure: true },
     );
@@ -2309,12 +2309,21 @@ function loadMilestoneGateIndexAttempt(
         error: `Failed to list milestone gates in ${repo}: ${gatesRes.stderr.trim()}`,
       } as const;
     }
-    const milestones = JSON.parse(ms.stdout || "[]") as ReadonlyArray<string>;
-    const issues = JSON.parse(gatesRes.stdout || "[]") as ReadonlyArray<{
-      number: number;
-      title: string;
-      state: string;
-    }>;
+    let milestones: ReadonlyArray<string>;
+    let issues: ReadonlyArray<{ number: number; title: string; state: string }>;
+    try {
+      milestones = JSON.parse(ms.stdout || "[]") as ReadonlyArray<string>;
+      issues = JSON.parse(gatesRes.stdout || "[]") as ReadonlyArray<{
+        number: number;
+        title: string;
+        state: string;
+      }>;
+    } catch (error) {
+      return {
+        ok: false,
+        error: `Failed to parse milestones or gates in ${repo}: ${error instanceof Error ? error.message : String(error)}`,
+      } as const;
+    }
     return {
       ok: true,
       value: {
