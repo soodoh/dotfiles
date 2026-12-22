@@ -97,7 +97,7 @@ import {
   holdRouteOnLowDisk,
 } from "./workflows/_lib/routing.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
-import { registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
+import { buildImplementPrBody, registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
 import {
   buildEscalationChoices,
   loadLinkedIssuesForReview,
@@ -1903,6 +1903,44 @@ process.stdout.write(JSON.stringify(payloads[num]));
       formatBlockedByPreview(["T1", "#200"], new Set([173])),
       "T1, #200 (ignored: not an open issue)",
     );
+  });
+});
+
+describe("implement PR body", () => {
+  const body = (summary: string, runNotes = "") =>
+    buildImplementPrBody({ issueNumber: 12, summary, runNotes });
+
+  it("adds the Closes line to a summary that has none", () => {
+    assert.equal(body("Adds rates."), "Adds rates.\n\nCloses #12");
+    assert.equal(
+      body("Adds rates.", "CI was slow."),
+      "Adds rates.\n\nCloses #12\n\n### Run notes\nCI was slow.",
+    );
+  });
+
+  it("leaves out its own Closes line when the summary already closes the issue", () => {
+    assert.equal(body("Adds rates.\n\nFixes #12"), "Adds rates.\n\nFixes #12");
+  });
+
+  it("adds the Closes line when the summary closes only a different issue", () => {
+    assert.equal(body("Adds rates.\n\nCloses #7"), "Adds rates.\n\nCloses #7\n\nCloses #12");
+  });
+});
+
+describe("implement brief", () => {
+  it("says `summary` becomes the PR body and squash commit message", () => {
+    const brief = buildImplementBrief(MANAGED_REPOS[0]!, {
+      number: 12,
+      title: "Rates",
+      body: "Body",
+      url: "https://github.com/soodoh/openbudget/issues/12",
+      state: "OPEN",
+      author: "soodoh",
+      labels: [],
+      updatedAt: "2026-12-14T00:00:00Z",
+      createdAt: "2026-12-14T00:00:00Z",
+    });
+    assert.match(brief, /`summary` becomes the PR body and the squash commit message/);
   });
 });
 

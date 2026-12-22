@@ -210,6 +210,7 @@ ${checks}
 ${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - \`prTitle\` is a Conventional Commit whose subject starts with a lowercase verb (\`feat(fx): add Frankfurter rates\`). If the repo has a \`commitlint.config.*\`, check it with \`${PR_TITLE_LINT_COMMAND}\`.
+- For \`outcome: "implemented"\`, \`summary\` becomes the PR body and the squash commit message. Describe the change and its verification as a reader of the merged commit needs them. The workflow adds the \`Closes\` line and handles pushing, so leave both out.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
 - When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale.

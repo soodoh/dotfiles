@@ -6,6 +6,7 @@ import {
   editIssueLabels,
   findOpenPrForIssue,
   findRecentMergeClosingIssue,
+  extractClosingIssueNumbers,
   extractWorkflowPrIssueNumbers,
   getIssueRelations,
   listRecentMergedPrs,
@@ -52,6 +53,19 @@ export function findNoOutputDelivery(input: {
     extractWorkflowPrIssueNumbers(pr).includes(input.issueNumber),
   );
   return merged ? `merged PR #${merged.number} already delivers #${input.issueNumber}` : null;
+}
+
+/** The PR body, which a squash merge can also use as the commit message. */
+export function buildImplementPrBody(input: {
+  readonly issueNumber: number;
+  readonly summary: string;
+  readonly runNotes: string;
+}): string {
+  const closing = extractClosingIssueNumbers(input.summary).includes(input.issueNumber)
+    ? ""
+    : `\n\nCloses #${input.issueNumber}`;
+  const notes = input.runNotes ? `\n\n### Run notes\n${input.runNotes}` : "";
+  return `${input.summary}${closing}${notes}`;
 }
 
 export function registerImplementWorkflow(registry: WorkflowRegistry) {
@@ -485,7 +499,11 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       }
       const prTitle = titleCheck.value.title;
 
-      const prBody = `${result.summary}\n\nCloses #${issue.number}${result.runNotes ? `\n\n### Run notes\n${result.runNotes}` : ""}`;
+      const prBody = buildImplementPrBody({
+        issueNumber: issue.number,
+        summary: result.summary,
+        runNotes: result.runNotes,
+      });
       const pr = yield* step(
         "push-and-open-pr",
         {
