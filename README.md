@@ -586,7 +586,7 @@ selects the profile, so no `--env` is needed:
 mise run upgrade
 ```
 
-This runs `mise bootstrap --upgrade --prune-dotfiles --yes`, offers to refresh the managed Tailscale
+This runs `mise --raw bootstrap --upgrade --prune-dotfiles --yes`, offers to refresh the managed Tailscale
 daemon if its source binary changed, and runs `brew update` when Homebrew is
 installed so cleanup sees current tap metadata. Plain `mise bootstrap --upgrade`
 does not refresh the daemon or Homebrew's local taps. `mise run cleanup` also
