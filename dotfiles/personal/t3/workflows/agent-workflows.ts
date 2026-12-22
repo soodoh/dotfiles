@@ -24,6 +24,8 @@ registry.triage = registerTriageWorkflow(registry);
 registry.toTickets = registerToTicketsWorkflow(registry);
 registry.implement = registerImplementWorkflow(registry);
 registry.prLifecycle = registerPrLifecycleWorkflow(registry);
+// Runs journaled before checks were settled replay on version 1; new runs start on version 2.
+const prLifecycleV1 = registerPrLifecycleWorkflow(registry, 1);
 registry.sweep = registerSweepWorkflow(registry);
 registry.retro = registerRetroWorkflow(registry);
 registry.archReview = registerArchReviewWorkflow(registry);
@@ -36,6 +38,7 @@ export default [
   registry.toTickets,
   registry.implement,
   registry.prLifecycle,
+  prLifecycleV1,
   registry.sweep,
   registry.retro,
   registry.archReview,
