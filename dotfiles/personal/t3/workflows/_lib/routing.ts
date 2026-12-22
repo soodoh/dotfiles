@@ -684,6 +684,14 @@ export function isQuotaOrRateLimitError(reason: string): boolean {
   );
 }
 
+/**
+ * T3 reports a turn that failed for any reason, a used-up quota included, only as this. Stopping a
+ * thread by hand reads "stopped" instead, and is not matched.
+ */
+export function isInterruptedTurnError(reason: string): boolean {
+  return /\bturn was cut short: failed\b/.test(reason);
+}
+
 export function formatUsageReadings(readings: ReadonlyArray<ProviderUsageReading>): string {
   return readings
     .map((r) => {

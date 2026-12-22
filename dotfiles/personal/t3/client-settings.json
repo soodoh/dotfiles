@@ -11,7 +11,8 @@
         "copilot/claude-haiku-5.5",
         "copilot/gpt-6.2-sol",
         "copilot/gpt-6.2-astra",
-        "copilot/gemini-4-neon"
+        "copilot/gemini-4-neon",
+        "copilot/gemini-helium"
       ]
     }
   }

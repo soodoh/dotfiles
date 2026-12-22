@@ -5,10 +5,11 @@ import {
   WORKFLOW_LABELS,
 } from "../config.ts";
 import { clearWorkingLabel, editIssueLabels } from "../github.ts";
-import { withStaleBunNotice } from "../prompts.ts";
+import { withPartialWorkNotice, withStaleBunNotice } from "../prompts.ts";
 import {
   checkRouteForStage,
   formatSleepDuration,
+  isInterruptedTurnError,
   isQuotaOrRateLimitError,
   MAX_QUOTA_WAIT_ROUNDS,
   PROVIDER_ROUTE_IDS,
@@ -22,8 +23,8 @@ import {
 import {
   type ProvisionedWorktree,
   ProvisionedWorktreeSchema,
+  discardFailedWorktree,
   provisionWritableWorktree,
-  removeWritableWorktree,
   type WritableWorktreeSpec,
 } from "../worktree.ts";
 
@@ -203,10 +204,10 @@ function parseDurationMs(duration: string): number | null {
 }
 
 function providerRouteIdOf(model: T3WorkflowTypes.AgentModel): ProviderRouteId | undefined {
-  if (model.instanceId === "claudeAgent" || model.instanceId === "antigravity") {
-    return model.instanceId;
-  }
-  return undefined;
+  if (model.instanceId === "claudeAgent") return "claudeAgent";
+  if (model.instanceId !== "antigravity") return undefined;
+  // Both agy routes share the instance; the model decides which quota pool a thread draws on.
+  return model.model.startsWith("claude-") ? "antigravityClaude" : "antigravity";
 }
 
 /**
@@ -286,7 +287,7 @@ export function PrTargetPayloadSchema() {
     prNumber: Schema.Number,
     headSha: Schema.optional(Schema.String),
     implementThreadId: Schema.optional(Schema.String),
-    implementProvider: Schema.optional(Schema.Literals(["claudeAgent", "antigravity"])),
+    implementProvider: Schema.optional(Schema.Literals(PROVIDER_ROUTE_IDS)),
     reason: Schema.optional(Schema.String),
   });
 }
@@ -380,6 +381,11 @@ export interface RunAgentBaseInput<A> {
   readonly title?: string;
   readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
   readonly timeout?: string;
+  /**
+   * Whether a fresh agent whose turn was cut short is retried like a quota error, which T3 reports
+   * the same way. Off for runs whose journal may already hold such a failure without the retry.
+   */
+  readonly retryInterrupted?: boolean;
 }
 
 type SkippedAgentLaunch = { readonly outcome: "skipped"; readonly reason: string };
@@ -460,6 +466,7 @@ export function runAgentWithFallback<A>(
           readonly provisioningFailed?: boolean;
         };
 
+    const failedAttempts: ProvisionedWorktree[] = [];
     const launchFreshAgent = (
       agentStepName: string,
       model: T3WorkflowTypes.AgentModel,
@@ -504,7 +511,10 @@ export function runAgentWithFallback<A>(
         const quiet = resolveAgentQuiet({ timeout, model });
         const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
-          brief: withStaleBunNotice(launch.brief, provisioned?.staleBun),
+          brief: withStaleBunNotice(
+            withPartialWorkNotice(launch.brief, failedAttempts),
+            provisioned?.staleBun,
+          ),
           returns: input.returns,
           model,
           workspace,
@@ -521,8 +531,9 @@ export function runAgentWithFallback<A>(
           yield* T3.step.try(
             `${agentStepName}-worktree-cleanup`,
             { returns: Schema.Void },
-            removeWritableWorktree(input.project, provisioned),
+            discardFailedWorktree(input.project, provisioned),
           );
+          failedAttempts.push(provisioned);
         }
         return agentAttempt;
       });
@@ -581,7 +592,10 @@ export function runAgentWithFallback<A>(
         attempt.outcome === "done" ||
         attempt.outcome === "skipped" ||
         attempt.provisioningFailed ||
-        !isQuotaOrRateLimitError(attempt.reason)
+        !(
+          isQuotaOrRateLimitError(attempt.reason) ||
+          (input.retryInterrupted !== false && isInterruptedTurnError(attempt.reason))
+        )
       ) {
         break;
       }

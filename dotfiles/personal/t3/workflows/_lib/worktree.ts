@@ -185,6 +185,52 @@ export async function removeWritableWorktreeAsync(
   });
 }
 
+/**
+ * Removes a failed attempt's worktree, first committing what it left uncommitted. The branch stays
+ * when it holds any work, so a later attempt can pick that up; the disk space is freed either way.
+ */
+export async function discardFailedWorktreeAsync(
+  projectPath: string,
+  target: ProvisionedWorktree,
+  env?: Record<string, string | undefined>,
+): Promise<void> {
+  const git = (cwd: string, args: ReadonlyArray<string>) =>
+    runCommandAsync("git", args, { cwd, env, allowFailure: true });
+  if (fs.existsSync(target.worktreePath)) {
+    // On another branch, or detached mid-rebase, no single commit holds the work: keep it all.
+    const head = await git(target.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if (head.stdout.trim() !== target.branch) return;
+    await git(target.worktreePath, ["add", "--all"]);
+    // A nested repository is staged as a bare link, which would lose its contents with the worktree.
+    const staged = await git(target.worktreePath, ["diff", "--cached", "--raw", target.baseCommit]);
+    if (staged.exitCode !== 0 || /^:\d+ 160000 /m.test(staged.stdout)) return;
+    await git(target.worktreePath, [
+      "-c",
+      "user.name=T3 workflows",
+      "-c",
+      "user.email=t3-workflows@localhost",
+      "-c",
+      "commit.gpgSign=false",
+      "commit",
+      "--quiet",
+      "--no-verify",
+      "--message",
+      "wip: partial work of an interrupted agent",
+    ]);
+    const status = await git(target.worktreePath, ["status", "--porcelain"]);
+    // The work could not be committed, so the worktree is its only copy.
+    if (status.exitCode !== 0 || status.stdout.trim() !== "") return;
+  }
+  const tip = await git(projectPath, ["rev-parse", "--verify", `refs/heads/${target.branch}`]);
+  if (tip.exitCode !== 0 || tip.stdout.trim() === target.baseCommit) {
+    await removeWritableWorktreeAsync(projectPath, target, env);
+    return;
+  }
+  await git(projectPath, ["worktree", "remove", "--force", target.worktreePath]);
+  fs.rmSync(target.worktreePath, { recursive: true, force: true });
+  await git(projectPath, ["worktree", "prune"]);
+}
+
 export async function provisionWritableWorktreeAsync(
   input: ProvisionWritableWorktreeInput,
 ): Promise<ProvisionedWorktree> {
@@ -360,12 +406,12 @@ export function provisionWritableWorktree(
   });
 }
 
-export function removeWritableWorktree(
+export function discardFailedWorktree(
   projectPath: string,
-  target: WorktreeBinding,
+  target: ProvisionedWorktree,
 ): T3WorkflowTypes.Effect<void> {
   return Effect.tryPromise({
-    try: () => removeWritableWorktreeAsync(projectPath, target),
+    try: () => discardFailedWorktreeAsync(projectPath, target),
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
   });
 }

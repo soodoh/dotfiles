@@ -19,6 +19,9 @@
     },
     "copilot/gemini-4-neon": {
       "autoCompactWindow": 983040
+    },
+    "copilot/gemini-helium": {
+      "autoCompactWindow": 983040
     }
   },
   "enabledPlugins": {

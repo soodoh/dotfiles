@@ -178,8 +178,8 @@ Both profiles reach their models through CLIProxyAPI (`CLIPROXYAPI_BASE_URL` +
 
 | Profile  | Enabled models |
 | -------- | -------------- |
-| personal | ChatGPT subscription (`cliproxyapi/gpt-*`), GitHub Copilot (`cliproxyapi/copilot/*`), and OpenRouter (`cliproxyapi/openrouter/*`), including three open-weight models |
-| work     | GitHub Copilot seat: `cliproxyapi/copilot/*` |
+| personal | ChatGPT subscription (`cliproxyapi/gpt-*`), GitHub Copilot (`cliproxyapi/copilot/*`, of Gemini only Neon and Helium), and OpenRouter (`cliproxyapi/openrouter/*`), including three open-weight models |
+| work     | GitHub Copilot seat: `cliproxyapi/copilot/*`, of Gemini only Neon and Helium |
 
 Neither profile enables the Claude subscription (unprefixed `claude-*` ids), which
 stays with Claude Code. `/fast` and `/ultrafast` request faster service tiers on
@@ -401,7 +401,7 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   OAuth tokens stay in separate files under `~/.t3/userdata/providers/antigravity/`
   rather than colliding in the macOS Keychain.
 - **Models.** Native OAuth exposes your account's full model catalog (Gemini 4,
-  Claude 5.5, Orchestrator, effort levels, and real context windows). `/model`
+  Gemini Helium, Claude 5.5, Orchestrator, effort levels, and real context windows). `/model`
   and the saved `model` use the label (`Gemini 4 Neon (High)`); `--model` takes
   the slug `agy models` prints (`gemini-4-neon-high`). Each profile's
   `dotfiles/{personal,work}/antigravity/settings.json` owns `model`, so every
