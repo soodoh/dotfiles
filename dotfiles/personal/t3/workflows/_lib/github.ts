@@ -438,7 +438,6 @@ export function listOpenIssuesByLabelViaRest(
 }
 
 export interface RecentIssue {
-  readonly number: number;
   readonly title: string;
   readonly body: string;
   readonly author: string;
@@ -452,34 +451,25 @@ export interface RecentIssue {
 export function tryListNewestIssuesViaRest(
   repo: string,
 ): T3WorkflowTypes.Effect<ReadonlyArray<RecentIssue> | null> {
-  return Effect.gen(function* () {
-    const res = yield* runGh(
-      ["api", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`],
-      { allowFailure: true },
-    );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
-    try {
-      const raw = JSON.parse(res.stdout) as ReadonlyArray<{
-        readonly number: number;
-        readonly title: string;
-        readonly body?: string | null;
-        readonly state: string;
-        readonly user?: { readonly login?: string } | null;
-        readonly pull_request?: unknown;
-      }>;
-      return raw
-        .filter((i) => !i.pull_request)
-        .map((i) => ({
-          number: i.number,
-          title: i.title,
-          body: i.body ?? "",
-          author: i.user?.login ?? "",
-          isOpen: i.state.toLowerCase() === "open",
-        }));
-    } catch {
-      return null;
-    }
-  });
+  return tryGhJson<
+    ReadonlyArray<{
+      readonly title: string;
+      readonly body?: string | null;
+      readonly state: string;
+      readonly user?: { readonly login?: string } | null;
+      readonly pull_request?: unknown;
+    }>,
+    ReadonlyArray<RecentIssue>
+  >(["api", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`], (raw) =>
+    raw
+      .filter((i) => !i.pull_request)
+      .map((i) => ({
+        title: i.title,
+        body: i.body ?? "",
+        author: i.user?.login ?? "",
+        isOpen: i.state.toLowerCase() === "open",
+      })),
+  );
 }
 
 export function listRecentClosedIssues(
@@ -1390,18 +1380,13 @@ export function listOpenPrs(
   });
 }
 
-/** Run `gh <kind> view` and parse the result; a failed or empty lookup yields null instead of failing the caller. */
-function tryViewJson<Raw, T>(
-  kind: "pr" | "issue",
-  repo: string,
-  number: number,
-  fields: string,
+/** Run `gh` and parse its JSON; a failed or empty lookup yields null instead of failing the caller. */
+function tryGhJson<Raw, T>(
+  args: ReadonlyArray<string>,
   normalize: (raw: Raw) => T,
 ): T3WorkflowTypes.Effect<T | null> {
   return Effect.gen(function* () {
-    const res = yield* runGh([kind, "view", String(number), "-R", repo, "--json", fields], {
-      allowFailure: true,
-    });
+    const res = yield* runGh(args, { allowFailure: true });
     if (res.exitCode !== 0 || !res.stdout.trim()) return null;
     try {
       return normalize(JSON.parse(res.stdout) as Raw);
@@ -1409,6 +1394,16 @@ function tryViewJson<Raw, T>(
       return null;
     }
   });
+}
+
+function tryViewJson<Raw, T>(
+  kind: "pr" | "issue",
+  repo: string,
+  number: number,
+  fields: string,
+  normalize: (raw: Raw) => T,
+): T3WorkflowTypes.Effect<T | null> {
+  return tryGhJson([kind, "view", String(number), "-R", repo, "--json", fields], normalize);
 }
 
 export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {

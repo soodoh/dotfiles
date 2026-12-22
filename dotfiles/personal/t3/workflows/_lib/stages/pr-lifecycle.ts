@@ -1488,6 +1488,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             });
             ledger = updatedLedger;
 
+            // Before the ledger is saved: a new run on this head reuses the saved review, which carries
+            // neither of these.
+            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value);
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },
@@ -1522,7 +1525,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 fixRounds: ciFixesUsed + reviewFixesUsed,
               }),
             );
-            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value);
           }
         }
 

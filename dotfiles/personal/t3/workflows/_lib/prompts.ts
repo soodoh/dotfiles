@@ -49,7 +49,7 @@ function buildFollowUpsGuidance(
 ): string {
   const recorded =
     recordedNewIssues.length > 0
-      ? `\n- Already recorded for this PR, so do not return them again, however you would word them:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
+      ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
       : "";
   return `### Follow-ups for Other Tickets
 When your work turns up a fact that a specific other open ticket in \`${policy.repo}\` needs (a requirement its criteria miss, a contract its code must honor, a limit this PR leaves in place), return it in \`followUps\` as \`{ issueNumber, note }\`. When this PR merges, the workflow posts the note on that ticket for the agent that implements it. Do not post it yourself.

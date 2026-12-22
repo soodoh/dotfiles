@@ -37,11 +37,13 @@ export interface OutOfScopeFindings {
 
 export type FollowUpStage = "implement" | "fix" | "review";
 
+type PendingNewIssue = NewIssue & { readonly stage: FollowUpStage };
+
 interface PendingFollowUps {
   readonly prNumber: number;
   readonly notes: ReadonlyArray<FollowUp & { readonly stage: FollowUpStage }>;
   /** Absent from entries saved before agents could report new issues. */
-  readonly newIssues?: ReadonlyArray<NewIssue & { readonly stage: FollowUpStage }>;
+  readonly newIssues?: ReadonlyArray<PendingNewIssue>;
   /** Deliveries that left some ticket without its comment, or some new issue unfiled. */
   readonly failedDeliveries: number;
   /** The PR was closed unmerged. Kept, without polling GitHub, in case it is reopened. */
@@ -134,14 +136,11 @@ ${lines.join("\n")}`;
 const newIssueMarker = (prNumber: number, title: string) =>
   `<!-- filed-from-pr: ${prNumber} ${normalizeTicketTitle(title)} -->`;
 
-function formatNewIssueBody(
-  prNumber: number,
-  { title, body, stage }: NewIssue & { readonly stage: FollowUpStage },
-): string {
+function formatNewIssueBody(prNumber: number, { title, body, stage }: PendingNewIssue): string {
   return `${truncate(body, MAX_NEW_ISSUE_BODY_CHARS)}
 
 ---
-_Reported by the ${stage} agent that worked on PR #${prNumber}, which does not fix it. Reproduce it against the current code before acting on it._
+_Reported by the ${stage} agent that worked on PR #${prNumber}, as a defect outside that PR's scope. Reproduce it against the current code before acting on it._
 ${newIssueMarker(prNumber, title)}`;
 }
 
@@ -250,14 +249,14 @@ function deliverToTicket(
 function fileNewIssues(
   policy: RepoPolicy,
   prNumber: number,
-  newIssues: NonNullable<PendingFollowUps["newIssues"]>,
-): T3WorkflowTypes.Effect<NonNullable<PendingFollowUps["newIssues"]>> {
+  newIssues: ReadonlyArray<PendingNewIssue>,
+): T3WorkflowTypes.Effect<ReadonlyArray<PendingNewIssue>> {
   return Effect.gen(function* () {
     if (newIssues.length === 0) return [];
     const existing = yield* tryListNewestIssuesViaRest(policy.repo);
     if (!existing) return newIssues;
     const openIssues = existing.filter((i) => i.isOpen);
-    const unfiled: Array<(typeof newIssues)[number]> = [];
+    const unfiled: PendingNewIssue[] = [];
     for (const newIssue of newIssues) {
       const marker = newIssueMarker(prNumber, newIssue.title);
       const alreadyFiled = existing.some(

@@ -9845,6 +9845,50 @@ describe("t3 workflows PR review convergence and budgets", () => {
       endedAt: "2026-12-20T13:00:00Z",
     });
 
+    /** Runs implement on #176, which opens PR #700 with this output and leaves the PR open. */
+    const implementPr700 = async (
+      ctx: Pick<Parameters<Parameters<typeof withFakeWorkflowHarness>[2]>[0], "readGh" | "writeGh" | "runWorkflow">,
+    ) => {
+      assert.equal(
+        (await ctx.runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 176 })).outcome,
+        "completed",
+      );
+      return (prState: FakeGhPrState["state"]) => {
+        const state = ctx.readGh();
+        state.prs!["700"]!.state = prState;
+        ctx.writeGh(state);
+      };
+    };
+    const implementedWith = (found: { followUps?: unknown; newIssues?: unknown }) =>
+      (
+        agentOpts: Record<string, unknown>,
+        readGh: () => FakeGhState,
+        writeGh: (next: FakeGhState) => void,
+      ) => {
+        const committed = agentCommit(agentOpts, "feature.txt");
+        const { projectPath } = getRepoPolicy("openbudget")!;
+        execFileSync("git", ["-C", projectPath, "push", "-q", "-f", "origin", `${committed.headSha}:refs/pull/700/head`]);
+        const state = readGh();
+        state.prs!["700"] = {
+          ...prFixture(700, committed.headSha),
+          body: "Closes #176",
+          headRefName: committed.branch,
+        };
+        writeGh(state);
+        return {
+          outcome: "done",
+          value: {
+            outcome: "implemented",
+            ...committed,
+            prTitle: "feat: add feature",
+            summary: "Done.",
+            runNotes: "",
+            ...found,
+          },
+          thread: { threadId: "t-implement" },
+        };
+      };
+
     it("delivers implement's follow-ups when the PR is merged outside its run, and shows them in the ticket's next brief as background", async () => {
       await withoutRegistrationWaits(async () => {
         let nextBrief = "";
@@ -9858,37 +9902,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
                 nextBrief = String(agentOpts.brief);
                 return { outcome: "failed", reason: "only the brief matters here" };
               }
-              const committed = agentCommit(agentOpts, "feature.txt");
-              lifecycleRun.key = `pr/${repo}#700/${committed.headSha}`;
-              const state = readGh();
-              state.prs!["700"] = {
-                ...prFixture(700, committed.headSha),
-                body: "Closes #176",
-                headRefName: committed.branch,
-              };
-              writeGh(state);
-              return {
-                outcome: "done",
-                value: {
-                  outcome: "implemented",
-                  ...committed,
-                  prTitle: "feat: add feature",
-                  summary: "Done.",
-                  runNotes: "",
-                  followUps: [{ issueNumber: 177, note: "Set the Thread back to `idle` when its Turns end." }],
-                },
-                thread: { threadId: "t-implement" },
-              };
+              const implemented = implementedWith({
+                followUps: [{ issueNumber: 177, note: "Set the Thread back to `idle` when its Turns end." }],
+              })(agentOpts, readGh, writeGh);
+              lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
+              return implemented;
             },
           },
           async ({ readGh, writeGh, runWorkflow }) => {
-            const implement = registerImplementWorkflow({});
-            assert.equal((await runWorkflow(implement, { repo, issueNumber: 176 })).outcome, "completed");
-            const setPrState = (prState: FakeGhPrState["state"]) => {
-              const state = readGh();
-              state.prs!["700"]!.state = prState;
-              writeGh(state);
-            };
+            const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
 
             // Nothing is handed over while the PR is open or closed unmerged; reopening keeps the notes.
             await dispatch(runWorkflow);
@@ -9905,7 +9927,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             assert.equal(handoffs(readGh(), 177).length, 1);
             assert.equal(handoffs(readGh()).length, 1);
 
-            await runWorkflow(implement, { repo, issueNumber: 177 });
+            await runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 177 });
             const [, background = ""] = nextBrief.split("##### Handoff Notes");
             assert.match(background, /Set the Thread back to `idle` when its Turns end\./);
             assert.match(background, /not acceptance criteria or owner decisions/);
@@ -10020,49 +10042,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    /** Runs implement on #176, which opens PR #700 with this output and leaves the PR open. */
-    const implementPr700 = async (
-      ctx: Pick<Parameters<Parameters<typeof withFakeWorkflowHarness>[2]>[0], "readGh" | "writeGh" | "runWorkflow">,
-    ) => {
-      assert.equal(
-        (await ctx.runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 176 })).outcome,
-        "completed",
-      );
-      return (prState: FakeGhPrState["state"]) => {
-        const state = ctx.readGh();
-        state.prs!["700"]!.state = prState;
-        ctx.writeGh(state);
-      };
-    };
-    const implementedWith = (newIssues: unknown) =>
-      (
-        agentOpts: Record<string, unknown>,
-        readGh: () => FakeGhState,
-        writeGh: (next: FakeGhState) => void,
-      ) => {
-        const committed = agentCommit(agentOpts, "feature.txt");
-        const { projectPath } = getRepoPolicy("openbudget")!;
-        execFileSync("git", ["-C", projectPath, "push", "-q", "-f", "origin", `${committed.headSha}:refs/pull/700/head`]);
-        const state = readGh();
-        state.prs!["700"] = {
-          ...prFixture(700, committed.headSha),
-          body: "Closes #176",
-          headRefName: committed.branch,
-        };
-        writeGh(state);
-        return {
-          outcome: "done",
-          value: {
-            outcome: "implemented",
-            ...committed,
-            prTitle: "feat: add feature",
-            summary: "Done.",
-            runNotes: "",
-            newIssues,
-          },
-          thread: { threadId: "t-implement" },
-        };
-      };
     const filedIssues = (state: FakeGhState) => Object.values(state.issues).filter((i) => i.number !== 176);
 
     it("files each defect implement and review report as one needs-triage issue at merge, and not again on replay", async () => {
@@ -10076,12 +10055,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
             onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
             onAgentTry: (name, agentOpts, readGh, writeGh) => {
               if (!name.startsWith("review")) {
-                return implementedWith([
+                return implementedWith({ newIssues: [
                   { title: "Recurring row actions overflow at 390px", body: "Open Recurring at 390px." },
                   { title: "  ", body: "No title." },
                   { title: "Forecast ribbon covers half the screen", body: "Open Forecast at 390x844." },
                   { title: "One more than the cap", body: "Dropped." },
-                ])(agentOpts, readGh, writeGh);
+                ] })(agentOpts, readGh, writeGh);
               }
               filedBeforeMerge = filedIssues(readGh()).length;
               reviewBrief = String(agentOpts.brief);
@@ -10141,10 +10120,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
           {
             existingRuns: [lifecycleRun],
             onAgentTry: (_name, agentOpts, readGh, writeGh) => {
-              const implemented = implementedWith([
+              const implemented = implementedWith({ newIssues: [
                 { title: "Row actions overflow", body: "Open Recurring at 390px." },
                 { title: "Close button is hidden", body: "Open the dialog." },
-              ])(agentOpts, readGh, writeGh);
+              ] })(agentOpts, readGh, writeGh);
               lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
               return implemented;
             },
