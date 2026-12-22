@@ -1933,8 +1933,8 @@ describe("t3 workflows routing & usage caps", () => {
     const agy = ROUTE_CATALOG.find((r) => r.id === "antigravity")!;
     const agyClaude = ROUTE_CATALOG.find((r) => r.id === "antigravityClaude")!;
 
-    assert.equal(claude.standard.model, "claude-sonnet-5-5");
-    assert.equal(claude.strong.model, "claude-opus-5-5");
+    assert.equal(claude.standard.model, "claude-sonnet-5-6");
+    assert.equal(claude.strong.model, "claude-opus-5-6");
     assert.deepEqual(claude.strong.options, [{ id: "effort", value: "high" }]);
 
     assert.equal(agy.standard.model, "gemini-4-carbon-high");
@@ -1975,7 +1975,7 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(biased.primary.instanceId, "antigravity");
     assert.equal(biased.primary.model, "gemini-4-carbon-high");
     assert.equal(biased.fallback?.instanceId, "claudeAgent");
-    assert.equal(biased.fallback?.model, "claude-sonnet-5-5");
+    assert.equal(biased.fallback?.model, "claude-sonnet-5-6");
   });
 
   it("gates agy's Opus/Sonnet on its Claude/GPT pool independently of its Gemini pool", () => {
@@ -2019,7 +2019,7 @@ describe("t3 workflows routing & usage caps", () => {
     }
     assert.deepEqual(
       [...primaries].sort(),
-      ["antigravity/claude-opus-5-5", "antigravity/gemini-4-neon-high", "claudeAgent/claude-opus-5-5"],
+      ["antigravity/claude-opus-5-5", "antigravity/gemini-4-neon-high", "claudeAgent/claude-opus-5-6"],
     );
 
     // agy reports each model family as its own group; each route reads only its own.
@@ -2388,7 +2388,7 @@ describe("t3 workflows routing & usage caps", () => {
             routeCalls === 1
               ? { primary: null, fallback: null, readings: [], waitMs: 13 * 60_000 }
               : {
-                  primary: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+                  primary: { instanceId: "claudeAgent", model: "claude-opus-5-6" },
                   fallback: null,
                   readings: [],
                 };
@@ -2449,7 +2449,7 @@ describe("t3 workflows routing & usage caps", () => {
           return {
             [Symbol.iterator]: function* () {
               return {
-                primary: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+                primary: { instanceId: "claudeAgent", model: "claude-opus-5-6" },
                 fallback: null,
                 readings: [],
               };
@@ -2512,7 +2512,7 @@ describe("t3 workflows routing & usage caps", () => {
           return {
             [Symbol.iterator]: function* () {
               return {
-                primary: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+                primary: { instanceId: "claudeAgent", model: "claude-opus-5-6" },
                 fallback: null,
                 readings: [],
               };
@@ -2564,7 +2564,7 @@ describe("t3 workflows routing & usage caps", () => {
         readonly fallback: T3WorkflowTypes.AgentModel | null;
         readonly readings: ReadonlyArray<ProviderUsageReading>;
       } = {
-        primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+        primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
         fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
         readings: [],
       };
@@ -3379,7 +3379,7 @@ describe("t3 workflows writable worktree provisioning", () => {
         }> = [
           { primary: null, fallback: null, readings: [], waitMs: 5 * 60_000 },
           {
-            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
             fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
             readings: [],
           },
@@ -3514,7 +3514,7 @@ describe("t3 workflows writable worktree provisioning", () => {
         agentWorkspaces.length = 0;
         routeQueue = [
           {
-            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
             fallback: null,
             readings: [],
           },
@@ -3555,7 +3555,7 @@ describe("t3 workflows writable worktree provisioning", () => {
         events.length = 0;
         routeQueue = [
           {
-            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+            primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
             fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
             readings: [],
           },

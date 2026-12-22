@@ -1,5 +1,5 @@
 {
-  "defaultModel": "copilot/claude-opus-5.5",
+  "defaultModel": "copilot/claude-opus-5.6",
   "skills": [
     "~/.acm/plugins/1ds/skills/ds-ui/SKILL.md",
     "~/.acm/plugins/1ds/skills/ds-tokens/SKILL.md",
@@ -15,8 +15,8 @@
     "cliproxyapi/copilot/gpt-6.2-sol",
     "cliproxyapi/copilot/gpt-6.1-terra",
     "cliproxyapi/copilot/gpt-6-luna",
-    "cliproxyapi/copilot/claude-opus-5.5",
-    "cliproxyapi/copilot/claude-sonnet-5.5",
+    "cliproxyapi/copilot/claude-opus-5.6",
+    "cliproxyapi/copilot/claude-sonnet-5.6",
     "cliproxyapi/copilot/claude-haiku-5.5"
   ]
 }

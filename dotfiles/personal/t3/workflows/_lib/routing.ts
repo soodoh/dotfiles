@@ -62,7 +62,7 @@ export const MAX_QUOTA_WAIT_ROUNDS = 200;
 
 /**
  * Routes across two personal subscriptions and three quota pools:
- * - `claudeAgent`: Claude Sonnet 5.5 / Opus 5.5 via CLIProxyAPI (`ANTHROPIC_BASE_URL`)
+ * - `claudeAgent`: Claude Sonnet 5.6 / Opus 5.6 via CLIProxyAPI (`ANTHROPIC_BASE_URL`)
  * - `antigravity`: Gemini 4 Carbon / Neon via direct OAuth (`authMethod: "oauth-personal"`)
  * - `antigravityClaude`: Claude Sonnet 5.5 / Opus 5.5 on the same agy OAuth, gated by
  *   agy's Claude/GPT pool rather than its Gemini pool
@@ -73,12 +73,12 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
     providerKey: "anthropic",
     standard: {
       instanceId: "claudeAgent",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       options: [{ id: "effort", value: "high" }],
     },
     strong: {
       instanceId: "claudeAgent",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       options: [{ id: "effort", value: "high" }],
     },
   },

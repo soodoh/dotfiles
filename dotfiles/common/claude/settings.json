@@ -5,7 +5,7 @@
   },
   "apiKeyHelper": "printenv CLIPROXYAPI_API_KEY || \"$HOME/.local/bin/mise\" -C \"$HOME\" exec -- printenv CLIPROXYAPI_API_KEY",
   "modelSettings": {
-    "claude-sonnet-5-5": {
+    "claude-sonnet-5-6": {
       "autoCompactWindow": 936000
     },
     "claude-haiku-5-5": {
