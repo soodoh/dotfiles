@@ -16,7 +16,7 @@ import {
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
 } from "./shared.ts";
-import { extractParentSpecNumber } from "./to-tickets.ts";
+import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
 export function registerSweepWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, start, Tick } = T3;
@@ -61,10 +61,12 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
             const readyIssues = yield* listOpenIssues(
               policy.repo,
               WORKFLOW_LABELS.readyForAgent,
-              30,
+              1000,
             );
+            const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
             for (const issue of readyIssues) {
               if (issue.state !== "OPEN") continue;
+              if (isHeldByMilestoneGate(issue, gates)) continue;
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
