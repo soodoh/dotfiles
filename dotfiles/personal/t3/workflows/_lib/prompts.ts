@@ -7,6 +7,7 @@ import {
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
   matchesRepoPath,
+  resolveLiveCheckoutPath,
   reviewIndexPaths,
   type RepoPolicy,
   verificationCommand,
@@ -997,7 +998,7 @@ function buildUndeployedSection(commits: ReadonlyArray<string> | null): string {
   const body =
     commits === null
       ? "The lookup failed, so this brief has no list. Friction in the notes may already be fixed by a merged `soodoh/dotfiles` commit."
-      : `These \`soodoh/dotfiles\` commits are merged but not in the live checkout, so runs don't have them yet. Read these before proposing a \`dotfiles_improvement\` (\`git -C ~/.local/share/dotfiles-repo show <hash>\`), and don't file friction that one of them already fixes.
+      : `These \`soodoh/dotfiles\` commits are merged but not in the live checkout, so runs don't have them yet. Read these before proposing a \`dotfiles_improvement\` (\`git -C ${resolveLiveCheckoutPath()} show <hash>\`), and don't file friction that one of them already fixes.
 ${commits.map((c) => `- ${c}`).join("\n")}`;
   return `
 

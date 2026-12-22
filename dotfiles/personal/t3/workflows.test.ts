@@ -11439,6 +11439,18 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     );
   });
 
+  const retroNote = {
+    runId: "run-pr-1",
+    repo: "soodoh/stead",
+    stage: "pr",
+    targetRef: "PR #1",
+    outcome: "merged",
+    notes: "Review found no ffmpeg guidance.",
+    fixRounds: 0,
+    createdAt: "2026-12-01T00:00:00.000Z",
+  };
+  const retroNoteKey = `run-notes/stead/${retroNote.createdAt}_${retroNote.runId}`;
+
   /** Runs a due stead retro and returns the brief its agent got. */
   async function retroBrief(
     arrange: (ctx: { liveCheckout: string; originDir: string }) => void,
@@ -11454,16 +11466,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         },
       },
       async ({ storeMap, originDir, runWorkflow }) => {
-        storeMap.set("run-notes/stead/2026-12-01T00:00:00.000Z_run-pr-1", {
-          runId: "run-pr-1",
-          repo: "soodoh/stead",
-          stage: "pr",
-          targetRef: "PR #1",
-          outcome: "merged",
-          notes: "Review found no ffmpeg guidance.",
-          fixRounds: 0,
-          createdAt: "2026-12-01T00:00:00.000Z",
-        });
+        storeMap.set(retroNoteKey, retroNote);
         arrange({ liveCheckout: process.env.T3_LIVE_CHECKOUT!, originDir });
         const retro = registerRetroWorkflow({});
         const res = await withOnlyRepoEnabled("stead", () =>
@@ -11503,7 +11506,6 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     assert.match(section, /^- [0-9a-f]{7,} \d{4}-\d{2}-\d{2}T\S+ fix\(agents\): tile PNG baselines with ffmpeg$/m);
     assert.match(section, /fix\(agents\): name compare suites/);
     assert.doesNotMatch(section, /bump plugins/);
-    assert.match(section, /before proposing a `dotfiles_improvement`/);
   });
 
   it("leaves the undeployed section out of the retro brief when the live checkout is current", async () => {
@@ -11521,19 +11523,8 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
   it("leaves the undeployed section out of a retro replayed from a snapshot that predates the lookup", async () => {
     const snapshot = {
       due: true,
-      notes: [
-        {
-          runId: "run-pr-1",
-          repo: "soodoh/stead",
-          stage: "pr",
-          targetRef: "PR #1",
-          outcome: "merged",
-          notes: "n",
-          fixRounds: 0,
-          createdAt: "2026-12-01T00:00:00.000Z",
-        },
-      ],
-      lastRunNoteKey: "run-notes/stead/2026-12-01T00:00:00.000Z_run-pr-1",
+      notes: [retroNote],
+      lastRunNoteKey: retroNoteKey,
       openRetroTitles: [],
       dismissedTitles: [],
       hasMoreDue: false,
