@@ -583,6 +583,10 @@ Return \`verdict: "human"\` with the concrete reason when an elevated change:
 Otherwise, a reasonable and well-tested change to these paths may pass.`;
 }
 
+/** Fix rounds and base merges never update the description (`REVIEW_FIX_SECTION` forbids it). */
+const STALE_DESCRIPTION_NOTE =
+  "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
+
 export function buildReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -639,7 +643,7 @@ Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
 ### PR Description
-${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
+${linkedIssueContext ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
 }
 
 /**

@@ -1006,6 +1006,41 @@ describe("t3 workflows config & guardrails", () => {
     assert.doesNotMatch(empty, /### CI Checks/);
   });
 
+  it("tells the reviewer the PR description may be stale only when a linked issue is the spec", () => {
+    const policy = getDotfilesRepoPolicy();
+    const pr = {
+      number: 547,
+      title: "feat(agents): qualify the PR description",
+      body: "Adds migration 0047.",
+      url: "https://github.com/soodoh/dotfiles/pull/547",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/547",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-21T00:00:00Z",
+      labels: [],
+    };
+    const note =
+      "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
+
+    // The note sits inside the section the reviewer copies into spec.md.
+    const linked = buildReviewBrief(policy, pr, ["README.md"], "#### #547: Qualify it", false);
+    assert.ok(
+      linked.endsWith(
+        `\n\n### PR Description\n${note}\n\nAdds migration 0047.\n\n### Linked Issue Context\n#### #547: Qualify it`,
+      ),
+    );
+
+    // Without a linked issue the description is the whole spec, so it stays unqualified.
+    const unlinked = buildReviewBrief(policy, pr, ["README.md"], "", false);
+    assert.ok(unlinked.endsWith("\n\n### PR Description\nAdds migration 0047."));
+    assert.ok(!unlinked.includes(note));
+  });
+
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
     const openbudget = getRepoPolicy("openbudget")!;
     const samplePr = {
