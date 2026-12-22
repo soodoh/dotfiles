@@ -294,7 +294,8 @@ export function isWorkflowOwnedBranch(branch: string): boolean {
   return branch.startsWith("t3/");
 }
 
-function normalizeTicketTitle(title: string): string {
+/** A title reduced to its lowercase letters and digits, for comparing titles. */
+export function normalizeTicketTitle(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
@@ -433,6 +434,51 @@ export function listOpenIssuesByLabelViaRest(
     return raw
       .filter((i) => !i.pull_request)
       .map((i) => ({ number: i.number, title: i.title, url: i.html_url }));
+  });
+}
+
+export interface RecentIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly author: string;
+  readonly isOpen: boolean;
+}
+
+/**
+ * The newest issues in any state, from the REST list, which does not lag behind a creation like the
+ * search index. The page of 100 also counts pull requests. A failed lookup yields null.
+ */
+export function tryListNewestIssuesViaRest(
+  repo: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<RecentIssue> | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["api", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      const raw = JSON.parse(res.stdout) as ReadonlyArray<{
+        readonly number: number;
+        readonly title: string;
+        readonly body?: string | null;
+        readonly state: string;
+        readonly user?: { readonly login?: string } | null;
+        readonly pull_request?: unknown;
+      }>;
+      return raw
+        .filter((i) => !i.pull_request)
+        .map((i) => ({
+          number: i.number,
+          title: i.title,
+          body: i.body ?? "",
+          author: i.user?.login ?? "",
+          isOpen: i.state.toLowerCase() === "open",
+        }));
+    } catch {
+      return null;
+    }
   });
 }
 
@@ -673,6 +719,10 @@ export function closeIssue(
   });
 }
 
+/**
+ * Creates an issue. With `bestEffort`, a failed creation yields an empty `url` instead of failing the
+ * caller; GitHub may still have created the issue.
+ */
 export function createIssue(
   repo: string,
   input: {
@@ -682,6 +732,7 @@ export function createIssue(
     /** GitHub milestone title. */
     readonly milestone?: string;
   },
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string }> {
   return Effect.gen(function* () {
     const labels = [...new Set(input.labels ?? [])].filter((l) => l.length > 0);
@@ -707,7 +758,9 @@ export function createIssue(
       args,
       labels,
       `Failed to create issue in ${repo}`,
+      { bestEffort },
     );
+    if (res.exitCode !== 0) return { number: 0, url: "" };
 
     const url = res.stdout.trim().split("\n").pop()?.trim() ?? "";
     const match = /\/issues\/(\d+)$/.exec(url);

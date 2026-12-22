@@ -1,14 +1,20 @@
 /**
- * Follow-ups: facts an agent working on one PR found that another open ticket needs. They wait in
- * the workflow store until the PR merges, then become one handoff comment on each ticket, where the
- * next brief for that ticket picks them up (see `formatIssueCommentSections`).
+ * What an agent working on one PR found for work outside it. Both kinds wait in the workflow store
+ * until the PR merges:
+ * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
+ *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
+ * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue.
  */
-import { isTrustedOperator, type RepoPolicy } from "./config.ts";
+import { isTrustedOperator, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
 import {
   commentOnIssue,
+  createIssue,
   extractWorkflowPrIssueNumbers,
+  findTicketWithSameTitle,
   type GhPrSummary,
+  normalizeTicketTitle,
   tryListIssueComments,
+  tryListNewestIssuesViaRest,
   tryViewIssue,
   tryViewPr,
 } from "./github.ts";
@@ -18,12 +24,25 @@ export interface FollowUp {
   readonly note: string;
 }
 
+export interface NewIssue {
+  readonly title: string;
+  readonly body: string;
+}
+
+/** The optional output fields of a stage that works on a PR. */
+export interface OutOfScopeFindings {
+  readonly followUps?: ReadonlyArray<FollowUp>;
+  readonly newIssues?: ReadonlyArray<NewIssue>;
+}
+
 export type FollowUpStage = "implement" | "fix" | "review";
 
 interface PendingFollowUps {
   readonly prNumber: number;
   readonly notes: ReadonlyArray<FollowUp & { readonly stage: FollowUpStage }>;
-  /** Deliveries that left some ticket without its comment. */
+  /** Absent from entries saved before agents could report new issues. */
+  readonly newIssues?: ReadonlyArray<NewIssue & { readonly stage: FollowUpStage }>;
+  /** Deliveries that left some ticket without its comment, or some new issue unfiled. */
   readonly failedDeliveries: number;
   /** The PR was closed unmerged. Kept, without polling GitHub, in case it is reopened. */
   readonly closed: boolean;
@@ -31,6 +50,11 @@ interface PendingFollowUps {
 
 export const MAX_FOLLOW_UP_NOTE_CHARS = 1_500;
 const MAX_HANDOFF_NOTES_CHARS = 6_000;
+/** Per PR, counting every round of a stage together. */
+export const MAX_NEW_ISSUES_PER_STAGE = 2;
+export const MAX_NEW_ISSUE_BODY_CHARS = 4_000;
+/** GitHub rejects titles over 256 characters. */
+const MAX_NEW_ISSUE_TITLE_CHARS = 200;
 /**
  * One try per 3-minute dispatcher poll, so about half an hour. An unknown issue number looks the
  * same as a failed lookup, so retries must end.
@@ -42,15 +66,24 @@ export function FollowUpsSchema() {
   return Schema.Array(Schema.Struct({ issueNumber: Schema.Number, note: Schema.String }));
 }
 
+/** The optional `newIssues` field of an agent's structured output. */
+export function NewIssuesSchema() {
+  return Schema.Array(Schema.Struct({ title: Schema.String, body: Schema.String }));
+}
+
 function PendingFollowUpsSchema() {
+  const stage = Schema.Literals(["implement", "fix", "review"]);
   return Schema.Struct({
     prNumber: Schema.Number,
     notes: Schema.Array(
       Schema.Struct({
         issueNumber: Schema.Number,
         note: Schema.String,
-        stage: Schema.Literals(["implement", "fix", "review"]),
+        stage,
       }),
+    ),
+    newIssues: Schema.optional(
+      Schema.Array(Schema.Struct({ title: Schema.String, body: Schema.String, stage })),
     ),
     failedDeliveries: Schema.Number,
     closed: Schema.Boolean,
@@ -72,14 +105,14 @@ export function isHandoffComment(body: string): boolean {
   return /^### Handoff from PR #\d+$/.test(firstLine(body));
 }
 
+const truncate = (text: string, maxChars: number) =>
+  text.length > maxChars ? `${text.slice(0, maxChars)} ...[truncated]` : text;
+
 function formatHandoffComment(prNumber: number, notes: PendingFollowUps["notes"]): string {
   const lines: string[] = [];
   let usedChars = 0;
   for (const { stage, note } of notes) {
-    const bounded =
-      note.length > MAX_FOLLOW_UP_NOTE_CHARS
-        ? `${note.slice(0, MAX_FOLLOW_UP_NOTE_CHARS)} ...[truncated]`
-        : note;
+    const bounded = truncate(note, MAX_FOLLOW_UP_NOTE_CHARS);
     if (usedChars + bounded.length > MAX_HANDOFF_NOTES_CHARS) {
       lines.push(`- _(${notes.length - lines.length} more note(s) left out to keep this comment short.)_`);
       break;
@@ -92,6 +125,24 @@ function formatHandoffComment(prNumber: number, notes: PendingFollowUps["notes"]
 _Written by the agents that worked on PR #${prNumber}, for whoever picks up this ticket. This is background to verify against the current code, not an acceptance criterion or an owner decision._
 
 ${lines.join("\n")}`;
+}
+
+/**
+ * Last line of a filed issue. A repeated delivery finds the issue by it even after triage renamed,
+ * relabeled, or closed the issue.
+ */
+const newIssueMarker = (prNumber: number, title: string) =>
+  `<!-- filed-from-pr: ${prNumber} ${normalizeTicketTitle(title)} -->`;
+
+function formatNewIssueBody(
+  prNumber: number,
+  { title, body, stage }: NewIssue & { readonly stage: FollowUpStage },
+): string {
+  return `${truncate(body, MAX_NEW_ISSUE_BODY_CHARS)}
+
+---
+_Reported by the ${stage} agent that worked on PR #${prNumber}, which does not fix it. Reproduce it against the current code before acting on it._
+${newIssueMarker(prNumber, title)}`;
 }
 
 /**
@@ -117,12 +168,12 @@ export function isAwaitingFollowUps(
   });
 }
 
-/** Adds an agent's follow-ups to the ones waiting for this PR to merge. Must be called inside a `step`. */
+/** Adds what an agent reported to what waits for this PR to merge. Must be called inside a `step`. */
 export function saveFollowUps(
   policy: RepoPolicy,
   prNumber: number,
   stage: FollowUpStage,
-  followUps: ReadonlyArray<FollowUp>,
+  found: OutOfScopeFindings,
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
     // `pushAndCreatePr` yields 0 when it cannot read the new PR's number.
@@ -130,15 +181,39 @@ export function saveFollowUps(
     const entry = pendingEntry(policy, prNumber);
     const saved = yield* entry.get;
     const notes = Option.isSome(saved) ? [...saved.value.notes] : [];
-    for (const { issueNumber, note: rawNote } of followUps) {
+    for (const { issueNumber, note: rawNote } of found.followUps ?? []) {
       const note = rawNote.trim();
       if (!Number.isInteger(issueNumber) || issueNumber <= 0 || !note) continue;
       // A retried step, or a later review, can report the same note again.
       if (notes.some((n) => n.issueNumber === issueNumber && n.note === note)) continue;
       notes.push({ issueNumber, note, stage });
     }
-    if (notes.length === 0) return;
-    yield* entry.set({ prNumber, notes, failedDeliveries: 0, closed: false });
+    const newIssues = Option.isSome(saved) ? [...(saved.value.newIssues ?? [])] : [];
+    for (const { title: rawTitle, body: rawBody } of found.newIssues ?? []) {
+      const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, MAX_NEW_ISSUE_TITLE_CHARS);
+      const body = rawBody.trim();
+      if (!normalizeTicketTitle(title) || !body) continue;
+      // Another stage, or a retried step, can report the same defect again.
+      if (findTicketWithSameTitle(title, newIssues)) continue;
+      if (newIssues.filter((i) => i.stage === stage).length >= MAX_NEW_ISSUES_PER_STAGE) break;
+      newIssues.push({ title, body, stage });
+    }
+    if (notes.length === 0 && newIssues.length === 0) return;
+    yield* entry.set({ prNumber, notes, newIssues, failedDeliveries: 0, closed: false });
+  });
+}
+
+/**
+ * Titles of the new issues waiting for this PR to merge, for the briefs of its later stages: two
+ * agents rarely word one defect the same way. Must be called inside a `step`.
+ */
+export function listRecordedNewIssues(
+  policy: RepoPolicy,
+  prNumber: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
+  return Effect.gen(function* () {
+    const saved = yield* pendingEntry(policy, prNumber).get;
+    return Option.isSome(saved) ? (saved.value.newIssues ?? []).map((i) => i.title) : [];
   });
 }
 
@@ -168,8 +243,45 @@ function deliverToTicket(
 }
 
 /**
- * Posts a merged PR's follow-ups, one comment per open ticket in this repo that the PR does not
- * itself close. Never fails on a ticket it cannot comment on: that one stays pending for
+ * Files a merged PR's new issues and yields the ones still unfiled. Skips one this PR already filed,
+ * and one whose title an open issue already has. After a creation that failed, or whose step was not
+ * journaled, the issue may exist, so every delivery looks before it creates.
+ */
+function fileNewIssues(
+  policy: RepoPolicy,
+  prNumber: number,
+  newIssues: NonNullable<PendingFollowUps["newIssues"]>,
+): T3WorkflowTypes.Effect<NonNullable<PendingFollowUps["newIssues"]>> {
+  return Effect.gen(function* () {
+    if (newIssues.length === 0) return [];
+    const existing = yield* tryListNewestIssuesViaRest(policy.repo);
+    if (!existing) return newIssues;
+    const openIssues = existing.filter((i) => i.isOpen);
+    const unfiled: Array<(typeof newIssues)[number]> = [];
+    for (const newIssue of newIssues) {
+      const marker = newIssueMarker(prNumber, newIssue.title);
+      const alreadyFiled = existing.some(
+        (i) => isTrustedOperator(i.author, policy) && i.body.trimEnd().endsWith(marker),
+      );
+      if (alreadyFiled || findTicketWithSameTitle(newIssue.title, openIssues)) continue;
+      const created = yield* createIssue(
+        policy.repo,
+        {
+          title: newIssue.title,
+          body: formatNewIssueBody(prNumber, newIssue),
+          labels: [WORKFLOW_LABELS.needsTriage],
+        },
+        { bestEffort: true },
+      );
+      if (!created.url) unfiled.push(newIssue);
+    }
+    return unfiled;
+  });
+}
+
+/**
+ * Files a merged PR's new issues and posts its follow-ups, one comment per open ticket in this repo
+ * that the PR does not itself close. Never fails on one it cannot deliver: that one stays pending for
  * `deliverPendingFollowUps`. Yields the tickets still pending, which should not be started before
  * they have their comment. Must be called inside a `step`.
  */
@@ -190,18 +302,25 @@ export function deliverFollowUps(
       const notes = pending.notes.filter((n) => n.issueNumber === issueNumber);
       if (!(yield* deliverToTicket(policy, pr.number, issueNumber, notes))) undelivered.push(...notes);
     }
+    const unfiled = yield* fileNewIssues(policy, pr.number, pending.newIssues ?? []);
     const failedDeliveries = pending.failedDeliveries + 1;
-    if (undelivered.length === 0 || failedDeliveries >= MAX_FAILED_DELIVERIES) {
+    if (undelivered.length + unfiled.length === 0 || failedDeliveries >= MAX_FAILED_DELIVERIES) {
       yield* entry.delete;
       return [];
     }
-    yield* entry.set({ ...pending, notes: undelivered, failedDeliveries, closed: false });
+    yield* entry.set({
+      ...pending,
+      notes: undelivered,
+      newIssues: unfiled,
+      failedDeliveries,
+      closed: false,
+    });
     return ticketsOf(undelivered);
   });
 }
 
 /**
- * Delivers the follow-ups of PRs that merged without their lifecycle run posting them: merged by
+ * Delivers what PRs that merged without their lifecycle run delivering it still owe: merged by
  * hand after the run stopped, or left over from a failed delivery. Yields the tickets whose comment
  * is still on its way, for the dispatcher to hold back. Must be called inside a `step`.
  */
@@ -220,8 +339,8 @@ export function deliverPendingFollowUps(
         continue;
       }
       if (pending.closed) continue;
-      // An executing run posts these itself, so read its status afresh rather than rely on the
-      // dispatcher's earlier (and capped) listing: two posters could both miss the other's comment.
+      // An executing run delivers these itself, so read its status afresh rather than rely on the
+      // dispatcher's earlier (and capped) listing: two runs could both miss what the other posted.
       const prRuns = yield* T3.runs({
         workflow: prLifecycle,
         keyPrefix: `pr/${policy.repo}#${prNumber}/`,
