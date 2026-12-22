@@ -188,36 +188,68 @@ export function serializeMigrationDrafts<
   });
 }
 
+const EXTERNAL_BLOCKER_REF = /^#(\d+)$/;
+
+/** `#173` -> 173: a `blockedBy` entry naming an existing GitHub issue rather than a draft ID. */
+function parseExternalBlockerRef(dep: string): number | null {
+  const match = EXTERNAL_BLOCKER_REF.exec(dep.trim());
+  return parsePositiveIssueNumber(match?.[1]);
+}
+
+/**
+ * Existing issues that drafts name as blockers (`#N`) and that are still open and not the parent
+ * spec. Closed or unknown numbers are dropped so a stale reference can't fail `addSubIssueAndBlockers`
+ * and quarantine a child.
+ */
+export function findOpenExternalBlockers<I extends { readonly number: number }>(
+  drafts: ReadonlyArray<{ readonly blockedBy: ReadonlyArray<string> }>,
+  openIssues: ReadonlyArray<I>,
+  parentNumber: number,
+): ReadonlyArray<I> {
+  const referenced = new Set<number>();
+  for (const draft of drafts) {
+    for (const dep of draft.blockedBy) {
+      const n = parseExternalBlockerRef(dep);
+      if (n !== null && n !== parentNumber) referenced.add(n);
+    }
+  }
+  const seen = new Set<number>();
+  return openIssues.filter((issue) => {
+    if (!referenced.has(issue.number) || seen.has(issue.number)) return false;
+    seen.add(issue.number);
+    return true;
+  });
+}
+
+/** The approval-preview form of `blockedBy`, flagging `#N` entries that will be ignored. */
+export function formatBlockedByPreview(
+  blockedBy: ReadonlyArray<string>,
+  openExternal: ReadonlySet<number>,
+): string {
+  return blockedBy
+    .map((dep) => {
+      const n = parseExternalBlockerRef(dep);
+      return n !== null && !openExternal.has(n) ? `${dep} (ignored: not an open issue)` : dep;
+    })
+    .join(", ");
+}
+
 export function resolveChildTicketBlockers(input: {
   readonly ticketBlockedBy: ReadonlyArray<string>;
+  /** Open external `#N` blockers, validated by `findOpenExternalBlockers`. */
+  readonly externalBlockers?: ReadonlyArray<number>;
   readonly idMap: ReadonlyMap<string, number>;
   readonly parentNumber: number;
   readonly childNumber: number;
   readonly parentOpenBlockers: ReadonlyArray<number>;
 }): ReadonlyArray<number> {
-  const intra = [
-    ...new Set(
-      input.ticketBlockedBy
-        .map((dep) => input.idMap.get(dep))
-        .filter(
-          (n): n is number =>
-            typeof n === "number" &&
-            n > 0 &&
-            n !== input.childNumber &&
-            n !== input.parentNumber,
-        ),
-    ),
-  ];
-  if (intra.length > 0) {
-    return intra;
-  }
-  return [
-    ...new Set(
-      input.parentOpenBlockers.filter(
-        (n) => n > 0 && n !== input.childNumber && n !== input.parentNumber,
-      ),
-    ),
-  ];
+  const usable = (n: number) => n > 0 && n !== input.childNumber && n !== input.parentNumber;
+  const intra = input.ticketBlockedBy
+    .map((dep) => input.idMap.get(dep))
+    .filter((n): n is number => typeof n === "number" && usable(n));
+  // An external blocker alone must not suppress the blockers inherited from the parent spec.
+  const base = intra.length > 0 ? intra : input.parentOpenBlockers.filter(usable);
+  return [...new Set([...base, ...(input.externalBlockers ?? []).filter(usable)])];
 }
 
 export interface MilestoneGating {
@@ -246,6 +278,8 @@ export function planMilestoneGating(
     readonly milestone?: string;
   }>,
   index: MilestoneGateIndex,
+  /** Open issues named by `#N` blockers, so a blocker in a later milestone is caught. */
+  externalBlockers: ReadonlyArray<{ readonly number: number; readonly milestone?: string }> = [],
 ):
   | { readonly ok: true; readonly byDraft: ReadonlyMap<string, MilestoneGating> }
   | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
@@ -261,6 +295,8 @@ export function planMilestoneGating(
       openGateByOrdinal.set(n, gate.number);
     }
   }
+
+  const externalMilestoneByNumber = new Map(externalBlockers.map((i) => [i.number, i.milestone]));
 
   const errors: string[] = [];
   const ordinalByDraft = new Map<string, number>();
@@ -278,8 +314,12 @@ export function planMilestoneGating(
     const own = ordinalByDraft.get(draft.draftId);
     if (own === undefined) continue;
     for (const dep of draft.blockedBy) {
-      const depOrdinal = ordinalByDraft.get(dep);
-      if (depOrdinal !== undefined && depOrdinal > own) {
+      const externalNumber = parseExternalBlockerRef(dep);
+      const depOrdinal =
+        externalNumber === null
+          ? ordinalByDraft.get(dep)
+          : parseMilestoneOrdinal(externalMilestoneByNumber.get(externalNumber));
+      if (depOrdinal !== undefined && depOrdinal !== null && depOrdinal > own) {
         errors.push(`${draft.draftId} (M${own}) is blocked by ${dep} (M${depOrdinal}), a later milestone`);
       }
     }
@@ -381,6 +421,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     policy: NonNullable<ReturnType<typeof getRepoPolicy>>,
     stepName: string,
     drafts: Parameters<typeof planMilestoneGating>[0],
+    externalBlockers: ReadonlyArray<{ readonly number: number; readonly milestone?: string }>,
   ) =>
     Effect.gen(function* () {
       if (!policy.milestoneGates) return null;
@@ -392,8 +433,39 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         },
         loadMilestoneGateIndex(policy.repo),
       );
-      return planMilestoneGating(drafts, index);
+      return planMilestoneGating(drafts, index, externalBlockers);
     });
+
+  const ExternalBlockerSchema = Schema.Struct({
+    number: Schema.Number,
+    milestone: Schema.optional(Schema.String),
+  });
+
+  // Existing open issues the plan names as `#N` blockers. Re-read after approval, since the
+  // ask can wait up to 7 days and a blocker may have closed meanwhile.
+  const loadExternalBlockers = (
+    policy: NonNullable<ReturnType<typeof getRepoPolicy>>,
+    stepName: string,
+    drafts: ReadonlyArray<{ readonly blockedBy: ReadonlyArray<string> }>,
+    parentNumber: number,
+  ) =>
+    step(
+      stepName,
+      {
+        returns: Schema.Array(ExternalBlockerSchema),
+        retry: { times: 2, schedule: Schedule.exponential("5 seconds") },
+      },
+      Effect.gen(function* () {
+        if (!drafts.some((d) => d.blockedBy.some((dep) => EXTERNAL_BLOCKER_REF.test(dep.trim())))) {
+          return [];
+        }
+        const open = yield* listOpenIssues(policy.repo, undefined, 1000);
+        return findOpenExternalBlockers(drafts, open, parentNumber).map((i) => ({
+          number: i.number,
+          ...(i.milestone ? { milestone: i.milestone } : {}),
+        }));
+      }),
+    );
 
   const IssueSnapshotSchema = Schema.Struct({
     number: Schema.Number,
@@ -533,7 +605,18 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
 
       const plan = draftAttempt.value;
 
-      const draftGating = yield* loadGating(policy, "load-milestone-gates", plan.tickets);
+      const draftExternalBlockers = yield* loadExternalBlockers(
+        policy,
+        "load-external-blockers",
+        plan.tickets,
+        issue.number,
+      );
+      const draftGating = yield* loadGating(
+        policy,
+        "load-milestone-gates",
+        plan.tickets,
+        draftExternalBlockers,
+      );
       if (draftGating && !draftGating.ok) {
         yield* step(
           "mark-milestone-gating-failed",
@@ -562,13 +645,14 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         issue.labels.includes(WORKFLOW_LABELS.specConfirm);
 
       if (needsHumanApproval) {
+        const draftExternalOpen = new Set(draftExternalBlockers.map((i) => i.number));
         const preview = plan.tickets
           .map((t) => {
             const dup = duplicateDrafts.get(t.draftId);
             if (dup) {
               return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
             }
-            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${t.blockedBy.join(", ")})` : ""}`;
+            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}`;
           })
           .join("\n");
 
@@ -689,7 +773,19 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         return yield* stop(`every drafted slice for spec #${issue.number} already has a ticket`);
       }
 
-      const createGating = yield* loadGating(policy, "load-milestone-gates-before-create", plan.tickets);
+      const createExternalBlockers = yield* loadExternalBlockers(
+        policy,
+        "load-external-blockers-before-create",
+        plan.tickets,
+        issue.number,
+      );
+      const createExternalOpen = new Set(createExternalBlockers.map((i) => i.number));
+      const createGating = yield* loadGating(
+        policy,
+        "load-milestone-gates-before-create",
+        plan.tickets,
+        createExternalBlockers,
+      );
       if (createGating && !createGating.ok) {
         yield* step(
           "mark-milestone-gating-failed-before-create",
@@ -749,6 +845,9 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
 
         const blockerNumbers = resolveChildTicketBlockers({
           ticketBlockedBy: ticket.blockedBy,
+          externalBlockers: ticket.blockedBy
+            .map(parseExternalBlockerRef)
+            .filter((n): n is number => n !== null && createExternalOpen.has(n)),
           idMap,
           parentNumber: issue.number,
           childNumber: createdIssue.number,

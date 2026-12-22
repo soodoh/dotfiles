@@ -124,14 +124,15 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 
 - Read the codebase and \`AGENTS.md\` / \`GLOSSARY.md\` as needed, but do NOT edit files or create GitHub issues yet.
 - Number draft tickets \`T1\`, \`T2\`, etc. so they never collide with real GitHub issue numbers.
-- Identify logical dependencies and shared-file/one-way-decision chains; express dependencies using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles.
+- Identify logical dependencies and shared-file/one-way-decision chains; express dependencies between this spec's tickets using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles.
+- To make a ticket wait on an issue that already exists in \`${policy.repo}\` (for example a ticket created from an upstream spec that was already split), put its number in \`blockedBy\` as \`"#N"\` next to the draft IDs (e.g. \`blockedBy: ["T1", "#173"]\`). Only name issues you have verified are OPEN, never this spec (#${issue.number}), and do not list such cross-spec dependencies only in \`summary\`: the workflow wires a \`#N\` entry as a real blocker and ignores one that is closed or not an issue. Verify with \`gh issue view N -R ${policy.repo}\`.
 - Mark complex architectural tickets with \`strongTier: true\`.
 - Size each ticket to a soft target: ${TICKET_SIZE_TARGET}. Split a slice that would clearly exceed it, and give each ticket an \`estimatedAddedLines\` estimate on that basis.
 - Set \`schemaMigration: true\` on every ticket that adds a database schema migration. The workflow chains those tickets in plan order with \`blockedBy\`, so their migrations land one at a time.
 - Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.${
   policy.milestoneGates
     ? `
-- This repo gates tickets by milestone. Set \`milestone\` on EVERY ticket to the \`M<n>\` (for example \`"M2"\`) that the spec assigns to that piece of work. A ticket may only be \`blockedBy\` tickets in the same or an earlier milestone. The workflow sets the GitHub milestone and the dispatcher holds each ticket while the previous milestone's \`M<n-1> accepted\` gate issue is open, so do not add gate issues to \`blockedBy\` yourself.`
+- This repo gates tickets by milestone. Set \`milestone\` on EVERY ticket to the \`M<n>\` (for example \`"M2"\`) that the spec assigns to that piece of work. A ticket may only be \`blockedBy\` tickets (including \`#N\` issues) in the same or an earlier milestone. The workflow sets the GitHub milestone and the dispatcher holds each ticket while the previous milestone's \`M<n-1> accepted\` gate issue is open, so do not add gate issues to \`blockedBy\` yourself.`
     : ""
 }
 - Return the full structured ticket plan so the operator can approve it before issues are created.
