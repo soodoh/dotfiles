@@ -8547,10 +8547,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
           runId: string,
           gh: Pick<FakeGhState, "parents" | "graphqlErrors"> = {},
           specAuthor = "soodoh",
+          prBody = "Closes #31",
         ) => {
           publishPrHead(`feature ${runId}\n`);
           const state = readGh();
-          state.prs!["650"]!.body = "Closes #31";
+          state.prs!["650"]!.body = prBody;
           state.issues = {
             "31": issue(31, ticketBody),
             "97": { ...issue(97, "Spec body: tool results may be images."), author: specAuthor },
@@ -8580,6 +8581,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
         // A native sub-issue link needs no footer.
         const linked = await run("Linked as a sub-issue.", "run-3", { parents: { "31": 97 } });
         assert.match(linked.spec ?? "", /Spec continued/);
+
+        // The inlined copy of a closed issue drops comments a spec file keeps.
+        const closesSpec = await run("Parent spec: #97", "run-7", {}, "soodoh", "Closes #31\nCloses #97");
+        assert.match(closesSpec.spec ?? "", /Spec continued/);
 
         const unloadable = await run("Parent spec: #404", "run-4");
         assert.match(unloadable.brief, /Parent spec #404 could not be loaded\./);

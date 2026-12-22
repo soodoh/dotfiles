@@ -387,6 +387,13 @@ const PR_JSON_FIELDS =
   "number,title,body,url,state,isDraft,author,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,updatedAt,labels";
 
 const ISSUE_JSON_FIELDS = "number,title,body,url,state,author,labels,updatedAt,createdAt,milestone";
+const ISSUE_WITH_COMMENTS_JSON_FIELDS = `${ISSUE_JSON_FIELDS},comments`;
+
+type RawGhIssueWithComments = RawGhIssue & { readonly comments?: ReadonlyArray<RawGhComment> };
+
+function normalizeIssueWithComments(raw: RawGhIssueWithComments): GhIssueWithComments {
+  return { ...normalizeIssue(raw), comments: normalizeComments(raw.comments) };
+}
 
 export function listOpenIssues(
   repo: string,
@@ -540,19 +547,16 @@ export function viewIssueWithComments(
   number: number,
 ): T3WorkflowTypes.Effect<GhIssueWithComments> {
   return Effect.gen(function* () {
-    const raw = yield* runGhJson<RawGhIssue & { readonly comments?: ReadonlyArray<RawGhComment> }>([
+    const raw = yield* runGhJson<RawGhIssueWithComments>([
       "issue",
       "view",
       String(number),
       "-R",
       repo,
       "--json",
-      `${ISSUE_JSON_FIELDS},comments`,
+      ISSUE_WITH_COMMENTS_JSON_FIELDS,
     ]);
-    return {
-      ...normalizeIssue(raw),
-      comments: normalizeComments(raw.comments),
-    };
+    return normalizeIssueWithComments(raw);
   });
 }
 
@@ -1434,13 +1438,13 @@ export function tryViewIssueWithComments(
   repo: string,
   number: number,
 ): T3WorkflowTypes.Effect<GhIssueWithComments | null> {
-  return tryViewJson<
-    RawGhIssue & { readonly comments?: ReadonlyArray<RawGhComment> },
-    GhIssueWithComments
-  >("issue", repo, number, `${ISSUE_JSON_FIELDS},comments`, (raw) => ({
-    ...normalizeIssue(raw),
-    comments: normalizeComments(raw.comments),
-  }));
+  return tryViewJson<RawGhIssueWithComments, GhIssueWithComments>(
+    "issue",
+    repo,
+    number,
+    ISSUE_WITH_COMMENTS_JSON_FIELDS,
+    normalizeIssueWithComments,
+  );
 }
 
 export function tryViewIssue(

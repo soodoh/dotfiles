@@ -277,15 +277,6 @@ type MergeResult =
   | { readonly outcome: "next_round" };
 
 /**
- * Version 2 waits for every head check to settle before review and before merge. Version 3 also
- * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
- * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
- * time, and updates the branch and re-runs its checks when the base gained commits they never ran
- * against. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
- * so a check read its journal never recorded would run live, and could start a fix agent ahead of
- * the owner's recorded answer.
- */
-/**
  * Writes the parent spec of each linked issue beside the review worktree. A parent spec is too long
  * to inline, and review sub-agents have no shell to fetch it. A failed lookup is reported as a gap.
  */
@@ -295,10 +286,9 @@ function writeParentSpecsForReview(
   worktreePath: string,
 ): T3WorkflowTypes.Effect<ReviewParentSpecs> {
   return Effect.gen(function* () {
-    const loaded = linkedNumbers.slice(0, 3);
     const parents = new Set<number>();
     const gaps: string[] = [];
-    for (const num of loaded) {
+    for (const num of linkedNumbers.slice(0, 3)) {
       const parent = yield* tryGetParentSpecStatus(policy.repo, num);
       let parentNumber = parent?.number;
       if (parentNumber === undefined) {
@@ -309,8 +299,8 @@ function writeParentSpecsForReview(
           gaps.push(`The parent spec of #${num} could not be looked up.`);
         }
       }
-      // A spec the PR closes is already inlined in Linked Issue Context.
-      if (parentNumber !== undefined && !loaded.includes(parentNumber)) parents.add(parentNumber);
+      // Written even when the PR closes it too: the inlined copy can drop its continuations.
+      if (parentNumber !== undefined) parents.add(parentNumber);
     }
 
     const dir = parentSpecDirFor(worktreePath);
@@ -338,6 +328,15 @@ function writeParentSpecsForReview(
   });
 }
 
+/**
+ * Version 2 waits for every head check to settle before review and before merge. Version 3 also
+ * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
+ * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
+ * time, and updates the branch and re-runs its checks when the base gained commits they never ran
+ * against. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
+ * so a check read its journal never recorded would run live, and could start a fix agent ahead of
+ * the owner's recorded answer.
+ */
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 = 5) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
