@@ -39,6 +39,7 @@ import {
   type HeadChecksAssessment,
   isCommitOnRemoteBranch,
   isFailedCheck,
+  isPendingCheck,
   isPrDiffEmpty,
   listOpenIssues,
   listPrComments,
@@ -113,6 +114,8 @@ const CHECKS_REGISTRATION_POLLS = 6;
 /** Durable sleeps between re-checks when the checks wait returns while a check is still unfinished. */
 const CHECKS_SETTLE_POLLS = 30;
 const CHECKS_SETTLE_SLEEP = "3 minutes";
+/** Pause before re-reading a failing standing that no finished check explains. */
+const UNCONFIRMED_FAILURE_SLEEP = "1 minute";
 
 /**
  * One line for an ask title from a failed `gh pr merge`: GitHub's own refusal, without the command
@@ -231,7 +234,10 @@ export function loadLinkedIssuesForReview(
   });
 }
 
-/** Automatic merge retries per round after a refusal from pending or abandoned checks. */
+/**
+ * Retry limit for stalled checks: automatic merge retries after a refusal from pending or
+ * abandoned checks, re-runs of abandoned jobs, and re-checks of a failing standing with no failed check.
+ */
 export const MAX_STALLED_CHECK_RETRIES = 2;
 /** Extra rounds per run for checks that start between the settle gate and the merge. */
 const MAX_PENDING_MERGE_ROUNDS = 2;
@@ -244,14 +250,16 @@ type MergeResult =
 
 /**
  * Version 2 waits for every head check to settle before review and before merge. Version 3 also
- * reads the checks in the step that merges, and asks before merging over a failed one. Earlier
- * versions stay registered until their runs finish: T3 replays a run from the top, so a check read
+ * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
+ * starts a CI fix only once a check is listed as failed. Earlier versions stay registered until
+ * their runs finish: T3 replays a run from the top, so a check read
  * its journal never recorded would run live, and could start a fix agent ahead of the owner's
  * recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 = 3) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 = 4) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
+  const confirmFailures = version >= 4;
   const {
     workflow,
     step,
@@ -675,6 +683,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         return step(name, { returns: Schema.Void }, store.entry(fixBudgetKey, FixBudgetSchema).set(budget));
       };
 
+      const readHeadChecks = (stepName: string) =>
+        step(
+          stepName,
+          { returns: Schema.Array(ReviewCiCheckSchema) },
+          getHeadChecks(policy.repo, pr.number),
+        );
+
       /**
        * Waits until every check on the PR's head has reached a terminal state, so review and merge
        * never rely on CI that is still queued or running. A failing or cancelled check, a conflict,
@@ -709,11 +724,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return { standing, assessment: "settled" as HeadChecksAssessment };
             }
 
-            const headChecks = yield* step(
-              `read-settle-checks-${label}-${poll}`,
-              { returns: Schema.Array(ReviewCiCheckSchema) },
-              getHeadChecks(policy.repo, pr.number),
-            );
+            const headChecks = yield* readHeadChecks(`read-settle-checks-${label}-${poll}`);
             const assessment = assessHeadChecks(
               standing.checks,
               headChecks,
@@ -738,6 +749,23 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
         });
 
+      /** Where `settleChecks` left a head. */
+      type SettledChecks = {
+        readonly standing: T3WorkflowTypes.PullRequestStanding;
+        readonly assessment: HeadChecksAssessment;
+      };
+
+      /** Whether the settled checks of an open, mergeable PR call for a CI fix. */
+      const isCiFailing = (
+        { standing, assessment }: SettledChecks,
+        overridden: ReadonlyArray<string> = [],
+      ) =>
+        standing.state === "open" &&
+        standing.mergeability !== "conflicting" &&
+        pr.mergeable !== "CONFLICTING" &&
+        // Under an override the wait still says failing; the assessment accounts for it.
+        ((overridden.length === 0 && standing.checks === "failing") || assessment === "failing");
+
       /**
        * Re-runs Actions jobs GitHub abandoned without a runner, which no CI fix can repair, and
        * settles again, up to MAX_STALLED_CHECK_RETRIES times. Returns where the checks then stand;
@@ -745,24 +773,14 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        */
       const recoverAbandonedChecks = (
         label: string,
-        initial: {
-          readonly standing: T3WorkflowTypes.PullRequestStanding;
-          readonly assessment: HeadChecksAssessment;
-        },
+        initial: SettledChecks,
         overridden: ReadonlyArray<string> = [],
       ) =>
         Effect.gen(function* () {
           let settled = initial;
           let attempts = 0;
           for (let poll = 0; attempts < MAX_STALLED_CHECK_RETRIES && poll < CHECKS_SETTLE_POLLS; poll++) {
-            const { standing, assessment } = settled;
-            const failing =
-              standing.state === "open" &&
-              standing.mergeability !== "conflicting" &&
-              pr.mergeable !== "CONFLICTING" &&
-              // Under an override the wait still says failing; the assessment accounts for it.
-              ((overridden.length === 0 && standing.checks === "failing") || assessment === "failing");
-            if (!failing) break;
+            if (!isCiFailing(settled, overridden)) break;
             const stalled = yield* step(
               `rerun-abandoned-${label}-${poll}`,
               {
@@ -792,7 +810,42 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           return settled;
         });
 
+      /**
+       * The wait's standing can read failing while no check on the head has failed, as just after a
+       * re-run, and a CI fix would have nothing to repair. Settles again until a failed check is
+       * listed or the standing catches up. `mismatch` says what was read instead when neither
+       * happens within MAX_STALLED_CHECK_RETRIES; checks still running cost no retry.
+       */
+      const confirmFailedCheck = (label: string, initial: SettledChecks) =>
+        Effect.gen(function* () {
+          let settled = initial;
+          let retries = 0;
+          for (let poll = 0; isCiFailing(settled); poll++) {
+            const checks = yield* readHeadChecks(`confirm-failed-checks-${label}-${poll}`);
+            if (failedCheckNames(checks).length > 0) break;
+            const running = checks.some(isPendingCheck);
+            if (running ? poll >= CHECKS_SETTLE_POLLS : retries >= MAX_STALLED_CHECK_RETRIES) {
+              const mismatch = running
+                ? "no check has failed and some are still running"
+                : checks.length === 0
+                  ? "its checks could not be read"
+                  : "no check failed";
+              return { ...settled, mismatch };
+            }
+            if (!running) retries++;
+            yield* sleep(
+              `unconfirmed-failure-sleep-${label}-${poll}`,
+              running ? CHECKS_SETTLE_SLEEP : UNCONFIRMED_FAILURE_SLEEP,
+            );
+            const next = yield* settleChecks(`unconfirmed-${label}-${poll}`, false);
+            settled = yield* recoverAbandonedChecks(`unconfirmed-${label}-${poll}`, next);
+          }
+          return { ...settled, mismatch: undefined };
+        });
+
       let pendingMergeRounds = 0;
+      // The owner's note on a granted CI round, held until a CI fix uses it.
+      let ciOperatorNote = "";
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
@@ -908,7 +961,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
         let headChecks = yield* settleChecks(`${round}`, true);
         if (settleGates) headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks);
-        const { standing, assessment: checksAssessment } = headChecks;
+        const { standing, assessment: checksAssessment, mismatch } = confirmFailures
+          ? yield* confirmFailedCheck(`${round}`, headChecks)
+          : { ...headChecks, mismatch: undefined };
         if (standing.state !== "open") {
           return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
         }
@@ -996,6 +1051,21 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         }
 
         // 3. Handle failing CI checks.
+        if (mismatch) {
+          const problem = `reads as failing, but ${mismatch}`;
+          const decision = yield* ask(`escalate-ci-unconfirmed-${round}`, {
+            kind: "escalate",
+            title: `CI on ${policy.id}#${pr.number} ${problem}`,
+            choices: buildEscalationChoices("ci", false),
+            links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+            timeout: "7 days",
+          });
+          if (Option.isSome(decision) && decision.value.choice === "retry") {
+            maxTotalLoops++;
+            continue;
+          }
+          return yield* stop(`CI on PR #${pr.number} ${problem}; handed off to human`);
+        }
         if (standing.checks === "failing" || checksAssessment === "failing") {
           const ciDetails = yield* step(
             `read-failed-checks-${round}`,
@@ -1003,7 +1073,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             getFailedChecksSummary(policy.repo, pr.number),
           );
 
-          let operatorNote = "";
           if (!canAutoFix || ciFixesUsed >= maxCiFixes) {
             const ciDecision = yield* ask(`escalate-ci-${round}`, {
               kind: "escalate",
@@ -1019,7 +1088,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             if (ciDecision.value.choice === "grant_round" && canAutoFix) {
               maxCiFixes += roundsToGrant(ciFixesUsed, maxCiFixes);
               maxTotalLoops++;
-              operatorNote = ciDecision.value.reason?.trim() ?? "";
+              ciOperatorNote = ciDecision.value.reason?.trim() ?? "";
+              // The ask can wait days: spend the granted round only if a check still reads failed.
+              if (confirmFailures) {
+                const latest = yield* readHeadChecks(`confirm-failed-checks-granted-${round}`);
+                if (failedCheckNames(latest).length === 0) {
+                  yield* saveFixBudget(`save-fix-budget-grant-${round}`);
+                  maxTotalLoops++;
+                  continue;
+                }
+              }
             } else if (ciDecision.value.choice === "retry") {
               maxTotalLoops++;
               continue;
@@ -1030,7 +1108,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
           ciFixesUsed++;
           yield* saveFixBudget(`save-fix-budget-ci-${round}`);
-          const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
+          const ciFixDetails = ciOperatorNote ? `${ciDetails}\n\nOperator note: ${ciOperatorNote}` : ciDetails;
+          ciOperatorNote = "";
           const ciFix = yield* withCodingSlot(
             policy.id,
             runFixAgent({
@@ -1190,11 +1269,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                     }),
                   );
 
-                  const ciChecks = yield* step(
-                    `read-review-checks-${round}${suffix}`,
-                    { returns: Schema.Array(ReviewCiCheckSchema) },
-                    getHeadChecks(policy.repo, pr.number),
-                  );
+                  const ciChecks = yield* readHeadChecks(`read-review-checks-${round}${suffix}`);
 
                   const attempt = yield* runAgentWithFallback({
                     name: `review-${round}${suffix}`,
@@ -1526,11 +1601,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
           // A check can fail while the review runs.
           const failedChecks = guardMerges
-            ? (yield* step(
-                `read-approval-checks-${round}`,
-                { returns: Schema.Array(ReviewCiCheckSchema) },
-                getHeadChecks(policy.repo, pr.number),
-              )).filter(isFailedCheck)
+            ? (yield* readHeadChecks(`read-approval-checks-${round}`)).filter(isFailedCheck)
             : [];
           const failedNames = failedCheckNames(failedChecks);
           const failedList = failedNames.join(", ");
