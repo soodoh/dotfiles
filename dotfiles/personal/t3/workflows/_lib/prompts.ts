@@ -533,9 +533,14 @@ function formatOwnerCommentSections(
 export function formatLinkedIssueContext(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
-  options?: { readonly maxCommentChars?: number },
+  options?: {
+    readonly maxCommentChars?: number;
+    /** The PR body links the issue without a closing keyword. */
+    readonly referenced?: boolean;
+  },
 ): string {
-  const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
+  const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
+  const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
   return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
 }
 
@@ -599,6 +604,7 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
 - \`verdict: "human"\` when a genuine human decision, irreversible or policy exception, or a dependency change that no fix can adopt requires operator review. A breaking dependency change that code or config changes can adopt is blocking findings, not \`"human"\`. With \`human\`, set \`humanReason\` (\`product_decision\`, \`breaking_public_contract\`, \`security_or_trust_boundary\`, \`irreversible_data_change\`, \`spec_conflict\`, or \`dependency_major_breaking\`; use \`spec_conflict\` when none fits) and \`recommendedOption\`: the option you recommend, stated so the owner can approve it as written.
 - Owner decisions in Linked Issue Context are settled; never re-raise them.
 - Worked examples in the spec are binding.
+- A term or file that an unmerged dependency (listed in Linked Issue Context) defines is a merge-order note, not a blocking finding.
 - \`verdict: "incomplete"\` with \`gaps\` (what went unreviewed and why) when you could not cover the whole diff: a sub-agent failed or never reported, a tool was missing, or the diff was too large. Never return \`"human"\` for incomplete coverage; the workflow re-runs the review.
 - Merge policy, author trust, CODEOWNERS, and privileged workflow YAML are enforced deterministically: never return \`"human"\` merely because a path is elevated. You must still flag credential or permission risk in code those workflows execute (scripts, tasks, local actions).`;
 
@@ -764,6 +770,9 @@ ls "$T"/sheet-*.png
 \`\`\`
 - Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.`;
 
+const REFERENCED_ISSUE_NOTE =
+  "When the PR closes an issue, that issue's brief is the contract. An issue marked 'referenced (not closed by this PR)' is background: its unmet criteria are not findings unless the PR says it delivers or records that issue.";
+
 export function buildReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -777,6 +786,8 @@ export function buildReviewBrief(
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
   const elevatedSection = buildElevatedPathsSection(extras.elevatedFiles ?? []);
+  // The context can hold only unmerged dependencies, which are no spec.
+  const hasLinkedIssue = /^#### #\d+: /m.test(linkedIssueContext);
   const historySection = buildReviewHistorySection(
     pr.baseRefName,
     extras.history,
@@ -802,6 +813,7 @@ Follow the base branch's \`code-review\` skill (see Review Rubric) to review thi
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or the base-branch \`${REVIEW_DIFF_SCRIPT}\`, see Review Rubric) against the base-branch repository standards and ticket requirements.
 - When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
+- ${REFERENCED_ISSUE_NOTE}
 
 ${REVIEW_SEVERITY_RUBRIC}${elevatedSection}${historySection}
 
@@ -832,7 +844,7 @@ Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
 ### PR Description
-${linkedIssueContext ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
+${hasLinkedIssue ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
 }
 
 /**
@@ -956,7 +968,7 @@ function buildOwnerDecisionsSection(context: {
   return `
 
 ### Spec and Owner Decisions
-The reviewer grades against this context. Owner decisions here are settled: follow them, and never undo one to satisfy a finding (dispute the finding instead).
+The reviewer grades against this context. Owner decisions here are settled: follow them, and never undo one to satisfy a finding (dispute the finding instead).${context.linkedIssueContext ? ` ${REFERENCED_ISSUE_NOTE}` : ""}
 
 ${parts.join("\n\n")}`;
 }

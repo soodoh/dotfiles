@@ -166,6 +166,31 @@ export function extractClosingIssueNumbers(text: string): ReadonlyArray<number> 
   return [...found];
 }
 
+/**
+ * Issue and PR numbers a body refers to without necessarily closing them: URLs under any of
+ * `repos` (the repo's current and former names) and bare `#N`, in order of first mention. Like
+ * GitHub, ignores code and comments. A link's text belongs to its target, so `[#3](other repo)`
+ * is not this repo's #3.
+ */
+export function extractReferencedNumbers(
+  text: string,
+  repos: ReadonlyArray<string>,
+): ReadonlyArray<number> {
+  const names = repos.map((repo) => repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const sameRepoUrl = new RegExp(`^https?://github\\.com/(?:${names})/(?:issues|pull)/(\\d+)(?![\\w-])`, "i");
+  const prose = text
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*?^[ \t]*\1[^\n]*$/gm, " ")
+    .replace(/(`+)[^\n]*?\1/g, " ")
+    .replace(/\[(?:[^[\]]|\[[^[\]]*\])*\]\(\s*<?(https?:\/\/[^)\s>]+)[^)]*\)/g, " $1 ");
+  const found = new Set<number>();
+  for (const [, url, bare] of prose.matchAll(/(https?:\/\/[^\s)\]>"']+)|(?<![\w#&.\\])#(\d+)(?!\w|-\w)/g)) {
+    const num = Number(url ? sameRepoUrl.exec(url)?.[1] : bare);
+    if (Number.isInteger(num) && num > 0) found.add(num);
+  }
+  return [...found];
+}
+
 export interface MergedPrSummary {
   readonly number: number;
   readonly url: string;
@@ -1434,6 +1459,7 @@ export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<
   return tryViewJson<RawGhPr, GhPrSummary>("pr", repo, number, PR_JSON_FIELDS, normalizePr);
 }
 
+/** Also resolves a PR number; its `url` then has `/pull/`. */
 export function tryViewIssueWithComments(
   repo: string,
   number: number,

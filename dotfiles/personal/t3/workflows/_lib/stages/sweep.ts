@@ -14,6 +14,7 @@ import {
 } from "../github.ts";
 import {
   findInFlightToTicketsParents,
+  isActiveStatus,
   nextIssueRunKey,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
@@ -107,6 +108,14 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               for (const pr of openPrs) {
                 if (pr.isDraft) continue;
                 if (!isTrustedPrAuthor(pr, policy) && !isRenovateBot(pr.author)) continue;
+                // An active run's own pushes move the head away from the one its key names. The
+                // dispatcher replaces a run whose head someone else moved.
+                const prRuns = yield* runs({
+                  workflow: registry.prLifecycle,
+                  keyPrefix: `pr/${policy.repo}#${pr.number}/`,
+                  limit: 20,
+                });
+                if (prRuns.some((r) => isActiveStatus(r.status))) continue;
                 yield* start(
                   registry.prLifecycle,
                   {
