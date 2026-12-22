@@ -397,20 +397,6 @@ description = "Typecheck the T3 Code workflows (tests alone miss names a path ne
 depends = ["validate:agents:install"]
 run = "pi-extensions/node_modules/.bin/tsc -p dotfiles/personal/t3/workflows"
 
-[tasks."t3:deploy"]
-description = "Deploy origin/main's T3 workflows to the live checkout, reload T3, and list stale runs"
-run = '''
-set -eu
-live="$HOME/.local/share/dotfiles-repo"
-git -C "$live" fetch -q origin
-git -C "$live" merge --ff-only -q origin/main
-git -C "$live" log --oneline -1
-# T3 reloads on a change to the entry file, not to the _lib/ files it imports.
-touch "$live/dotfiles/personal/t3/workflows/agent-workflows.ts"
-echo "Paused runs (resume with t3 workflow resume <id>, or cancel if stale):"
-t3 workflow list --status paused || true
-'''
-
 [tasks."validate:usage:fast"]
 description = "Lint, typecheck, and test the dependency-free ai-usage service"
 run = ["bun ci --cwd ai-usage", "bun run --cwd ai-usage ci"]

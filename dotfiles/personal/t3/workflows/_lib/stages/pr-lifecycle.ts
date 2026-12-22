@@ -315,10 +315,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     ),
   });
 
-  // The declared codec types spell optional fields as required `| undefined`; the stored JSON
-  // simply omits them.
-  const toStoredLedger = (ledger: ReviewLedger) => ledger as (typeof ReviewLedgerSchema)["Type"];
-
   const FixBudgetSchema = Schema.Struct({
     ciFixesUsed: Schema.Number,
     reviewFixesUsed: Schema.Number,
@@ -1142,7 +1138,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },
-              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(updatedLedger)),
+              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(updatedLedger),
             );
 
             yield* step(
@@ -1277,7 +1273,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               yield* step(
                 `save-review-fix-ledger-${round}`,
                 { returns: Schema.Void },
-                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(afterFix)),
+                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(afterFix),
               );
             }
 

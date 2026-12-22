@@ -52,3 +52,32 @@ root = "dotfiles/personal/agents/skills"
 target = "~/.gemini/config/skills"
 mode = "copy"
 manifest = "git"
+
+[tasks."t3:deploy"]
+description = "Deploy origin/main's T3 workflows to the live checkout, reload T3, and list stale runs"
+run = '''
+set -eu
+if [ "$(uname -s)" != Linux ]; then
+  printf 'error: t3:deploy runs only on the personal Linux workflow host\n' >&2
+  exit 64
+fi
+live="$HOME/.local/share/dotfiles-repo"
+if [ "$(git -C "$live" branch --show-current)" != main ]; then
+  printf 'error: %s is not on branch main\n' "$live" >&2
+  exit 1
+fi
+git -C "$live" fetch -q origin
+git -C "$live" merge --ff-only -q origin/main
+if [ "$(git -C "$live" rev-parse HEAD)" != "$(git -C "$live" rev-parse origin/main)" ]; then
+  printf 'error: %s HEAD does not match origin/main\n' "$live" >&2
+  exit 1
+fi
+git -C "$live" log --oneline -1
+# T3 reloads on an entry-file change (not _lib/ imports), and its fs.watch on
+# ~/.t3/workflows follows the symlink to the target inode, which goes stale once
+# git replaces agent-workflows.ts. Touching the link itself (-h) signals the
+# watched directory on every deploy.
+touch -h "$HOME/.t3/workflows/agent-workflows.ts"
+echo "Paused runs (resume with t3 workflow resume <id>, or cancel if stale):"
+t3 workflow list --status paused || true
+'''
