@@ -66,7 +66,10 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
             const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
             for (const issue of readyIssues) {
               if (issue.state !== "OPEN") continue;
-              if (isHeldByMilestoneGate(issue, gates)) continue;
+              // Specs go to `to-tickets`, which isn't milestone-gated.
+              if (!issue.labels.includes(WORKFLOW_LABELS.spec) && isHeldByMilestoneGate(issue, gates)) {
+                continue;
+              }
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;

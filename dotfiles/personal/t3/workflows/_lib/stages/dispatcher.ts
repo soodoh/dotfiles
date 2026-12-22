@@ -225,8 +225,11 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
             for (const issue of readyIssues) {
               if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
-              // Before any per-issue GitHub call: most tickets wait on a milestone gate.
-              if (isHeldByMilestoneGate(issue, gates)) continue;
+              // Before any per-issue GitHub call: most tickets wait on a milestone gate. Specs go to
+              // `to-tickets`, which isn't gated (see triage), so only implementable tickets are held.
+              if (!issue.labels.includes(WORKFLOW_LABELS.spec) && isHeldByMilestoneGate(issue, gates)) {
+                continue;
+              }
               if (!isTrustedIssueAuthor(issue, policy)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
               if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;

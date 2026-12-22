@@ -1649,7 +1649,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
               for (const candidate of readyIssues) {
                 if (candidate.state !== "OPEN") continue;
-                if (isHeldByMilestoneGate(candidate, gates)) continue;
+                // Specs go to `to-tickets`, which isn't milestone-gated.
+                if (
+                  !candidate.labels.includes(WORKFLOW_LABELS.spec) &&
+                  isHeldByMilestoneGate(candidate, gates)
+                ) {
+                  continue;
+                }
                 if (!isTrustedIssueAuthor(candidate, policy)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
                 if (candidate.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
