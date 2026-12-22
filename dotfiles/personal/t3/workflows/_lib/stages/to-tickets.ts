@@ -10,6 +10,7 @@ import {
   listOpenIssues,
   loadMilestoneGateIndex,
   type MilestoneGateIndex,
+  tryLoadMilestoneGateIndex,
   viewIssue,
   viewIssueWithComments,
 } from "../github.ts";
