@@ -1,4 +1,4 @@
-import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS, REPO_WORK_LIMIT } from "../config.ts";
+import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
@@ -33,6 +33,7 @@ import {
   WORKFLOW_RESUME_AFTER,
   voided,
   type WorkflowRegistry,
+  withCodingSlot,
 } from "./shared.ts";
 import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
@@ -54,7 +55,7 @@ export function findNoOutputDelivery(input: {
 }
 
 export function registerImplementWorkflow(registry: WorkflowRegistry) {
-  const { workflow, step, ask, within, title, tags, subject, stop, skip, start } = T3;
+  const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
     outcome: Schema.Literals(["implemented", "needs_info", "self_blocked", "no_output"]),
@@ -218,10 +219,9 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
 
       const tier = isStrongTier(issue.labels) ? "strong" : "standard";
 
-      // Cap heavy work per repo; see REPO_WORK_LIMIT.
-      const implAttempt = yield* within(
-        `repo-work:${policy.id}`,
-        { limit: REPO_WORK_LIMIT },
+      // Cap heavy work per repo and in total; see REPO_WORK_LIMIT.
+      const implAttempt = yield* withCodingSlot(
+        policy.id,
         runAgentWithFallback({
           name: "implement-agent",
           tier,
@@ -304,9 +304,8 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           return yield* stop("operator held issue needing clarification");
         }
 
-        const resumed = yield* within(
-          `repo-work:${policy.id}`,
-          { limit: REPO_WORK_LIMIT },
+        const resumed = yield* withCodingSlot(
+          policy.id,
           runAgentWithFallback({
             name: "implement-resume",
             tier,
@@ -448,9 +447,8 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || issue.title);
 
       if (titleCheck.outcome === "done" && titleCheck.value.title === null) {
-        const retitled = yield* within(
-          `repo-work:${policy.id}`,
-          { limit: REPO_WORK_LIMIT },
+        const retitled = yield* withCodingSlot(
+          policy.id,
           runAgentWithFallback({
             name: "implement-retitle",
             tier,

@@ -16,6 +16,7 @@ import {
   listOpenIssues,
   listOpenPrs,
   listRecentMergedPrs,
+  loadIssueRelationsBatch,
   type MergedPrSummary,
   tryGetIssueRelations,
   tryLoadLiveTriageState,
@@ -39,7 +40,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
     {
       version: 1,
       payload: Tick,
-      triggers: [every("1 minute")],
+      triggers: [every("3 minutes")],
       concurrency: 1,
     },
     Effect.fn(function* () {
@@ -223,6 +224,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             );
             let recentMergedPrs: ReadonlyArray<MergedPrSummary> | undefined;
             const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
+            const candidates: GhIssueSummary[] = [];
             for (const issue of readyIssues) {
               if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
               // Before any per-issue GitHub call: most tickets wait on a milestone gate. Specs go to
@@ -239,6 +241,18 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               // and wiring `blocked_by` edges (`to-tickets` queues unblocked children itself).
               const parentSpecNum = extractParentSpecNumber(issue.body);
               if (parentSpecNum !== null && inFlightParentSpecs.has(parentSpecNum)) continue;
+              candidates.push(issue);
+            }
+
+            // Most ready tickets wait on another issue. Rule those out in one query, then re-check the
+            // few that are left against live state right before starting them.
+            const batchRelations =
+              candidates.length > 1
+                ? yield* loadIssueRelationsBatch(policy.repo, candidates.map((issue) => issue.number))
+                : undefined;
+            for (const issue of candidates) {
+              const known = batchRelations?.get(issue.number);
+              if (known && (known.subIssueCount > 0 || known.openBlockers.length > 0)) continue;
 
               const relations = yield* tryGetIssueRelations(policy.repo, issue.number);
               if (!relations) continue;

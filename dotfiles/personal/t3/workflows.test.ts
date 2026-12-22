@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   computeFileOverlapBlockers,
@@ -2518,7 +2520,7 @@ describe("t3 workflows routing & usage caps", () => {
             {
               name: "Claude and GPT models",
               buckets: [
-                { id: "cg-5h", remaining_fraction: 0.04, reset_time: new Date(claudeReset).toISOString() },
+                { id: "cg-5h", remaining_fraction: 0, reset_time: new Date(claudeReset).toISOString() },
                 { id: "cg-weekly", remaining_fraction: 0.5 },
               ],
             },
@@ -2532,7 +2534,7 @@ describe("t3 workflows routing & usage caps", () => {
     const claudePool = parseAgyUsageJson(agyGroups, nowMs, "antigravity-claude");
     assert.deepEqual(
       [claudePool.providerKey, claudePool.status, claudePool.usedPercent, claudePool.resetAtMs],
-      ["antigravity-claude", "exhausted", 96, claudeReset],
+      ["antigravity-claude", "exhausted", 100, claudeReset],
     );
 
     // An account whose agy usage has no Claude/GPT group is not mistaken for its Gemini pool.
@@ -2605,7 +2607,7 @@ describe("t3 workflows routing & usage caps", () => {
                   id: "seven_day",
                   kind: "weekly",
                   scoped: false,
-                  usedPercent: 99.0,
+                  usedPercent: 100,
                   resetAt: nowMs + 86_400_000,
                 },
                 {
@@ -2623,7 +2625,7 @@ describe("t3 workflows routing & usage caps", () => {
     });
     const cliProxyParsed = parseAiUsageSnapshot(cliProxySnap, nowMs, "anthropic")!;
     assert.equal(cliProxyParsed.status, "exhausted");
-    assert.equal(cliProxyParsed.usedPercent, 99);
+    assert.equal(cliProxyParsed.usedPercent, 100);
 
     // Expired windows are ignored; empty accounts yield unknown rather than ok.
     const expiredWindowSnap = JSON.stringify({
@@ -2671,7 +2673,7 @@ describe("t3 workflows routing & usage caps", () => {
     const fiveHourReset = nowMs + 12 * 60_000;
     const weeklyReset = nowMs + 3 * 86_400_000;
 
-    // Only the 5-hour window is >= 90%, so resetAtMs tracks the 5-hour reset (not the 3-day weekly reset).
+    // Only the 5-hour window is used up, so resetAtMs tracks the 5-hour reset (not the 3-day weekly reset).
     const fiveHourExhausted = JSON.stringify({
       generatedAt: nowMs - 5_000,
       providers: [
@@ -2682,7 +2684,7 @@ describe("t3 workflows routing & usage caps", () => {
             {
               id: "acct-1",
               windows: [
-                { id: "five_hour", scoped: false, usedPercent: 95, resetAt: fiveHourReset },
+                { id: "five_hour", scoped: false, usedPercent: 100, resetAt: fiveHourReset },
                 { id: "seven_day", scoped: false, usedPercent: 40, resetAt: weeklyReset },
               ],
             },
@@ -2694,7 +2696,7 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(parsed5h.status, "exhausted");
     assert.equal(parsed5h.resetAtMs, fiveHourReset);
 
-    // When both 5-hour and weekly are >= 90%, account remains blocked until BOTH reset (max).
+    // When both 5-hour and weekly are used up, the account remains blocked until BOTH reset (max).
     // Across multiple accounts, capacity returns as soon as the earliest account resets (min).
     const multiAccount = JSON.stringify({
       generatedAt: nowMs - 5_000,
@@ -2706,8 +2708,8 @@ describe("t3 workflows routing & usage caps", () => {
             {
               id: "acct-1",
               windows: [
-                { id: "five_hour", scoped: false, usedPercent: 95, resetAt: fiveHourReset },
-                { id: "seven_day", scoped: false, usedPercent: 93, resetAt: weeklyReset },
+                { id: "five_hour", scoped: false, usedPercent: 100, resetAt: fiveHourReset },
+                { id: "seven_day", scoped: false, usedPercent: 100, resetAt: weeklyReset },
               ],
             },
             {
@@ -2716,7 +2718,7 @@ describe("t3 workflows routing & usage caps", () => {
                 {
                   id: "five_hour",
                   scoped: false,
-                  usedPercent: 92,
+                  usedPercent: 100,
                   resetAt: Math.floor((nowMs + 45 * 60_000) / 1000), // epoch seconds
                 },
                 { id: "seven_day", scoped: false, usedPercent: 30, resetAt: weeklyReset },
@@ -2742,7 +2744,7 @@ describe("t3 workflows routing & usage caps", () => {
               buckets: [
                 {
                   id: "gemini-5h",
-                  remaining_fraction: 0.05,
+                  remaining_fraction: 0,
                   reset_time: new Date(nowMs + 20 * 60_000).toISOString(),
                 },
                 {
@@ -2764,7 +2766,7 @@ describe("t3 workflows routing & usage caps", () => {
     });
     const agyParsed = parseAgyUsageJson(agyExhausted, nowMs);
     assert.equal(agyParsed.status, "exhausted");
-    assert.equal(agyParsed.usedPercent, 95);
+    assert.equal(agyParsed.usedPercent, 100);
     assert.equal(agyParsed.resetAtMs, nowMs + 20 * 60_000);
 
     // Wait interval policy: exact reset + 60s buffer when <= 30m, 30m cap <= 6h, 60m cap > 6h, 15m unknown.
@@ -3358,6 +3360,60 @@ describe("t3 workflows arch-review change signals & serialization", () => {
     const now = Date.parse("2026-12-13T09:11:00Z");
     assert.equal(isArchDismissedActive("2026-11-01T00:00:00Z", now), true);
     assert.equal(isArchDismissedActive("2026-09-01T00:00:00Z", now), false);
+  });
+});
+
+describe("test-slot.sh", () => {
+  const script = fileURLToPath(new URL("./test-slot.sh", import.meta.url));
+  const hasFlock = spawnSync("sh", ["-c", "command -v flock"]).status === 0;
+
+  async function withSlotDir(fn: (dir: string, env: NodeJS.ProcessEnv) => Promise<void>) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-test-slot-"));
+    // Set explicitly so the test also works when it runs inside a slot itself.
+    const env = { ...process.env, T3_TEST_SLOT_HELD: "", T3_TEST_SLOT_DIR: path.join(dir, "slots") };
+    try {
+      await fn(dir, env);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("never runs more commands at once than there are slots", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (dir, env) => {
+        const command = `mkdir ${dir}/run.$$; ls -d ${dir}/run.* | wc -l >> ${dir}/counts; sleep 0.3; rmdir ${dir}/run.$$`;
+      await Promise.all(
+        Array.from({ length: 5 }, () =>
+          promisify(execFile)(script, ["sh", "-c", command], { env: { ...env, T3_TEST_SLOTS: "2" } }),
+        ),
+      );
+      const counts = fs.readFileSync(`${dir}/counts`, "utf8").trim().split("\n").map(Number);
+      assert.equal(counts.length, 5);
+      assert.ok(Math.max(...counts) <= 2, `ran ${Math.max(...counts)} at once`);
+    });
+  });
+
+  it("passes on the exit code, and a leftover daemon doesn't keep the slot", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (_dir, env) => {
+      const one = { ...env, T3_TEST_SLOTS: "1", T3_TEST_SLOT_MAX_WAIT: "20" };
+      const failing = spawnSync(script, ["sh", "-c", "sleep 5 >/dev/null 2>&1 & exit 7"], { env: one });
+      assert.equal(failing.status, 7);
+      const next = spawnSync(script, ["true"], { env: one, encoding: "utf8" });
+      assert.equal(next.status, 0);
+      assert.equal(next.stderr, "", "the slot must be free right away");
+    });
+  });
+
+  it("doesn't wait for a second slot inside one, and runs anyway after the longest wait", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (_dir, env) => {
+      const one = { ...env, T3_TEST_SLOTS: "1", T3_TEST_SLOT_MAX_WAIT: "30" };
+      const nested = spawnSync(script, [script, "echo", "inner"], { env: one, encoding: "utf8", timeout: 10_000 });
+      assert.equal(nested.stdout, "inner\n");
+
+      const noWait = { ...one, T3_TEST_SLOT_MAX_WAIT: "0" };
+      const late = spawnSync(script, ["echo", "ran"], { env: noWait, encoding: "utf8" });
+      assert.equal(late.stdout, "ran\n");
+      assert.match(late.stderr, /running anyway/);
+    });
   });
 });
 
@@ -5073,6 +5129,27 @@ if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
 }
 
 if (args[0] === "api" && args[1] === "graphql") {
+  const batched = [...args.join("\\n").matchAll(/issue(\\d+): issue\\(number/g)].map((m) => m[1]);
+  if (batched.length > 0) {
+    save();
+    const failing = batched.find((n) => state.graphqlErrors && state.graphqlErrors[n]);
+    if (failing) {
+      process.stderr.write(state.graphqlErrors[failing].message + "\\n");
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({
+      data: {
+        repository: Object.fromEntries(batched.map((n) => {
+          const rel = state.relations[n] || { openBlockers: [], subIssueCount: 0 };
+          return ["issue" + n, {
+            blockedBy: { nodes: rel.openBlockers.map((b) => ({ number: b, state: "OPEN" })) },
+            subIssuesSummary: { total: rel.subIssueCount },
+          }];
+        })),
+      },
+    }));
+    process.exit(0);
+  }
   const fVals = getFlagValues("-F");
   const numArg = fVals.find((v) => v.startsWith("number=")) || "number=0";
   const num = numArg.split("=")[1];
@@ -5755,6 +5832,46 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
     );
   });
 
+
+  it("rules out blocked ready tickets in one GitHub query instead of one each", async () => {
+    const at = "2026-12-13T13:00:00Z";
+    const ready = (number: number) => ({
+      number,
+      title: `Ticket ${number}`,
+      body: "Details.",
+      url: `https://github.com/soodoh/openbudget/issues/${number}`,
+      state: "OPEN" as const,
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: at,
+      createdAt: at,
+    });
+    const state: FakeGhState = {
+      nextIssueNumber: 500,
+      issues: { "80": ready(80), "81": ready(81), "82": ready(82), "83": ready(83) },
+      relations: {
+        "80": { openBlockers: [79], subIssueCount: 0 },
+        "81": { openBlockers: [79], subIssueCount: 0 },
+        "82": { openBlockers: [], subIssueCount: 2 },
+        "83": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+    await withFakeWorkflowHarness(state, {}, async ({ runWorkflow, startedRuns, readGh }) => {
+      const registry: WorkflowRegistry = {};
+      registry.implement = registerImplementWorkflow(registry);
+      const dispatcher = registerDispatcherWorkflow(registry);
+      await withOnlyRepoEnabled("openbudget", () => runWorkflow(dispatcher, { scheduledAt: at }));
+
+      assert.deepEqual(startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber), [83]);
+      const queries = readGh().calls.filter((c) => c.args[0] === "api" && c.args[1] === "graphql");
+      const single = queries.filter((c) => c.args.some((arg) => arg.startsWith("number=")));
+      assert.equal(queries.length - single.length, 1);
+      assert.ok(single.every((c) => c.args.includes("number=83")), "blocked tickets need no query of their own");
+    });
+  });
+
   it("excludes split parents and stale-label children from dispatcher triage and re-checks live labels before launching triage-agent", async () => {
     const nowIso = new Date().toISOString();
     const initial: FakeGhState = {
@@ -6011,8 +6128,8 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
         // Critical: skipped triage run's onEnd must NOT strip `agent-working` owned by `implement`!
         assert.equal(readGh().issues["363"]?.labels.includes("agent-working"), true);
 
-        // #364 sleeps on exhausted quota (95%), acquires ready-for-agent during sleep, and skips upon wake!
-        setUsagePercent(95);
+        // #364 sleeps on exhausted quota (100%), acquires ready-for-agent during sleep, and skips upon wake!
+        setUsagePercent(100);
         const quotaRaced = await runWorkflow(triage, {
           repo: "soodoh/openbudget",
           issueNumber: 364,
@@ -8021,6 +8138,47 @@ describe("t3 workflows PR review convergence and budgets", () => {
     assert.match(second, /src\/a\.ts:9 already rounds/);
     // The reviewer diffs against the head it last saw, not just the base.
     assert.ok(second.includes(firstReviewSha.slice(0, 12)));
+  });
+
+  it("keeps the diff script's generated paths out of the re-review interdiff, but lists the ones that changed", () => {
+    const pr = {
+      number: 660,
+      title: "feat: totals",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/660",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/issue-1-work",
+      headRefOid: "b".repeat(40),
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const ledger = review(undefined, [finding("R1-1")], "a".repeat(40));
+    const history = (baseRubric?: ReviewBriefExtras["baseRubric"]) => {
+      const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["src/a.ts"], "", false, pr.headRefOid, {
+        history: { reviewNumber: 2, ledger },
+        baseRubric,
+      });
+      return brief.slice(brief.indexOf("### Review History"), brief.indexOf("### Review Rubric"));
+    };
+    const dir = "/wt/base-rubric";
+    // Without materialized copies the script's presence is only known at review time.
+    for (const section of [history({ dir, files: ["scripts/review-diff.sh"] }), history()]) {
+      assert.match(section, /`EXCLUDED`/);
+      assert.match(section, /`git diff [^`]*-- \. ':\(exclude\)<path>'`/);
+      assert.match(section, /`git show --remerge-diff [^`]*<merge-sha> -- \. ':\(exclude\)<path>'`/);
+      assert.match(section, /`git diff --stat=200 a{12} HEAD -- '<path>'`/);
+      assert.match(section, /`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'`/);
+      assert.match(section, /`REVIEW_DIR\/interdiff-excluded\.txt` for the sub-agents/);
+      assert.match(section, /that list is empty/);
+    }
+    const noScript = history({ dir, files: [] });
+    assert.match(noScript, /git show --remerge-diff --format= <merge-sha>/);
+    assert.doesNotMatch(noScript, /EXCLUDED|:\(exclude\)|interdiff-excluded/);
   });
 
   const prFixture = (number: number, headRefOid: string): FakeGhPrState => ({
