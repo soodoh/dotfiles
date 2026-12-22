@@ -1662,7 +1662,10 @@ class MiseConfigurationTests(unittest.TestCase):
             fake_bin.mkdir()
             (fake_bin / "uname").write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_UNAME"\n')
             (fake_bin / "t3").write_text("#!/bin/sh\nexit 0\n")
-            for tool in ("uname", "t3"):
+            # The host's own T3 server and tool versions must not reach the task.
+            (fake_bin / "pgrep").write_text('#!/bin/sh\n[ -n "$FAKE_SERVER_PID" ] && echo "$FAKE_SERVER_PID"\n')
+            (fake_bin / "mise").write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_MISE_LS"\n')
+            for tool in ("uname", "t3", "pgrep", "mise"):
                 (fake_bin / tool).chmod(0o755)
 
             origin = stage / "origin.git"
@@ -1697,13 +1700,14 @@ class MiseConfigurationTests(unittest.TestCase):
                 os.utime(target, (2000, 2000))
                 os.utime(link, (1000, 1000), follow_symlinks=False)
 
-            def run_deploy(system: str) -> subprocess.CompletedProcess[str]:
+            def run_deploy(system: str, **fakes: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
                     ["/bin/sh", "-c", script],
                     env={
                         "HOME": str(home),
                         "PATH": f"{fake_bin}:{os.environ['PATH']}",
                         "FAKE_UNAME": system,
+                        **fakes,
                     },
                     capture_output=True,
                     text=True,
@@ -1734,6 +1738,28 @@ class MiseConfigurationTests(unittest.TestCase):
             self.assertEqual(live_head(), updated_sha)
             self.assertGreater(int(link.lstat().st_mtime), 1000)
             self.assertEqual(int(target.stat().st_mtime), 2000)
+
+            # A server PATH naming a replaced version is reported; reading it needs Linux /proc.
+            if sys.platform == "linux":
+                installs = home / ".local/share/mise/installs"
+                current = installs / "node/26.15.1"
+                selected = json.dumps({
+                    "bun": [{"install_path": str(installs / "bun/1.5.0")}],
+                    "node": [{"install_path": str(current)}],
+                })
+                server = subprocess.Popen(
+                    ["sleep", "60"],
+                    env={"PATH": f"{current}/bin:{installs}/bun/1.4.5/bin:/usr/bin:/bin"},
+                )
+                try:
+                    stale = run_deploy("Linux", FAKE_SERVER_PID=str(server.pid), FAKE_MISE_LS=selected)
+                finally:
+                    server.kill()
+                    server.wait()
+                self.assertEqual(stale.returncode, 0, stale.stderr)
+                self.assertIn("restart the server", stale.stderr)
+                self.assertIn(str(installs / "bun/1.4.5"), stale.stderr)
+                self.assertNotIn(str(current), stale.stderr)
 
             (live / workflows_rel / "_lib/helper.ts").write_text("export const v = 3;\n")
             subprocess.run(["git", "-C", str(live), "commit", "-am", "local-ahead"], env=os.environ | git_env, check=True, capture_output=True)

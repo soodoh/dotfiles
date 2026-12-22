@@ -21,9 +21,16 @@ export interface ProvisionWritableWorktreeInput extends WritableWorktreeSpec {
   readonly env?: Record<string, string | undefined>;
 }
 
+/** The `bun` on the server's inherited PATH differs from the one the repo's `packageManager` pins. */
+export interface StaleBun {
+  readonly pinned: string;
+  readonly actual: string;
+}
+
 export interface ProvisionedWorktree extends WorktreeBinding {
   readonly baseCommit: string;
   readonly bunInstalled: boolean;
+  readonly staleBun?: StaleBun;
 }
 
 function normalizeRemoteBaseBranch(baseRef: string): string {
@@ -106,8 +113,15 @@ export function buildBunPathEnv(
   const home = resolveHomeDir(overrides);
   const currentPath = overrides.PATH ?? process.env.PATH ?? "";
   const entries = currentPath.split(path.delimiter).filter((entry) => entry.length > 0);
+  // A long-running server keeps the versioned install dirs of its start time on PATH; the shims
+  // resolve what mise selects now, so they have to come first.
+  const shims = path.join(home, ".local", "share", "mise", "shims");
+  const firstInstall = entries.findIndex((entry) => /[\\/]mise[\\/]installs[\\/]/.test(entry));
+  if (firstInstall !== -1) {
+    entries.splice(firstInstall, 0, shims);
+  }
   const fallbackDirs = [
-    path.join(home, ".local", "share", "mise", "shims"),
+    shims,
     path.join(home, ".local", "bin"),
     path.join(home, ".bun", "bin"),
     "/opt/homebrew/bin",
@@ -120,8 +134,32 @@ export function buildBunPathEnv(
   }
   return {
     ...overrides,
-    PATH: entries.join(path.delimiter),
+    PATH: [...new Set(entries)].join(path.delimiter),
   };
+}
+
+/** Agent shells get the server's PATH as is, so this asks without `buildBunPathEnv`. */
+async function findStaleBunAsync(
+  worktreePath: string,
+  env?: Record<string, string | undefined>,
+): Promise<StaleBun | undefined> {
+  let pinned: string | undefined;
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(worktreePath, "package.json"), "utf8"),
+    ) as { readonly packageManager?: unknown };
+    pinned = /^bun@([^+]+)/.exec(String(manifest.packageManager))?.[1];
+  } catch {
+    return undefined;
+  }
+  if (!pinned) return undefined;
+  const res = await runCommandAsync("bun", ["--version"], {
+    cwd: worktreePath,
+    env,
+    allowFailure: true,
+  });
+  const actual = res.stdout.trim();
+  return res.exitCode === 0 && actual !== pinned ? { pinned, actual } : undefined;
 }
 
 export async function removeWritableWorktreeAsync(
@@ -244,15 +282,18 @@ export async function provisionWritableWorktreeAsync(
       allowFailure: true,
     });
 
+    const staleBun = await findStaleBunAsync(canonicalWorktreePath, input.env);
+    const provisioned = {
+      worktreePath: canonicalWorktreePath,
+      branch,
+      baseCommit,
+      ...(staleBun ? { staleBun } : {}),
+    };
+
     const bunLockPath = path.join(canonicalWorktreePath, "bun.lock");
     if (!fs.existsSync(bunLockPath)) {
       succeeded = true;
-      return {
-        worktreePath: canonicalWorktreePath,
-        branch,
-        baseCommit,
-        bunInstalled: false,
-      };
+      return { ...provisioned, bunInstalled: false };
     }
 
     const installRes = await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
@@ -274,12 +315,7 @@ export async function provisionWritableWorktreeAsync(
           force: true,
         });
         succeeded = true;
-        return {
-          worktreePath: canonicalWorktreePath,
-          branch,
-          baseCommit,
-          bunInstalled: false,
-        };
+        return { ...provisioned, bunInstalled: false };
       }
       const detail =
         installRes.stderr.trim() ||
@@ -293,12 +329,7 @@ export async function provisionWritableWorktreeAsync(
     }
 
     succeeded = true;
-    return {
-      worktreePath: canonicalWorktreePath,
-      branch,
-      baseCommit,
-      bunInstalled: true,
-    };
+    return { ...provisioned, bunInstalled: true };
   } finally {
     if (!succeeded) {
       await removeWritableWorktreeAsync(
@@ -316,6 +347,7 @@ export function ProvisionedWorktreeSchema() {
     branch: Schema.String,
     baseCommit: Schema.String,
     bunInstalled: Schema.Boolean,
+    staleBun: Schema.optional(Schema.Struct({ pinned: Schema.String, actual: Schema.String })),
   });
 }
 

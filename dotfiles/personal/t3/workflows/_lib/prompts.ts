@@ -21,6 +21,7 @@ import type {
 import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
+import type { StaleBun } from "./worktree.ts";
 
 const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - You are running inside an unattended T3 Code workflow. Do not poll, sleep, or wait for human replies.
@@ -38,6 +39,15 @@ When your work turns up a fact that a specific other open ticket in \`${policy.r
 - Check the ticket with \`gh issue view <number> -R ${policy.repo}\`: it must be open, and not an issue this PR closes.
 - Make each note stand on its own in under ${MAX_FOLLOW_UP_NOTE_CHARS} characters: name the files and functions, and say why the ticket needs it.
 - Friction still goes in \`runNotes\`. Leave \`followUps\` out when you have none.`;
+}
+
+/** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
+export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined): string {
+  if (!staleBun) return brief;
+  return `## Stale Bun on PATH
+\`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Start every shell command that runs a verification check or the PR title lint with \`export PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
+
+${brief}`;
 }
 
 /**
@@ -221,6 +231,7 @@ ${checks}
 ${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - \`prTitle\` is a Conventional Commit whose subject starts with a lowercase verb (\`feat(fx): add Frankfurter rates\`). If the repo has a \`commitlint.config.*\`, check it with \`${PR_TITLE_LINT_COMMAND}\`.
+- For \`outcome: "implemented"\`, \`summary\` becomes the PR body and the squash commit message. Describe the change and its verification as a reader of the merged commit needs them. The workflow adds the \`Closes\` line and handles pushing, so leave both out.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
 - When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale.
