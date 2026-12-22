@@ -1,4 +1,9 @@
-import { parseIssueNumberFromRunKey, WORKFLOW_LABELS } from "../config.ts";
+import {
+  parseIssueNumberFromRunKey,
+  REPO_WORK_LIMIT,
+  TOTAL_WORK_LIMIT,
+  WORKFLOW_LABELS,
+} from "../config.ts";
 import { clearWorkingLabel, editIssueLabels } from "../github.ts";
 import {
   checkRouteForStage,
@@ -576,4 +581,19 @@ export function voided<A>(effect: T3WorkflowTypes.Effect<A>): T3WorkflowTypes.Ef
   return Effect.gen(function* () {
     yield* effect;
   });
+}
+
+/**
+ * Runs a coding agent inside its repo's pool and the machine-wide one. Always take the repo's place
+ * first, so two runs can never each hold the place the other needs.
+ */
+export function withCodingSlot<A>(
+  repoId: string,
+  body: T3WorkflowTypes.Effect<A>,
+): T3WorkflowTypes.Effect<A> {
+  return T3.within(
+    `repo-work:${repoId}`,
+    { limit: REPO_WORK_LIMIT },
+    T3.within("coding-agents", { limit: TOTAL_WORK_LIMIT }, body),
+  );
 }

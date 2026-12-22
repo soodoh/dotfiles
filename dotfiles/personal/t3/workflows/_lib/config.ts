@@ -77,6 +77,12 @@ export interface AttemptBudgets {
 export const REPO_WORK_LIMIT = 5;
 
 /**
+ * Coding agents working at once across every repo, on top of `REPO_WORK_LIMIT`: they all share one
+ * machine's CPU. `test-slot.sh` separately caps how many of them run a full test suite at once.
+ */
+export const TOTAL_WORK_LIMIT = 6;
+
+/**
  * No new agent starts while the worktrees' disk has less free space than this. A full disk cuts off
  * every running agent, and one Rust worktree's build output alone can grow by about 3 GB.
  */
@@ -324,6 +330,20 @@ export function resolveDotfilesProjectPath(): string {
     return projectsCheckout;
   }
   return path.join(homeDir(), ".local", "share", "dotfiles-repo");
+}
+
+/**
+ * The command an agent runs for a verification check. Full test suites go through `test-slot.sh`, which
+ * makes them take turns across every worktree on the machine.
+ */
+export function verificationCommand(check: string): string {
+  const isFullSuite = /\btest\b/.test(check) || check === "mise run check";
+  if (!isFullSuite) return check;
+  const script = path.join(
+    resolveDotfilesProjectPath(),
+    "dotfiles/personal/t3/test-slot.sh",
+  );
+  return fs.existsSync(script) ? `${script} ${check}` : check;
 }
 
 function projectPath(name: string): string {
