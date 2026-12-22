@@ -5758,6 +5758,7 @@ process.stdout.write("{}\\n");
   const prevT3Home = process.env.T3CODE_HOME;
   const prevProjectsDir = process.env.T3_PROJECTS_DIR;
   const prevDotfilesProject = process.env.T3_DOTFILES_PROJECT;
+  const prevLiveCheckout = process.env.T3_LIVE_CHECKOUT;
 
   // Writable stages provision real git worktrees under each repo's projectPath. Point every
   // managed repo at a throwaway clone and T3CODE_HOME at tmpDir so tests never touch real
@@ -5784,6 +5785,8 @@ process.stdout.write("{}\\n");
   for (const repo of MANAGED_REPOS) (repo as { projectPath: string }).projectPath = projectDir;
   process.env.T3_PROJECTS_DIR = projectsDir;
   process.env.T3_DOTFILES_PROJECT = path.join(projectsDir, "dotfiles");
+  // Retro fetches in the live checkout; never the host's.
+  process.env.T3_LIVE_CHECKOUT = path.join(projectsDir, "dotfiles");
 
   process.env.PATH = `${tmpDir}${path.delimiter}${prevPath ?? ""}`;
   process.env.AI_USAGE_SNAPSHOT = snapshotPath;
@@ -6088,6 +6091,8 @@ process.stdout.write("{}\\n");
     else process.env.T3_PROJECTS_DIR = prevProjectsDir;
     if (prevDotfilesProject === undefined) delete process.env.T3_DOTFILES_PROJECT;
     else process.env.T3_DOTFILES_PROJECT = prevDotfilesProject;
+    if (prevLiveCheckout === undefined) delete process.env.T3_LIVE_CHECKOUT;
+    else process.env.T3_LIVE_CHECKOUT = prevLiveCheckout;
     MANAGED_REPOS.forEach((repo, i) => {
       (repo as { projectPath: string }).projectPath = prevProjectPaths[i]!;
     });
@@ -11432,6 +11437,109 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         assert.equal(triaged.includes(72), false);
       },
     );
+  });
+
+  /** Runs a due stead retro and returns the brief its agent got. */
+  async function retroBrief(
+    arrange: (ctx: { liveCheckout: string; originDir: string }) => void,
+    journal?: Map<string, unknown>,
+  ): Promise<string> {
+    let brief: string | undefined;
+    await withFakeWorkflowHarness(
+      ghState([]),
+      {
+        onAgentTry: (_name, opts) => {
+          brief = String(opts.brief);
+          return { outcome: "done", thread: { threadId: "t-retro" }, value: { summary: "", findings: [] } };
+        },
+      },
+      async ({ storeMap, originDir, runWorkflow }) => {
+        storeMap.set("run-notes/stead/2026-12-01T00:00:00.000Z_run-pr-1", {
+          runId: "run-pr-1",
+          repo: "soodoh/stead",
+          stage: "pr",
+          targetRef: "PR #1",
+          outcome: "merged",
+          notes: "Review found no ffmpeg guidance.",
+          fixRounds: 0,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        });
+        arrange({ liveCheckout: process.env.T3_LIVE_CHECKOUT!, originDir });
+        const retro = registerRetroWorkflow({});
+        const res = await withOnlyRepoEnabled("stead", () =>
+          runWorkflow(retro, { scheduledAt: "2026-12-15T08:41:00Z" }, "run-retro", journal ? { journal } : undefined),
+        );
+        assert.equal(res.outcome, "completed");
+      },
+    );
+    assert.ok(brief, "retro agent did not run");
+    return brief;
+  }
+
+  /** Merges one commit per `[subject, file]` into origin's main, leaving other clones behind. */
+  function mergeIntoOrigin(originDir: string, commits: ReadonlyArray<readonly [string, string]>): void {
+    const clone = `${originDir}-merge`;
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { stdio: "ignore" });
+    git("clone", "-q", originDir, clone);
+    for (const [subject, file] of commits) {
+      fs.mkdirSync(path.dirname(path.join(clone, file)), { recursive: true });
+      fs.writeFileSync(path.join(clone, file), `${subject}\n`);
+      git("-C", clone, "add", file);
+      git("-C", clone, "commit", "-q", "-m", subject);
+    }
+    git("-C", clone, "push", "-q", "origin", "main");
+  }
+
+  it("tells the retro agent which merged workflow and skill commits are not deployed", async () => {
+    const brief = await retroBrief(({ originDir }) =>
+      mergeIntoOrigin(originDir, [
+        ["fix(agents): tile PNG baselines with ffmpeg", "dotfiles/personal/t3/workflows/_lib/prompts.ts"],
+        ["fix(agents): name compare suites", "dotfiles/personal/agents/skills/review/SKILL.md"],
+        ["chore(nvim): bump plugins", "dotfiles/common/nvim/lazy-lock.json"],
+      ]),
+    );
+    const section = brief.slice(brief.indexOf("### Merged but not deployed"), brief.indexOf("### Snapshotted Run Notes"));
+    assert.match(section, /^- [0-9a-f]{7,} \d{4}-\d{2}-\d{2}T\S+ fix\(agents\): tile PNG baselines with ffmpeg$/m);
+    assert.match(section, /fix\(agents\): name compare suites/);
+    assert.doesNotMatch(section, /bump plugins/);
+    assert.match(section, /before proposing a `dotfiles_improvement`/);
+  });
+
+  it("leaves the undeployed section out of the retro brief when the live checkout is current", async () => {
+    const brief = await retroBrief(() => {});
+    assert.doesNotMatch(brief, /Merged but not deployed/);
+  });
+
+  it("runs the retro and says so when the undeployed commits cannot be looked up", async () => {
+    const brief = await retroBrief(({ liveCheckout }) => {
+      execFileSync("git", ["-C", liveCheckout, "remote", "set-url", "origin", `${liveCheckout}-gone`]);
+    });
+    assert.match(brief, /### Merged but not deployed\nThe lookup failed/);
+  });
+
+  it("leaves the undeployed section out of a retro replayed from a snapshot that predates the lookup", async () => {
+    const snapshot = {
+      due: true,
+      notes: [
+        {
+          runId: "run-pr-1",
+          repo: "soodoh/stead",
+          stage: "pr",
+          targetRef: "PR #1",
+          outcome: "merged",
+          notes: "n",
+          fixRounds: 0,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      lastRunNoteKey: "run-notes/stead/2026-12-01T00:00:00.000Z_run-pr-1",
+      openRetroTitles: [],
+      dismissedTitles: [],
+      hasMoreDue: false,
+    };
+    const brief = await retroBrief(() => {}, new Map([["step:check-due-stead", snapshot]]));
+    assert.doesNotMatch(brief, /Merged but not deployed/);
   });
 
   it("chains migration-bearing tickets in plan order without creating a dependency cycle", () => {

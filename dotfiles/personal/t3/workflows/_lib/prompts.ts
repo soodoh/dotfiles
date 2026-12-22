@@ -992,11 +992,25 @@ The reviewer grades against this context. Owner decisions here are settled: foll
 ${parts.join("\n\n")}`;
 }
 
+function buildUndeployedSection(commits: ReadonlyArray<string> | null): string {
+  if (commits?.length === 0) return "";
+  const body =
+    commits === null
+      ? "The lookup failed, so this brief has no list. Friction in the notes may already be fixed by a merged `soodoh/dotfiles` commit."
+      : `These \`soodoh/dotfiles\` commits are merged but not in the live checkout, so runs don't have them yet. Read these before proposing a \`dotfiles_improvement\` (\`git -C ~/.local/share/dotfiles-repo show <hash>\`), and don't file friction that one of them already fixes.
+${commits.map((c) => `- ${c}`).join("\n")}`;
+  return `
+
+### Merged but not deployed
+${body}`;
+}
+
 export function buildRetroBrief(
   policy: RepoPolicy,
   notes: ReadonlyArray<RunNoteRecord>,
   openRetroIssueTitles: ReadonlyArray<string>,
   dismissedTitles: ReadonlyArray<string>,
+  undeployedCommits: ReadonlyArray<string> | null = [],
 ): string {
   const formattedNotes = notes
     .map(
@@ -1024,7 +1038,7 @@ ${readSkill(policy, "retro")}, plus the \`writing-for-agents\` skill, to synthes
 - Do NOT duplicate these already-open \`retro\` issues:
 ${openRetroIssueTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
 - Do NOT re-suggest these recently dismissed/closed proposals (30-day cooldown):
-${dismissedTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
+${dismissedTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}${buildUndeployedSection(undeployedCommits)}
 
 ### Snapshotted Run Notes (${notes.length})
 ${formattedNotes}`;

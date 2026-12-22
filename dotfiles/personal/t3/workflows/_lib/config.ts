@@ -357,6 +357,11 @@ export function resolveDotfilesProjectPath(): string {
   return path.join(homeDir(), ".local", "share", "dotfiles-repo");
 }
 
+/** The checkout whose workflows and skills runs actually use; `mise run t3:deploy` updates it. */
+export function resolveLiveCheckoutPath(): string {
+  return process.env.T3_LIVE_CHECKOUT || path.join(homeDir(), ".local", "share", "dotfiles-repo");
+}
+
 /**
  * The command an agent runs for a verification check. Full test suites go through `test-slot.sh`, which
  * makes them take turns across every worktree on the machine.
