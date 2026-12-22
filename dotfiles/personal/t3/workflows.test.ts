@@ -113,7 +113,9 @@ import {
   buildChildTicketLabels,
   extractParentSpecNumber,
   findDuplicateDrafts,
+  findOpenExternalBlockers,
   findOpenSpecChildren,
+  formatBlockedByPreview,
   formatChildTicketBody,
   orderDraftTickets,
   registerToTicketsWorkflow,
@@ -1654,6 +1656,79 @@ process.stdout.write(JSON.stringify(payloads[num]));
       [52, 55],
     );
   });
+
+  it("wires validated external #N blockers alongside intra-spec ones", () => {
+    const idMap = new Map<string, number>([
+      ["T1", 346],
+      ["T2", 347],
+    ]);
+    // `blockedBy: ["T1", "#173"]` blocks on both the created T1 and the existing #173.
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["T1", "#173"],
+        externalBlockers: [173],
+        idMap,
+        parentNumber: 56,
+        childNumber: 347,
+        parentOpenBlockers: [52],
+      }),
+      [346, 173],
+    );
+    // An external blocker alone does not suppress blockers inherited from the parent spec.
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["#173"],
+        externalBlockers: [173],
+        idMap,
+        parentNumber: 56,
+        childNumber: 346,
+        parentOpenBlockers: [52, 173],
+      }),
+      [52, 173],
+    );
+    // Self and parent references never become edges, even if they reach the resolver.
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["#56", "#347", "#173"],
+        externalBlockers: [56, 347, 173, 173],
+        idMap,
+        parentNumber: 56,
+        childNumber: 347,
+        parentOpenBlockers: [],
+      }),
+      [173],
+    );
+  });
+
+  it("keeps only open, non-parent #N references as external blockers", () => {
+    const open = [
+      { number: 173, title: "Upstream", milestone: "M1 Walking skeleton" },
+      { number: 56, title: "Parent spec" },
+      { number: 90, title: "Other" },
+    ];
+    const found = findOpenExternalBlockers(
+      [
+        { draftId: "T1", blockedBy: ["#173", "#56"] },
+        // #200 is closed or unknown (absent from the open list); T9 is a draft ID, not a ref.
+        { draftId: "T2", blockedBy: ["T1", "#200", "#173", "#90", "173", "#0"] },
+      ],
+      open,
+      56,
+    );
+    assert.deepEqual(
+      found.map((i) => i.number),
+      [173, 90],
+    );
+    assert.equal(found[0]?.milestone, "M1 Walking skeleton");
+  });
+
+  it("flags #N references that will be ignored in the approval preview", () => {
+    assert.equal(formatBlockedByPreview(["T1", "#173"], new Set([173])), "T1, #173");
+    assert.equal(
+      formatBlockedByPreview(["T1", "#200"], new Set([173])),
+      "T1, #200 (ignored: not an open issue)",
+    );
+  });
 });
 
 describe("to-tickets milestone gating", () => {
@@ -1733,6 +1808,39 @@ describe("to-tickets milestone gating", () => {
     assert.match(plan.errors.join("\n"), /T3 has no `M<n>` milestone/);
     assert.match(plan.errors.join("\n"), /T4 names M4, but the repo has no milestone titled M4/);
     assert.match(plan.errors.join("\n"), /T1 \(M1\) is blocked by T2 \(M2\), a later milestone/);
+  });
+});
+
+describe("to-tickets external blockers vs milestone gates", () => {
+  const index = {
+    milestones: ["M1 Walking skeleton", "M2 Local daily driver", "M3 Remote daily driver"],
+    gates: [],
+  };
+
+  it("refuses an external blocker in a later milestone, which would deadlock on the gates", () => {
+    const plan = planMilestoneGating(
+      [
+        { draftId: "T1", blockedBy: ["#173", "#174", "#175"], milestone: "M2" },
+        { draftId: "T2", blockedBy: ["#999"], milestone: "M1" },
+      ],
+      index,
+      [
+        { number: 173, milestone: "M3 Remote daily driver" },
+        { number: 174, milestone: "M1 Walking skeleton" },
+        { number: 175 },
+      ],
+    );
+    assert.ok(!plan.ok);
+    assert.deepEqual(plan.errors, ["T1 (M2) is blocked by #173 (M3), a later milestone"]);
+  });
+
+  it("accepts external blockers from the same or an earlier milestone", () => {
+    const plan = planMilestoneGating(
+      [{ draftId: "T1", blockedBy: ["#173"], milestone: "M2" }],
+      index,
+      [{ number: 173, milestone: "M2 Local daily driver" }],
+    );
+    assert.ok(plan.ok);
   });
 });
 
@@ -1943,6 +2051,8 @@ describe("t3 workflows duplicate-ticket guards", () => {
     const spec = { ...issue(419, "Spec", "body"), comments: [] };
     const planBrief = buildToTicketsPlanBrief(policy, spec, [{ number: 421, title: "Slice 1" }]);
     assert.match(planBrief, /- #421: Slice 1/);
+    assert.match(planBrief, /blockedBy: \["T1", "#173"\]/);
+    assert.match(planBrief, /already exists in `soodoh\/openbudget`/);
 
     const triageBrief = buildTriageBrief(policy, { ...issue(426, "Slice 1 dup", "x"), comments: [] }, true, {
       siblings: [{ number: 421, title: "Slice 1" }],
@@ -4078,8 +4188,18 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
   mergeRefusals?: Record<string, string>;
-  /** What `gh pr checks` lists for a PR; unset PRs list nothing, like a gh lookup that failed. */
-  prChecks?: Record<string, Array<{ name: string; state: string; bucket?: string }>>;
+  /** `gh pr checks` rows per PR. */
+  prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
+  /** Actions job ids GitHub abandoned without a runner. */
+  abandonedJobs?: string[];
+  /** Workflow runs `gh run rerun` was called on. */
+  rerunRuns?: string[];
+  /** Changes a PR picks up as GitHub refuses its merge, like a push landing mid-merge. */
+  changeOnRefusedMerge?: Record<string, { state?: string; headRefOid?: string; mergeable?: string }>;
+  /** Checks that show up as GitHub refuses a PR's merge, like a job queued or failing after review. */
+  checksOnRefusedMerge?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
+  /** A re-run clears every merge refusal and turns the checks green, like a flake passing. */
+  clearRefusalOnRerun?: boolean;
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
   /** Issues whose label removals fail while additions still land. */
@@ -4317,7 +4437,7 @@ function toRawPr(pr) {
     headRefName: pr.headRefName,
     headRefOid: pr.headRefOid,
     baseRefName: pr.baseRefName,
-    mergeable: "MERGEABLE",
+    mergeable: pr.mergeable || "MERGEABLE",
     updatedAt: pr.mergedAt || "2026-12-13T12:00:00Z",
     mergedAt: pr.mergedAt || null,
     closedAt: pr.closedAt || pr.mergedAt || null,
@@ -4335,13 +4455,6 @@ if (args[0] === "pr" && args[1] === "list") {
     .map(toRawPr);
   save();
   process.stdout.write(JSON.stringify(list));
-  process.exit(0);
-}
-
-if (args[0] === "pr" && args[1] === "checks") {
-  const checks = (state.prChecks || {})[String(args[2])];
-  save();
-  process.stdout.write(JSON.stringify(checks || {}));
   process.exit(0);
 }
 
@@ -4366,6 +4479,11 @@ if (args[0] === "pr" && args[1] === "merge") {
   }
   const refusal = (state.mergeRefusals || {})[String(args[2])];
   if (refusal) {
+    Object.assign(pr, (state.changeOnRefusedMerge || {})[String(args[2])]);
+    const refusedChecks = (state.checksOnRefusedMerge || {})[String(args[2])];
+    if (refusedChecks) {
+      state.prChecks = { ...(state.prChecks || {}), [String(args[2])]: refusedChecks };
+    }
     save();
     process.stderr.write(refusal + "\\nTo use administrator privileges to immediately merge the pull request, add the \`--admin\` flag.\\n");
     process.exit(1);
@@ -4373,6 +4491,37 @@ if (args[0] === "pr" && args[1] === "merge") {
   pr.state = "MERGED";
   pr.mergedAt = new Date().toISOString();
   save();
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "checks") {
+  save();
+  process.stdout.write(JSON.stringify((state.prChecks || {})[String(args[2])] || []));
+  process.exit(0);
+}
+
+if (args[0] === "run" && args[1] === "rerun") {
+  state.rerunRuns = [...(state.rerunRuns || []), String(args[2])];
+  if (state.clearRefusalOnRerun) {
+    delete state.mergeRefusals;
+    for (const key of Object.keys(state.prChecks || {})) {
+      state.prChecks[key] = state.prChecks[key].map((c) => ({ ...c, state: "SUCCESS", bucket: "pass" }));
+    }
+  }
+  save();
+  process.exit(0);
+}
+
+if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
+  const jobId = args[1].split("/").pop();
+  save();
+  process.stdout.write(
+    JSON.stringify(
+      (state.abandonedJobs || []).includes(jobId)
+        ? { conclusion: "cancelled", runnerName: "", stepCount: 0 }
+        : { conclusion: "failure", runnerName: "GitHub Actions 7", stepCount: 6 },
+    ),
+  );
   process.exit(0);
 }
 
@@ -7588,6 +7737,139 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.ok(mergeCalls.length >= 3);
         for (const args of mergeCalls) {
           assert.equal(args[args.indexOf("--match-head-commit") + 1], reviewedHead);
+        }
+      },
+    );
+  });
+
+  it("re-runs an Actions job abandoned without a runner and merges without asking, but asks for a real failure", async () => {
+    const asks: string[] = [];
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onAsk: (name) => {
+          asks.push(name);
+          return { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        const lifecycle = registerPrLifecycleWorkflow({});
+        const run = (runId: string) =>
+          runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, runId);
+        const failMacos = (abandoned: boolean) => {
+          const state = readGh();
+          state.mergeRefusals = {
+            "650": "X Pull request soodoh/openbudget#650 is not mergeable: the base branch policy prohibits the merge.",
+          };
+          // The failure only shows once GitHub refuses the merge; a failed check at review time would
+          // go to the CI fix instead.
+          state.prChecks = { "650": [{ name: "CI gate", state: "SUCCESS", bucket: "pass" }] };
+          state.checksOnRefusedMerge = {
+            "650": [
+              { name: "CI gate", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openbudget/actions/runs/77/job/91" },
+              { name: "Test (macos-latest)", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openbudget/actions/runs/77/job/88" },
+            ],
+          };
+          state.abandonedJobs = abandoned ? ["88"] : [];
+          state.clearRefusalOnRerun = true;
+          state.rerunRuns = [];
+          writeGh(state);
+        };
+
+        publishPrHead();
+        failMacos(true);
+        assert.equal((await run("run-1")).outcome, "completed");
+        assert.deepEqual(asks, []);
+        assert.deepEqual(readGh().rerunRuns, ["77"]);
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
+
+        // A job that ran and failed is a real failure: nothing is re-run and a human is asked.
+        publishPrHead("reworked feature\n");
+        failMacos(false);
+        const held = await run("run-2");
+        assert.equal(held.outcome, "stopped");
+        assert.deepEqual(asks, ["escalate-merge-1-1"]);
+        assert.deepEqual(readGh().rerunRuns, []);
+      },
+    );
+  });
+
+  it("acts on a PR that is merged, closed, pushed to or conflicting around an automatic merge retry", async () => {
+    type Change = NonNullable<FakeGhState["changeOnRefusedMerge"]>[string];
+    const asks: string[] = [];
+    const agents: string[] = [];
+    let duringWait: Change = {};
+    let duringMerge: Change | undefined;
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        // The wait for pending checks is where the outside change lands.
+        onPrWait: (readGh, writeGh) => {
+          const state = readGh();
+          const pr = state.prs!["650"]!;
+          if (!state.mergeRefusals || !state.calls.some((c) => c.args[1] === "checks")) {
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          }
+          Object.assign(pr, duringWait);
+          if (duringMerge) state.changeOnRefusedMerge = { "650": duringMerge };
+          writeGh(state);
+          return { state: pr.state.toLowerCase(), checks: "passing", mergeability: "mergeable" };
+        },
+        onAgentTry: (name) => {
+          agents.push(name);
+          return name.startsWith("review")
+            ? {
+                outcome: "done",
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              }
+            : { outcome: "failed", reason: "no fix in this test" };
+        },
+        onAsk: (name) => {
+          asks.push(name);
+          return { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        const lifecycle = registerPrLifecycleWorkflow({});
+        let runs = 0;
+        const run = async (change: { wait?: Change; merge?: Change }) => {
+          runs++;
+          publishPrHead(`feature ${runs}\n`);
+          const state = readGh();
+          state.mergeRefusals = { "650": "Required status check is expected." };
+          delete state.changeOnRefusedMerge;
+          // CI gate starts running only after the merge gate saw every check finished.
+          state.prChecks = { "650": [{ name: "CI gate", state: "SUCCESS", bucket: "pass" }] };
+          state.checksOnRefusedMerge = { "650": [{ name: "CI gate", state: "IN_PROGRESS", bucket: "pending" }] };
+          state.calls = [];
+          writeGh(state);
+          duringWait = change.wait ?? {};
+          duringMerge = change.merge;
+          asks.length = 0;
+          agents.length = 0;
+          const result = await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, `run-${runs}`);
+          return result.outcome === "completed" ? "completed" : result.reason;
+        };
+
+        for (const when of ["wait", "merge"] as const) {
+          assert.equal(await run({ [when]: { state: "MERGED" } }), "completed", when);
+          assert.deepEqual(asks, [], when);
+          assert.match(await run({ [when]: { state: "CLOSED" } }), /closed externally/, when);
+          assert.deepEqual(asks, [], when);
+          assert.match(await run({ [when]: { headRefOid: "f".repeat(40) } }), /head moved/, when);
+          assert.deepEqual(asks, [], when);
+          await run({ [when]: { mergeable: "CONFLICTING" } });
+          assert.deepEqual(asks, [], when);
+          assert.ok(agents.some((name) => !name.startsWith("review")), `${when}: ${agents}`);
         }
       },
     );

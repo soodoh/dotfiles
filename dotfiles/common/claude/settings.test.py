@@ -102,6 +102,18 @@ class ClaudeSettingsTests(unittest.TestCase):
                     self.assertRegex(model, rf"^{upstream[profile]}$")
                     self.assertIn(model, picker)
 
+    def test_picker_offers_every_alias_family_per_provider(self):
+        # model-router points the aliases at the active model's provider using
+        # these rows; a missing one leaves that alias on the other provider.
+        for profile in PROFILES:
+            picker = [row["model"] for row in settings(profile)["modelPicker"]["options"]]
+            for provider in {model.rpartition("/")[0] for model in picker}:
+                prefix = f"{provider}/" if provider else ""
+                for family in ("opus", "sonnet", "haiku"):
+                    with self.subTest(profile=profile, provider=provider, family=family):
+                        self.assertTrue(any(model.startswith(f"{prefix}claude-{family}-")
+                                            for model in picker))
+
     def test_personal_picker_lists_the_subscription_first(self):
         picker = [row["model"] for row in settings("personal")["modelPicker"]["options"]]
         # CLIProxyAPI routes unprefixed ids to the Claude subscription.

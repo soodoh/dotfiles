@@ -69,6 +69,13 @@ export interface AttemptBudgets {
   readonly conflictAttempts: number;
 }
 
+/**
+ * Coding agents (implement runs and PR fix rounds) working in one repo at once. Each repo has its own
+ * pool. Every run gets its own worktree and build output, so the cap is about AI quota, merge conflicts
+ * between parallel PRs, and CI runners rather than safety.
+ */
+export const REPO_WORK_LIMIT = 3;
+
 export const MAX_AUTO_TICKETS = 8;
 
 export const WORKFLOW_LABELS = {

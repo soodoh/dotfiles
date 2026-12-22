@@ -323,6 +323,7 @@ depends = [
   "validate:dotfiles:fast",
   "validate:agents:fast",
   "validate:usage:fast",
+  "validate:t3:fast",
   "validate:macos:fast",
   "validate:repository",
 ]
@@ -372,6 +373,7 @@ bash dotfiles/work/bootstrap-repositories.test.sh
 bash dotfiles/work/gost-tailscale-control.test.sh
 python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
+claude plugin test dotfiles/common/claude/mods/model-router
 python3 dotfiles/common/pi/settings.test.py
 python3 dotfiles/common/antigravity/settings.test.py
 node --test dotfiles/personal/t3/workflows.test.ts
@@ -390,6 +392,11 @@ run = "bun ci --cwd pi-extensions"
 [tasks."validate:agents:fast"]
 depends = ["validate:agents:install"]
 run = "bun run --cwd pi-extensions ci:fast"
+
+[tasks."validate:t3:fast"]
+description = "Typecheck the T3 Code workflows (tests alone miss names a path never runs)"
+depends = ["validate:agents:install"]
+run = "pi-extensions/node_modules/.bin/tsc -p dotfiles/personal/t3/workflows"
 
 [tasks."validate:usage:fast"]
 description = "Lint, typecheck, and test the dependency-free ai-usage service"

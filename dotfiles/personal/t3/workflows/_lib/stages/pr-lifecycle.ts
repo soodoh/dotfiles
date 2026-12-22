@@ -14,10 +14,12 @@ import {
   type MergePolicy,
   type RepoPolicy,
   WORKFLOW_LABELS,
+  REPO_WORK_LIMIT,
 } from "../config.ts";
 import {
   addPrLabelsBestEffort,
   assessHeadChecks,
+  type GhPrSummary,
   checkPrePublishGuards,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
@@ -35,7 +37,6 @@ import {
   inspectPrDiff,
   type HeadChecksAssessment,
   isCommitOnRemoteBranch,
-  isPendingCheck,
   isPrDiffEmpty,
   listOpenIssues,
   listPrComments,
@@ -43,6 +44,7 @@ import {
   mergePrAtHead,
   prepareReviewWorktree,
   pushAndCreatePr,
+  rerunAbandonedChecks,
   tryGetIssueRelations,
   tryViewPr,
   viewIssue,
@@ -217,6 +219,9 @@ export function loadLinkedIssuesForReview(
   });
 }
 
+/** Automatic merge retries per round after a refusal from pending or abandoned checks. */
+export const MAX_STALLED_CHECK_RETRIES = 2;
+
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
   const {
     workflow,
@@ -337,10 +342,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     ),
   });
 
-  // The declared codec types spell optional fields as required `| undefined`; the stored JSON
-  // simply omits them.
-  const toStoredLedger = (ledger: ReviewLedger) => ledger as (typeof ReviewLedgerSchema)["Type"];
-
   const FixBudgetSchema = Schema.Struct({
     ciFixesUsed: Schema.Number,
     reviewFixesUsed: Schema.Number,
@@ -446,30 +447,32 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       yield* title(`PR ${policy.id}#${payload.prNumber}`);
       yield* tags(["pr", policy.id]);
 
-      let pr = yield* step(
+      const initialPr = yield* step(
         "load-pr-initial",
         { returns: PrSnapshotSchema, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
         viewPr(policy.repo, payload.prNumber),
       );
-      yield* subject(pr.url);
+      yield* subject(initialPr.url);
 
-      if (pr.state !== "OPEN" || pr.isDraft) {
-        return yield* skip(`PR #${pr.number} is ${pr.isDraft ? "draft" : pr.state}`);
+      if (initialPr.state !== "OPEN" || initialPr.isDraft) {
+        return yield* skip(
+          `PR #${initialPr.number} is ${initialPr.isDraft ? "draft" : initialPr.state}`,
+        );
       }
 
       // Snapshots journaled before `isCrossRepository` joined the schema decode without it, and an
       // unknown origin counts as a fork: a same-repo Renovate PR then got 0 fix rounds and escalated
       // red CI as "0/0 auto-fixes used". Read the origin afresh instead of failing closed on a gap.
-      if (pr.isCrossRepository === undefined) {
-        const isCrossRepository = yield* step(
+      const isCrossRepository =
+        initialPr.isCrossRepository ??
+        (yield* step(
           "load-pr-origin",
           { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
           Effect.gen(function* () {
             return (yield* viewPr(policy.repo, payload.prNumber)).isCrossRepository;
           }),
-        );
-        pr = { ...pr, isCrossRepository };
-      }
+        ));
+      let pr: GhPrSummary = { ...initialPr, isCrossRepository };
 
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
@@ -693,11 +696,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
-          pr = yield* step(
+          const reloadedPr = yield* step(
             `reload-pr-${round}`,
             { returns: PrSnapshotSchema },
             viewPr(policy.repo, payload.prNumber),
           );
+          // A PR's origin never changes; keep the one resolved above if this snapshot predates it.
+          pr = {
+            ...reloadedPr,
+            isCrossRepository: reloadedPr.isCrossRepository ?? pr.isCrossRepository,
+          };
           if (pr.state !== "OPEN") {
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }
@@ -839,7 +847,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
           const conflictFix = yield* within(
             `repo-work:${policy.id}`,
-            { limit: 1 },
+            { limit: REPO_WORK_LIMIT },
             runFixAgent({
               name: `fix-conflict-${round}`,
               tier: "standard",
@@ -924,7 +932,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
           const ciFix = yield* within(
             `repo-work:${policy.id}`,
-            { limit: 1 },
+            { limit: REPO_WORK_LIMIT },
             runFixAgent({
               name: `fix-ci-${round}`,
               tier: "standard",
@@ -1205,7 +1213,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },
-              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(updatedLedger)),
+              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(updatedLedger),
             );
 
             yield* step(
@@ -1313,7 +1321,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const reviewFix = yield* within(
               `repo-work:${policy.id}`,
-              { limit: 1 },
+              { limit: REPO_WORK_LIMIT },
               runFixAgent({
                 name: freshStrongFix ? `fix-review-${round}-fresh` : `fix-review-${round}`,
                 tier: freshStrongFix ? "strong" : "standard",
@@ -1340,7 +1348,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               yield* step(
                 `save-review-fix-ledger-${round}`,
                 { returns: Schema.Void },
-                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(afterFix)),
+                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(afterFix),
               );
             }
 
@@ -1449,7 +1457,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const ownerFix = yield* within(
               `repo-work:${policy.id}`,
-              { limit: 1 },
+              { limit: REPO_WORK_LIMIT },
               runFixAgent({
                 name: `fix-owner-${round}`,
                 tier: "standard",
@@ -1570,26 +1578,89 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
                 continue;
               }
-              // GitHub refuses a merge while required checks are pending: wait for them in the next
-              // round (its review is cached for this head) instead of asking a human.
-              const refusedWhilePending = yield* step(
-                `read-refusal-checks-${round}`,
-                { returns: Schema.Boolean },
-                Effect.gen(function* () {
-                  const checks = yield* getHeadChecks(policy.repo, pr.number);
-                  return checks.some(isPendingCheck);
-                }),
-              );
-              if (refusedWhilePending) {
-                maxTotalLoops++;
-                continue;
-              }
               // Any other refusal (a ruleset or branch-protection requirement, a GitHub outage) needs
               // someone to clear the blocker. Ask, then retry at the reviewed head; never stop on a
               // step that a resume could only fail again.
               let refusal = mergeAttempt.reason;
               let rerouteToConflictFix = false;
-              for (let attempt = 1; ; attempt++) {
+              // A refusal from checks still running, or from an Actions job GitHub abandoned without a
+              // runner, clears itself: re-run the abandoned jobs, wait for checks, and merge again
+              // before asking anyone.
+              let autoMerged = false;
+              // Re-reads the PR around an automatic retry, since it can be merged, closed, pushed to,
+              // or made conflicting meanwhile. Only "open" leaves the reviewed head to merge.
+              const recheckForAutoMerge = (stepName: string, when: string) =>
+                Effect.gen(function* () {
+                  const latest = yield* step(
+                    stepName,
+                    { returns: PrSnapshotSchema },
+                    viewPr(policy.repo, payload.prNumber),
+                  );
+                  if (latest.state === "MERGED") return "merged" as const;
+                  if (latest.state === "CLOSED") {
+                    return yield* stop(`PR #${pr.number} was closed externally`);
+                  }
+                  if (latest.headRefOid !== inspection.headSha) {
+                    return yield* stopHeadMoved(latest.headRefOid, when);
+                  }
+                  return latest.mergeable === "CONFLICTING" && round < maxTotalLoops
+                    ? ("conflicting" as const)
+                    : ("open" as const);
+                });
+              for (let auto = 1; auto <= MAX_STALLED_CHECK_RETRIES; auto++) {
+                const stalled = yield* step(
+                  `stalled-checks-${round}-${auto}`,
+                  {
+                    returns: Schema.Struct({
+                      pending: Schema.Number,
+                      rerunRunIds: Schema.Array(Schema.String),
+                    }),
+                  },
+                  rerunAbandonedChecks(policy.repo, pr.number),
+                );
+                if (stalled.pending === 0 && stalled.rerunRunIds.length === 0) break;
+                if (stalled.rerunRunIds.length > 0) {
+                  yield* step(
+                    `stalled-checks-register-${round}-${auto}`,
+                    { returns: Schema.Void },
+                    waitForChecksRegistration(),
+                  );
+                }
+                const settled = yield* pullRequests.wait(`wait-stalled-checks-${round}-${auto}`, prRef, {
+                  until: "checks",
+                  timeout: "90 minutes",
+                });
+                if (Option.isNone(settled)) break;
+                const beforeAuto = yield* recheckForAutoMerge(
+                  `verify-before-merge-auto-${round}-${auto}`,
+                  "while checks were re-run",
+                );
+                if (beforeAuto !== "open") {
+                  autoMerged = beforeAuto === "merged";
+                  rerouteToConflictFix = beforeAuto === "conflicting";
+                  break;
+                }
+                const autoRetry = yield* step.try(
+                  `merge-pr-${round}-auto-${auto}`,
+                  { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
+                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
+                );
+                if (autoRetry.outcome === "done") {
+                  autoMerged = true;
+                  break;
+                }
+                const afterAuto = yield* recheckForAutoMerge(
+                  `verify-after-merge-auto-${round}-${auto}`,
+                  "during merge",
+                );
+                if (afterAuto !== "open") {
+                  autoMerged = afterAuto === "merged";
+                  rerouteToConflictFix = afterAuto === "conflicting";
+                  break;
+                }
+                refusal = autoRetry.reason;
+              }
+              for (let attempt = 1; !autoMerged && !rerouteToConflictFix; attempt++) {
                 const decision = yield* ask(`escalate-merge-${round}-${attempt}`, {
                   kind: "escalate",
                   title: `Merge of ${policy.id}#${pr.number} was refused: ${summarizeMergeRefusal(refusal)}`,
