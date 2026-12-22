@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import {
   computeFileOverlapBlockers,
@@ -3491,6 +3491,19 @@ describe("t3 workflow loader contract", () => {
 });
 
 describe("t3 workflows writable worktree provisioning", () => {
+  // Provisioning prefers the shims under HOME, and no mise config covers these temp repos. An empty
+  // HOME keeps the host's shims out, so `bun` is the one the test run put on PATH.
+  const hostHome = process.env.HOME;
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), "t3-worktree-home-"));
+  before(() => {
+    process.env.HOME = emptyHome;
+  });
+  after(() => {
+    if (hostHome === undefined) delete process.env.HOME;
+    else process.env.HOME = hostHome;
+    fs.rmSync(emptyHome, { recursive: true, force: true });
+  });
+
   async function withTempGitFixture(
     repoName: string,
     fn: (ctx: {
