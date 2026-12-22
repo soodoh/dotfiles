@@ -16,8 +16,10 @@ import {
   addSubIssueAndBlockers,
   createIssue,
   editIssueLabels,
+  findTicketWithSameTitle,
   getOriginBranchHeadSha,
   listOpenIssues,
+  listOpenIssuesByLabelUnindexed,
   listRecentClosedIssues,
   readGitLogNumstatAndAdded,
 } from "../github.ts";
@@ -340,7 +342,9 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
           }
 
           const spec = specAttempt.value;
-          if (!spec.shouldFile) {
+          const specTitle = spec.title.trim() || candidate.title;
+          // Filing reuses an open issue by title, so two specs must never share one.
+          if (!spec.shouldFile || findTicketWithSameTitle(specTitle, specced)) {
             continue;
           }
 
@@ -357,7 +361,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
 
           specced.push({
             draftId: candidate.draftId,
-            title: spec.title.trim() || candidate.title,
+            title: specTitle,
             route: effectiveRoute,
             files: effectiveFiles,
             blockedBy: candidate.blockedBy,
@@ -374,31 +378,31 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
         // Deterministically serialize overlapping refactors across files/module directories.
         const effectiveBlockersByIndex = computeFileOverlapBlockers(specced);
 
-        const created = yield* step(
-          `create-arch-issues-${policy.id}`,
-          {
-            returns: Schema.Array(
-              Schema.Struct({
-                draftId: Schema.String,
-                number: Schema.Number,
-                url: Schema.String,
-                route: Schema.Literals(["implement", "spec", "human"]),
-                unblocked: Schema.Boolean,
-              }),
-            ),
-          },
-          Effect.gen(function* () {
-            const idMap = new Map<string, number>();
-            const results: Array<{
-              readonly draftId: string;
-              readonly number: number;
-              readonly url: string;
-              readonly route: "implement" | "spec" | "human";
-              readonly unblocked: boolean;
-            }> = [];
+        const idMap = new Map<string, number>();
+        const created: Array<{
+          readonly draftId: string;
+          readonly number: number;
+          readonly url: string;
+          readonly route: "implement" | "spec" | "human";
+          readonly unblocked: boolean;
+        }> = [];
 
-            for (let i = 0; i < specced.length; i++) {
-              const item = specced[i];
+        for (let i = 0; i < specced.length; i++) {
+          const item = specced[i];
+          const createdIssue = yield* step(
+            `create-arch-issue-${policy.id}-${i}`,
+            { returns: Schema.Struct({ number: Schema.Number, url: Schema.String }) },
+            Effect.gen(function* () {
+              // A run interrupted before this step was journaled has already filed the issue.
+              const openArchIssues = yield* listOpenIssuesByLabelUnindexed(
+                policy.repo,
+                WORKFLOW_LABELS.archReview,
+              );
+              const filed = findTicketWithSameTitle(item.title, openArchIssues);
+              if (filed) {
+                return { number: filed.number, url: filed.url };
+              }
+
               const baseLabels: string[] = [WORKFLOW_LABELS.archReview, WORKFLOW_LABELS.tierStrong];
               if (item.route === "spec" || (item.route === "human" && item.isMultiPr)) {
                 baseLabels.push(WORKFLOW_LABELS.spec);
@@ -417,20 +421,25 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
                 formatArchReviewFilesMetadata(item.files),
               ].join("\n");
 
-              const createdIssue = yield* createIssue(policy.repo, {
+              return yield* createIssue(policy.repo, {
                 title: item.title,
                 body: `${item.body.trim()}${footer}`,
                 labels: baseLabels,
               });
-              idMap.set(item.draftId, createdIssue.number);
+            }),
+          );
+          idMap.set(item.draftId, createdIssue.number);
 
-              const blockerNumbers = (effectiveBlockersByIndex[i] ?? [])
-                .map((dep) => idMap.get(dep))
-                .filter(
-                  (n): n is number =>
-                    typeof n === "number" && n > 0 && n !== createdIssue.number,
-                );
+          const blockerNumbers = (effectiveBlockersByIndex[i] ?? [])
+            .map((dep) => idMap.get(dep))
+            .filter(
+              (n): n is number => typeof n === "number" && n > 0 && n !== createdIssue.number,
+            );
 
+          yield* step(
+            `wire-arch-issue-${policy.id}-${i}`,
+            { returns: Schema.Void },
+            Effect.gen(function* () {
               if (blockerNumbers.length > 0) {
                 yield* addSubIssueAndBlockers(policy.repo, 0, createdIssue.number, blockerNumbers);
               }
@@ -441,19 +450,17 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
                   add: [WORKFLOW_LABELS.readyForAgent],
                 });
               }
+            }),
+          );
 
-              results.push({
-                draftId: item.draftId,
-                number: createdIssue.number,
-                url: createdIssue.url,
-                route: item.route,
-                unblocked: blockerNumbers.length === 0,
-              });
-            }
-
-            return results;
-          }),
-        );
+          created.push({
+            draftId: item.draftId,
+            number: createdIssue.number,
+            url: createdIssue.url,
+            route: item.route,
+            unblocked: blockerNumbers.length === 0,
+          });
+        }
 
         // Immediately kick off newly created unblocked autonomous tickets/specs.
         yield* step(

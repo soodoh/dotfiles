@@ -97,6 +97,7 @@ import {
   ROUTE_CATALOG,
   holdRouteOnLowDisk,
 } from "./workflows/_lib/routing.ts";
+import { registerArchReviewWorkflow } from "./workflows/_lib/stages/arch-review.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
 import { buildImplementPrBody, registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
 import {
@@ -5261,6 +5262,20 @@ if (args[0] === "api" && args[1] === "graphql") {
 
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
+  // The REST issue list reads the issues themselves, so it never lags like \`issue list --label\`.
+  const listMatch = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(endpoint);
+  if (listMatch) {
+    const query = new URLSearchParams(listMatch[2]);
+    save();
+    process.stdout.write(JSON.stringify(
+      Object.values(state.issues)
+        .filter((iss) => iss.url.includes("/" + listMatch[1] + "/"))
+        .filter((iss) => iss.state === (query.get("state") || "open").toUpperCase())
+        .filter((iss) => !query.get("labels") || iss.labels.includes(query.get("labels")))
+        .map((iss) => ({ number: iss.number, title: iss.title, html_url: iss.url })),
+    ));
+    process.exit(0);
+  }
   const idMatch = /^repos\\/[^/]+\\/[^/]+\\/issues\\/(\\d+)$/.exec(endpoint);
   if (idMatch) {
     save();
@@ -10666,4 +10681,109 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     assert.match(rendered, /Keep the old flag name/);
     assert.doesNotMatch(rendered, /Agent Review|superseded|delete the tests/);
   });
+});
+
+describe("t3 workflows arch-review issue filing", () => {
+  // The scan is already due, so the run goes straight to speccing and filing.
+  const dueSnapshot = {
+    due: true,
+    reason: "product-churn",
+    fromSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    diff: {
+      changedFiles: ["README.md"],
+      addedFiles: [],
+      changedLines: 500,
+      productCommitCount: 5,
+      topHotspots: [],
+      recentSubjects: [],
+    },
+    completedSpecs: [],
+    suppressedIssues: [],
+  };
+  const candidateTitles = ["Deepen order intake", "Deepen pricing", "Consolidate intake checks"];
+  // The third spec lands on the first one's title, so it must not file or relabel anything.
+  const specs = [
+    { title: "Deepen order intake", route: "implement" },
+    { title: "Deepen pricing", route: "implement" },
+    { title: "Deepen order intake!", route: "human" },
+  ];
+
+  const onAgentTry = (name: string) => {
+    const spec = specs[Number(/^arch-spec-openbudget-(\d+)/.exec(name)?.[1] ?? -1)];
+    return {
+      outcome: "done",
+      thread: { threadId: `t-${name}` },
+      value: spec
+        ? {
+            shouldFile: true,
+            title: spec.title,
+            route: spec.route,
+            hasAdrConflict: false,
+            touchesOneWayDoor: false,
+            isAmbiguous: false,
+            affectedFiles: ["README.md"],
+            body: "## Problem\n\nShallow module.",
+            summary: "",
+          }
+        : {
+            summary: "",
+            candidates: candidateTitles.map((title, i) => ({
+              draftId: `A${i + 1}`,
+              title,
+              strength: "strong",
+              files: ["README.md"],
+              problem: "Shallow.",
+              proposedDeepening: "Deepen.",
+              blockedBy: [],
+            })),
+          },
+    };
+  };
+
+  for (const createJournaled of [true, false]) {
+    const when = createJournaled ? "after the create step was journaled" : "before the create step was journaled";
+    it(`reuses the filed issues and finishes wiring them when interrupted ${when}`, async () => {
+      const initial: FakeGhState = {
+        nextIssueNumber: 700,
+        issues: {},
+        relations: {},
+        comments: [],
+        calls: [],
+        // Wiring the second issue's blocker fails: both issues exist, one is still unlabelled.
+        failBlockedByFor: [701],
+      };
+
+      await withFakeWorkflowHarness(initial, { onAgentTry }, async ({ readGh, writeGh, runWorkflow }) => {
+        const archReview = registerArchReviewWorkflow({});
+        const journal = new Map<string, unknown>([["step:check-due-openbudget", dueSnapshot]]);
+        const run = () =>
+          runWorkflow(archReview, { scheduledAt: "2026-12-22T09:11:00Z" }, "run-arch", {
+            journal,
+            pauseOnThrow: true,
+          });
+
+        await assert.rejects(run(), /dependency service unavailable|blocked/i);
+        assert.equal(readGh().issues["701"]?.labels.includes("ready-for-agent"), false);
+
+        if (!createJournaled) {
+          for (const key of [...journal.keys()]) {
+            if (key.startsWith("step:create-arch-issue")) journal.delete(key);
+          }
+        }
+        // GitHub's search index, behind `issue list --label`, has not caught up with the new issues.
+        writeGh({ ...readGh(), failBlockedByFor: [], staleListLabels: { "700": [], "701": [] } });
+        await run();
+
+        const after = readGh();
+        assert.deepEqual(Object.keys(after.issues), ["700", "701"]);
+        assert.deepEqual(after.relations["700"]?.openBlockers, []);
+        assert.deepEqual(after.relations["701"]?.openBlockers, [700]);
+        for (const number of ["700", "701"]) {
+          assert.equal(after.issues[number]?.labels.includes("ready-for-agent"), true);
+          assert.equal(after.issues[number]?.labels.includes("ready-for-human"), false);
+        }
+      });
+    });
+  }
 });
