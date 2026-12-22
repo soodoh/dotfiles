@@ -25,5 +25,12 @@
         }
       ]
     }
+  },
+  "storageCleanup": {
+    "worktreeOnMerge": true,
+    "worktreeOnDelete": true,
+    "worktreeSettledAfterDays": 0,
+    "worktreeAfterDays": 3,
+    "worktreeKeepWhen": "uncommitted-changes"
   }
 }

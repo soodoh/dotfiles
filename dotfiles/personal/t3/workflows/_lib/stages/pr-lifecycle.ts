@@ -117,7 +117,7 @@ import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
-  isActiveStatus,
+  nextIssueRunKey,
   type PrTargetPayload,
   PrTargetPayloadSchema,
   runAgentWithFallback,
@@ -330,7 +330,7 @@ type MergeResult =
   /** `staleBase`: a retry answer has to grant a branch update, not just another merge attempt. */
   | { readonly outcome: "refused"; readonly reason: string; readonly staleBase?: boolean }
   /** The checks or the base changed under the merge: the next round waits for checks or fixes CI. */
-  | { readonly outcome: "next_round" };
+  | { readonly outcome: "next_round"; readonly updatedBranch?: boolean };
 
 /**
  * Writes the parent spec of each linked issue beside the review worktree. A parent spec is too long
@@ -389,15 +389,17 @@ function writeParentSpecsForReview(
  * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
  * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
  * time, and updates the branch and re-runs its checks when the base gained commits they never ran
- * against. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
+ * against. Version 6 keeps its turn to merge while those checks run, so no other PR merges in between
+ * and makes them stale again. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
  * so a check read its journal never recorded would run live, and could start a fix agent ahead of
  * the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 = 5) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 = 6) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
   const guardBase = version >= 5;
+  const holdMergeTurn = version >= 6;
   const {
     workflow,
     step,
@@ -2053,7 +2055,67 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 };
               }
               maxTotalLoops++;
-              return { outcome: "next_round" } satisfies MergeResult;
+              return { outcome: "next_round", updatedBranch: true } satisfies MergeResult;
+            });
+          const mergeOptions = { retry: { times: 2, schedule: Schedule.exponential("5 seconds") } };
+          const guardedMerge = (stepName: string, headSha: string, overridden: ReadonlyArray<string>) =>
+            step.try(
+              stepName,
+              { ...mergeOptions, returns: Schema.NullOr(MergeBlockerSchema) },
+              Effect.gen(function* () {
+                const checks = yield* getHeadChecks(policy.repo, pr.number);
+                let blocker = findMergeBlocker(checks, overridden);
+                if (!blocker && guardBase) {
+                  const untested = yield* findUntestedBaseFiles(policy, pr, headSha);
+                  if (untested.length > 0) blocker = { kind: "stale_base", names: untested.slice(0, 20) };
+                }
+                if (!blocker) {
+                  yield* mergePrAtHead(policy.repo, pr.number, headSha);
+                  return null;
+                }
+                // An earlier try can have merged and still errored; that merge needs its cleanup.
+                return (yield* getPrState(policy.repo, pr.number)) === "MERGED" ? null : blocker;
+              }),
+            );
+          /**
+           * Checks and merges the head a base update just made, while the run still holds the repo's
+           * merge turn. Returns false for anything but the patch this round reviewed with passing
+           * checks: the next round then takes the head through every gate, without the turn.
+           */
+          const mergeUpdatedHead = (stepName: string) =>
+            Effect.gen(function* () {
+              const settled = yield* recoverAbandonedChecks(
+                `turn-${stepName}`,
+                yield* settleChecks(`turn-${stepName}`, true),
+              );
+              const { standing } = settled;
+              if (standing.state !== "open" || standing.mergeability === "conflicting" || isCiFailing(settled)) {
+                return false;
+              }
+              const updated = yield* step(
+                `inspect-diff-turn-${stepName}`,
+                { returns: DiffInspectionSchema },
+                Effect.gen(function* () {
+                  return yield* inspectPrDiff(policy, yield* viewPr(policy.repo, pr.number));
+                }),
+              );
+              const samePatch =
+                inspection.patchId !== "" &&
+                updated.patchId === inspection.patchId &&
+                // The base can change what these say about the same patch.
+                JSON.stringify([updated.protectedFiles, updated.hardFloorReasons]) ===
+                  JSON.stringify([inspection.protectedFiles, inspection.hardFloorReasons]);
+              if (!samePatch) return false;
+              const merged = yield* guardedMerge(`${stepName}-updated`, updated.headSha, []);
+              if (merged.outcome === "done") return merged.value === null;
+              // The merge can land and still report an error.
+              return yield* step(
+                `verify-after-${stepName}-updated`,
+                { returns: Schema.Boolean },
+                Effect.gen(function* () {
+                  return (yield* getPrState(policy.repo, pr.number)) === "MERGED";
+                }),
+              );
             });
           /**
            * The only way this round merges. The checks are read inside the merging step, so every
@@ -2065,38 +2127,43 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             updateGranted = false,
           ): T3WorkflowTypes.Effect<MergeResult> =>
             Effect.gen(function* () {
-              const options = { retry: { times: 2, schedule: Schedule.exponential("5 seconds") } };
-              const merge = mergePrAtHead(policy.repo, pr.number, inspection.headSha);
+              if (holdMergeTurn) {
+                return yield* within(
+                  `merge:${policy.id}`,
+                  { limit: 1 },
+                  Effect.gen(function* () {
+                    const result = yield* attemptMergeOnce(stepName, updateGranted);
+                    if (result.outcome !== "next_round" || !result.updatedBranch) return result;
+                    return (yield* mergeUpdatedHead(stepName))
+                      ? ({ outcome: "merged" } satisfies MergeResult)
+                      : result;
+                  }),
+                );
+              }
+              return yield* attemptMergeOnce(stepName, updateGranted);
+            });
+          const attemptMergeOnce = (
+            stepName: string,
+            updateGranted: boolean,
+          ): T3WorkflowTypes.Effect<MergeResult> =>
+            Effect.gen(function* () {
               if (!guardMerges) {
-                const unguarded = yield* step.try(stepName, { ...options, returns: Schema.Void }, merge);
+                const unguarded = yield* step.try(
+                  stepName,
+                  { ...mergeOptions, returns: Schema.Void },
+                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
+                );
                 return (
                   unguarded.outcome === "done"
                     ? { outcome: "merged" }
                     : { outcome: "refused", reason: unguarded.reason }
                 ) satisfies MergeResult;
               }
-              const mergeStep = step.try(
-                stepName,
-                { ...options, returns: Schema.NullOr(MergeBlockerSchema) },
-                Effect.gen(function* () {
-                  const checks = yield* getHeadChecks(policy.repo, pr.number);
-                  let blocker = findMergeBlocker(checks, overriddenChecks);
-                  if (!blocker && guardBase) {
-                    const untested = yield* findUntestedBaseFiles(policy, pr, inspection.headSha);
-                    if (untested.length > 0) blocker = { kind: "stale_base", names: untested.slice(0, 20) };
-                  }
-                  if (!blocker) {
-                    yield* merge;
-                    return null;
-                  }
-                  // An earlier try can have merged and still errored; that merge needs its cleanup.
-                  return (yield* getPrState(policy.repo, pr.number)) === "MERGED" ? null : blocker;
-                }),
-              );
+              const mergeStep = guardedMerge(stepName, inspection.headSha, overriddenChecks);
               // One merge at a time per repo, from the base check through the merge, or two green PRs
-              // could both pass the check. T3 gives the place back when the step ends or the run pauses
-              // or stops, and nothing in here waits for CI or a person.
-              const attempt = yield* guardBase
+              // could both pass the check. T3 gives the place back when its body ends or the run pauses or
+              // stops. Version 6 already holds the place here, and never while waiting for a person.
+              const attempt = yield* guardBase && !holdMergeTurn
                 ? within(`merge:${policy.id}`, { limit: 1 }, mergeStep)
                 : mergeStep;
               if (attempt.outcome === "failed") {
@@ -2423,14 +2490,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 const nextWorkflow = isSpec ? registry.toTickets : registry.implement;
                 if (!nextWorkflow) continue;
                 const stagePrefix = `${isSpec ? "to-tickets" : "implement"}/${policy.repo}#${candidate.number}/`;
-                const activeRuns = yield* runs({
+                const existing = yield* runs({
                   workflow: nextWorkflow,
                   keyPrefix: stagePrefix,
-                  limit: 10,
+                  limit: 50,
                 });
-                if (activeRuns.some((r) => isActiveStatus(r.status))) {
-                  continue;
-                }
+                const key = nextIssueRunKey(`${stagePrefix}${candidate.updatedAt}`, existing);
+                if (!key) continue;
                 // Any merged PR's notes, not only this one's.
                 if (yield* isAwaitingFollowUps(policy, candidate.number)) continue;
                 yield* start(
@@ -2441,7 +2507,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                     reason: `unblocked-by-pr-${pr.number}`,
                   },
                   {
-                    key: `${stagePrefix}${candidate.updatedAt}`,
+                    key,
                     subject: candidate.url,
                   },
                 );
