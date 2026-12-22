@@ -222,7 +222,7 @@ ${context.linkedIssueContext}`
 }
 
 export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
-export const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
+const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 
 export const WORKFLOW_COMMENT_PREFIXES = {
   implementFailed: "Automated implementation failed and needs human attention:",
@@ -331,23 +331,23 @@ function renderCommentsWithinBudget(
   return chronological.join("\n\n");
 }
 
-export interface IssueCommentSectionOptions {
-  readonly mode?: "linked" | "spec";
+interface IssueCommentSectionOptions {
+  readonly mode?: "recent" | "spec";
   readonly maxCommentChars?: number;
 }
 
 /**
- * The issue's trusted-author comments. `"linked"` mode (default) promotes the latest Triage Agent
+ * The issue's trusted-author comments. `"recent"` mode (default) promotes the latest Triage Agent
  * Brief and keeps the newest comments within `MAX_LINKED_ISSUE_COMMENTS_CHARS`; `"spec"` mode
  * renders trusted comments chronologically within `MAX_SPEC_ISSUE_COMMENTS_CHARS` without
  * superseding earlier comments so leading spec continuations stay intact.
  */
-export function formatIssueCommentSections(
+function formatIssueCommentSections(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
   options: IssueCommentSectionOptions = {},
 ): string {
-  const mode = options.mode ?? "linked";
+  const mode = options.mode ?? "recent";
   const maxCommentChars =
     options.maxCommentChars ??
     (mode === "spec" ? MAX_SPEC_ISSUE_COMMENTS_CHARS : MAX_LINKED_ISSUE_COMMENTS_CHARS);

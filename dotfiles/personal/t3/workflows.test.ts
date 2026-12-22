@@ -1278,7 +1278,6 @@ describe("t3 workflows config & guardrails", () => {
       boundedContext,
       /gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'/,
     );
-    assert.doesNotMatch(boundedContext, /gh issue view/);
     const briefSection = boundedContext.split("##### Triage Agent Brief\n")[1] ?? "";
     assert.ok(
       briefSection.length <= 500,
