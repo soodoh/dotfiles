@@ -43,6 +43,7 @@ import {
   resolveTriageRole,
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
+  reviewIndexPaths,
 } from "./workflows/_lib/config.ts";
 import {
   assessHeadChecks,
@@ -453,7 +454,7 @@ describe("t3 workflows config & guardrails", () => {
       for (const entry of [
         ...policy.extraElevatedPaths,
         ...(policy.reviewRubricPaths ?? []),
-        ...(policy.reviewIndexPaths ?? []),
+        ...reviewIndexPaths(policy),
       ]) {
         assert.doesNotMatch(entry, /[*?{}[\]]/, `${policy.id}: ${entry} must be a literal path`);
       }

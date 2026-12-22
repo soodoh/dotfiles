@@ -659,7 +659,7 @@ This worktree is the PR head, which may change the files that define how it is r
   }
   if (baseRubric.index) {
     lines.push(
-      `- \`${baseRubric.index}\` lists the files under ${formatPathList(reviewIndexPaths(policy))} (ADRs) on \`origin/${base}\`. This worktree has the PR head's copies, so for one this PR changes, or one the worktree lacks, read \`git show origin/${base}:<path>\` (and write that copy into \`REVIEW_DIR\` for sub-agents).`,
+      `- \`${baseRubric.index}\` lists the files under ${formatPathList(reviewIndexPaths(policy))} on \`origin/${base}\`. This worktree has the PR head's copies, so for one this PR changes, or one the worktree lacks, read \`git show origin/${base}:<path>\` (and write that copy into \`REVIEW_DIR\` for sub-agents).`,
     );
   }
   const hasScript = onBase.has(REVIEW_DIFF_SCRIPT);
@@ -717,7 +717,7 @@ export function buildReviewBrief(
   const ciChecksSection = buildCiChecksSection(resolvedHeadSha, extras.ciChecks ?? []);
   const plainDiffStep = `set \`REVIEW_DIR=$(mktemp -d /tmp/code-review.XXXXXX)\` and write \`git diff origin/${pr.baseRefName}...HEAD\` to \`REVIEW_DIR/pr.diff\`.`;
   const indexHandOff = extras.baseRubric?.index
-    ? ` Also give them \`${extras.baseRubric.index}\` (see Review Rubric), which lists the ADRs, so they can find the ones that apply.`
+    ? ` Also give them \`${extras.baseRubric.index}\`, which lists the base branch's files under ${formatPathList(reviewIndexPaths(policy))}, so they can find the ones that apply. For a listed file this PR changes, or one the worktree lacks, give them the base copy in \`REVIEW_DIR\` (see Review Rubric), never the worktree's.`
     : "";
   const diffStep = rubric.diffScriptCommand
     ? `If the base branch has \`${REVIEW_DIFF_SCRIPT}\`, run \`${rubric.diffScriptCommand}\` and use the \`OUT_DIR\` it prints as \`REVIEW_DIR\`. It splits the diff into \`prod.diff\` and \`tests.diff\` (with \`index.txt\` line ranges and \`stat.txt\`) and leaves out the generated paths it prints as \`EXCLUDED\`; tell sub-agents what was excluded. Otherwise, ${plainDiffStep}`
