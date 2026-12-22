@@ -1,5 +1,5 @@
 import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS } from "../config.ts";
-import { FollowUpsSchema, saveFollowUps } from "../follow-ups.ts";
+import { FollowUpsSchema, NewIssuesSchema, saveFollowUps } from "../follow-ups.ts";
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
@@ -83,6 +83,8 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
     runNotes: Schema.String,
     /** Facts other open tickets need, posted on them when this PR merges. */
     followUps: Schema.optional(FollowUpsSchema()),
+    /** Existing defects no ticket covers, filed as issues when this PR merges. */
+    newIssues: Schema.optional(NewIssuesSchema()),
   });
 
   const IssueSnapshotSchema = Schema.Struct({
@@ -524,12 +526,11 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         }),
       );
 
-      const followUps = result.followUps ?? [];
-      if (followUps.length > 0) {
+      if (result.followUps?.length || result.newIssues?.length) {
         yield* step(
           "save-follow-ups",
           { returns: Schema.Void },
-          saveFollowUps(policy, pr.number, "implement", followUps),
+          saveFollowUps(policy, pr.number, "implement", result),
         );
       }
 
