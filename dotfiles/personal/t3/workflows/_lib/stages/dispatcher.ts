@@ -7,7 +7,6 @@ import {
 } from "../config.ts";
 import {
   extractLinkedIssueNumbers,
-  findOpenPrForIssue,
   findRecentMergeClosingIssue,
   type GhIssueSummary,
   type GhPrSummary,
@@ -18,6 +17,7 @@ import {
   listRecentMergedPrs,
   loadIssueRelationsBatch,
   type MergedPrSummary,
+  prLinksIssue,
   tryGetIssueRelations,
   tryLoadLiveTriageState,
   tryViewPr,
@@ -224,7 +224,11 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             );
             let recentMergedPrs: ReadonlyArray<MergedPrSummary> | undefined;
             const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
-            const candidates: GhIssueSummary[] = [];
+            const candidates: Array<{
+              readonly issue: GhIssueSummary;
+              readonly target: NonNullable<typeof registry.implement>;
+              readonly key: string;
+            }> = [];
             for (const issue of readyIssues) {
               if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
               // Before any per-issue GitHub call: most tickets wait on a milestone gate. Specs go to
@@ -241,16 +245,26 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               // and wiring `blocked_by` edges (`to-tickets` queues unblocked children itself).
               const parentSpecNum = extractParentSpecNumber(issue.body);
               if (parentSpecNum !== null && inFlightParentSpecs.has(parentSpecNum)) continue;
-              candidates.push(issue);
+
+              // T3's own run records are free to read; asking GitHub about an issue is not.
+              const isSpec = issue.labels.includes(WORKFLOW_LABELS.spec);
+              const target = isSpec ? registry.toTickets : registry.implement;
+              if (!target) continue;
+              const prefix = `${isSpec ? "to-tickets" : "implement"}/${policy.repo}#${issue.number}/`;
+              const key = `${prefix}${issue.updatedAt}`;
+              const existing = yield* runs({ workflow: target, keyPrefix: prefix, limit: 10 });
+              if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
+              candidates.push({ issue, target, key });
             }
 
             // Most ready tickets wait on another issue. Rule those out in one query, then re-check the
             // few that are left against live state right before starting them.
             const batchRelations =
               candidates.length > 1
-                ? yield* loadIssueRelationsBatch(policy.repo, candidates.map((issue) => issue.number))
+                ? yield* loadIssueRelationsBatch(policy.repo, candidates.map(({ issue }) => issue.number))
                 : undefined;
-            for (const issue of candidates) {
+            let openPrsForIssues = registry.prLifecycle ? openPrs : undefined;
+            for (const { issue, target, key } of candidates) {
               const known = batchRelations?.get(issue.number);
               if (known && (known.subIssueCount > 0 || known.openBlockers.length > 0)) continue;
 
@@ -260,50 +274,20 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               // and wait until open blockers resolve before decomposing specs or implementing tasks.
               if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
 
-              const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
-              if (existingPr) continue;
+              // The implement run looks for an open PR again before it does any work.
+              if (!openPrsForIssues) openPrsForIssues = yield* listOpenPrs(policy.repo, 50);
+              if (openPrsForIssues.some((pr) => prLinksIssue(pr, issue.number))) continue;
               // Between a merge and the linked issue closing, no open PR claims the issue.
               if (!recentMergedPrs) recentMergedPrs = yield* listRecentMergedPrs(policy.repo, 50);
               if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
 
-              if (issue.labels.includes(WORKFLOW_LABELS.spec)) {
-                if (registry.toTickets) {
-                  const prefix = `to-tickets/${policy.repo}#${issue.number}/`;
-                  const existing = yield* runs({
-                    workflow: registry.toTickets,
-                    keyPrefix: prefix,
-                    limit: 10,
-                  });
-                  const key = `${prefix}${issue.updatedAt}`;
-                  if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
-
-                  yield* start(
-                    registry.toTickets,
-                    { repo: policy.repo, issueNumber: issue.number, reason: "poll" },
-                    { key, subject: issue.url },
-                  );
-                  toTicketsStarted++;
-                }
-                continue;
-              }
-
-              if (registry.implement) {
-                const prefix = `implement/${policy.repo}#${issue.number}/`;
-                const existing = yield* runs({
-                  workflow: registry.implement,
-                  keyPrefix: prefix,
-                  limit: 10,
-                });
-                const key = `${prefix}${issue.updatedAt}`;
-                if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
-
-                yield* start(
-                  registry.implement,
-                  { repo: policy.repo, issueNumber: issue.number, reason: "poll" },
-                  { key, subject: issue.url },
-                );
-                implementStarted++;
-              }
+              yield* start(
+                target,
+                { repo: policy.repo, issueNumber: issue.number, reason: "poll" },
+                { key, subject: issue.url },
+              );
+              if (target === registry.toTickets) toTicketsStarted++;
+              else implementStarted++;
             }
 
             // 3. Open PRs: start per-head-SHA lifecycle and cancel superseded runs (respecting self-pushes!).
