@@ -54,7 +54,7 @@ mode = "copy"
 manifest = "git"
 
 [tasks."t3:deploy"]
-description = "Deploy origin/main's T3 workflows to the live checkout, reload T3, and list stale runs"
+description = "Deploy origin/main's T3 workflows, reload T3, list stale runs, and flag a stale server PATH"
 run = '''
 set -eu
 if [ "$(uname -s)" != Linux ]; then
@@ -80,4 +80,16 @@ git -C "$live" log --oneline -1
 touch -h "$HOME/.t3/workflows/agent-workflows.ts"
 echo "Paused runs (resume with t3 workflow resume <id>, or cancel if stale):"
 t3 workflow list --status paused || true
+# A reload keeps the server's PATH, so agents run replaced tool versions until a restart.
+if pid="$(pgrep -o -f '(^|/)t3(\.mjs)? serve( |$)')"; then
+  selected="$(mise -C "$HOME" ls --current --json | jq -r '.[][].install_path')"
+  if [ -n "$selected" ]; then
+    stale="$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^PATH=//p' | tr ':' '\n' |
+      sed -n 's|^\(.*/mise/installs/[^/]*/[^/]*\).*|\1|p' | sort -u |
+      grep -vxF -e "$selected" || true)"
+    if [ -n "$stale" ]; then
+      printf 'warning: restart the server; its PATH names tool versions mise no longer selects:\n%s\n' "$stale" >&2
+    fi
+  fi
+fi
 '''

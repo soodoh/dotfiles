@@ -19,6 +19,7 @@ import type {
 import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
+import type { StaleBun } from "./worktree.ts";
 
 const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - You are running inside an unattended T3 Code workflow. Do not poll, sleep, or wait for human replies.
@@ -28,6 +29,15 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - Write Conventional Commits without \`Co-authored-by\` or \`Generated with\` trailers.
 - Changes to Elevated-Review Paths (CI and \`.github/**\`, \`CODEOWNERS\`, agent harness config and skills, agent instructions) need the reviewer's explicit risk assessment: keep them to what the ticket or dependency update requires.
 - Keep work strictly scoped to the assigned ticket. Record concise \`runNotes\` (< 12 lines) capturing any friction, missing context, or slow/flaky checks for \`retro\`.`;
+
+/** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
+export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined): string {
+  if (!staleBun) return brief;
+  return `## Stale Bun on PATH
+\`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Start every shell command that runs a verification check or the PR title lint with \`export PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
+
+${brief}`;
+}
 
 /**
  * Stage skills that set `disable-model-invocation: true` are user-invoked only, so the Skill

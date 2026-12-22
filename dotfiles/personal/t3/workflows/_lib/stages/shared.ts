@@ -5,6 +5,7 @@ import {
   WORKFLOW_LABELS,
 } from "../config.ts";
 import { clearWorkingLabel, editIssueLabels } from "../github.ts";
+import { withStaleBunNotice } from "../prompts.ts";
 import {
   checkRouteForStage,
   formatSleepDuration,
@@ -478,7 +479,7 @@ export function runAgentWithFallback<A>(
         const quiet = resolveAgentQuiet({ timeout, model });
         const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
-          brief: launch.brief,
+          brief: withStaleBunNotice(launch.brief, provisioned?.staleBun),
           returns: input.returns,
           model,
           workspace,
