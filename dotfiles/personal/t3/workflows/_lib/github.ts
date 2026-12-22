@@ -294,7 +294,8 @@ export function isWorkflowOwnedBranch(branch: string): boolean {
   return branch.startsWith("t3/");
 }
 
-function normalizeTicketTitle(title: string): string {
+/** A title reduced to its lowercase letters and digits, for comparing titles. */
+export function normalizeTicketTitle(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
@@ -434,6 +435,41 @@ export function listOpenIssuesByLabelViaRest(
       .filter((i) => !i.pull_request)
       .map((i) => ({ number: i.number, title: i.title, url: i.html_url }));
   });
+}
+
+export interface RecentIssue {
+  readonly title: string;
+  readonly body: string;
+  readonly author: string;
+  readonly isOpen: boolean;
+}
+
+/**
+ * The newest issues in any state, from the REST list, which does not lag behind a creation like the
+ * search index. The page of 100 also counts pull requests. A failed lookup yields null.
+ */
+export function tryListNewestIssuesViaRest(
+  repo: string,
+): T3WorkflowTypes.Effect<ReadonlyArray<RecentIssue> | null> {
+  return tryGhJson<
+    ReadonlyArray<{
+      readonly title: string;
+      readonly body?: string | null;
+      readonly state: string;
+      readonly user?: { readonly login?: string } | null;
+      readonly pull_request?: unknown;
+    }>,
+    ReadonlyArray<RecentIssue>
+  >(["api", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`], (raw) =>
+    raw
+      .filter((i) => !i.pull_request)
+      .map((i) => ({
+        title: i.title,
+        body: i.body ?? "",
+        author: i.user?.login ?? "",
+        isOpen: i.state.toLowerCase() === "open",
+      })),
+  );
 }
 
 export function listRecentClosedIssues(
@@ -673,6 +709,10 @@ export function closeIssue(
   });
 }
 
+/**
+ * Creates an issue. With `bestEffort`, a failed creation yields an empty `url` instead of failing the
+ * caller; GitHub may still have created the issue.
+ */
 export function createIssue(
   repo: string,
   input: {
@@ -682,6 +722,7 @@ export function createIssue(
     /** GitHub milestone title. */
     readonly milestone?: string;
   },
+  { bestEffort = false }: { readonly bestEffort?: boolean } = {},
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string }> {
   return Effect.gen(function* () {
     const labels = [...new Set(input.labels ?? [])].filter((l) => l.length > 0);
@@ -707,7 +748,9 @@ export function createIssue(
       args,
       labels,
       `Failed to create issue in ${repo}`,
+      { bestEffort },
     );
+    if (res.exitCode !== 0) return { number: 0, url: "" };
 
     const url = res.stdout.trim().split("\n").pop()?.trim() ?? "";
     const match = /\/issues\/(\d+)$/.exec(url);
@@ -1337,18 +1380,13 @@ export function listOpenPrs(
   });
 }
 
-/** Run `gh <kind> view` and parse the result; a failed or empty lookup yields null instead of failing the caller. */
-function tryViewJson<Raw, T>(
-  kind: "pr" | "issue",
-  repo: string,
-  number: number,
-  fields: string,
+/** Run `gh` and parse its JSON; a failed or empty lookup yields null instead of failing the caller. */
+function tryGhJson<Raw, T>(
+  args: ReadonlyArray<string>,
   normalize: (raw: Raw) => T,
 ): T3WorkflowTypes.Effect<T | null> {
   return Effect.gen(function* () {
-    const res = yield* runGh([kind, "view", String(number), "-R", repo, "--json", fields], {
-      allowFailure: true,
-    });
+    const res = yield* runGh(args, { allowFailure: true });
     if (res.exitCode !== 0 || !res.stdout.trim()) return null;
     try {
       return normalize(JSON.parse(res.stdout) as Raw);
@@ -1356,6 +1394,16 @@ function tryViewJson<Raw, T>(
       return null;
     }
   });
+}
+
+function tryViewJson<Raw, T>(
+  kind: "pr" | "issue",
+  repo: string,
+  number: number,
+  fields: string,
+  normalize: (raw: Raw) => T,
+): T3WorkflowTypes.Effect<T | null> {
+  return tryGhJson([kind, "view", String(number), "-R", repo, "--json", fields], normalize);
 }
 
 export function tryViewPr(repo: string, number: number): T3WorkflowTypes.Effect<GhPrSummary | null> {

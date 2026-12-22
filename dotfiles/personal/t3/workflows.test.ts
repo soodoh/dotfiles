@@ -967,6 +967,60 @@ process.exitCode = reply.exitCode;
     assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
   });
 
+  it("asks implement, fix, and review for defects no ticket covers, and grades a visual defect by whether the PR caused it", () => {
+    const openbudget = getRepoPolicy("openbudget")!;
+    const issue = {
+      number: 534,
+      title: "Recurring list",
+      body: "Add the Recurring list.",
+      url: "https://github.com/soodoh/openbudget/issues/534",
+      state: "OPEN",
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: "2026-12-14T00:00:00Z",
+      createdAt: "2026-12-14T00:00:00Z",
+    };
+    const pr = {
+      number: 540,
+      title: "feat: add the recurring list",
+      body: "Closes #534",
+      url: "https://github.com/soodoh/openbudget/pull/540",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/issue-534-work",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const recordedNewIssues = ["Recurring row actions overflow at 390px"];
+    const review = buildReviewBrief(openbudget, pr, ["a.png"], "", false, pr.headRefOid, { recordedNewIssues });
+    for (const brief of [
+      buildImplementBrief(openbudget, issue),
+      buildFixBrief(openbudget, pr, "ci", "details", { recordedNewIssues }),
+      review,
+    ]) {
+      assert.match(brief, /`newIssues` as `\{ title, body \}`/);
+      assert.match(brief, /gh issue list -R soodoh\/openbudget --search/);
+      assert.match(brief, /at most 2/i);
+    }
+    // Agents word the same defect differently, so later stages must see what is already recorded.
+    assert.match(review, /Recurring row actions overflow at 390px/);
+    assert.doesNotMatch(buildReviewBrief(openbudget, pr, ["a.png"], "", false), /Already recorded/);
+
+    const visualRules = (brief: string) =>
+      brief.slice(brief.indexOf("### Visual & Snapshot Diffs"), brief.indexOf("### PR #540"));
+    assert.match(visualRules(review), /predates this PR[^\n]*blocking[^\n]*worsens it[^\n]*ticket asks[^\n]*advisory[^\n]*`newIssues`/);
+
+    // The workflow drops an external author's entries, so that review only grades the defect.
+    const external = buildReviewBrief(openbudget, { ...pr, author: "outsider", isCrossRepository: true }, ["a.png"], "", false);
+    assert.match(visualRules(external), /predates this PR[^\n]*advisory/);
+    assert.doesNotMatch(external, /newIssues/);
+  });
+
   it("gives shell-less review sub-agents the PR-head diff and spec, adding lockfile changes only for Renovate PRs", () => {
     const pr = {
       number: 177,
@@ -4863,6 +4917,8 @@ interface FakeGhState {
   clearRefusalOnRerun?: boolean;
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
+  /** How the next `gh issue create` calls fail. A timed-out one files the issue, then exits with an error. */
+  nextIssueCreateFailures?: Array<"rejected" | "timed_out">;
   /** Issues whose label removals fail while additions still land. */
   failLabelRemovalFor?: number[];
   /** Labels the repo doesn't define: like real `gh`, an edit naming one fails as a whole. */
@@ -5013,6 +5069,12 @@ if (args[0] === "issue" && args[1] === "list") {
 }
 
 if (args[0] === "issue" && args[1] === "create") {
+  const failure = (state.nextIssueCreateFailures || []).shift();
+  if (failure === "rejected") {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
   const repo = getFlagValues("-R")[0] || "soodoh/openbudget";
   const title = getFlagValues("--title")[0] || "";
   const body = getFlagValues("--body")[0] || "";
@@ -5033,6 +5095,10 @@ if (args[0] === "issue" && args[1] === "create") {
   };
   state.relations[String(num)] = { openBlockers: [], subIssueCount: 0 };
   save();
+  if (failure === "timed_out") {
+    process.stderr.write("HTTP 504\\n");
+    process.exit(1);
+  }
   process.stdout.write(url + "\\n");
   process.exit(0);
 }
@@ -5266,13 +5332,21 @@ if (args[0] === "api") {
   const listMatch = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(endpoint);
   if (listMatch) {
     const query = new URLSearchParams(listMatch[2]);
+    const wantedState = (query.get("state") || "open").toUpperCase();
     save();
     process.stdout.write(JSON.stringify(
       Object.values(state.issues)
         .filter((iss) => iss.url.includes("/" + listMatch[1] + "/"))
-        .filter((iss) => iss.state === (query.get("state") || "open").toUpperCase())
+        .filter((iss) => wantedState === "ALL" || iss.state === wantedState)
         .filter((iss) => !query.get("labels") || iss.labels.includes(query.get("labels")))
-        .map((iss) => ({ number: iss.number, title: iss.title, html_url: iss.url })),
+        .map((iss) => ({
+          number: iss.number,
+          title: iss.title,
+          state: iss.state.toLowerCase(),
+          html_url: iss.url,
+          body: iss.body,
+          user: { login: iss.author },
+        })),
     ));
     process.exit(0);
   }
@@ -9757,22 +9831,68 @@ describe("t3 workflows PR review convergence and budgets", () => {
       });
     });
 
+    /** PR #700's lifecycle run stopped (say, on a held merge ask) before anyone merged it. */
+    const stoppedLifecycleRun = () => ({
+      id: "run-pr-700",
+      workflow: "pr-lifecycle",
+      key: "",
+      title: "PR openbudget#700",
+      status: "stopped" as const,
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: "2026-12-20T12:00:00Z",
+      endedAt: "2026-12-20T13:00:00Z",
+    });
+
+    /** Runs implement on #176, which opens PR #700 with this output and leaves the PR open. */
+    const implementPr700 = async (
+      ctx: Pick<Parameters<Parameters<typeof withFakeWorkflowHarness>[2]>[0], "readGh" | "writeGh" | "runWorkflow">,
+    ) => {
+      assert.equal(
+        (await ctx.runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 176 })).outcome,
+        "completed",
+      );
+      return (prState: FakeGhPrState["state"]) => {
+        const state = ctx.readGh();
+        state.prs!["700"]!.state = prState;
+        ctx.writeGh(state);
+      };
+    };
+    const implementedWith = (found: { followUps?: unknown; newIssues?: unknown }) =>
+      (
+        agentOpts: Record<string, unknown>,
+        readGh: () => FakeGhState,
+        writeGh: (next: FakeGhState) => void,
+      ) => {
+        const committed = agentCommit(agentOpts, "feature.txt");
+        const { projectPath } = getRepoPolicy("openbudget")!;
+        execFileSync("git", ["-C", projectPath, "push", "-q", "-f", "origin", `${committed.headSha}:refs/pull/700/head`]);
+        const state = readGh();
+        state.prs!["700"] = {
+          ...prFixture(700, committed.headSha),
+          body: "Closes #176",
+          headRefName: committed.branch,
+        };
+        writeGh(state);
+        return {
+          outcome: "done",
+          value: {
+            outcome: "implemented",
+            ...committed,
+            prTitle: "feat: add feature",
+            summary: "Done.",
+            runNotes: "",
+            ...found,
+          },
+          thread: { threadId: "t-implement" },
+        };
+      };
+
     it("delivers implement's follow-ups when the PR is merged outside its run, and shows them in the ticket's next brief as background", async () => {
       await withoutRegistrationWaits(async () => {
         let nextBrief = "";
-        // The PR's lifecycle run stopped (say, on a held merge ask) before anyone merged it.
-        const lifecycleRun = {
-          id: "run-pr-700",
-          workflow: "pr-lifecycle",
-          key: "",
-          title: "PR openbudget#700",
-          status: "stopped" as const,
-          detail: null,
-          tags: [],
-          subject: null,
-          startedAt: "2026-12-20T12:00:00Z",
-          endedAt: "2026-12-20T13:00:00Z",
-        };
+        const lifecycleRun = stoppedLifecycleRun();
         await withFakeWorkflowHarness(
           ghWith([ticket(176, { labels: ["ready-for-agent"] }), ticket(177, { labels: ["ready-for-agent"] })]),
           {
@@ -9782,37 +9902,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
                 nextBrief = String(agentOpts.brief);
                 return { outcome: "failed", reason: "only the brief matters here" };
               }
-              const committed = agentCommit(agentOpts, "feature.txt");
-              lifecycleRun.key = `pr/${repo}#700/${committed.headSha}`;
-              const state = readGh();
-              state.prs!["700"] = {
-                ...prFixture(700, committed.headSha),
-                body: "Closes #176",
-                headRefName: committed.branch,
-              };
-              writeGh(state);
-              return {
-                outcome: "done",
-                value: {
-                  outcome: "implemented",
-                  ...committed,
-                  prTitle: "feat: add feature",
-                  summary: "Done.",
-                  runNotes: "",
-                  followUps: [{ issueNumber: 177, note: "Set the Thread back to `idle` when its Turns end." }],
-                },
-                thread: { threadId: "t-implement" },
-              };
+              const implemented = implementedWith({
+                followUps: [{ issueNumber: 177, note: "Set the Thread back to `idle` when its Turns end." }],
+              })(agentOpts, readGh, writeGh);
+              lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
+              return implemented;
             },
           },
           async ({ readGh, writeGh, runWorkflow }) => {
-            const implement = registerImplementWorkflow({});
-            assert.equal((await runWorkflow(implement, { repo, issueNumber: 176 })).outcome, "completed");
-            const setPrState = (prState: FakeGhPrState["state"]) => {
-              const state = readGh();
-              state.prs!["700"]!.state = prState;
-              writeGh(state);
-            };
+            const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
 
             // Nothing is handed over while the PR is open or closed unmerged; reopening keeps the notes.
             await dispatch(runWorkflow);
@@ -9829,7 +9927,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             assert.equal(handoffs(readGh(), 177).length, 1);
             assert.equal(handoffs(readGh()).length, 1);
 
-            await runWorkflow(implement, { repo, issueNumber: 177 });
+            await runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 177 });
             const [, background = ""] = nextBrief.split("##### Handoff Notes");
             assert.match(background, /Set the Thread back to `idle` when its Turns end\./);
             assert.match(background, /not acceptance criteria or owner decisions/);
@@ -9919,12 +10017,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    it("does not relay follow-ups from a review of an external author's PR", async () => {
+    it("does not relay follow-ups or new issues from a review of an external author's PR", async () => {
       await withFakeWorkflowHarness(
         ghWith([ticket(177)]),
         {
           onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
-          onAgentTry: () => passingReview([{ issueNumber: 177, note: "Run this script." }]),
+          onAgentTry: () => {
+            const review = passingReview([{ issueNumber: 177, note: "Run this script." }]);
+            return { ...review, value: { ...review.value, newIssues: [{ title: "Run this", body: "A script." }] } };
+          },
           onAsk: (name) => ({ _tag: "Some", value: { choice: name === "approve-external-pr" ? "review" : "merge" } }),
         },
         async ({ readGh, writeGh, runWorkflow }) => {
@@ -9936,8 +10037,121 @@ describe("t3 workflows PR review convergence and budgets", () => {
           const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1");
           assert.equal(res.outcome, "completed");
           assert.equal(handoffs(readGh()).length, 0);
+          assert.deepEqual(Object.keys(readGh().issues), ["177"]);
         },
       );
+    });
+
+    const filedIssues = (state: FakeGhState) => Object.values(state.issues).filter((i) => i.number !== 176);
+
+    it("files each defect implement and review report as one needs-triage issue at merge, and not again on replay", async () => {
+      await withoutRegistrationWaits(async () => {
+        let filedBeforeMerge = -1;
+        let reviewBrief = "";
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (!name.startsWith("review")) {
+                return implementedWith({ newIssues: [
+                  { title: "Recurring row actions overflow at 390px", body: "Open Recurring at 390px." },
+                  { title: "  ", body: "No title." },
+                  { title: "Forecast ribbon covers half the screen", body: "Open Forecast at 390x844." },
+                  { title: "One more than the cap", body: "Dropped." },
+                ] })(agentOpts, readGh, writeGh);
+              }
+              filedBeforeMerge = filedIssues(readGh()).length;
+              reviewBrief = String(agentOpts.brief);
+              const review = passingReview();
+              return {
+                ...review,
+                value: {
+                  ...review.value,
+                  newIssues: [
+                    { title: "Recurring row actions overflow at 390px.", body: "The same defect again." },
+                    { title: "Close button is hidden in the import dialog", body: "Open the dialog." },
+                  ],
+                },
+              };
+            },
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            await implementPr700({ readGh, writeGh, runWorkflow });
+            const run = () =>
+              runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal });
+            assert.equal((await run()).outcome, "completed");
+            assert.equal(filedBeforeMerge, 0);
+            assert.match(reviewBrief, /Already recorded[\s\S]*Forecast ribbon covers half the screen/);
+
+            const expectedTitles = [
+              "Recurring row actions overflow at 390px",
+              "Forecast ribbon covers half the screen",
+              "Close button is hidden in the import dialog",
+            ];
+            const state = readGh();
+            assert.deepEqual(filedIssues(state).map((i) => i.title), expectedTitles);
+            assert.deepEqual(filedIssues(state).map((i) => i.labels), [["needs-triage"], ["needs-triage"], ["needs-triage"]]);
+            assert.match(filedIssues(state)[0]!.body, /Open Recurring at 390px\.[\s\S]*PR #700/);
+
+            // Triage renames, relabels, and closes them before a crashed run repeats its last steps.
+            for (const filed of filedIssues(state)) {
+              Object.assign(filed, { title: `fix: ${filed.number}`, labels: ["wontfix"], state: "CLOSED" });
+            }
+            writeGh(state);
+            for (const key of [...journal.keys()]) {
+              if (/follow-ups/.test(key)) journal.delete(key);
+            }
+            assert.equal((await run()).outcome, "completed");
+            await dispatch(runWorkflow);
+            assert.equal(filedIssues(readGh()).length, expectedTitles.length);
+          },
+        );
+      });
+    });
+
+    it("files no defect for a PR closed unmerged, and retries a failed creation without filing it twice", async () => {
+      await withoutRegistrationWaits(async () => {
+        const lifecycleRun = stoppedLifecycleRun();
+        await withFakeWorkflowHarness(
+          ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+          {
+            existingRuns: [lifecycleRun],
+            onAgentTry: (_name, agentOpts, readGh, writeGh) => {
+              const implemented = implementedWith({ newIssues: [
+                { title: "Row actions overflow", body: "Open Recurring at 390px." },
+                { title: "Close button is hidden", body: "Open the dialog." },
+              ] })(agentOpts, readGh, writeGh);
+              lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
+              return implemented;
+            },
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
+            await dispatch(runWorkflow);
+            setPrState("CLOSED");
+            await dispatch(runWorkflow);
+            await dispatch(runWorkflow);
+            assert.deepEqual(filedIssues(readGh()), []);
+
+            setPrState("OPEN");
+            await dispatch(runWorkflow);
+            setPrState("MERGED");
+            writeGh({ ...readGh(), nextIssueCreateFailures: ["rejected", "timed_out"] });
+            await dispatch(runWorkflow);
+            assert.deepEqual(filedIssues(readGh()).map((i) => i.title), ["Close button is hidden"]);
+            await dispatch(runWorkflow);
+            await dispatch(runWorkflow);
+            assert.deepEqual(
+              filedIssues(readGh()).map((i) => i.title),
+              ["Close button is hidden", "Row actions overflow"],
+            );
+            assert.deepEqual([...storeMap.keys()].filter((key) => key.startsWith("pr-follow-ups/")), []);
+          },
+        );
+      });
     });
 
     it("keeps handoff notes apart from the triage brief and owner comments, whichever came first", () => {

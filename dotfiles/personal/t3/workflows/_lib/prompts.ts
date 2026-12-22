@@ -12,7 +12,12 @@ import {
   verificationCommand,
   WORKFLOW_LABELS,
 } from "./config.ts";
-import { isHandoffComment, MAX_FOLLOW_UP_NOTE_CHARS } from "./follow-ups.ts";
+import {
+  isHandoffComment,
+  MAX_FOLLOW_UP_NOTE_CHARS,
+  MAX_NEW_ISSUE_BODY_CHARS,
+  MAX_NEW_ISSUES_PER_STAGE,
+} from "./follow-ups.ts";
 import type {
   GhComment,
   GhIssueSummary,
@@ -34,13 +39,30 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - Changes to Elevated-Review Paths (CI and \`.github/**\`, \`CODEOWNERS\`, agent harness config and skills, agent instructions) need the reviewer's explicit risk assessment: keep them to what the ticket or dependency update requires.
 - Keep work strictly scoped to the assigned ticket. Record concise \`runNotes\` (< 12 lines) capturing any friction, missing context, or slow/flaky checks for \`retro\`.`;
 
-/** For stages whose output has `followUps`: the ones that work on a PR. */
-function buildFollowUpsGuidance(policy: RepoPolicy): string {
+/**
+ * For stages whose output has `followUps` and `newIssues`: the ones that work on a PR.
+ * `recordedNewIssues` are the titles its earlier stages reported.
+ */
+function buildFollowUpsGuidance(
+  policy: RepoPolicy,
+  recordedNewIssues: ReadonlyArray<string> = [],
+): string {
+  const recorded =
+    recordedNewIssues.length > 0
+      ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
+      : "";
   return `### Follow-ups for Other Tickets
 When your work turns up a fact that a specific other open ticket in \`${policy.repo}\` needs (a requirement its criteria miss, a contract its code must honor, a limit this PR leaves in place), return it in \`followUps\` as \`{ issueNumber, note }\`. When this PR merges, the workflow posts the note on that ticket for the agent that implements it. Do not post it yourself.
 - Check the ticket with \`gh issue view <number> -R ${policy.repo}\`: it must be open, and not an issue this PR closes.
 - Make each note stand on its own in under ${MAX_FOLLOW_UP_NOTE_CHARS} characters: name the files and functions, and say why the ticket needs it.
-- Friction still goes in \`runNotes\`. Leave \`followUps\` out when you have none.`;
+- Friction still goes in \`runNotes\`. Leave \`followUps\` out when you have none.
+
+### Existing Defects No Ticket Covers
+When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
+- Search open issues first: \`gh issue list -R ${policy.repo} --search "<words from the defect>"\`. When one covers the defect, use \`followUps\` instead if you have something to add to it.
+- Report defects only: no feature ideas, refactors, or tooling friction, and nothing this PR causes or its ticket asks for.
+- Return at most ${MAX_NEW_ISSUES_PER_STAGE}, the ones that hurt users most. Leave \`newIssues\` out when you have none.
+- Make \`title\` name the defect. In \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), give the steps to reproduce it, the expected and actual result, and the files involved.${recorded}`;
 }
 
 /** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
@@ -533,6 +555,8 @@ export interface ReviewBriefExtras {
   readonly history?: { readonly reviewNumber: number; readonly ledger?: ReviewLedger };
   /** Check runs CI reported for the reviewed head SHA, so the read-only reviewer need not guess them. */
   readonly ciChecks?: ReadonlyArray<ReviewCiCheck>;
+  /** `listRecordedNewIssues` output. */
+  readonly recordedNewIssues?: ReadonlyArray<string>;
 }
 
 function buildCiChecksSection(headSha: string, checks: ReadonlyArray<ReviewCiCheck>): string {
@@ -715,6 +739,8 @@ export function buildReviewBrief(
     rubric.diffScriptCommand !== "",
   );
   const ciChecksSection = buildCiChecksSection(resolvedHeadSha, extras.ciChecks ?? []);
+  // The workflow drops these outputs from reviews of external authors' PRs, so don't ask for them.
+  const keepsFollowUps = isRenovate || isTrustedPrAuthor(pr, policy);
   const plainDiffStep = `set \`REVIEW_DIR=$(mktemp -d /tmp/code-review.XXXXXX)\` and write \`git diff origin/${pr.baseRefName}...HEAD\` to \`REVIEW_DIR/pr.diff\`.`;
   const indexHandOff = extras.baseRubric?.index
     ? ` Also give them \`${extras.baseRubric.index}\`, which lists the base branch's files under ${formatPathList(reviewIndexPaths(policy))}, so they can find the ones that apply. For a listed file this PR changes, or one the worktree lacks, give them the base copy in \`REVIEW_DIR\` (see Review Rubric), never the worktree's.`
@@ -748,12 +774,10 @@ Do not accept sub-agent claims that depend on a shell they lacked; re-check any 
 ### Visual & Snapshot Diffs
 - When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show origin/${pr.baseRefName}:<path>\` against the PR file) rather than treating binary image diffs as opaque.
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
-- Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
+- Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect this PR is responsible for (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
+- A visual defect that predates this PR is blocking only when this PR worsens it or its ticket asks for it to be fixed. Otherwise it is advisory, even when a new baseline shows it and whether or not the PR description mentions it${keepsFollowUps ? "; also return it in \`newIssues\`, or in \`followUps\` when an open ticket covers it" : ""}. To tell, compare the base reference image, or when the PR adds the first one, check whether the code that renders the defect is the same on \`origin/${pr.baseRefName}\`. This rule takes precedence over the severity rubric above.
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.
-${
-  // The workflow drops follow-ups from reviews of external authors' PRs, so don't ask for them.
-  isRenovate || isTrustedPrAuthor(pr, policy) ? `\n${buildFollowUpsGuidance(policy)}\n` : ""
-}
+${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}
@@ -842,6 +866,8 @@ export function buildFixBrief(
     readonly linkedIssueContext?: string;
     /** `formatOwnerPrComments` output. */
     readonly ownerPrComments?: string;
+    /** `listRecordedNewIssues` output. */
+    readonly recordedNewIssues?: ReadonlyArray<string>;
   } = {},
 ): string {
   const checks =
@@ -866,7 +892,7 @@ ${checks}
 ${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
-${buildFollowUpsGuidance(policy)}
+${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 
 ### Trigger Details (${trigger})
 ${details}${buildOwnerDecisionsSection(context)}`;
