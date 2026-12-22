@@ -33,8 +33,11 @@ export interface FixDisposition {
 }
 
 export interface LedgerFinding extends ReviewFinding {
-  /** `resolved` once a later review no longer reports it. */
-  readonly status: "open" | "resolved";
+  /**
+   * Once a later review omits it, a blocking finding is `resolved`. An advisory one is only
+   * `not_reported`: advisory findings are capped and optional, so omission does not prove a fix.
+   */
+  readonly status: "open" | "resolved" | "not_reported";
   /** Review number (1-based, per PR) that first reported it. */
   readonly firstReview: number;
   /** Review-fix rounds that ran while it was an open blocking finding. */
@@ -132,7 +135,8 @@ export const advisoryFindings = (findings: ReadonlyArray<ReviewFinding>) =>
 
 /**
  * Folds a completed review into the ledger. A finding reported again keeps its fix history;
- * open findings the review no longer reports become `resolved`.
+ * open findings the review no longer reports become `resolved` (blocking) or `not_reported`
+ * (advisory).
  */
 export function recordReview(
   previous: ReviewLedger | undefined,
@@ -155,13 +159,15 @@ export function recordReview(
   for (const prior of previous?.findings ?? []) {
     const again = reported.get(prior.id);
     if (again) {
-      // A resolved finding that comes back starts without the fixer's claim from back then.
+      // A closed finding that comes back starts without the fixer's claim from back then.
       const { disposition, ...priorRest } = prior;
       const kept = prior.status === "open" && disposition ? { disposition } : {};
       findings.push({ ...priorRest, ...kept, ...again, status: "open" });
       reported.delete(prior.id);
+    } else if (prior.status === "open") {
+      findings.push({ ...prior, status: prior.severity === "blocking" ? "resolved" : "not_reported" });
     } else {
-      findings.push({ ...prior, status: "resolved" });
+      findings.push(prior);
     }
   }
   for (const fresh of reported.values()) {
@@ -314,6 +320,7 @@ export function formatReviewComment(input: {
   readonly riskLine: string;
   readonly findings: ReadonlyArray<ReviewFinding>;
   readonly resolvedIds?: ReadonlyArray<string>;
+  readonly notReportedIds?: ReadonlyArray<string>;
 }): string {
   const sections = [`### Agent Review (${input.verdict})`, input.summary];
   if (input.riskLine) sections.push(input.riskLine);
@@ -330,13 +337,18 @@ export function formatReviewComment(input: {
   if (input.resolvedIds && input.resolvedIds.length > 0) {
     sections.push(`**Resolved since the last review:** ${input.resolvedIds.join(", ")}`);
   }
+  if (input.notReportedIds && input.notReportedIds.length > 0) {
+    sections.push(`**No longer reported:** ${input.notReportedIds.join(", ")}`);
+  }
   return sections.join("\n\n");
 }
 
-/** Ids that were open before this review and are resolved by it. */
-export function newlyResolvedIds(previous: ReviewLedger | undefined, next: ReviewLedger): ReadonlyArray<string> {
+/** Ids that were open before this review and that it closed, by how it closed them. */
+export function newlyClosedIds(previous: ReviewLedger | undefined, next: ReviewLedger) {
   const wasOpen = new Set((previous?.findings ?? []).filter((f) => f.status === "open").map((f) => f.id));
-  return next.findings.filter((f) => f.status === "resolved" && wasOpen.has(f.id)).map((f) => f.id);
+  const closedAs = (status: LedgerFinding["status"]) =>
+    next.findings.filter((f) => f.status === status && wasOpen.has(f.id)).map((f) => f.id);
+  return { resolvedIds: closedAs("resolved"), notReportedIds: closedAs("not_reported") };
 }
 
 /** Ledger rendering for review and fix briefs: open findings first, with the fixer's claims. */
@@ -354,9 +366,13 @@ export function formatLedger(ledger: ReviewLedger): string {
     return `- ${formatFinding(f)} (${facts.join(", ")})${claim}`;
   };
   const open = ledger.findings.filter((f) => f.status === "open");
+  const notReported = ledger.findings.filter((f) => f.status === "not_reported");
   const resolved = ledger.findings.filter((f) => f.status === "resolved");
   const lines = [
     open.length > 0 ? open.map(describe).join("\n") : "- (no open findings)",
+    ...(notReported.length > 0
+      ? [`No longer reported (advisory, not confirmed fixed):\n${notReported.map(describe).join("\n")}`]
+      : []),
     ...(resolved.length > 0 ? [`Resolved earlier: ${resolved.map((f) => f.id).join(", ")}`] : []),
   ];
   return lines.join("\n");

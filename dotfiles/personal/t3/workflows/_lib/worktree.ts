@@ -100,7 +100,7 @@ function resolveT3WorktreesRootDir(env: Record<string, string | undefined> = {})
   return defaultRoot;
 }
 
-function buildBunPathEnv(
+export function buildBunPathEnv(
   overrides: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
   const home = resolveHomeDir(overrides);
