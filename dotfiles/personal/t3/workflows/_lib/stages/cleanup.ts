@@ -1,6 +1,6 @@
 import { MANAGED_REPOS } from "../config.ts";
 import { runGhJson } from "../exec.ts";
-import { cleanupEndedWorktreesAsync, type WorktreePr } from "../worktree-cleanup.ts";
+import { cleanupFinishedWorktreesAsync, type WorktreePr } from "../worktree-cleanup.ts";
 
 /** Frees the disk space of finished work: each worktree holds its own dependencies and build output. */
 export function registerCleanupWorkflow() {
@@ -39,7 +39,7 @@ export function registerCleanupWorkflow() {
             ]);
             return yield* Effect.tryPromise({
               try: () =>
-                cleanupEndedWorktreesAsync({
+                cleanupFinishedWorktreesAsync({
                   projectPath: policy.projectPath,
                   prs,
                   nowMs: Date.now(),

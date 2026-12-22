@@ -7,6 +7,12 @@ import { removeWritableWorktreeAsync, resolveT3WorktreesRootDir } from "./worktr
 /** Grace after the last commit or checkout, so a run that is still wrapping up keeps its files. */
 export const ENDED_WORKTREE_MIN_IDLE_MS = 60 * 60_000;
 
+/**
+ * Worktrees without a PR (review and planning agents, abandoned runs) have no end event, so age decides.
+ * Longer than the 7 days an implement run waits for an answer before it continues in its worktree.
+ */
+export const NO_PR_WORKTREE_MIN_IDLE_MS = 8 * 24 * 60 * 60_000;
+
 export interface WorktreePr {
   readonly number: number;
   readonly state: string;
@@ -21,15 +27,17 @@ interface ListedWorktree {
 }
 
 /**
- * Whether every PR a worktree branch belongs to is merged or closed. A branch belongs to the PRs opened
- * from it, or, for a `t3/pr-<number>-…` fix branch, to the PR it fixed. No known PR means not ended.
+ * How long a worktree must be idle before it can go, or `null` while a PR it belongs to is open. A branch
+ * belongs to the PRs opened from it, or, for a `t3/pr-<number>-…` fix branch, to the PR it fixed.
  */
-export function isWorktreePrEnded(branch: string, prs: ReadonlyArray<WorktreePr>): boolean {
+export function requiredIdleMs(branch: string, prs: ReadonlyArray<WorktreePr>): number | null {
   const fixedPr = /^t3\/pr-(\d+)-/.exec(branch)?.[1];
   const owners = prs.filter(
     (pr) => pr.headRefName === branch || (fixedPr !== undefined && pr.number === Number(fixedPr)),
   );
-  return owners.length > 0 && owners.every((pr) => pr.state === "MERGED" || pr.state === "CLOSED");
+  if (owners.length === 0) return NO_PR_WORKTREE_MIN_IDLE_MS;
+  const ended = owners.every((pr) => pr.state === "MERGED" || pr.state === "CLOSED");
+  return ended ? ENDED_WORKTREE_MIN_IDLE_MS : null;
 }
 
 /** Branch worktrees only: skips the main checkout, detached heads and locked worktrees. */
@@ -71,11 +79,11 @@ function isInside(dir: string, parent: string): boolean {
 }
 
 /**
- * Removes the T3 worktrees of merged and closed PRs and returns their paths. A worktree stays when
- * removing it could lose work or break a running agent: uncommitted or untracked files, a commit GitHub
- * doesn't have, a recent commit, or a process running inside it.
+ * Removes the T3 worktrees of merged and closed PRs, and long-idle ones that never had a PR, and returns
+ * their paths. A worktree stays when removing it could lose work or break a running agent: uncommitted or
+ * untracked files, a commit GitHub doesn't have, a recent commit, or a process running inside it.
  */
-export async function cleanupEndedWorktreesAsync(input: {
+export async function cleanupFinishedWorktreesAsync(input: {
   readonly projectPath: string;
   readonly prs: ReadonlyArray<WorktreePr>;
   readonly nowMs: number;
@@ -98,13 +106,14 @@ export async function cleanupEndedWorktreesAsync(input: {
   for (const worktree of parseWorktreeList(listed.stdout)) {
     const { worktreePath, headSha, branch } = worktree;
     if (!isInside(worktreePath, root) || !path.basename(worktreePath).startsWith("t3-")) continue;
-    if (!fs.existsSync(worktreePath) || !isWorktreePrEnded(branch, input.prs)) continue;
+    const minIdleMs = requiredIdleMs(branch, input.prs);
+    if (minIdleMs === null || !fs.existsSync(worktreePath)) continue;
 
     const headLog = await git(worktreePath, ["rev-parse", "--git-path", "logs/HEAD"]);
     if (headLog.exitCode !== 0) continue;
     const headLogPath = path.resolve(worktreePath, headLog.stdout.trim());
     if (!fs.existsSync(headLogPath)) continue;
-    if (input.nowMs - fs.statSync(headLogPath).mtimeMs < ENDED_WORKTREE_MIN_IDLE_MS) continue;
+    if (input.nowMs - fs.statSync(headLogPath).mtimeMs < minIdleMs) continue;
 
     const status = await git(worktreePath, ["status", "--porcelain"]);
     if (status.exitCode !== 0 || status.stdout.trim() !== "") continue;

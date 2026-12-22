@@ -151,9 +151,10 @@ import {
   removeWritableWorktreeAsync,
 } from "./workflows/_lib/worktree.ts";
 import {
-  cleanupEndedWorktreesAsync,
+  cleanupFinishedWorktreesAsync,
   ENDED_WORKTREE_MIN_IDLE_MS,
-  isWorktreePrEnded,
+  NO_PR_WORKTREE_MIN_IDLE_MS,
+  requiredIdleMs,
 } from "./workflows/_lib/worktree-cleanup.ts";
 
 function createWorkflowSchemaStub() {
@@ -3579,7 +3580,7 @@ describe("t3 workflows writable worktree provisioning", () => {
     });
   });
 
-  it("removes only ended PRs' worktrees whose work is safely on GitHub", async () => {
+  it("removes only finished worktrees whose work is safely on GitHub", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
 
@@ -3636,18 +3637,25 @@ describe("t3 workflows writable worktree provisioning", () => {
       ];
       const nowMs = Date.now();
       assert.deepEqual(
-        await cleanupEndedWorktreesAsync({ projectPath: projectDir, prs, nowMs, env }),
+        await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs, env }),
         [],
         "a worktree with a recent commit stays",
       );
 
       const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
-      const removed = await cleanupEndedWorktreesAsync({ projectPath: projectDir, prs, nowMs: later, env });
+      const removed = await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: later, env });
       assert.deepEqual([...removed].sort(), [merged.worktreePath, fixOfClosed.worktreePath].sort());
       for (const gone of [merged, fixOfClosed]) assert.equal(fs.existsSync(gone.worktreePath), false);
       for (const kept of [open, noPr, dirty, unpushed, locked]) {
         assert.equal(fs.existsSync(kept.worktreePath), true, `${kept.branch} must stay`);
       }
+
+      // Without a PR only age ends a worktree; an open PR keeps its worktree however old it gets.
+      const muchLater = nowMs + NO_PR_WORKTREE_MIN_IDLE_MS + 60_000;
+      assert.deepEqual(
+        await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: muchLater, env }),
+        [noPr.worktreePath],
+      );
     });
   });
 
@@ -3658,8 +3666,11 @@ describe("t3 workflows writable worktree provisioning", () => {
       headRefName: "t3/issue-8-again-abc123",
       headRefOid: "a",
     });
-    assert.equal(isWorktreePrEnded("t3/issue-8-again-abc123", [pr(1, "CLOSED"), pr(2, "OPEN")]), false);
-    assert.equal(isWorktreePrEnded("t3/issue-8-again-abc123", [pr(1, "CLOSED"), pr(2, "MERGED")]), true);
+    assert.equal(requiredIdleMs("t3/issue-8-again-abc123", [pr(1, "CLOSED"), pr(2, "OPEN")]), null);
+    assert.equal(
+      requiredIdleMs("t3/issue-8-again-abc123", [pr(1, "CLOSED"), pr(2, "MERGED")]),
+      ENDED_WORKTREE_MIN_IDLE_MS,
+    );
   });
 
   it("skips bun install without bun.lock, rolls back failed implement installs, and lets fix worktrees proceed on drifted PR lockfiles", async () => {
