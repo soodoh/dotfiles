@@ -4883,6 +4883,7 @@ async function withFakeWorkflowHarness<T>(
     setUsagePercent: (pct: number) => void;
     storeMap: Map<string, unknown>;
     startedRuns: Array<{ workflow: string; payload: unknown; key: string; subject?: unknown }>;
+    forgetStartedRuns: () => void;
     cancelledRuns: Array<{ runId: string; reason: string }>;
     originDir: string;
     runWorkflow: <P, R>(
@@ -5683,8 +5684,14 @@ process.stdout.write("{}\\n");
     }
   };
 
+  // Lets the next starter choose from the same issues, as if nothing had been started yet.
+  const forgetStartedRuns = () => {
+    startedRuns.length = 0;
+    allRuns.splice(0, allRuns.length, ...(options.existingRuns ?? []));
+  };
+
   try {
-    return await fn({ readGh, writeGh, setUsagePercent, storeMap, startedRuns, cancelledRuns, originDir, runWorkflow });
+    return await fn({ readGh, writeGh, setUsagePercent, storeMap, startedRuns, forgetStartedRuns, cancelledRuns, originDir, runWorkflow });
   } finally {
     Object.assign(g, prevGlobals);
     if (prevPath === undefined) delete process.env.PATH;
@@ -5905,6 +5912,72 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
     );
   });
 
+
+  it("starts a ticket once its blocker closes, though the closing leaves its updatedAt alone", async () => {
+    const at = "2026-12-13T13:00:00Z";
+    const state: FakeGhState = {
+      nextIssueNumber: 500,
+      issues: {
+        "80": {
+          number: 80,
+          title: "Ticket 80",
+          body: "Details.",
+          url: "https://github.com/soodoh/openbudget/issues/80",
+          state: "OPEN",
+          author: "soodoh",
+          labels: ["ready-for-agent"],
+          updatedAt: at,
+          createdAt: at,
+        },
+      },
+      relations: { "80": { openBlockers: [79], subIssueCount: 0 } },
+      comments: [],
+      calls: [],
+    };
+    const existingRuns: T3WorkflowTypes.RunSummary[] = [];
+    const record = (status: "skipped" | "stopped", key: string, detail: string | null) => ({
+      id: `earlier-${key}`,
+      workflow: "implement",
+      key,
+      title: "Implement openbudget#80",
+      status,
+      detail,
+      tags: [],
+      subject: null,
+      startedAt: at,
+      endedAt: at,
+    });
+
+    // The reason comes from the real workflow, so rewording it there fails here.
+    await withFakeWorkflowHarness(state, {}, async ({ runWorkflow }) => {
+      const implement = registerImplementWorkflow({});
+      const res = await runWorkflow(implement, { repo: "soodoh/openbudget", issueNumber: 80 });
+      assert.ok(res.outcome === "skipped");
+      existingRuns.push(record("skipped", `implement/soodoh/openbudget#80/${at}`, res.reason));
+    });
+
+    const startedKeys = async (openBlockers: number[]) => {
+      const relations = { "80": { openBlockers, subIssueCount: 0 } };
+      let keys: string[] = [];
+      await withFakeWorkflowHarness({ ...state, relations }, { existingRuns }, async ({ runWorkflow, startedRuns }) => {
+        const dispatcher = registerDispatcherWorkflow({ implement: { name: "implement", version: 1 } });
+        await withOnlyRepoEnabled("openbudget", () => runWorkflow(dispatcher, { scheduledAt: at }));
+        keys = startedRuns.map((run) => run.key);
+      });
+      return keys;
+    };
+
+    assert.deepEqual(await startedKeys([79]), []);
+    const [retryKey, ...others] = await startedKeys([]);
+    assert.ok(retryKey);
+    assert.deepEqual(others, []);
+    // T3 treats a reused key as the run it already has.
+    assert.notEqual(retryKey, existingRuns[0]!.key);
+
+    // A run that got past the blockers and stopped waits for a person; it isn't started over.
+    existingRuns.push(record("stopped", retryKey, "verification failed"));
+    assert.deepEqual(await startedKeys([]), []);
+  });
 
   it("rules out blocked ready tickets in one GitHub query instead of one each", async () => {
     const at = "2026-12-13T13:00:00Z";
@@ -6337,7 +6410,7 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
     await withFakeWorkflowHarness(
       batchState,
       { existingRuns: historicalRuns },
-      async ({ startedRuns, runWorkflow }) => {
+      async ({ startedRuns, forgetStartedRuns, runWorkflow }) => {
         const registry: WorkflowRegistry = {
           triage: { name: "triage", version: 1 },
           toTickets: { name: "to-tickets", version: 1 },
@@ -6357,7 +6430,7 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
           [{ workflow: "implement", num: 71 }],
         );
 
-        startedRuns.length = 0;
+        forgetStartedRuns();
         const sweepRes = await withOnlyRepoEnabled("openbudget", () => runWorkflow(sweep, { scheduledAt: nowIso }));
         assert.equal(sweepRes.outcome, "completed");
         assert.deepEqual(
@@ -9768,7 +9841,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
           onAgentTry: () => passingReview(),
         },
-        async ({ readGh, writeGh, storeMap, startedRuns, runWorkflow }) => {
+        async ({ readGh, writeGh, storeMap, startedRuns, forgetStartedRuns, runWorkflow }) => {
           const waiting = (prNumber: number, issueNumber: number) =>
             storeMap.set(`pr-follow-ups/openbudget/${prNumber}`, {
               prNumber,
@@ -9788,6 +9861,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.equal(res.outcome, "completed");
           assert.deepEqual(startedIssues(), [179]);
 
+          forgetStartedRuns();
           await withOnlyRepoEnabled("openbudget", () =>
             runWorkflow(registerSweepWorkflow(registry), { scheduledAt: new Date().toISOString() }),
           );
