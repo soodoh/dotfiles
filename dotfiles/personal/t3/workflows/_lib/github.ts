@@ -1134,22 +1134,26 @@ export function addSubIssueAndBlockers(
         return yield* Effect.fail(new Error(message));
       });
 
+    // A read, so retry it: one transient `gh` failure here used to pause the whole to-tickets run.
     const getId = (issueNum: number): T3WorkflowTypes.Effect<{ readonly id: number; readonly detail: string }> =>
       Effect.gen(function* () {
-        const out = yield* runGh(
-          [
-            "api",
-            `repos/${owner}/${name}/issues/${issueNum}`,
-            "--jq",
-            ".id",
-          ],
-          { allowFailure: true },
-        );
-        const id = out.exitCode === 0 ? Number(out.stdout.trim()) : 0;
-        return {
-          id: Number.isFinite(id) && id > 0 ? id : 0,
-          detail: `${out.stderr}\n${out.stdout}`.trim() || `exit ${out.exitCode}`,
-        };
+        let detail = "";
+        for (let attempt = 1; attempt <= ISSUE_ID_LOOKUP_ATTEMPTS; attempt++) {
+          if (attempt > 1) yield* delay(2_000 * (attempt - 1));
+          const out = yield* runGh(
+            [
+              "api",
+              `repos/${owner}/${name}/issues/${issueNum}`,
+              "--jq",
+              ".id",
+            ],
+            { allowFailure: true },
+          );
+          const id = out.exitCode === 0 ? Number(out.stdout.trim()) : 0;
+          if (Number.isFinite(id) && id > 0) return { id, detail: "" };
+          detail = `${out.stderr}\n${out.stdout}`.trim() || `exit ${out.exitCode}`;
+        }
+        return { id: 0, detail };
       });
 
     if (parentNumber > 0) {
@@ -1721,6 +1725,19 @@ export function isCommitOnRemoteBranch(
   });
 }
 
+/** Attempts at reading an issue's database id before wiring a relation fails. */
+const ISSUE_ID_LOOKUP_ATTEMPTS = 3;
+
+/** A `gh` failure's message: stderr, else stdout, else the exit code, so it is never empty. */
+function ghFailureDetail(res: { readonly stderr: string; readonly stdout: string; readonly exitCode: number }): string {
+  return res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+}
+
+/** Waits `ms` inside a step, as a pause between attempts. */
+function delay(ms: number): T3WorkflowTypes.Effect<void> {
+  return Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+}
+
 export function waitForChecksRegistration(ms = 20_000): T3WorkflowTypes.Effect<void> {
   return Effect.tryPromise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 }
@@ -2284,7 +2301,7 @@ function loadMilestoneGateIndexAttempt(
       { allowFailure: true },
     );
     if (ms.exitCode !== 0) {
-      return { ok: false, error: `Failed to list milestones in ${repo}: ${ms.stderr.trim()}` } as const;
+      return { ok: false, error: `Failed to list milestones in ${repo}: ${ghFailureDetail(ms)}` } as const;
     }
     const gatesRes = yield* runGh(
       [
@@ -2306,7 +2323,7 @@ function loadMilestoneGateIndexAttempt(
     if (gatesRes.exitCode !== 0) {
       return {
         ok: false,
-        error: `Failed to list milestone gates in ${repo}: ${gatesRes.stderr.trim()}`,
+        error: `Failed to list milestone gates in ${repo}: ${ghFailureDetail(gatesRes)}`,
       } as const;
     }
     let milestones: ReadonlyArray<string>;
