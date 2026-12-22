@@ -756,6 +756,20 @@ ${lines.join("\n")}${scopeNote}`;
 const STALE_DESCRIPTION_NOTE =
   "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
+/** Review shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
+const PNG_REVIEW_TOOLS = `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
+- For many PNGs, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file first, because tiling mixed sizes drops images, and prints each tile's number (from 0, left to right, then top to bottom):
+\`\`\`sh
+T=$(mktemp -d); i=0
+for f in <dir>/*.png; do
+  ffmpeg -v error -nostdin -i "$f" -vf 'scale=480:480:force_original_aspect_ratio=decrease,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
+    { echo "$i $f"; i=$((i+1)); }
+done
+ffmpeg -v error -nostdin -i "$T/%03d.png" -vf tile=5x4 "$T/sheet-%d.png"
+ls "$T"/sheet-*.png
+\`\`\`
+- Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.`;
+
 const REFERENCED_ISSUE_NOTE =
   "When the PR closes an issue, that issue's brief is the contract. An issue marked 'referenced (not closed by this PR)' is background: its unmet criteria are not findings unless the PR says it delivers or records that issue.";
 
@@ -818,7 +832,9 @@ Do not accept sub-agent claims that depend on a shell they lacked; re-check any 
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect this PR is responsible for (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
 - A visual defect that predates this PR is blocking only when this PR worsens it or its ticket asks for it to be fixed. Otherwise it is advisory, even when a new baseline shows it and whether or not the PR description mentions it${keepsFollowUps ? "; also return it in \`newIssues\`, or in \`followUps\` when an open ticket covers it" : ""}. To tell, compare the base reference image, or when the PR adds the first one, check whether the code that renders the defect is the same on \`origin/${pr.baseRefName}\`. This rule takes precedence over the severity rubric above.
-- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.
+- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
+  changedFiles.some((f) => f.endsWith(".png")) ? `\n${PNG_REVIEW_TOOLS}` : ""
+}
 ${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}

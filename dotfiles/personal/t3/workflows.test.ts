@@ -1033,6 +1033,31 @@ process.exitCode = reply.exitCode;
     assert.doesNotMatch(external, /newIssues/);
   });
 
+  it("tells reviewers how to measure and tile PNGs only when the PR changes some", () => {
+    const pr = {
+      number: 584,
+      title: "feat: refresh baselines",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/584",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/584",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const brief = (files: string[]) => buildReviewBrief(getRepoPolicy("openbudget")!, pr, files, "", false);
+
+    const withPng = brief(["src/a.ts", "e2e/__screenshots__/account-dialogs/add.png"]);
+    assert.match(withPng, /ffprobe/);
+    assert.match(withPng, /ffmpeg/);
+    assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md"]), /ffprobe|ffmpeg/);
+  });
+
   it("gives shell-less review sub-agents the PR-head diff and spec, adding lockfile changes only for Renovate PRs", () => {
     const pr = {
       number: 177,
