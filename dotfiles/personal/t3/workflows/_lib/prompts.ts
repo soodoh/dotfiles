@@ -696,6 +696,19 @@ Otherwise, a reasonable and well-tested change to these paths may pass.`;
 const STALE_DESCRIPTION_NOTE =
   "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
+/** Review shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
+const PNG_REVIEW_TOOLS = `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
+- For many PNGs, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file first, because tiling mixed sizes drops images, and prints each tile's number (from 0, left to right, then top to bottom):
+\`\`\`sh
+T=$(mktemp -d); i=0
+for f in <dir>/*.png; do
+  ffmpeg -v error -nostdin -i "$f" -vf 'scale=480:480:force_original_aspect_ratio=decrease,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png"
+  echo "$i $f"; i=$((i+1))
+done
+ffmpeg -v error -nostdin -i "$T/%03d.png" -vf tile=5x4 "$T/sheet-%d.png"
+\`\`\`
+- Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.`;
+
 export function buildReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -749,7 +762,9 @@ Do not accept sub-agent claims that depend on a shell they lacked; re-check any 
 - When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show origin/${pr.baseRefName}:<path>\` against the PR file) rather than treating binary image diffs as opaque.
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
-- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.
+- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
+  changedFiles.some((f) => f.endsWith(".png")) ? `\n${PNG_REVIEW_TOOLS}` : ""
+}
 ${
   // The workflow drops follow-ups from reviews of external authors' PRs, so don't ask for them.
   isRenovate || isTrustedPrAuthor(pr, policy) ? `\n${buildFollowUpsGuidance(policy)}\n` : ""
