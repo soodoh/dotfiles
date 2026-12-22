@@ -89,6 +89,7 @@ import {
   computeQuotaWaitMs,
   evaluateRouteAvailability,
   formatSleepDuration,
+  isInterruptedTurnError,
   isQuotaOrRateLimitError,
   parseAgyUsageJson,
   parseAiUsageSnapshot,
@@ -155,6 +156,7 @@ import {
 } from "./workflows/_lib/run-notes.ts";
 import {
   buildBunPathEnv,
+  discardFailedWorktreeAsync,
   provisionWritableWorktreeAsync,
   removeWritableWorktreeAsync,
 } from "./workflows/_lib/worktree.ts";
@@ -3096,6 +3098,9 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(isQuotaOrRateLimitError("API Error: 429 rate limit exceeded"), true);
     assert.equal(isQuotaOrRateLimitError("You've hit your 5-hour usage limit"), true);
     assert.equal(isQuotaOrRateLimitError("SyntaxError: unexpected token"), false);
+    // T3's own wording for a failed turn, and for one a person stopped.
+    assert.equal(isInterruptedTurnError("the agent's turn was cut short: failed"), true);
+    assert.equal(isInterruptedTurnError("the agent's turn was stopped: cancelled"), false);
   });
 
   const withMockT3Effect = (
@@ -3379,6 +3384,17 @@ describe("t3 workflows routing & usage caps", () => {
       assert.equal(recordedCalls[0]?.options.quiet, undefined);
       assert.equal(recordedCalls[1]?.name, "implement-agent-fallback");
       assert.equal(recordedCalls[1]?.options.quiet, "5 minutes");
+
+      // agy's Claude models draw on their own quota pool, so their threads are tagged apart from Gemini's.
+      nextRoute = {
+        primary: { instanceId: "antigravity", model: "claude-opus-5-5" },
+        fallback: null,
+        readings: [],
+      };
+      const agyClaudeRes = runSyncGen(
+        runAgentWithFallback({ name: "agy-claude", tier: "strong", seed: "s", brief: "b", returns: stringCodec }),
+      );
+      assert.equal(agyClaudeRes.outcome === "done" && agyClaudeRes.provider, "antigravityClaude");
 
       // 2. Short timeouts clamp `quiet <= timeout / 4` across Effect duration units so 2 correction retries still fit.
       nextRoute = {
@@ -3765,8 +3781,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 15);
-      assert.equal(mod.default.length, 15);
+      assert.equal(registered.length, 16);
+      assert.equal(mod.default.length, 16);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -3774,6 +3790,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -3789,8 +3806,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 15);
-      assert.ok([1, 2, 3, 4, 5, 6].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 16);
+      assert.ok([1, 2, 3, 4, 5, 6, 7].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -4062,6 +4079,53 @@ describe("t3 workflows writable worktree provisioning", () => {
       });
       assert.equal(current.staleBun, undefined);
       await removeWritableWorktreeAsync(projectDir, current, env);
+    });
+  });
+
+  it("keeps a failed attempt's work on its branch while freeing the worktree", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    await withTempGitFixture("openbudget", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      fs.writeFileSync(path.join(seedDir, "README.md"), "seed\n");
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: seed"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", "--branch", "main", originDir, projectDir]);
+      const env = { T3CODE_HOME: t3HomeDir };
+      const provision = () =>
+        provisionWritableWorktreeAsync({ projectPath: projectDir, stage: "implement", baseBranch: "main", env });
+      const branches = () => runQuiet("git", ["-C", projectDir, "branch", "--list", "t3/*"]);
+
+      const untouched = await provision();
+      await discardFailedWorktreeAsync(projectDir, untouched, env);
+      assert.equal(fs.existsSync(untouched.worktreePath), false);
+      assert.equal(branches().trim(), "");
+
+      const partial = await provision();
+      fs.writeFileSync(path.join(partial.worktreePath, "committed.txt"), "a\n");
+      runQuiet("git", ["-C", partial.worktreePath, "add", "."]);
+      runQuiet("git", ["-C", partial.worktreePath, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "feat: first half"]);
+      fs.writeFileSync(path.join(partial.worktreePath, "untracked.txt"), "b\n");
+      await discardFailedWorktreeAsync(projectDir, partial, env);
+      assert.equal(fs.existsSync(partial.worktreePath), false);
+      const saved = runQuiet("git", ["-C", projectDir, "ls-tree", "--name-only", partial.branch]);
+      assert.match(saved, /committed\.txt/);
+      assert.match(saved, /untracked\.txt/);
+
+      // Detached, as in a rebase: commits could sit on either side, so nothing is touched.
+      const detached = await provision();
+      runQuiet("git", ["-C", detached.worktreePath, "checkout", "--detach"]);
+      await discardFailedWorktreeAsync(projectDir, detached, env);
+      assert.equal(fs.existsSync(detached.worktreePath), true);
+
+      // A nested repository's commits would not reach the branch.
+      const nesting = await provision();
+      const nested = path.join(nesting.worktreePath, "nested");
+      runQuiet("git", ["init", nested]);
+      runQuiet("git", ["-C", nested, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x"]);
+      await discardFailedWorktreeAsync(projectDir, nesting, env);
+      assert.equal(fs.existsSync(nested), true);
     });
   });
 
@@ -4557,6 +4621,50 @@ describe("t3 workflows writable worktree provisioning", () => {
         assert.equal(events.includes("step.try:implement-agent-worktree-cleanup"), true);
         assert.deepEqual(listRepoWorktreesOnDisk(), []);
         assert.deepEqual(listT3Branches(), []);
+
+        // Scenario B2: a cut-off turn is retried after a cooldown, and the retry is told where the
+        // partial work is.
+        claimed.clear();
+        events.length = 0;
+        agentBriefs.length = 0;
+        agentWorkspaces.length = 0;
+        const claudeRoute = {
+          primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
+          fallback: null,
+          readings: [] as never[],
+        };
+        routeQueue = [claudeRoute];
+        agentHandler = (name, workspace) => {
+          // Consumed by the retry's two route checks, not by the worktree steps in between.
+          if (name !== "implement-agent") return { outcome: "done", value: "ok", thread: { threadId: "t-retry" } };
+          routeQueue = [claudeRoute, claudeRoute];
+          assert.equal(workspace?.type, "existing_worktree");
+          if (workspace?.type === "existing_worktree") {
+            fs.writeFileSync(path.join(workspace.worktreePath, "half.txt"), "half\n");
+          }
+          return { outcome: "failed", reason: "the agent's turn was cut short: failed" };
+        };
+        const cutOffRes = await runAsyncEffect(
+          runAgentWithFallback({
+            name: "implement-agent",
+            tier: "standard",
+            seed: "soodoh/openbudget#458",
+            project: projectDir,
+            brief: "implement",
+            returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+            writableWorktree: { stage: "implement", baseBranch: "main", branchSlug: "issue-458-cut-off" },
+          }),
+        );
+        assert.equal(cutOffRes.outcome, "done");
+        assert.ok(events.includes("sleep:implement-agent-retry-1-quota-wait-1:15 minutes"));
+        const cutOffWs = agentWorkspaces[0] as { type: "existing_worktree"; worktreePath: string; branch: string };
+        const retryWs = agentWorkspaces[1] as { type: "existing_worktree"; worktreePath: string; branch: string };
+        assert.equal(fs.existsSync(cutOffWs.worktreePath), false);
+        assert.ok(!agentBriefs[0]!.includes(cutOffWs.branch));
+        assert.ok(agentBriefs[1]!.includes(cutOffWs.branch));
+        assert.match(runQuiet("git", ["-C", projectDir, "ls-tree", "--name-only", cutOffWs.branch]), /half\.txt/);
+        await removeWritableWorktreeAsync(projectDir, cutOffWs, { T3CODE_HOME: t3HomeDir });
+        await removeWritableWorktreeAsync(projectDir, retryWs, { T3CODE_HOME: t3HomeDir });
 
         // Scenario C (Regression): Permanent provisioning failure on implement returns { outcome: "failed" } via step.try without wasting fallback.
         claimed.clear();
@@ -9044,6 +9152,36 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.deepEqual(asks, ["escalate-review-incomplete-1"]);
       },
     );
+  });
+
+  it("retries a cut-off review in new runs, but replays an older run's recorded failure without one", async () => {
+    for (const version of [6, 7] as const) {
+      const reviews: string[] = [];
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name) => {
+            reviews.push(name);
+            return { outcome: "failed", reason: "the agent's turn was cut short: failed" };
+          },
+          onAsk: () => ({ _tag: "None" }),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          const res = await runWorkflow(
+            registerPrLifecycleWorkflow({}, version),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          assert.equal(res.outcome, "stopped");
+        },
+      );
+      assert.deepEqual(
+        reviews,
+        version === 6 ? ["review-1", "review-1-rerun"] : ["review-1", "review-1-retry-1", "review-1-retry-2"],
+      );
+    }
   });
 
   it("asks a human when GitHub refuses a reviewed merge, and retries at the reviewed head once cleared", async () => {

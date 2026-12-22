@@ -75,6 +75,25 @@ export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined
 ${brief}`;
 }
 
+/** Points a new attempt at whatever `discardFailedWorktree` kept of earlier ones. */
+export function withPartialWorkNotice(
+  brief: string,
+  attempts: ReadonlyArray<{ readonly branch: string; readonly worktreePath: string }>,
+): string {
+  if (attempts.length === 0) return brief;
+  const places = attempts.map(
+    ({ branch, worktreePath }) => `- branch \`${branch}\`, or \`${worktreePath}\` if that directory still exists`,
+  );
+  return `## Partial work from an interrupted attempt
+An earlier attempt at this task was cut off. Look for what it left before you start:
+
+${places.join("\n")}
+
+If the directory exists, its work could not be saved to the branch: read it there, and change nothing in it. Otherwise read \`git diff HEAD...<branch>\`; a missing branch means there was no work. Copy over by hand what is sound, check it for conflict markers, treat it as unverified, and commit it as your own work on your current branch. Do not merge or cherry-pick the branch: it can hold unfinished merges. If your task is to merge the base branch, run that merge yourself and take only resolved files from the earlier attempt.
+
+${brief}`;
+}
+
 /**
  * Stage skills that set `disable-model-invocation: true` are user-invoked only, so the Skill
  * tool cannot load them. Point the agent at the vendored SKILL.md instead.

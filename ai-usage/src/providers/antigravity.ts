@@ -245,6 +245,7 @@ export type ModelRate = {
 
 const MODEL_RATES: Record<string, ModelRate> = {
 	"gemini-4-neon": { input: 3.0, output: 15.0, cacheRead: 0.15 },
+	"gemini-helium": { input: 1.5, output: 7.5, cacheRead: 0.075 },
 	"gemini-4-carbon": { input: 4.0, output: 20.0, cacheRead: 0.2 },
 	"gemini-4-argon": { input: 4.0, output: 20.0, cacheRead: 0.2 },
 	"gemini-4-hydrogen": { input: 1.5, output: 7.5, cacheRead: 0.075 },

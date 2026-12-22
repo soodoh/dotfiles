@@ -236,6 +236,8 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
 
         // Pass 1: Scan hot spots read-only and select up to 3 Strong deepening candidates.
         const scanAttempt = yield* runAgentWithFallback({
+          // Later step names count the specs that succeeded, so a replayed failure must stay a failure.
+          retryInterrupted: false,
           name: `arch-scan-${policy.id}`,
           tier: "strong",
           seed: `${policy.repo}:arch-scan:${snapshot.headSha.slice(0, 12)}`,
@@ -319,6 +321,8 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
         for (let i = 0; i < vettedCandidates.length; i++) {
           const candidate = vettedCandidates[i];
           const specAttempt = yield* runAgentWithFallback({
+            // Later step names count the specs that succeeded, so a replayed failure must stay a failure.
+            retryInterrupted: false,
             name: `arch-spec-${policy.id}-${i}`,
             tier: "strong",
             seed: `${policy.repo}:arch-spec:${snapshot.headSha.slice(0, 12)}:${candidate.draftId}`,
