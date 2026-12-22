@@ -17,6 +17,7 @@ import {
 } from "../config.ts";
 import {
   addPrLabelsBestEffort,
+  type GhPrSummary,
   checkPrePublishGuards,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
@@ -423,30 +424,32 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       yield* title(`PR ${policy.id}#${payload.prNumber}`);
       yield* tags(["pr", policy.id]);
 
-      let pr = yield* step(
+      const initialPr = yield* step(
         "load-pr-initial",
         { returns: PrSnapshotSchema, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
         viewPr(policy.repo, payload.prNumber),
       );
-      yield* subject(pr.url);
+      yield* subject(initialPr.url);
 
-      if (pr.state !== "OPEN" || pr.isDraft) {
-        return yield* skip(`PR #${pr.number} is ${pr.isDraft ? "draft" : pr.state}`);
+      if (initialPr.state !== "OPEN" || initialPr.isDraft) {
+        return yield* skip(
+          `PR #${initialPr.number} is ${initialPr.isDraft ? "draft" : initialPr.state}`,
+        );
       }
 
       // Snapshots journaled before `isCrossRepository` joined the schema decode without it, and an
       // unknown origin counts as a fork: a same-repo Renovate PR then got 0 fix rounds and escalated
       // red CI as "0/0 auto-fixes used". Read the origin afresh instead of failing closed on a gap.
-      if (pr.isCrossRepository === undefined) {
-        const isCrossRepository = yield* step(
+      const isCrossRepository =
+        initialPr.isCrossRepository ??
+        (yield* step(
           "load-pr-origin",
           { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
           Effect.gen(function* () {
             return (yield* viewPr(policy.repo, payload.prNumber)).isCrossRepository;
           }),
-        );
-        pr = { ...pr, isCrossRepository };
-      }
+        ));
+      let pr: GhPrSummary = { ...initialPr, isCrossRepository };
 
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
@@ -614,11 +617,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
-          pr = yield* step(
+          const reloadedPr = yield* step(
             `reload-pr-${round}`,
             { returns: PrSnapshotSchema },
             viewPr(policy.repo, payload.prNumber),
           );
+          // A PR's origin never changes; keep the one resolved above if this snapshot predates it.
+          pr = {
+            ...reloadedPr,
+            isCrossRepository: reloadedPr.isCrossRepository ?? pr.isCrossRepository,
+          };
           if (pr.state !== "OPEN") {
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }

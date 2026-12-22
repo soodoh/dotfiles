@@ -28,6 +28,7 @@ import {
   releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
+  voided,
   type WorkflowRegistry,
 } from "./shared.ts";
 import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
@@ -285,10 +286,10 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           yield* step(
             "handoff-needs-info",
             { returns: Schema.Void },
-            editIssueLabels(policy.repo, issue.number, {
+            voided(editIssueLabels(policy.repo, issue.number, {
               add: [WORKFLOW_LABELS.needsInfo],
               remove: [WORKFLOW_LABELS.agentWaiting, WORKFLOW_LABELS.readyForAgent],
-            }),
+            })),
           );
           return yield* stop("operator held issue needing clarification");
         }

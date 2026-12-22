@@ -24,6 +24,7 @@ import {
   releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
+  voided,
   type WorkflowRegistry,
 } from "./shared.ts";
 
@@ -597,10 +598,10 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           yield* step(
             "clear-waiting-cancelled",
             { returns: Schema.Void },
-            editIssueLabels(policy.repo, issue.number, {
+            voided(editIssueLabels(policy.repo, issue.number, {
               remove: [WORKFLOW_LABELS.agentWaiting],
               add: [WORKFLOW_LABELS.readyForHuman],
-            }),
+            })),
           );
           return yield* stop("ticket breakdown not approved");
         }
@@ -639,9 +640,9 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           yield* step(
             "clear-waiting-already-split",
             { returns: Schema.Void },
-            editIssueLabels(policy.repo, issue.number, {
+            voided(editIssueLabels(policy.repo, issue.number, {
               remove: [WORKFLOW_LABELS.agentWaiting],
-            }),
+            })),
           );
         }
         const reason =
