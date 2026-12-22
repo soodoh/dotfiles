@@ -145,7 +145,7 @@ URL: ${issue.url}
 
 ${issue.body || "(empty body)"}
 
-${formatIssueCommentSections(policy, issue)}`;
+${formatIssueCommentSections(policy, issue, { mode: "spec" })}`;
 }
 
 function buildVisualTestingGuidance(
@@ -222,6 +222,7 @@ ${context.linkedIssueContext}`
 }
 
 export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
+export const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 
 export const WORKFLOW_COMMENT_PREFIXES = {
   implementFailed: "Automated implementation failed and needs human attention:",
@@ -271,54 +272,86 @@ function earlierCommentsOmittedNotice(ghCommentsCmd: string): string {
   return `_(Earlier issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`;
 }
 
+function laterCommentsOmittedNotice(ghCommentsCmd: string): string {
+  return `_(Later issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`;
+}
+
 // Room for roughly one short follow-up comment (header plus a line of text) beyond the omission notice.
 const MIN_FOLLOW_UP_COMMENT_CHARS = 140;
 
-function renderRecentCommentsWithinBudget(
+function renderCommentsWithinBudget(
   comments: ReadonlyArray<GhComment>,
   maxChars: number,
   ghCommentsCmd: string,
+  priority: "newest" | "oldest",
 ): string {
-  const omissionNotice = earlierCommentsOmittedNotice(ghCommentsCmd);
-  const keptReversed: string[] = [];
+  const entries = comments.map(
+    (comment) => `${formatCommentHeader(comment)}\n${comment.body.trim()}`,
+  );
+  const allJoined = entries.join("\n\n");
+  if (allJoined.length <= maxChars) return allJoined;
+
+  const omissionNotice =
+    priority === "newest"
+      ? earlierCommentsOmittedNotice(ghCommentsCmd)
+      : laterCommentsOmittedNotice(ghCommentsCmd);
+  const ordered = priority === "newest" ? [...entries].reverse() : entries;
+  const selected: string[] = [];
   let usedChars = 0;
 
-  for (let i = comments.length - 1; i >= 0; i--) {
-    const comment = comments[i]!;
-    const entry = `${formatCommentHeader(comment)}\n${comment.body.trim()}`;
-    const sepChars = keptReversed.length > 0 ? 2 : 0;
-    const reserveForNotice = i > 0 ? omissionNotice.length + 2 : 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const entry = ordered[i]!;
+    const sepChars = selected.length > 0 ? 2 : 0;
+    const reserveForNotice = i < ordered.length - 1 ? omissionNotice.length + 2 : 0;
 
     if (usedChars + sepChars + entry.length + reserveForNotice <= maxChars) {
-      keptReversed.push(entry);
+      selected.push(entry);
       usedChars += sepChars + entry.length;
       continue;
     }
 
-    if (keptReversed.length === 0) {
+    if (selected.length === 0) {
       const available = Math.max(0, maxChars - reserveForNotice);
-      keptReversed.push(truncateMiddleWithNotice(entry, available, ghCommentsCmd));
+      if (available > 0) {
+        selected.push(truncateMiddleWithNotice(entry, available, ghCommentsCmd));
+      }
     }
     break;
   }
 
-  const chronological = keptReversed.reverse();
-  if (chronological.length < comments.length) {
-    return `${omissionNotice}\n\n${chronological.join("\n\n")}`;
+  const chronological = priority === "newest" ? selected.reverse() : selected;
+  if (chronological.length < entries.length) {
+    if (chronological.length === 0) {
+      return omissionNotice.slice(0, Math.max(0, maxChars));
+    }
+    return priority === "newest"
+      ? `${omissionNotice}\n\n${chronological.join("\n\n")}`
+      : `${chronological.join("\n\n")}\n\n${omissionNotice}`;
   }
   return chronological.join("\n\n");
 }
 
+export interface IssueCommentSectionOptions {
+  readonly mode?: "linked" | "spec";
+  readonly maxCommentChars?: number;
+}
+
 /**
- * The issue's trusted-author comments, newest kept within the prompt budget. A long spec can
- * continue in its first comment, so stage briefs render these under the body.
+ * The issue's trusted-author comments. `"linked"` mode (default) promotes the latest Triage Agent
+ * Brief and keeps the newest comments within `MAX_LINKED_ISSUE_COMMENTS_CHARS`; `"spec"` mode
+ * renders trusted comments chronologically within `MAX_SPEC_ISSUE_COMMENTS_CHARS` without
+ * superseding earlier comments so leading spec continuations stay intact.
  */
-function formatIssueCommentSections(
+export function formatIssueCommentSections(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
-  maxCommentChars: number = MAX_LINKED_ISSUE_COMMENTS_CHARS,
+  options: IssueCommentSectionOptions = {},
 ): string {
-  const ghCommentsCmd = `gh issue view ${issue.number} -R ${policy.repo} --comments`;
+  const mode = options.mode ?? "linked";
+  const maxCommentChars =
+    options.maxCommentChars ??
+    (mode === "spec" ? MAX_SPEC_ISSUE_COMMENTS_CHARS : MAX_LINKED_ISSUE_COMMENTS_CHARS);
+  const ghCommentsCmd = `gh api repos/${policy.repo}/issues/${issue.number}/comments --jq '.[].body'`;
   const relevantComments = issue.comments.filter(
     (comment) =>
       !comment.isMinimized &&
@@ -334,6 +367,16 @@ function formatIssueCommentSections(
     return `_(${issue.comments.length} comment(s) from untrusted authors, or minimized, empty, or workflow-status comments, omitted; run \`${ghCommentsCmd}\` to inspect.)_`;
   }
 
+  if (mode === "spec") {
+    const renderedComments = renderCommentsWithinBudget(
+      relevantComments,
+      maxCommentChars,
+      ghCommentsCmd,
+      "oldest",
+    );
+    return `##### Issue Comments\n${renderedComments}`;
+  }
+
   let latestBriefIdx = -1;
   for (let i = relevantComments.length - 1; i >= 0; i--) {
     if (isTriageAgentBriefComment(relevantComments[i]!.body)) {
@@ -343,10 +386,11 @@ function formatIssueCommentSections(
   }
 
   if (latestBriefIdx === -1) {
-    const renderedComments = renderRecentCommentsWithinBudget(
+    const renderedComments = renderCommentsWithinBudget(
       relevantComments,
       maxCommentChars,
       ghCommentsCmd,
+      "newest",
     );
     return `##### Issue Comments\n${renderedComments}`;
   }
@@ -369,10 +413,11 @@ function formatIssueCommentSections(
     const minFollowUpBudget =
       earlierCommentsOmittedNotice(ghCommentsCmd).length + MIN_FOLLOW_UP_COMMENT_CHARS;
     if (remainingBudget >= minFollowUpBudget) {
-      const renderedFollowUps = renderRecentCommentsWithinBudget(
+      const renderedFollowUps = renderCommentsWithinBudget(
         followUps,
         remainingBudget,
         ghCommentsCmd,
+        "newest",
       );
       sections.push(`##### Follow-up Issue Comments\n${renderedFollowUps}`);
     } else {
@@ -391,7 +436,7 @@ export function formatLinkedIssueContext(
   options?: { readonly maxCommentChars?: number },
 ): string {
   const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
-  return `${header}\n\n${formatIssueCommentSections(policy, issue, options?.maxCommentChars)}`;
+  return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
 }
 
 export interface ReviewBriefExtras {
@@ -655,10 +700,11 @@ export function formatOwnerPrComments(
       !isWorkflowPrComment(comment.body),
   );
   if (owned.length === 0) return "";
-  return renderRecentCommentsWithinBudget(
+  return renderCommentsWithinBudget(
     owned,
     maxChars,
     `gh pr view ${pr.number} -R ${policy.repo} --comments`,
+    "newest",
   );
 }
 

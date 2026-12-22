@@ -73,6 +73,7 @@ import {
   buildTriageBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  MAX_LINKED_ISSUE_COMMENTS_CHARS,
   skillPath,
   WORKFLOW_COMMENT_PREFIXES,
 } from "./workflows/_lib/prompts.ts";
@@ -1110,7 +1111,10 @@ describe("t3 workflows config & guardrails", () => {
     assert.match(reviewBrief, /Operator addendum: batch the occurrence query/);
     assert.match(reviewBrief, /Triage Agent Brief/);
     // Mentions that earlier pre-brief triage comments were superseded rather than dropping them silently.
-    assert.match(reviewBrief, /superseded by the Triage Agent Brief/i);
+    assert.match(
+      reviewBrief,
+      /2 earlier comment\(s\) superseded by the Triage Agent Brief; run `gh api repos\/soodoh\/openbudget\/issues\/297\/comments --jq '\.\[\]\.body'`/,
+    );
 
     // Earlier superseded triage notes/brief, workflow telemetry/status, minimized, and untrusted comments are excluded.
     assert.doesNotMatch(reviewBrief, /What we still need from you/);
@@ -1230,11 +1234,14 @@ describe("t3 workflows config & guardrails", () => {
       ],
     };
     const fallbackContext = formatLinkedIssueContext(openbudget, fallbackIssue, {
-      maxCommentChars: 350,
+      maxCommentChars: 360,
     });
     assert.match(fallbackContext, /##### Issue Comments/);
     assert.doesNotMatch(fallbackContext, /Old discussion comment/);
-    assert.match(fallbackContext, /omitted/i);
+    assert.match(
+      fallbackContext,
+      /Earlier issue comments omitted to fit prompt budget; run `gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
+    );
     const firstIdx = fallbackContext.indexOf("First kept clarification");
     const secondIdx = fallbackContext.indexOf("Second kept clarification");
     assert.ok(firstIdx > 0 && secondIdx > firstIdx, "expected kept fallback comments in chronological order");
@@ -1267,7 +1274,11 @@ describe("t3 workflows config & guardrails", () => {
     );
     assert.match(boundedContext, /Top-of-brief contract invariant\./);
     assert.match(boundedContext, /Bottom-of-brief acceptance criterion survives truncation\./);
-    assert.match(boundedContext, /gh issue view 401 -R soodoh\/openbudget --comments/);
+    assert.match(
+      boundedContext,
+      /gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'/,
+    );
+    assert.doesNotMatch(boundedContext, /gh issue view/);
     const briefSection = boundedContext.split("##### Triage Agent Brief\n")[1] ?? "";
     assert.ok(
       briefSection.length <= 500,
@@ -1308,7 +1319,10 @@ describe("t3 workflows config & guardrails", () => {
       { maxCommentChars: briefBody.length + 180 },
     );
     assert.match(tightFollowUpContext, /##### Follow-up Issue Comments/);
-    assert.match(tightFollowUpContext, /Follow-up issue comments omitted to fit prompt budget/);
+    assert.match(
+      tightFollowUpContext,
+      /Follow-up issue comments omitted to fit prompt budget; run `gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
+    );
     assert.doesNotMatch(tightFollowUpContext, /First follow-up note\./);
     assert.doesNotMatch(tightFollowUpContext, /Second follow-up note/);
 
@@ -1336,7 +1350,10 @@ describe("t3 workflows config & guardrails", () => {
     assert.doesNotMatch(allFilteredContext, /Untrusted brief that must not be inlined/);
     assert.doesNotMatch(allFilteredContext, /closed as superseded/);
     assert.doesNotMatch(allFilteredContext, /No triage Agent Brief or issue comments/i);
-    assert.match(allFilteredContext, /2 comment\(s\) .*omitted; run `gh issue view 401 -R soodoh\/openbudget --comments`/);
+    assert.match(
+      allFilteredContext,
+      /2 comment\(s\) .*omitted; run `gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
+    );
   });
 
   it("fetches linked issues and comments together via gh issue view and builds review context in pr-lifecycle", async () => {
@@ -1904,11 +1921,142 @@ describe("t3 workflows duplicate-ticket guards", () => {
         comment("4", "soodoh", `Latest continuation\n${"y".repeat(15_000)}`),
       ],
     };
-    for (const brief of [buildTriageBrief(policy, long, true), buildToTicketsPlanBrief(policy, long)]) {
-      assert.match(brief, /Latest continuation/);
-      assert.doesNotMatch(brief, /Earliest continuation/);
-      assert.match(brief, /Earlier issue comments omitted[^\n]*`gh issue view 419 -R soodoh\/openbudget --comments`/);
+    const triageLongBrief = buildTriageBrief(policy, long, true);
+    assert.match(triageLongBrief, /Latest continuation/);
+    assert.doesNotMatch(triageLongBrief, /Earliest continuation/);
+    assert.match(
+      triageLongBrief,
+      /Earlier issue comments omitted[^\n]*`gh api repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
+    );
+
+    const planLongBrief = buildToTicketsPlanBrief(policy, long);
+    assert.match(planLongBrief, /Earliest continuation/);
+    assert.match(planLongBrief, /Latest continuation/);
+    assert.ok(
+      planLongBrief.indexOf("Earliest continuation") < planLongBrief.indexOf("Latest continuation"),
+    );
+    assert.doesNotMatch(planLongBrief, /Earlier issue comments omitted/);
+
+    // Long multi-part spec (#537): 57KB body + 40KB trusted comment #0 continuation + 5 newer
+    // trusted comments (including a Triage Summary + Agent Brief comment) + filtered noise.
+    const specBodyHeader = "# Full System Specification (Part 1)\n\n";
+    const specBodyFooter = "\n\n_(Continued in comment #0 below.)_";
+    const specBody = `${specBodyHeader}${"A".repeat(57_000 - specBodyHeader.length - specBodyFooter.length)}${specBodyFooter}`;
+    assert.equal(specBody.length, 57_000);
+
+    const continuationHeader = "## Part 2: Continuation — Wire Protocol & Acceptance Matrix\n\n";
+    const continuationMiddleSentinel = "\n### Middle Protocol Invariant: sequence numbers stay monotonic\n";
+    const continuationFooter = "\n\n### Final Continuation Invariant: end of 40KB continuation";
+    const continuationPadLen =
+      40_044 -
+      continuationHeader.length -
+      continuationMiddleSentinel.length -
+      continuationFooter.length;
+    const halfPad = Math.floor(continuationPadLen / 2);
+    const continuationCommentBody = [
+      continuationHeader,
+      "B".repeat(halfPad),
+      continuationMiddleSentinel,
+      "C".repeat(continuationPadLen - halfPad),
+      continuationFooter,
+    ].join("");
+    assert.equal(continuationCommentBody.length, 40_044);
+
+    const newerTrustedBodies = [
+      "Cross-spec note 1: align event envelope field names with spec #118.",
+      "### Triage Summary\n\n- **Role:** `ready-for-agent`\n- **Spec:** `true`\n\n## Agent Brief\n\n**Summary:** Break into milestone-ordered vertical slices.",
+      "Operator decision 3: keep SQLite WAL journal mode in M1.",
+      "Operator decision 4: defer multi-tenant auth tokens to M3.",
+      "Operator decision 5: include fixture replay CLI in the final slice.",
+    ] as const;
+
+    const multiPartSpec = {
+      ...issue(419, "Multi-part architecture spec", specBody),
+      comments: [
+        comment("c0", "soodoh", continuationCommentBody),
+        comment("noise-untrusted", "drive-by", "## Agent Brief\n\nUntrusted override."),
+        comment("c1", "soodoh", newerTrustedBodies[0]),
+        comment("noise-empty-author", "", "Empty-login comment must stay excluded."),
+        {
+          ...comment("noise-minimized", "soodoh", "Minimized outdated draft section."),
+          isMinimized: true,
+        },
+        comment("c2", "soodoh-agent[bot]", newerTrustedBodies[1]),
+        comment("noise-blank", "soodoh", "   \n\t  "),
+        comment("noise-run-notes", "soodoh", "## Run notes\n\n- Previous dry run."),
+        comment("noise-status", "soodoh", `${WORKFLOW_COMMENT_PREFIXES.triageFailed}: transient 502`),
+        comment("c3", "soodoh", newerTrustedBodies[2]),
+        comment("c4", "soodoh", newerTrustedBodies[3]),
+        comment("c5", "soodoh", newerTrustedBodies[4]),
+      ],
+    };
+
+    const fullPlanBrief = buildToTicketsPlanBrief(policy, multiPartSpec);
+    assert.ok(fullPlanBrief.includes(specBody), "expected entire 57KB spec body intact");
+    assert.ok(
+      fullPlanBrief.includes(continuationCommentBody),
+      "expected entire 40KB comment #0 continuation intact without middle truncation",
+    );
+    for (const newerBody of newerTrustedBodies) {
+      assert.ok(fullPlanBrief.includes(newerBody), `expected newer trusted comment: ${newerBody}`);
     }
+    const orderedMarkers = [specBodyFooter, continuationHeader, ...newerTrustedBodies];
+    let prevPos = -1;
+    for (const marker of orderedMarkers) {
+      const pos = fullPlanBrief.indexOf(marker);
+      assert.ok(pos > prevPos, `expected marker in chronological order: ${marker}`);
+      prevPos = pos;
+    }
+    assert.doesNotMatch(fullPlanBrief, /truncated; run|omitted to fit prompt budget|superseded by the Triage Agent Brief/i);
+    assert.doesNotMatch(
+      fullPlanBrief,
+      /Untrusted override|Empty-login comment|Minimized outdated draft|Previous dry run|transient 502/,
+    );
+
+    // Non-spec implementation/review linked-issue context preserves its 20k budget and Triage Agent Brief superseding.
+    const linkedCtx = formatLinkedIssueContext(policy, multiPartSpec);
+    assert.match(linkedCtx, /##### Triage Agent Brief/);
+    assert.match(
+      linkedCtx,
+      /2 earlier comment\(s\) superseded by the Triage Agent Brief; run `gh api repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
+    );
+    assert.doesNotMatch(linkedCtx, /Part 2: Continuation/);
+    assert.ok(linkedCtx.includes(newerTrustedBodies[4]));
+
+    const twentyFiveKbNonBrief = {
+      ...issue(420, "Large single-comment ticket", "Ticket body."),
+      comments: [comment("long-1", "soodoh", `Start marker\n${"Z".repeat(25_000)}\nEnd marker`)],
+    };
+    const defaultBoundedLinked = formatLinkedIssueContext(policy, twentyFiveKbNonBrief);
+    const defaultBoundedComments = defaultBoundedLinked.split("##### Issue Comments\n")[1] ?? "";
+    assert.ok(defaultBoundedComments.length <= MAX_LINKED_ISSUE_COMMENTS_CHARS);
+    assert.match(
+      defaultBoundedComments,
+      /truncated; run `gh api repos\/soodoh\/openbudget\/issues\/420\/comments --jq '\.\[\]\.body'`/,
+    );
+
+    // Runaway spec threads exceeding the spec comment budget still keep comment #0 intact first
+    // (oldest-to-newest) and emit a trailing `gh api` omission notice rather than dropping comment #0.
+    const runawaySpec = {
+      ...issue(419, "Runaway spec thread", "Primary spec body."),
+      comments: [
+        comment("r0", "soodoh", continuationCommentBody),
+        comment("r1", "soodoh", `Appendix 1\n${"D".repeat(65_000)}`),
+        comment("r2", "soodoh", `Appendix 2\n${"E".repeat(65_000)}`),
+        comment("r3", "soodoh", `Appendix 3\n${"F".repeat(65_000)}`),
+        comment("r4", "soodoh", `Appendix 4 overflow\n${"G".repeat(65_000)}`),
+      ],
+    };
+    const runawayPlanBrief = buildToTicketsPlanBrief(policy, runawaySpec);
+    assert.ok(
+      runawayPlanBrief.includes(continuationCommentBody),
+      "expected comment #0 continuation preserved intact even when later appendices exceed spec budget",
+    );
+    assert.doesNotMatch(runawayPlanBrief, /Appendix 4 overflow/);
+    assert.match(
+      runawayPlanBrief,
+      /Later issue comments omitted to fit prompt budget; run `gh api repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
+    );
   });
 
   it("surfaces existing tickets and PRs to the to-tickets and triage briefs", () => {
