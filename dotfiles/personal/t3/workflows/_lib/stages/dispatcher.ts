@@ -24,7 +24,12 @@ import {
   tryViewPr,
 } from "../github.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
-import { findInFlightToTicketsParents, isActiveStatus, type WorkflowRegistry } from "./shared.ts";
+import {
+  findInFlightToTicketsParents,
+  isActiveStatus,
+  nextIssueRunKey,
+  type WorkflowRegistry,
+} from "./shared.ts";
 import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 import { isTriageBackedOff, triageFailureKey, TriageFailureSchema } from "./triage.ts";
 
@@ -260,9 +265,9 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               const target = isSpec ? registry.toTickets : registry.implement;
               if (!target) continue;
               const prefix = `${isSpec ? "to-tickets" : "implement"}/${policy.repo}#${issue.number}/`;
-              const key = `${prefix}${issue.updatedAt}`;
-              const existing = yield* runs({ workflow: target, keyPrefix: prefix, limit: 10 });
-              if (existing.some((r) => isActiveStatus(r.status) || r.key === key)) continue;
+              const existing = yield* runs({ workflow: target, keyPrefix: prefix, limit: 50 });
+              const key = nextIssueRunKey(`${prefix}${issue.updatedAt}`, existing);
+              if (!key) continue;
               candidates.push({ issue, target, key });
             }
 
