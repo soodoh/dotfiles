@@ -16,9 +16,11 @@ import {
 } from "../github.ts";
 import {
   buildImplementBrief,
+  buildPrTitleBrief,
   formatLinkedIssueContext,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
+import { resolvePrTitle } from "../pr-title.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
   claimWorkingLabel,
@@ -85,6 +87,13 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
     protectedFiles: Schema.Array(Schema.String),
     hasConflictMarkers: Schema.Boolean,
   });
+
+  const PrTitleCheckSchema = Schema.Struct({
+    title: Schema.NullOr(Schema.String),
+    rejection: Schema.String,
+  });
+
+  const PrTitleReplySchema = Schema.Struct({ prTitle: Schema.String });
 
   return workflow(
     "implement",
@@ -393,22 +402,16 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         return yield* stop(`no output: ${result.summary}`);
       }
 
-      // Deterministic pre-publish guards before pushing anything to GitHub.
-      const guards = yield* step(
-        "pre-publish-guards",
-        { returns: PrePublishSchema },
-        checkPrePublishGuards(policy, result.branch),
-      );
-
-      if (!guards.ok) {
-        yield* step(
-          "report-guard-failure",
+      /** Hands the issue to a human with the unpublished branch and why it was held back. */
+      const blockPublish = (stepName: string, reason: string) =>
+        step(
+          stepName,
           { returns: Schema.Void },
           Effect.gen(function* () {
             yield* commentOnIssue(
               policy.repo,
               issue.number,
-              `${WORKFLOW_COMMENT_PREFIXES.prePublishGuardBlocked} \`${result.branch}\`:\n\n> ${guards.reason}`,
+              `${WORKFLOW_COMMENT_PREFIXES.prePublishGuardBlocked} \`${result.branch}\`:\n\n> ${reason.replaceAll("\n", "\n> ")}`,
             );
             yield* editIssueLabels(policy.repo, issue.number, {
               add: [WORKFLOW_LABELS.readyForHuman],
@@ -417,8 +420,69 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
             yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
           }),
         );
+
+      // Deterministic pre-publish guards before pushing anything to GitHub.
+      const guards = yield* step(
+        "pre-publish-guards",
+        { returns: PrePublishSchema },
+        checkPrePublishGuards(policy, result.branch),
+      );
+
+      if (!guards.ok) {
+        yield* blockPublish("report-guard-failure", guards.reason);
         return yield* stop(`pre-publish guard failed: ${guards.reason}`);
       }
+
+      // The repo's CI lints the PR title, so lint it before the PR exists.
+      const checkTitle = (stepName: string, proposedTitle: string) =>
+        step(
+          stepName,
+          {
+            returns: PrTitleCheckSchema,
+            retry: { times: 2, schedule: Schedule.exponential("3 seconds") },
+          },
+          resolvePrTitle(policy, { branch: result.branch, proposedTitle }),
+        );
+
+      let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || issue.title);
+
+      if (titleCheck.title === null) {
+        const retitled = yield* within(
+          `repo-work:${policy.id}`,
+          { limit: REPO_WORK_LIMIT },
+          runAgentWithFallback({
+            name: "implement-retitle",
+            tier,
+            seed: `${policy.repo}#${issue.number}:implement-retitle`,
+            thread,
+            threadProvider,
+            brief: buildPrTitleBrief(titleCheck.rejection),
+            returns: PrTitleReplySchema,
+            timeout: "15 minutes",
+          }),
+        );
+        if (retitled.outcome === "done") {
+          thread = retitled.thread;
+          titleCheck = yield* checkTitle("check-corrected-pr-title", retitled.value.prTitle);
+        }
+        if (titleCheck.title === null) {
+          const reason = `commitlint rejected the PR title:\n\n\`\`\`\n${titleCheck.rejection}\n\`\`\``;
+          yield* blockPublish("report-title-failure", reason);
+          return yield* stop(`no PR title passes commitlint for ${result.branch}`);
+        }
+
+        // The agent had the worktree again, so guard whatever the branch holds now.
+        const recheck = yield* step(
+          "pre-publish-guards-after-retitle",
+          { returns: PrePublishSchema },
+          checkPrePublishGuards(policy, result.branch),
+        );
+        if (!recheck.ok) {
+          yield* blockPublish("report-guard-failure", recheck.reason);
+          return yield* stop(`pre-publish guard failed: ${recheck.reason}`);
+        }
+      }
+      const prTitle = titleCheck.title;
 
       const prBody = `${result.summary}\n\nCloses #${issue.number}${result.runNotes ? `\n\n### Run notes\n${result.runNotes}` : ""}`;
       const pr = yield* step(
@@ -433,7 +497,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         },
         pushAndCreatePr(policy, {
           branch: result.branch,
-          title: result.prTitle || issue.title,
+          title: prTitle,
           body: prBody,
         }),
       );
