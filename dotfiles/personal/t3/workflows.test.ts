@@ -101,6 +101,7 @@ import { registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts"
 import {
   buildEscalationChoices,
   loadLinkedIssuesForReview,
+  MAX_STALLED_CHECK_RETRIES,
   mergeGateReasons,
   registerPrLifecycleWorkflow,
 } from "./workflows/_lib/stages/pr-lifecycle.ts";
@@ -3487,8 +3488,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 12);
-      assert.equal(mod.default.length, 12);
+      assert.equal(registered.length, 13);
+      assert.equal(mod.default.length, 13);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -3496,6 +3497,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -3508,8 +3510,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 12);
-      assert.ok([1, 2, 3].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 13);
+      assert.ok([1, 2, 3, 4].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -7618,6 +7620,7 @@ describe("t3 workflows merge races and ended PRs", () => {
       nextIssueNumber: 100,
       issues: { "76": issueFixture(76, ["ready-for-agent"]) },
       prs: { "616": prFixture(616, "OPEN", 76) },
+      prChecks: { "616": [{ name: "ci", state: "FAILURE", bucket: "fail" }] },
       relations: { "76": { openBlockers: [], subIssueCount: 0 } },
       comments: [],
       calls: [],
@@ -7701,6 +7704,7 @@ describe("t3 workflows merge races and ended PRs", () => {
         nextIssueNumber: 100,
         issues: {},
         prs: { "617": renovatePr(isCrossRepository) },
+        prChecks: { "617": [{ name: "ci", state: "FAILURE", bucket: "fail" }] },
         relations: {},
         comments: [],
         calls: [],
@@ -8146,7 +8150,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     const asks: string[] = [];
     let answer: unknown = { _tag: "None" };
     await withFakeWorkflowHarness(
-      emptyGh({ "640": prFixture(640, "sha-a") }),
+      { ...emptyGh({ "640": prFixture(640, "sha-a") }), prChecks: { "640": [{ name: "ci", state: "FAILURE", bucket: "fail" }] } },
       {
         onPrWait: () => ({ state: "open", checks: "failing", mergeability: "mergeable" }),
         onAgentTry: () => ({ outcome: "failed", reason: "gave up" }),
@@ -8840,6 +8844,135 @@ describe("t3 workflows PR review convergence and budgets", () => {
       } finally {
         globalThis.setTimeout = origSetTimeout;
       }
+    });
+
+    describe("a failing standing with no failed check listed", () => {
+      /**
+       * Runs PR #650 while the wait reports failing CI. `checks` is what `gh pr checks` lists then;
+       * `onSleep` may change it, and returning true lets the wait's standing catch up to passing.
+       */
+      const drive = async (scenario: {
+        readonly checks: NonNullable<FakeGhState["prChecks"]>[string];
+        readonly onSleep?: (
+          sleeps: number,
+          setChecks: (checks: NonNullable<FakeGhState["prChecks"]>[string]) => void,
+        ) => boolean;
+        readonly answer?: (setChecks: (checks: NonNullable<FakeGhState["prChecks"]>[string]) => void) => string;
+      }) => {
+        const agents: string[] = [];
+        const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
+        let sleeps = 0;
+        let standing = "failing";
+        let outcome = "";
+        let ciFixesUsed = 0;
+        let merges = 0;
+        await withFakeWorkflowHarness(
+          emptyGh({}),
+          {
+            onPrWait: () => ({ state: "open", checks: standing, mergeability: "mergeable" }),
+            onSleep: (_name, readGh, writeGh) => {
+              assert.ok(++sleeps <= 20, "unbounded wait");
+              if (scenario.onSleep?.(sleeps, (checks) => setChecks(readGh, writeGh, checks))) standing = "passing";
+            },
+            onAgentTry: (name) => {
+              agents.push(name);
+              if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
+              return {
+                outcome: "done",
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            },
+            onAsk: (name, readGh, writeGh, askOpts) => {
+              asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
+              assert.ok(asks.length <= 2, "repeated asks");
+              const choice = scenario.answer?.((checks) => setChecks(readGh, writeGh, checks));
+              if (!choice) return { _tag: "None" };
+              standing = "passing";
+              return { _tag: "Some", value: { choice } };
+            },
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            prRepo(readGh, writeGh).publishPrHead();
+            setChecks(readGh, writeGh, scenario.checks);
+            const result = await runWorkflow(
+              registerPrLifecycleWorkflow({}),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-1",
+            );
+            outcome = result.outcome === "completed" ? "completed" : result.reason;
+            const budget = storeMap.get("pr-fix-budget/openbudget/650") as { ciFixesUsed: number } | undefined;
+            ciFixesUsed = budget?.ciFixesUsed ?? 0;
+            merges = mergeCount(readGh());
+          },
+        );
+        return { agents, asks, sleeps, outcome, ciFixesUsed, merges };
+      };
+      const green = [pass("Test (macos-latest)"), pass("CI gate")];
+
+      it("waits for the standing to catch up and reviews, without a CI fix", async () => {
+        const run = await drive({ checks: green, onSleep: () => true });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.agents, ["review-1"]);
+        assert.equal(run.ciFixesUsed, 0);
+        assert.deepEqual(run.asks, []);
+        assert.equal(run.merges, 1);
+      });
+
+      it("keeps waiting while a re-run is still going", async () => {
+        const run = await drive({
+          checks: [pass("Lint"), queued("Test (macos-latest)")],
+          onSleep: (sleeps, set) => {
+            if (sleeps < 5) return false;
+            set(green);
+            return true;
+          },
+        });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.agents, ["review-1"]);
+        assert.deepEqual(run.asks, []);
+      });
+
+      it("asks with the mismatch stated when the standing never catches up", async () => {
+        const run = await drive({ checks: green });
+        assert.deepEqual(run.agents, []);
+        assert.equal(run.ciFixesUsed, 0);
+        assert.equal(run.merges, 0);
+        assert.equal(run.sleeps, MAX_STALLED_CHECK_RETRIES);
+        assert.equal(run.asks.length, 1);
+        assert.match(run.asks[0]!.title, /reads as failing, but no check failed/);
+        // There is nothing for an agent to fix, so no round is on offer.
+        assert.deepEqual(run.asks[0]!.choices.map((c) => c.value), ["retry", "hold"]);
+        assert.match(run.outcome, /no check failed/);
+      });
+
+      it("re-checks when the operator answers retry", async () => {
+        const run = await drive({ checks: green, answer: () => "retry" });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.agents, ["review-2"]);
+        assert.equal(run.ciFixesUsed, 0);
+      });
+
+      it("never treats an unreadable check list as passing", async () => {
+        const run = await drive({ checks: [] });
+        assert.deepEqual(run.agents, []);
+        assert.equal(run.ciFixesUsed, 0);
+        assert.equal(run.merges, 0);
+        assert.equal(run.asks.length, 1);
+        assert.match(run.asks[0]!.title, /reads as failing, but its checks could not be read/);
+      });
+
+      it("starts the CI fix once a failed check shows up", async () => {
+        const run = await drive({
+          checks: green,
+          onSleep: (_sleeps, set) => {
+            set([pass("Test (macos-latest)"), failedGate]);
+            return false;
+          },
+        });
+        assert.deepEqual(run.agents, ["fix-ci-1"]);
+        assert.equal(run.ciFixesUsed, 1);
+      });
     });
 
     it("routes a failed check to the CI fix without waiting for the rest to finish", async () => {

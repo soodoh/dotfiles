@@ -27,6 +27,7 @@ registry.prLifecycle = registerPrLifecycleWorkflow(registry);
 // Runs journaled on an earlier version replay on it; new runs start on the latest.
 const prLifecycleV1 = registerPrLifecycleWorkflow(registry, 1);
 const prLifecycleV2 = registerPrLifecycleWorkflow(registry, 2);
+const prLifecycleV3 = registerPrLifecycleWorkflow(registry, 3);
 registry.sweep = registerSweepWorkflow(registry);
 registry.retro = registerRetroWorkflow(registry);
 registry.archReview = registerArchReviewWorkflow(registry);
@@ -41,6 +42,7 @@ export default [
   registry.prLifecycle,
   prLifecycleV1,
   prLifecycleV2,
+  prLifecycleV3,
   registry.sweep,
   registry.retro,
   registry.archReview,
