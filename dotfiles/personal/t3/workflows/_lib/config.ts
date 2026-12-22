@@ -354,7 +354,12 @@ export function resolveDotfilesProjectPath(): string {
   if (fs.existsSync(path.join(projectsCheckout, ".git"))) {
     return projectsCheckout;
   }
-  return path.join(homeDir(), ".local", "share", "dotfiles-repo");
+  return resolveLiveCheckoutPath();
+}
+
+/** The checkout whose workflows and skills runs actually use; `mise run t3:deploy` updates it. */
+export function resolveLiveCheckoutPath(): string {
+  return process.env.T3_LIVE_CHECKOUT || path.join(homeDir(), ".local", "share", "dotfiles-repo");
 }
 
 /**

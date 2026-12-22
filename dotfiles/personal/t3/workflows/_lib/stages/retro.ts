@@ -1,9 +1,11 @@
 import {
   getDotfilesRepoPolicy,
   getRetroRepos,
+  resolveLiveCheckoutPath,
   RETRO_THRESHOLDS,
   WORKFLOW_LABELS,
 } from "../config.ts";
+import { runCommand } from "../exec.ts";
 import { createIssue, listOpenIssues, listRecentClosedIssues } from "../github.ts";
 import { buildRetroBrief } from "../prompts.ts";
 import {
@@ -19,6 +21,27 @@ import {
   sliceRetroBatch,
 } from "../run-notes.ts";
 import { runAgentWithFallback, WORKFLOW_RESUME_AFTER, type WorkflowRegistry } from "./shared.ts";
+
+/** Merged workflow and skill commits the live checkout does not have yet, or null if the lookup fails. */
+function listUndeployedCommits() {
+  return Effect.gen(function* () {
+    // `-C` rather than `cwd`, so a missing checkout is a failed exit and not a failed step.
+    const git = (...args: string[]) =>
+      runCommand("git", ["-C", resolveLiveCheckoutPath(), ...args], { allowFailure: true });
+    const fetched = yield* git("fetch", "-q", "origin");
+    if (fetched.exitCode !== 0) return null;
+    const log = yield* git(
+      "log",
+      "HEAD..origin/main",
+      "--format=%h %cI %s",
+      "--",
+      "dotfiles/personal/t3/workflows",
+      "dotfiles/personal/agents/skills",
+    );
+    if (log.exitCode !== 0) return null;
+    return log.stdout.split("\n").filter(Boolean);
+  });
+}
 
 export function registerRetroWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, title, tags, daily, skip, store, start, Tick } = T3;
@@ -42,6 +65,8 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
     openRetroTitles: Schema.Array(Schema.String),
     dismissedTitles: Schema.Array(Schema.String),
     hasMoreDue: Schema.Boolean,
+    // Optional so a journaled snapshot from before the lookup still decodes.
+    undeployedCommits: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   });
 
   return workflow(
@@ -134,6 +159,8 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
               ],
               dismissedTitles: activeDismissed,
               hasMoreDue,
+              // In this step: a new one would break the replay of in-flight runs.
+              undeployedCommits: yield* listUndeployedCommits(),
             };
           }),
         );
@@ -152,6 +179,7 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
             snapshot.notes,
             snapshot.openRetroTitles,
             snapshot.dismissedTitles,
+            snapshot.undeployedCommits,
           ),
           returns: RetroOutputSchema,
           workspace: {
