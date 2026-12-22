@@ -1491,6 +1491,8 @@ export interface StalledChecks {
   readonly pending: number;
   /** Workflow runs whose failed jobs were re-run because a job never got a runner. */
   readonly rerunRunIds: ReadonlyArray<string>;
+  /** Runs with an abandoned job whose re-run GitHub refused, as it does while the run is going. */
+  readonly refused: number;
 }
 
 /**
@@ -1516,10 +1518,11 @@ export function rerunAbandonedChecks(
     }
     const pending = checks.filter((c) => c.bucket === "pending").length;
     const rerunRunIds = new Set<string>();
+    const refusedRunIds = new Set<string>();
     for (const check of checks) {
       if (check.bucket !== "fail" && check.bucket !== "cancel") continue;
       const match = /\/actions\/runs\/(\d+)\/job\/(\d+)\b/.exec(check.link ?? "");
-      if (!match || rerunRunIds.has(match[1]!)) continue;
+      if (!match || rerunRunIds.has(match[1]!) || refusedRunIds.has(match[1]!)) continue;
       const jobRes = yield* runGh(
         [
           "api",
@@ -1540,9 +1543,9 @@ export function rerunAbandonedChecks(
       const rerun = yield* runGh(["run", "rerun", match[1]!, "-R", repo, "--failed"], {
         allowFailure: true,
       });
-      if (rerun.exitCode === 0) rerunRunIds.add(match[1]!);
+      (rerun.exitCode === 0 ? rerunRunIds : refusedRunIds).add(match[1]!);
     }
-    return { pending, rerunRunIds: [...rerunRunIds] };
+    return { pending, rerunRunIds: [...rerunRunIds], refused: refusedRunIds.size };
   });
 }
 
@@ -1613,6 +1616,47 @@ export function getHeadChecks(
   });
 }
 
+const PENDING_CHECK_STATES = new Set([
+  "QUEUED",
+  "IN_PROGRESS",
+  "PENDING",
+  "WAITING",
+  "REQUESTED",
+  "EXPECTED",
+]);
+
+/** Whether a check has not reached a terminal state (queued, running, or waiting to start). */
+export function isPendingCheck(check: ReviewCiCheck): boolean {
+  if (check.bucket !== undefined && check.bucket !== "") return check.bucket === "pending";
+  return PENDING_CHECK_STATES.has(check.state.toUpperCase());
+}
+
+/** Whether a check ended in a state that blocks merging: it failed or was cancelled. */
+export function isFailedCheck(check: ReviewCiCheck): boolean {
+  return check.bucket === "fail" || check.bucket === "cancel";
+}
+
+/**
+ * Where a PR head's checks stand before review or merge:
+ * - `failing`: a check failed or was cancelled (route to the CI fix, even while others still run);
+ * - `pending`: a check is still queued or running, so CI results cannot be relied on yet;
+ * - `registering`: no check has registered on a new head, and `registrationOpen` says to keep
+ *   waiting for them; once that window closes a repo with no CI counts as `settled`;
+ * - `settled`: every registered check reached a terminal state.
+ */
+export type HeadChecksAssessment = "failing" | "pending" | "registering" | "settled";
+
+export function assessHeadChecks(
+  standing: "passing" | "failing" | "pending" | "none",
+  checks: ReadonlyArray<ReviewCiCheck>,
+  registrationOpen: boolean,
+): HeadChecksAssessment {
+  if (standing === "failing" || checks.some(isFailedCheck)) return "failing";
+  if (standing === "pending" || checks.some(isPendingCheck)) return "pending";
+  if (standing === "none" && checks.length === 0 && registrationOpen) return "registering";
+  return "settled";
+}
+
 export function getFailedChecksSummary(
   repo: string,
   prNumber: number,
@@ -1633,7 +1677,7 @@ export function getFailedChecksSummary(
         readonly link?: string;
       }>;
       const failed = checks.filter(
-        (c) => c.bucket === "fail" || c.state === "FAILURE" || c.state === "ERROR",
+        (c) => isFailedCheck(c) || c.state === "FAILURE" || c.state === "ERROR",
       );
       if (failed.length === 0) return "No failing checks reported.";
 

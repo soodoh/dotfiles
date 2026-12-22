@@ -13,6 +13,7 @@ import {
   pushAndCreatePr,
   viewIssue,
   viewIssueWithComments,
+  waitForChecksRegistration,
 } from "../github.ts";
 import {
   buildImplementBrief,
@@ -436,6 +437,14 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           title: result.prTitle || issue.title,
           body: prBody,
         }),
+      );
+
+      // Give the new head's workflow runs time to register, so the lifecycle's checks wait never
+      // sees an empty check list on a PR whose CI has not started yet.
+      yield* step(
+        "await-pr-checks-registration",
+        { returns: Schema.Void },
+        waitForChecksRegistration(),
       );
 
       yield* step(
