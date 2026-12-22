@@ -3601,8 +3601,9 @@ describe("t3 workflows writable worktree provisioning", () => {
           branchSlug,
           env,
         });
+      // A distinct message per worktree: identical commits made in the same second share one SHA.
       const commit = (worktreePath: string) => {
-        runQuiet("git", ["-C", worktreePath, "commit", "--allow-empty", "-m", "feat: work"]);
+        runQuiet("git", ["-C", worktreePath, "commit", "--allow-empty", "-m", worktreePath]);
         return runQuiet("git", ["-C", worktreePath, "rev-parse", "HEAD"]).trim();
       };
 
