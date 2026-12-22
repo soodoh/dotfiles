@@ -28,6 +28,7 @@ import {
   releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
+  voided,
   type WorkflowRegistry,
 } from "./shared.ts";
 import {
@@ -471,11 +472,11 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       yield* step(
         "comment-triage-summary",
         { returns: Schema.Void },
-        commentOnIssue(
+        voided(commentOnIssue(
           policy.repo,
           issue.number,
           `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${result.needsStrongModel ? "\n- **Tier:** `strong`" : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
-        ),
+        )),
       );
 
       yield* step(

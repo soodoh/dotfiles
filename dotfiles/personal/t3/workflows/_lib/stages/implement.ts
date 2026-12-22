@@ -1,4 +1,4 @@
-import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS, REPO_WORK_LIMIT } from "../config.ts";
 import {
   addSubIssueAndBlockers,
   checkPrePublishGuards,
@@ -28,6 +28,7 @@ import {
   releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
+  voided,
   type WorkflowRegistry,
 } from "./shared.ts";
 import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
@@ -207,10 +208,10 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
 
       const tier = isStrongTier(issue.labels) ? "strong" : "standard";
 
-      // Serialize heavy repo implementation work per repo (`limit: 1`) so worktrees don't thrash caches/DinD.
+      // Cap heavy work per repo; see REPO_WORK_LIMIT.
       const implAttempt = yield* within(
         `repo-work:${policy.id}`,
-        { limit: 1 },
+        { limit: REPO_WORK_LIMIT },
         runAgentWithFallback({
           name: "implement-agent",
           tier,
@@ -285,17 +286,17 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
           yield* step(
             "handoff-needs-info",
             { returns: Schema.Void },
-            editIssueLabels(policy.repo, issue.number, {
+            voided(editIssueLabels(policy.repo, issue.number, {
               add: [WORKFLOW_LABELS.needsInfo],
               remove: [WORKFLOW_LABELS.agentWaiting, WORKFLOW_LABELS.readyForAgent],
-            }),
+            })),
           );
           return yield* stop("operator held issue needing clarification");
         }
 
         const resumed = yield* within(
           `repo-work:${policy.id}`,
-          { limit: 1 },
+          { limit: REPO_WORK_LIMIT },
           runAgentWithFallback({
             name: "implement-resume",
             tier,

@@ -14,9 +14,11 @@ import {
   type MergePolicy,
   type RepoPolicy,
   WORKFLOW_LABELS,
+  REPO_WORK_LIMIT,
 } from "../config.ts";
 import {
   addPrLabelsBestEffort,
+  type GhPrSummary,
   checkPrePublishGuards,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
@@ -318,10 +320,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
     ),
   });
 
-  // The declared codec types spell optional fields as required `| undefined`; the stored JSON
-  // simply omits them.
-  const toStoredLedger = (ledger: ReviewLedger) => ledger as (typeof ReviewLedgerSchema)["Type"];
-
   const FixBudgetSchema = Schema.Struct({
     ciFixesUsed: Schema.Number,
     reviewFixesUsed: Schema.Number,
@@ -427,30 +425,32 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
       yield* title(`PR ${policy.id}#${payload.prNumber}`);
       yield* tags(["pr", policy.id]);
 
-      let pr = yield* step(
+      const initialPr = yield* step(
         "load-pr-initial",
         { returns: PrSnapshotSchema, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
         viewPr(policy.repo, payload.prNumber),
       );
-      yield* subject(pr.url);
+      yield* subject(initialPr.url);
 
-      if (pr.state !== "OPEN" || pr.isDraft) {
-        return yield* skip(`PR #${pr.number} is ${pr.isDraft ? "draft" : pr.state}`);
+      if (initialPr.state !== "OPEN" || initialPr.isDraft) {
+        return yield* skip(
+          `PR #${initialPr.number} is ${initialPr.isDraft ? "draft" : initialPr.state}`,
+        );
       }
 
       // Snapshots journaled before `isCrossRepository` joined the schema decode without it, and an
       // unknown origin counts as a fork: a same-repo Renovate PR then got 0 fix rounds and escalated
       // red CI as "0/0 auto-fixes used". Read the origin afresh instead of failing closed on a gap.
-      if (pr.isCrossRepository === undefined) {
-        const isCrossRepository = yield* step(
+      const isCrossRepository =
+        initialPr.isCrossRepository ??
+        (yield* step(
           "load-pr-origin",
           { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
           Effect.gen(function* () {
             return (yield* viewPr(policy.repo, payload.prNumber)).isCrossRepository;
           }),
-        );
-        pr = { ...pr, isCrossRepository };
-      }
+        ));
+      let pr: GhPrSummary = { ...initialPr, isCrossRepository };
 
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
@@ -618,11 +618,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
-          pr = yield* step(
+          const reloadedPr = yield* step(
             `reload-pr-${round}`,
             { returns: PrSnapshotSchema },
             viewPr(policy.repo, payload.prNumber),
           );
+          // A PR's origin never changes; keep the one resolved above if this snapshot predates it.
+          pr = {
+            ...reloadedPr,
+            isCrossRepository: reloadedPr.isCrossRepository ?? pr.isCrossRepository,
+          };
           if (pr.state !== "OPEN") {
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }
@@ -772,7 +777,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
           const conflictFix = yield* within(
             `repo-work:${policy.id}`,
-            { limit: 1 },
+            { limit: REPO_WORK_LIMIT },
             runFixAgent({
               name: `fix-conflict-${round}`,
               tier: "standard",
@@ -857,7 +862,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
           const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
           const ciFix = yield* within(
             `repo-work:${policy.id}`,
-            { limit: 1 },
+            { limit: REPO_WORK_LIMIT },
             runFixAgent({
               name: `fix-ci-${round}`,
               tier: "standard",
@@ -1138,7 +1143,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },
-              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(updatedLedger)),
+              store.entry(reviewLedgerKey, ReviewLedgerSchema).set(updatedLedger),
             );
 
             yield* step(
@@ -1246,7 +1251,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const reviewFix = yield* within(
               `repo-work:${policy.id}`,
-              { limit: 1 },
+              { limit: REPO_WORK_LIMIT },
               runFixAgent({
                 name: freshStrongFix ? `fix-review-${round}-fresh` : `fix-review-${round}`,
                 tier: freshStrongFix ? "strong" : "standard",
@@ -1273,7 +1278,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               yield* step(
                 `save-review-fix-ledger-${round}`,
                 { returns: Schema.Void },
-                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(toStoredLedger(afterFix)),
+                store.entry(reviewLedgerKey, ReviewLedgerSchema).set(afterFix),
               );
             }
 
@@ -1382,7 +1387,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const ownerFix = yield* within(
               `repo-work:${policy.id}`,
-              { limit: 1 },
+              { limit: REPO_WORK_LIMIT },
               runFixAgent({
                 name: `fix-owner-${round}`,
                 tier: "standard",

@@ -570,3 +570,10 @@ export function runAgentWithFallback<A>(
     return attempt;
   });
 }
+
+/** Runs an effect for its side effects only, for a step that returns `Schema.Void`. */
+export function voided<A>(effect: T3WorkflowTypes.Effect<A>): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* effect;
+  });
+}

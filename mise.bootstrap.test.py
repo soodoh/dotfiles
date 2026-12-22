@@ -1647,6 +1647,101 @@ class MiseConfigurationTests(unittest.TestCase):
             "AeroSpace requires staged_path support for third-party casks",
         )
 
+    def test_t3_deploy_is_personal_linux_only_and_touches_workflow_symlink(self) -> None:
+        self.assertNotIn("t3:deploy", self.base.get("tasks", {}) | self.work.get("tasks", {}))
+        script = self.personal["tasks"]["t3:deploy"]["run"]
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            fake_bin = stage / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "uname").write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_UNAME"\n')
+            (fake_bin / "t3").write_text("#!/bin/sh\nexit 0\n")
+            for tool in ("uname", "t3"):
+                (fake_bin / tool).chmod(0o755)
+
+            origin = stage / "origin.git"
+            seed = stage / "seed"
+            home = stage / "home"
+            live = home / ".local/share/dotfiles-repo"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(seed)], check=True, capture_output=True)
+
+            workflows_rel = Path("dotfiles/personal/t3/workflows")
+            (seed / workflows_rel / "_lib").mkdir(parents=True)
+            (seed / workflows_rel / "agent-workflows.ts").write_text("export {};\n")
+            (seed / workflows_rel / "_lib/helper.ts").write_text("export const v = 1;\n")
+            subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(seed), "commit", "-m", "initial"], env=os.environ | git_env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            initial_sha = subprocess.run(["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            live.parent.mkdir(parents=True)
+            subprocess.run(["git", "clone", str(origin), str(live)], check=True, capture_output=True)
+            target = live / workflows_rel / "agent-workflows.ts"
+            link = home / ".t3/workflows/agent-workflows.ts"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
+
+            (seed / workflows_rel / "_lib/helper.ts").write_text("export const v = 2;\n")
+            subprocess.run(["git", "-C", str(seed), "commit", "-am", "lib-only"], env=os.environ | git_env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+            updated_sha = subprocess.run(["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            def reset_times() -> None:
+                os.utime(target, (2000, 2000))
+                os.utime(link, (1000, 1000), follow_symlinks=False)
+
+            def run_deploy(system: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["/bin/sh", "-c", script],
+                    env={
+                        "HOME": str(home),
+                        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                        "FAKE_UNAME": system,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+
+            def live_head() -> str:
+                return subprocess.run(["git", "-C", str(live), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            reset_times()
+            darwin = run_deploy("Darwin")
+            self.assertEqual(darwin.returncode, 64)
+            self.assertEqual(live_head(), initial_sha)
+            self.assertEqual(int(link.lstat().st_mtime), 1000)
+
+            subprocess.run(["git", "-C", str(live), "checkout", "-b", "other"], check=True, capture_output=True)
+            reset_times()
+            wrong_branch = run_deploy("Linux")
+            self.assertNotEqual(wrong_branch.returncode, 0)
+            self.assertEqual(live_head(), initial_sha)
+            self.assertEqual(int(link.lstat().st_mtime), 1000)
+            subprocess.run(["git", "-C", str(live), "checkout", "main"], check=True, capture_output=True)
+
+            reset_times()
+            ok = run_deploy("Linux")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(live_head(), updated_sha)
+            self.assertGreater(int(link.lstat().st_mtime), 1000)
+            self.assertEqual(int(target.stat().st_mtime), 2000)
+
+            (live / workflows_rel / "_lib/helper.ts").write_text("export const v = 3;\n")
+            subprocess.run(["git", "-C", str(live), "commit", "-am", "local-ahead"], env=os.environ | git_env, check=True, capture_output=True)
+            reset_times()
+            ahead = run_deploy("Linux")
+            self.assertNotEqual(ahead.returncode, 0)
+            self.assertEqual(int(link.lstat().st_mtime), 1000)
+
 
 if __name__ == "__main__":
     unittest.main()
