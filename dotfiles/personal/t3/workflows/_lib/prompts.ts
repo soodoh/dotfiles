@@ -501,13 +501,22 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
 - \`verdict: "incomplete"\` with \`gaps\` (what went unreviewed and why) when you could not cover the whole diff: a sub-agent failed or never reported, a tool was missing, or the diff was too large. Never return \`"human"\` for incomplete coverage; the workflow re-runs the review.
 - Merge policy, author trust, CODEOWNERS, and privileged workflow YAML are enforced deterministically: never return \`"human"\` merely because a path is elevated. You must still flag credential or permission risk in code those workflows execute (scripts, tasks, local actions).`;
 
+/**
+ * `mayHaveDiffScript` is false only when the base branch is known to have no diff script; its
+ * printed `EXCLUDED` list is otherwise applied to the interdiff too, so the repo owns one list.
+ */
 function buildReviewHistorySection(
   base: string,
   history: ReviewBriefExtras["history"],
+  mayHaveDiffScript: boolean,
 ): string {
   const ledger = history?.ledger;
   if (!history || !ledger || ledger.reviews === 0) return "";
   const prev = ledger.reviewedSha.slice(0, 12);
+  const generatedNote = mayHaveDiffScript
+    ? `
+- When the diff helper (see Sub-agent Review Inputs) prints \`EXCLUDED\`, keep those generated paths out of the interdiff too: add one \`':(exclude)<path>'\` per printed path to every command that writes \`interdiff.diff\`, both \`git diff … -- . ':(exclude)<path>'\` and \`git show --remerge-diff --format= <merge-sha> -- . ':(exclude)<path>'\`. Then list the excluded files that changed with \`git diff --stat=200 ${prev} HEAD -- '<path>'\` (for merge-only rounds, \`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'\`) in \`REVIEW_DIR/interdiff-excluded.txt\` for the sub-agents, so a hand-edited or unexpected snapshot is still noticed. An empty filtered diff means a clean merge only when that list is empty too.`
+    : "";
   return `
 
 ### Review History (this is review ${history.reviewNumber} of this PR)
@@ -516,7 +525,7 @@ ${formatLedger(ledger)}
 
 - Verify each open blocking finding against the current head. Report it again with the same \`id\` only while it still applies; leave it out once it is fixed. A fixer's claim is evidence to check, not a fact: when you re-assert a finding the fixer disputed, answer its evidence in \`scenario\`.
 - Report every open advisory finding that still applies again with the same \`id\`, however many there are; leave one out only when it no longer applies.
-- Focus on the interdiff since \`${prev}\` (the fix commits) and the direct callers of code it changed. The interdiff is the change between the PR's diff at \`${prev}\` (\`git diff $(git merge-base origin/${base} ${prev}) ${prev}\`) and its diff now (\`git diff origin/${base}...HEAD\`); \`git diff ${prev} HEAD\` also works when you ignore hunks from merged-in \`${base}\` changes. Write it to \`REVIEW_DIR/interdiff.diff\` for the sub-agents. If every commit on the PR's own first-parent chain \`${prev}..HEAD\` is a merge of \`origin/${base}\` (check with \`git log --first-parent --no-merges ${prev}..HEAD\` returning nothing; without \`--first-parent\` the merged-in base commits are listed), write \`git show --remerge-diff --format= <merge-sha>\` for each SHA from \`git rev-list --first-parent --merges ${prev}..HEAD\` to \`REVIEW_DIR/interdiff.diff\` instead. It shows the conflict resolutions and any manual edits made in the merge; an empty diff means a clean merge. Focus the review on those hunks, and still check direct callers of base-changed code the PR uses. If \`${prev}\` is missing, run \`git fetch origin ${prev}\`; if it is still unavailable, review the full diff.
+- Focus on the interdiff since \`${prev}\` (the fix commits) and the direct callers of code it changed. The interdiff is the change between the PR's diff at \`${prev}\` (\`git diff $(git merge-base origin/${base} ${prev}) ${prev}\`) and its diff now (\`git diff origin/${base}...HEAD\`); \`git diff ${prev} HEAD\` also works when you ignore hunks from merged-in \`${base}\` changes. Write it to \`REVIEW_DIR/interdiff.diff\` for the sub-agents. If every commit on the PR's own first-parent chain \`${prev}..HEAD\` is a merge of \`origin/${base}\` (check with \`git log --first-parent --no-merges ${prev}..HEAD\` returning nothing; without \`--first-parent\` the merged-in base commits are listed), write \`git show --remerge-diff --format= <merge-sha>\` for each SHA from \`git rev-list --first-parent --merges ${prev}..HEAD\` to \`REVIEW_DIR/interdiff.diff\` instead. It shows the conflict resolutions and any manual edits made in the merge; an empty diff means a clean merge. Focus the review on those hunks, and still check direct callers of base-changed code the PR uses. If \`${prev}\` is missing, run \`git fetch origin ${prev}\`; if it is still unavailable, review the full diff.${generatedNote}
 - Code an earlier review already saw and this round left untouched gets a new finding only when it meets the blocking bar above; anything else about it is advisory.
 - Give new findings ids \`R${history.reviewNumber}-1\`, \`R${history.reviewNumber}-2\`, and so on.`;
 }
@@ -614,7 +623,11 @@ export function buildReviewBrief(
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
   const elevatedSection = buildElevatedPathsSection(extras.elevatedFiles ?? []);
-  const historySection = buildReviewHistorySection(pr.baseRefName, extras.history);
+  const historySection = buildReviewHistorySection(
+    pr.baseRefName,
+    extras.history,
+    rubric.diffScriptCommand !== "",
+  );
   const ciChecksSection = buildCiChecksSection(resolvedHeadSha, extras.ciChecks ?? []);
   const plainDiffStep = `set \`REVIEW_DIR=$(mktemp -d /tmp/code-review.XXXXXX)\` and write \`git diff origin/${pr.baseRefName}...HEAD\` to \`REVIEW_DIR/pr.diff\`.`;
   const diffStep = rubric.diffScriptCommand
