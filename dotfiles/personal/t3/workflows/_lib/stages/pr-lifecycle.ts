@@ -39,6 +39,7 @@ import {
   commentOnIssue,
   editIssueLabels,
   extractClosingIssueNumbers,
+  extractReferencedNumbers,
   failedCheckNames,
   findMergeBlocker,
   findSupersedingMergedPr,
@@ -240,20 +241,75 @@ export function formatReviewRisk(risk: ReviewRisk | undefined): string {
   return risk ? `**Risk (elevated paths): ${risk.level}.** ${risk.rationale}` : "";
 }
 
+/** Cap on closed issues and, separately, on referenced ones. */
+const MAX_ISSUES_PER_KIND = 3;
+/** Referenced numbers looked up to tell issues from PRs; one `gh` call each. */
+const MAX_REFERENCE_LOOKUPS = 10;
+
+/**
+ * Linked Issue Context for a review: the issues the PR closes, then, given `pr`, the issues its body
+ * only refers to and the referenced PRs still open. `labels` are the closed issues' alone.
+ *
+ * A mention is enough to be referenced, and the context reaches full-access fix agents, so an
+ * untrusted author's referenced issue or PR contributes no text, only its number.
+ */
 export function loadLinkedIssuesForReview(
   policy: RepoPolicy,
   linkedNumbers: ReadonlyArray<number>,
+  pr?: Pick<GhPrSummary, "number" | "body" | "author">,
 ): T3WorkflowTypes.Effect<{ readonly context: string; readonly labels: ReadonlyArray<string> }> {
   return Effect.gen(function* () {
-    if (linkedNumbers.length === 0) return { context: "", labels: [] };
     const chunks: string[] = [];
     const labelSet = new Set<string>();
-    for (const num of linkedNumbers.slice(0, 3)) {
+    for (const num of linkedNumbers.slice(0, MAX_ISSUES_PER_KIND)) {
       const issue = yield* viewIssueWithComments(policy.repo, num);
       chunks.push(formatLinkedIssueContext(policy, issue));
       for (const label of issue.labels) {
         labelSet.add(label);
       }
+    }
+
+    // Renovate bodies quote upstream changelogs, whose numbers are not this repo's.
+    const referenced =
+      pr && !isRenovateBot(pr.author)
+        ? extractReferencedNumbers(pr.body, [policy.repo, ...(policy.formerRepos ?? [])]).filter(
+            (num) => num !== pr.number && !linkedNumbers.includes(num),
+          )
+        : [];
+    let referencedIssues = 0;
+    const unmerged: string[] = [];
+    const untrusted: number[] = [];
+    const notLoaded = [
+      ...linkedNumbers.slice(MAX_ISSUES_PER_KIND),
+      ...referenced.slice(MAX_REFERENCE_LOOKUPS),
+    ];
+    const listNumbers = (numbers: ReadonlyArray<number>) =>
+      [...numbers].sort((a, b) => a - b).map((num) => `#${num}`).join(", ");
+    for (const num of referenced.slice(0, MAX_REFERENCE_LOOKUPS)) {
+      const found = yield* tryViewIssueWithComments(policy.repo, num);
+      if (!found) {
+        notLoaded.push(num);
+      } else if (found.url.includes("/pull/")) {
+        if (found.state !== "OPEN") continue;
+        const title = isTrustedIssueAuthor(found, policy) ? `: ${found.title}` : " (title withheld: untrusted author)";
+        unmerged.push(`- #${found.number}${title} (${found.state})`);
+      } else if (!isTrustedIssueAuthor(found, policy)) {
+        untrusted.push(num);
+      } else if (referencedIssues < MAX_ISSUES_PER_KIND) {
+        referencedIssues += 1;
+        chunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
+      } else {
+        notLoaded.push(num);
+      }
+    }
+    if (unmerged.length > 0) chunks.push(`#### Unmerged dependencies\n${unmerged.join("\n")}`);
+    if (notLoaded.length > 0) {
+      chunks.push(
+        `Linked but not loaded (lookup failed or over the limit; \`gh issue view <N> -R ${policy.repo} --comments\` reads one): ${listNumbers(notLoaded)}`,
+      );
+    }
+    if (untrusted.length > 0) {
+      chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
     return { context: chunks.join("\n\n"), labels: [...labelSet] };
   });
@@ -274,7 +330,7 @@ type MergeResult =
   /** `staleBase`: a retry answer has to grant a branch update, not just another merge attempt. */
   | { readonly outcome: "refused"; readonly reason: string; readonly staleBase?: boolean }
   /** The checks or the base changed under the merge: the next round waits for checks or fixes CI. */
-  | { readonly outcome: "next_round" };
+  | { readonly outcome: "next_round"; readonly updatedBranch?: boolean };
 
 /**
  * Writes the parent spec of each linked issue beside the review worktree. A parent spec is too long
@@ -333,15 +389,17 @@ function writeParentSpecsForReview(
  * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
  * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
  * time, and updates the branch and re-runs its checks when the base gained commits they never ran
- * against. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
+ * against. Version 6 keeps its turn to merge while those checks run, so no other PR merges in between
+ * and makes them stale again. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
  * so a check read its journal never recorded would run live, and could start a fix agent ahead of
  * the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 = 5) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 = 6) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
   const guardBase = version >= 5;
+  const holdMergeTurn = version >= 6;
   const {
     workflow,
     step,
@@ -647,7 +705,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       const linkedIssuesInfo = yield* step(
         "load-linked-issues",
         { returns: LinkedIssuesInfoSchema },
-        loadLinkedIssuesForReview(policy, linkedNumbers),
+        loadLinkedIssuesForReview(policy, linkedNumbers, pr),
       );
       let linkedIssueContext =
         typeof linkedIssuesInfo === "string" ? linkedIssuesInfo : linkedIssuesInfo.context;
@@ -1017,7 +1075,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const refreshedIssues = yield* step(
             `reload-linked-issues-${round}`,
             { returns: LinkedIssuesInfoSchema },
-            loadLinkedIssuesForReview(policy, linkedNumbers),
+            loadLinkedIssuesForReview(policy, linkedNumbers, pr),
           );
           linkedIssueContext =
             typeof refreshedIssues === "string" ? refreshedIssues : refreshedIssues.context;
@@ -1997,7 +2055,67 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 };
               }
               maxTotalLoops++;
-              return { outcome: "next_round" } satisfies MergeResult;
+              return { outcome: "next_round", updatedBranch: true } satisfies MergeResult;
+            });
+          const mergeOptions = { retry: { times: 2, schedule: Schedule.exponential("5 seconds") } };
+          const guardedMerge = (stepName: string, headSha: string, overridden: ReadonlyArray<string>) =>
+            step.try(
+              stepName,
+              { ...mergeOptions, returns: Schema.NullOr(MergeBlockerSchema) },
+              Effect.gen(function* () {
+                const checks = yield* getHeadChecks(policy.repo, pr.number);
+                let blocker = findMergeBlocker(checks, overridden);
+                if (!blocker && guardBase) {
+                  const untested = yield* findUntestedBaseFiles(policy, pr, headSha);
+                  if (untested.length > 0) blocker = { kind: "stale_base", names: untested.slice(0, 20) };
+                }
+                if (!blocker) {
+                  yield* mergePrAtHead(policy.repo, pr.number, headSha);
+                  return null;
+                }
+                // An earlier try can have merged and still errored; that merge needs its cleanup.
+                return (yield* getPrState(policy.repo, pr.number)) === "MERGED" ? null : blocker;
+              }),
+            );
+          /**
+           * Checks and merges the head a base update just made, while the run still holds the repo's
+           * merge turn. Returns false for anything but the patch this round reviewed with passing
+           * checks: the next round then takes the head through every gate, without the turn.
+           */
+          const mergeUpdatedHead = (stepName: string) =>
+            Effect.gen(function* () {
+              const settled = yield* recoverAbandonedChecks(
+                `turn-${stepName}`,
+                yield* settleChecks(`turn-${stepName}`, true),
+              );
+              const { standing } = settled;
+              if (standing.state !== "open" || standing.mergeability === "conflicting" || isCiFailing(settled)) {
+                return false;
+              }
+              const updated = yield* step(
+                `inspect-diff-turn-${stepName}`,
+                { returns: DiffInspectionSchema },
+                Effect.gen(function* () {
+                  return yield* inspectPrDiff(policy, yield* viewPr(policy.repo, pr.number));
+                }),
+              );
+              const samePatch =
+                inspection.patchId !== "" &&
+                updated.patchId === inspection.patchId &&
+                // The base can change what these say about the same patch.
+                JSON.stringify([updated.protectedFiles, updated.hardFloorReasons]) ===
+                  JSON.stringify([inspection.protectedFiles, inspection.hardFloorReasons]);
+              if (!samePatch) return false;
+              const merged = yield* guardedMerge(`${stepName}-updated`, updated.headSha, []);
+              if (merged.outcome === "done") return merged.value === null;
+              // The merge can land and still report an error.
+              return yield* step(
+                `verify-after-${stepName}-updated`,
+                { returns: Schema.Boolean },
+                Effect.gen(function* () {
+                  return (yield* getPrState(policy.repo, pr.number)) === "MERGED";
+                }),
+              );
             });
           /**
            * The only way this round merges. The checks are read inside the merging step, so every
@@ -2009,38 +2127,43 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             updateGranted = false,
           ): T3WorkflowTypes.Effect<MergeResult> =>
             Effect.gen(function* () {
-              const options = { retry: { times: 2, schedule: Schedule.exponential("5 seconds") } };
-              const merge = mergePrAtHead(policy.repo, pr.number, inspection.headSha);
+              if (holdMergeTurn) {
+                return yield* within(
+                  `merge:${policy.id}`,
+                  { limit: 1 },
+                  Effect.gen(function* () {
+                    const result = yield* attemptMergeOnce(stepName, updateGranted);
+                    if (result.outcome !== "next_round" || !result.updatedBranch) return result;
+                    return (yield* mergeUpdatedHead(stepName))
+                      ? ({ outcome: "merged" } satisfies MergeResult)
+                      : result;
+                  }),
+                );
+              }
+              return yield* attemptMergeOnce(stepName, updateGranted);
+            });
+          const attemptMergeOnce = (
+            stepName: string,
+            updateGranted: boolean,
+          ): T3WorkflowTypes.Effect<MergeResult> =>
+            Effect.gen(function* () {
               if (!guardMerges) {
-                const unguarded = yield* step.try(stepName, { ...options, returns: Schema.Void }, merge);
+                const unguarded = yield* step.try(
+                  stepName,
+                  { ...mergeOptions, returns: Schema.Void },
+                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
+                );
                 return (
                   unguarded.outcome === "done"
                     ? { outcome: "merged" }
                     : { outcome: "refused", reason: unguarded.reason }
                 ) satisfies MergeResult;
               }
-              const mergeStep = step.try(
-                stepName,
-                { ...options, returns: Schema.NullOr(MergeBlockerSchema) },
-                Effect.gen(function* () {
-                  const checks = yield* getHeadChecks(policy.repo, pr.number);
-                  let blocker = findMergeBlocker(checks, overriddenChecks);
-                  if (!blocker && guardBase) {
-                    const untested = yield* findUntestedBaseFiles(policy, pr, inspection.headSha);
-                    if (untested.length > 0) blocker = { kind: "stale_base", names: untested.slice(0, 20) };
-                  }
-                  if (!blocker) {
-                    yield* merge;
-                    return null;
-                  }
-                  // An earlier try can have merged and still errored; that merge needs its cleanup.
-                  return (yield* getPrState(policy.repo, pr.number)) === "MERGED" ? null : blocker;
-                }),
-              );
+              const mergeStep = guardedMerge(stepName, inspection.headSha, overriddenChecks);
               // One merge at a time per repo, from the base check through the merge, or two green PRs
-              // could both pass the check. T3 gives the place back when the step ends or the run pauses
-              // or stops, and nothing in here waits for CI or a person.
-              const attempt = yield* guardBase
+              // could both pass the check. T3 gives the place back when its body ends or the run pauses or
+              // stops. Version 6 already holds the place here, and never while waiting for a person.
+              const attempt = yield* guardBase && !holdMergeTurn
                 ? within(`merge:${policy.id}`, { limit: 1 }, mergeStep)
                 : mergeStep;
               if (attempt.outcome === "failed") {

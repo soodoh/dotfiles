@@ -533,9 +533,14 @@ function formatOwnerCommentSections(
 export function formatLinkedIssueContext(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
-  options?: { readonly maxCommentChars?: number },
+  options?: {
+    readonly maxCommentChars?: number;
+    /** The PR body links the issue without a closing keyword. */
+    readonly referenced?: boolean;
+  },
 ): string {
-  const header = `#### #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
+  const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
+  const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
   return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
 }
 
@@ -599,6 +604,7 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
 - \`verdict: "human"\` when a genuine human decision, irreversible or policy exception, or a dependency change that no fix can adopt requires operator review. A breaking dependency change that code or config changes can adopt is blocking findings, not \`"human"\`. With \`human\`, set \`humanReason\` (\`product_decision\`, \`breaking_public_contract\`, \`security_or_trust_boundary\`, \`irreversible_data_change\`, \`spec_conflict\`, or \`dependency_major_breaking\`; use \`spec_conflict\` when none fits) and \`recommendedOption\`: the option you recommend, stated so the owner can approve it as written.
 - Owner decisions in Linked Issue Context are settled; never re-raise them.
 - Worked examples in the spec are binding.
+- A term or file that an unmerged dependency (listed in Linked Issue Context) defines is a merge-order note, not a blocking finding.
 - \`verdict: "incomplete"\` with \`gaps\` (what went unreviewed and why) when you could not cover the whole diff: a sub-agent failed or never reported, a tool was missing, or the diff was too large. Never return \`"human"\` for incomplete coverage; the workflow re-runs the review.
 - Merge policy, author trust, CODEOWNERS, and privileged workflow YAML are enforced deterministically: never return \`"human"\` merely because a path is elevated. You must still flag credential or permission risk in code those workflows execute (scripts, tasks, local actions).`;
 
@@ -750,6 +756,23 @@ ${lines.join("\n")}${scopeNote}`;
 const STALE_DESCRIPTION_NOTE =
   "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
+/** Review shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
+const PNG_REVIEW_TOOLS = `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
+- For many PNGs, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file first, because tiling mixed sizes drops images, and prints each tile's number (from 0, left to right, then top to bottom):
+\`\`\`sh
+T=$(mktemp -d); i=0
+for f in <dir>/*.png; do
+  ffmpeg -v error -nostdin -i "$f" -vf 'scale=480:480:force_original_aspect_ratio=decrease,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
+    { echo "$i $f"; i=$((i+1)); }
+done
+ffmpeg -v error -nostdin -i "$T/%03d.png" -vf tile=5x4 "$T/sheet-%d.png"
+ls "$T"/sheet-*.png
+\`\`\`
+- Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.`;
+
+const REFERENCED_ISSUE_NOTE =
+  "When the PR closes an issue, that issue's brief is the contract. An issue marked 'referenced (not closed by this PR)' is background: its unmet criteria are not findings unless the PR says it delivers or records that issue.";
+
 export function buildReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -763,6 +786,8 @@ export function buildReviewBrief(
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
   const elevatedSection = buildElevatedPathsSection(extras.elevatedFiles ?? []);
+  // The context can hold only unmerged dependencies, which are no spec.
+  const hasLinkedIssue = /^#### #\d+: /m.test(linkedIssueContext);
   const historySection = buildReviewHistorySection(
     pr.baseRefName,
     extras.history,
@@ -788,6 +813,7 @@ Follow the base branch's \`code-review\` skill (see Review Rubric) to review thi
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or the base-branch \`${REVIEW_DIFF_SCRIPT}\`, see Review Rubric) against the base-branch repository standards and ticket requirements.
 - When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
+- ${REFERENCED_ISSUE_NOTE}
 
 ${REVIEW_SEVERITY_RUBRIC}${elevatedSection}${historySection}
 
@@ -806,7 +832,9 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect this PR is responsible for (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
 - A visual defect that predates this PR is blocking only when this PR worsens it or its ticket asks for it to be fixed. Otherwise it is advisory, even when a new baseline shows it and whether or not the PR description mentions it${keepsFollowUps ? "; also return it in \`newIssues\`, or in \`followUps\` when an open ticket covers it" : ""}. To tell, compare the base reference image, or when the PR adds the first one, check whether the code that renders the defect is the same on \`origin/${pr.baseRefName}\`. This rule takes precedence over the severity rubric above.
-- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.
+- Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
+  changedFiles.some((f) => f.endsWith(".png")) ? `\n${PNG_REVIEW_TOOLS}` : ""
+}
 ${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
@@ -816,7 +844,7 @@ Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
 ### PR Description
-${linkedIssueContext ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
+${hasLinkedIssue ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
 }
 
 /**
@@ -940,7 +968,7 @@ function buildOwnerDecisionsSection(context: {
   return `
 
 ### Spec and Owner Decisions
-The reviewer grades against this context. Owner decisions here are settled: follow them, and never undo one to satisfy a finding (dispute the finding instead).
+The reviewer grades against this context. Owner decisions here are settled: follow them, and never undo one to satisfy a finding (dispute the finding instead).${context.linkedIssueContext ? ` ${REFERENCED_ISSUE_NOTE}` : ""}
 
 ${parts.join("\n\n")}`;
 }
