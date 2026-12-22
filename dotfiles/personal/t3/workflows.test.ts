@@ -5621,7 +5621,8 @@ process.stdout.write("{}\\n");
           state.comments.push({ issueNumber: Number(/\/pull\/(\d+)/.exec(ref.url)?.[1] ?? 0), body });
           writeGh(state);
         }),
-      // Like GitHub, update-branch merges the base into the PR's branch, and leaves a current one alone.
+      // Like T3 on GitHub, update-branch merges the base into the PR's branch, and is refused on a
+      // branch that is already current.
       act: (ref: { url: string }, action: string) =>
         wrapAsync(async () => {
           assert.equal(action, "update-branch");
@@ -5630,12 +5631,14 @@ process.stdout.write("{}\\n");
           const clone = fs.mkdtempSync(path.join(tmpDir, "update-branch-"));
           git(["clone", "-q", originDir, clone]);
           git(["-C", clone, "checkout", "-q", headRefName]);
+          const rev = (ref: string) =>
+            execFileSync("git", ["-C", clone, "rev-parse", ref], { encoding: "utf8" }).trim();
+          const before = rev("HEAD");
           git(["-C", clone, "merge", "-q", "--no-edit", "origin/main"]);
+          if (rev("HEAD") === before) throw new Error("Could not update-branch the pull request");
           git(["-C", clone, "push", "-q", "origin", headRefName, `HEAD:refs/pull/${number}/head`]);
           const state = readGh();
-          state.prs![number]!.headRefOid = execFileSync("git", ["-C", clone, "rev-parse", "HEAD"], {
-            encoding: "utf8",
-          }).trim();
+          state.prs![number]!.headRefOid = rev("HEAD");
           writeGh(state);
         }),
     },
@@ -9873,12 +9876,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly checks?: NonNullable<FakeGhState["prChecks"]>[string];
       readonly checksAfterUpdate?: NonNullable<FakeGhState["prChecks"]>[string];
       readonly mergeRefusals?: FakeGhState["mergeRefusals"];
+      /** Restarts the run as if the server died after the branch update but before its step was journaled. */
+      readonly interruptUpdate?: boolean;
       readonly after?: (repo: Repo, heads: ReadonlyArray<string>) => void;
     }) => {
       const agents: string[] = [];
       const heads: string[] = [];
       const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
       let turns = 0;
+      let interrupting = scenario.interruptUpdate === true;
       let repo!: Repo;
       let result!: { outcome: string; heads: string[]; mergedHeads: string[]; merged: boolean };
       const origSetTimeout = globalThis.setTimeout;
@@ -9891,6 +9897,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             onPrWait: (readGh, writeGh) => {
               const head = readGh().prs!["650"]!.headRefOid;
               if (!heads.includes(head)) heads.push(head);
+              if (interrupting && heads.length > 1) throw new Error("server restarted");
               if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate);
               return { state: "open", checks: "passing", mergeability: "mergeable" };
             },
@@ -9919,11 +9926,23 @@ describe("t3 workflows PR review convergence and budgets", () => {
             repo = prRepo(readGh, writeGh);
             scenario.before?.(repo);
             repo.publishPrHead();
-            const run = await runWorkflow(
-              registerPrLifecycleWorkflow({}, scenario.version),
-              { repo: "soodoh/openbudget", prNumber: 650 },
-              "run-1",
-            );
+            const journal = new Map<string, unknown>();
+            const start = () =>
+              runWorkflow(
+                registerPrLifecycleWorkflow({}, scenario.version),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+                { journal, pauseOnThrow: true },
+              );
+            if (interrupting) {
+              await assert.rejects(start(), /server restarted/);
+              const names = [...journal.keys()];
+              const update = names.indexOf("step.try:update-branch-merge-pr-1");
+              assert.ok(update >= 0, names.join(","));
+              for (const name of names.slice(update)) journal.delete(name);
+              interrupting = false;
+            }
+            const run = await start();
             const mergeCalls = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge");
             result = {
               outcome: run.outcome === "completed" ? "completed" : run.reason,
@@ -10057,6 +10076,20 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.equal(run.outcome, "completed");
       assert.deepEqual(run.askNames, ["approve-merge-1"]);
       assert.deepEqual(run.agents, ["review-1"]);
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+    });
+
+    it("picks up a branch update that a restart cut off, with the owner's approval intact", async () => {
+      const run = await drive({
+        verdict: "human",
+        interruptUpdate: true,
+        answer: (_ask, repo) => {
+          repo.advanceMain("src/ledger.ts");
+          return "merge";
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.askNames, ["approve-merge-1"]);
       assert.deepEqual(run.mergedHeads, [run.heads[1]]);
     });
 

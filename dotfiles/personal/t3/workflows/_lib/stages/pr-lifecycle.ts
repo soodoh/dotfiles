@@ -1861,8 +1861,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 },
                 Effect.gen(function* () {
                   yield* store.entry(baseUpdatesKey, Schema.Number).set(used);
-                  // T3 leaves a branch that is already current alone, so a repeated try is harmless.
-                  yield* pullRequests.act(prRef, "update-branch");
+                  // T3 refuses to update a current branch, so a try repeated after the update landed must
+                  // not ask again. A head someone else pushed gets its own review in the next round.
+                  const latest = yield* viewPr(policy.repo, pr.number);
+                  if (latest.headRefOid === inspection.headSha) {
+                    yield* pullRequests.act(prRef, "update-branch");
+                  }
                   const headSha = yield* waitForNewPrHead(policy.repo, pr.number, inspection.headSha);
                   yield* store.entry(activeShaKey, ActivePrShaSchema).set({ runId: run.id, headSha });
                   yield* waitForChecksRegistration();
