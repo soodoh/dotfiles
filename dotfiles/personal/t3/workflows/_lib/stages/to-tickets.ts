@@ -386,7 +386,10 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       if (!policy.milestoneGates) return null;
       const index = yield* step(
         stepName,
-        { returns: MilestoneGateIndexSchema },
+        {
+          returns: MilestoneGateIndexSchema,
+          retry: { times: 2, schedule: Schedule.exponential("5 seconds") },
+        },
         loadMilestoneGateIndex(policy.repo),
       );
       return planMilestoneGating(drafts, index);
