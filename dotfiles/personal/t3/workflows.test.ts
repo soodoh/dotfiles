@@ -7929,10 +7929,28 @@ describe("t3 workflows PR review convergence and budgets", () => {
     assert.match(second, /src\/a\.ts:9 already rounds/);
     // The reviewer diffs against the head it last saw, not just the base.
     assert.ok(second.includes(firstReviewSha.slice(0, 12)));
+  });
 
-    // Generated files must not fill the interdiff (#557): the base diff script's list applies to it too.
-    const historyWith = (baseRubric?: ReviewBriefExtras["baseRubric"]) => {
-      const brief = buildReviewBrief(policy, pr, ["src/a.ts"], "", false, pr.headRefOid, {
+  it("keeps the diff script's generated paths out of the re-review interdiff, but lists the ones that changed", () => {
+    const pr = {
+      number: 660,
+      title: "feat: totals",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/660",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/issue-1-work",
+      headRefOid: "b".repeat(40),
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const ledger = review(undefined, [finding("R1-1")], "a".repeat(40));
+    const history = (baseRubric?: ReviewBriefExtras["baseRubric"]) => {
+      const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["src/a.ts"], "", false, pr.headRefOid, {
         history: { reviewNumber: 2, ledger },
         baseRubric,
       });
@@ -7940,19 +7958,18 @@ describe("t3 workflows PR review convergence and budgets", () => {
     };
     const dir = "/wt/base-rubric";
     // Without materialized copies the script's presence is only known at review time.
-    for (const section of [historyWith({ dir, files: ["scripts/review-diff.sh"] }), historyWith()]) {
-      assert.match(section, /EXCLUDED/);
-      assert.ok(section.includes("`git diff … -- . ':(exclude)<path>'`"));
-      assert.ok(section.includes("`git show --remerge-diff --format= <merge-sha> -- . ':(exclude)<path>'`"));
-      // Excluded files that changed stay visible to the sub-agents, for both kinds of interdiff.
-      assert.ok(section.includes(`git diff --stat=200 ${firstReviewSha.slice(0, 12)} HEAD -- '<path>'`));
-      assert.ok(section.includes("git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'"));
-      assert.match(section, /for the sub-agents, so a hand-edited or unexpected snapshot is still noticed/);
-      assert.match(section, /clean merge only when that list is empty too/);
+    for (const section of [history({ dir, files: ["scripts/review-diff.sh"] }), history()]) {
+      assert.match(section, /`EXCLUDED`/);
+      assert.match(section, /`git diff [^`]*-- \. ':\(exclude\)<path>'`/);
+      assert.match(section, /`git show --remerge-diff [^`]*<merge-sha> -- \. ':\(exclude\)<path>'`/);
+      assert.match(section, /`git diff --stat=200 a{12} HEAD -- '<path>'`/);
+      assert.match(section, /`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'`/);
+      assert.match(section, /`REVIEW_DIR\/interdiff-excluded\.txt` for the sub-agents/);
+      assert.match(section, /that list is empty/);
     }
-    const noScript = historyWith({ dir, files: [] });
+    const noScript = history({ dir, files: [] });
     assert.match(noScript, /git show --remerge-diff --format= <merge-sha>/);
-    assert.doesNotMatch(noScript, /EXCLUDED|:\(exclude\)/);
+    assert.doesNotMatch(noScript, /EXCLUDED|:\(exclude\)|interdiff-excluded/);
   });
 
   const prFixture = (number: number, headRefOid: string): FakeGhPrState => ({

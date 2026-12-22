@@ -515,7 +515,7 @@ function buildReviewHistorySection(
   const prev = ledger.reviewedSha.slice(0, 12);
   const generatedNote = mayHaveDiffScript
     ? `
-- When the diff helper (see Sub-agent Review Inputs) prints \`EXCLUDED\`, keep those generated paths out of the interdiff too: add one \`':(exclude)<path>'\` per printed path to every command that writes \`interdiff.diff\`, both \`git diff … -- . ':(exclude)<path>'\` and \`git show --remerge-diff --format= <merge-sha> -- . ':(exclude)<path>'\`. Then list the excluded files that changed with \`git diff --stat=200 ${prev} HEAD -- '<path>'\` (for merge-only rounds, \`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'\`) in \`REVIEW_DIR/interdiff-excluded.txt\` for the sub-agents, so a hand-edited or unexpected snapshot is still noticed. An empty filtered diff means a clean merge only when that list is empty too.`
+- When the diff helper (see Sub-agent Review Inputs) prints \`EXCLUDED\`, keep those generated paths out of the interdiff too: add one \`':(exclude)<path>'\` per printed path to every command that writes \`interdiff.diff\`, both \`git diff … -- . ':(exclude)<path>'\` and \`git show --remerge-diff --format= <merge-sha> -- . ':(exclude)<path>'\`. Then list the excluded files that changed with \`git diff --stat=200 ${prev} HEAD -- '<path>'\` (for merge-only rounds, \`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'\`) in \`REVIEW_DIR/interdiff-excluded.txt\` for the sub-agents, so a hand-edited or unexpected snapshot is still noticed; the \`git diff\` form also lists generated files that only merged-in \`${base}\` changes touched. An empty filtered diff means a clean merge only when that list is empty too.`
     : "";
   return `
 
