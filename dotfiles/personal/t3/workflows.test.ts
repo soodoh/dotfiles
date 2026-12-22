@@ -4047,6 +4047,14 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
   mergeRefusals?: Record<string, string>;
+  /** `gh pr checks` rows per PR. */
+  prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
+  /** Actions job ids GitHub abandoned without a runner. */
+  abandonedJobs?: string[];
+  /** Workflow runs `gh run rerun` was called on. */
+  rerunRuns?: string[];
+  /** A re-run clears every merge refusal and turns the checks green, like a flake passing. */
+  clearRefusalOnRerun?: boolean;
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
   /** Issues whose label removals fail while additions still land. */
@@ -4333,6 +4341,37 @@ if (args[0] === "pr" && args[1] === "merge") {
   pr.state = "MERGED";
   pr.mergedAt = new Date().toISOString();
   save();
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "checks") {
+  save();
+  process.stdout.write(JSON.stringify((state.prChecks || {})[String(args[2])] || []));
+  process.exit(0);
+}
+
+if (args[0] === "run" && args[1] === "rerun") {
+  state.rerunRuns = [...(state.rerunRuns || []), String(args[2])];
+  if (state.clearRefusalOnRerun) {
+    delete state.mergeRefusals;
+    for (const key of Object.keys(state.prChecks || {})) {
+      state.prChecks[key] = state.prChecks[key].map((c) => ({ ...c, state: "SUCCESS", bucket: "pass" }));
+    }
+  }
+  save();
+  process.exit(0);
+}
+
+if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
+  const jobId = args[1].split("/").pop();
+  save();
+  process.stdout.write(
+    JSON.stringify(
+      (state.abandonedJobs || []).includes(jobId)
+        ? { conclusion: "cancelled", runnerName: "", stepCount: 0 }
+        : { conclusion: "failure", runnerName: "GitHub Actions 7", stepCount: 6 },
+    ),
+  );
   process.exit(0);
 }
 
@@ -7549,6 +7588,62 @@ describe("t3 workflows PR review convergence and budgets", () => {
         for (const args of mergeCalls) {
           assert.equal(args[args.indexOf("--match-head-commit") + 1], reviewedHead);
         }
+      },
+    );
+  });
+
+  it("re-runs an Actions job abandoned without a runner and merges without asking, but asks for a real failure", async () => {
+    const asks: string[] = [];
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onAsk: (name) => {
+          asks.push(name);
+          return { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        const lifecycle = registerPrLifecycleWorkflow({});
+        const run = (runId: string) =>
+          runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, runId);
+        const failMacos = (abandoned: boolean) => {
+          const state = readGh();
+          state.mergeRefusals = {
+            "650": "X Pull request soodoh/openbudget#650 is not mergeable: the base branch policy prohibits the merge.",
+          };
+          state.prChecks = {
+            "650": [
+              { name: "CI gate", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openbudget/actions/runs/77/job/91" },
+              { name: "Test (macos-latest)", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openbudget/actions/runs/77/job/88" },
+            ],
+          };
+          state.abandonedJobs = abandoned ? ["88"] : [];
+          state.clearRefusalOnRerun = true;
+          state.rerunRuns = [];
+          writeGh(state);
+        };
+
+        publishPrHead();
+        failMacos(true);
+        assert.equal((await run("run-1")).outcome, "completed");
+        assert.deepEqual(asks, []);
+        assert.deepEqual(readGh().rerunRuns, ["77"]);
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
+
+        // A job that ran and failed is a real failure: nothing is re-run and a human is asked.
+        publishPrHead("reworked feature\n");
+        failMacos(false);
+        const held = await run("run-2");
+        assert.equal(held.outcome, "stopped");
+        assert.deepEqual(asks, ["escalate-merge-1-1"]);
+        assert.deepEqual(readGh().rerunRuns, []);
       },
     );
   });

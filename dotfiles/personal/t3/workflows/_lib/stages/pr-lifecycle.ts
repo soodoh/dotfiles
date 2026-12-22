@@ -40,6 +40,7 @@ import {
   mergePrAtHead,
   prepareReviewWorktree,
   pushAndCreatePr,
+  rerunAbandonedChecks,
   tryGetIssueRelations,
   tryViewPr,
   viewIssue,
@@ -207,6 +208,9 @@ export function loadLinkedIssuesForReview(
     return { context: chunks.join("\n\n"), labels: [...labelSet] };
   });
 }
+
+/** Automatic merge retries per round after a refusal from pending or abandoned checks. */
+export const MAX_STALLED_CHECK_RETRIES = 2;
 
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store, pullRequests } =
@@ -1498,7 +1502,61 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
               // step that a resume could only fail again.
               let refusal = mergeAttempt.reason;
               let rerouteToConflictFix = false;
-              for (let attempt = 1; ; attempt++) {
+              // A refusal from checks still running, or from an Actions job GitHub abandoned without a
+              // runner, clears itself: re-run the abandoned jobs, wait for checks, and merge again
+              // before asking anyone.
+              let autoMerged = false;
+              for (let auto = 1; auto <= MAX_STALLED_CHECK_RETRIES; auto++) {
+                const stalled = yield* step(
+                  `stalled-checks-${round}-${auto}`,
+                  {
+                    returns: Schema.Struct({
+                      pending: Schema.Number,
+                      rerunRunIds: Schema.Array(Schema.String),
+                    }),
+                  },
+                  rerunAbandonedChecks(policy.repo, pr.number),
+                );
+                if (stalled.pending === 0 && stalled.rerunRunIds.length === 0) break;
+                if (stalled.rerunRunIds.length > 0) {
+                  yield* step(
+                    `stalled-checks-register-${round}-${auto}`,
+                    { returns: Schema.Void },
+                    waitForChecksRegistration(),
+                  );
+                }
+                const settled = yield* pullRequests.wait(`wait-stalled-checks-${round}-${auto}`, prRef, {
+                  until: "checks",
+                  timeout: "90 minutes",
+                });
+                if (Option.isNone(settled) || settled.value.state !== "open") break;
+                const beforeAuto = yield* step(
+                  `verify-before-merge-auto-${round}-${auto}`,
+                  { returns: PrSnapshotSchema },
+                  viewPr(policy.repo, payload.prNumber),
+                );
+                if (beforeAuto.state === "MERGED") {
+                  autoMerged = true;
+                  break;
+                }
+                if (beforeAuto.state === "CLOSED") {
+                  return yield* stop(`PR #${pr.number} was closed externally`);
+                }
+                if (beforeAuto.headRefOid !== inspection.headSha) {
+                  return yield* stopHeadMoved(beforeAuto.headRefOid, "while checks were re-run");
+                }
+                const autoRetry = yield* step.try(
+                  `merge-pr-${round}-auto-${auto}`,
+                  { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
+                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
+                );
+                if (autoRetry.outcome === "done") {
+                  autoMerged = true;
+                  break;
+                }
+                refusal = autoRetry.reason;
+              }
+              for (let attempt = 1; !autoMerged; attempt++) {
                 const decision = yield* ask(`escalate-merge-${round}-${attempt}`, {
                   kind: "escalate",
                   title: `Merge of ${policy.id}#${pr.number} was refused: ${summarizeMergeRefusal(refusal)}`,
