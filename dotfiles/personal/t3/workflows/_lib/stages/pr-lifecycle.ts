@@ -16,7 +16,13 @@ import {
   WORKFLOW_LABELS,
   REVIEW_LIMIT,
 } from "../config.ts";
-import { deliverFollowUps, type FollowUp, FollowUpsSchema, saveFollowUps } from "../follow-ups.ts";
+import {
+  deliverFollowUps,
+  type FollowUp,
+  FollowUpsSchema,
+  isAwaitingFollowUps,
+  saveFollowUps,
+} from "../follow-ups.ts";
 import {
   addPrLabelsBestEffort,
   assessHeadChecks,
@@ -1927,14 +1933,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         }
 
         // Before the unblock step, which starts the tickets these comments are for. A failure never
-        // blocks the merge's cleanup: the dispatcher delivers whatever is still pending, and only
-        // then starts those tickets.
-        const followUpDelivery = yield* step.try(
+        // blocks the merge's cleanup: the notes stay stored, which holds those tickets until the
+        // dispatcher delivers them.
+        yield* step.try(
           `post-follow-ups-${round}`,
           { returns: Schema.Array(Schema.Number) },
           deliverFollowUps(policy, pr),
         );
-        const awaitingFollowUps = followUpDelivery.outcome === "done" ? followUpDelivery.value : [];
 
         yield* step(
           `post-merge-unblock-${round}`,
@@ -2023,7 +2028,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               const unblockCandidates: GhIssueSummary[] = [];
               for (const candidate of readyIssues) {
                 if (candidate.state !== "OPEN") continue;
-                if (awaitingFollowUps.includes(candidate.number)) continue;
                 // Specs go to `to-tickets`, which isn't milestone-gated.
                 if (
                   !candidate.labels.includes(WORKFLOW_LABELS.spec) &&
@@ -2066,6 +2070,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 if (activeRuns.some((r) => isActiveStatus(r.status))) {
                   continue;
                 }
+                // Any merged PR's notes, not only this one's.
+                if (yield* isAwaitingFollowUps(policy, candidate.number)) continue;
                 yield* start(
                   nextWorkflow,
                   {

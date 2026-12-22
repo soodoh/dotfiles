@@ -17,6 +17,7 @@ import {
   loadLiveTriageState,
   viewIssueWithComments,
 } from "../github.ts";
+import { isAwaitingFollowUps } from "../follow-ups.ts";
 import { buildTriageBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import {
@@ -526,6 +527,8 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
               "chain-next-stage",
               { returns: Schema.Void },
               Effect.gen(function* () {
+                // The dispatcher starts it once the comment is there.
+                if (yield* isAwaitingFollowUps(policy, issue.number)) return;
                 yield* start(
                   nextWorkflow,
                   { repo: policy.repo, issueNumber: issue.number, reason: "triage" },

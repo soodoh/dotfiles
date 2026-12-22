@@ -32,10 +32,10 @@ interface PendingFollowUps {
 export const MAX_FOLLOW_UP_NOTE_CHARS = 1_500;
 const MAX_HANDOFF_NOTES_CHARS = 6_000;
 /**
- * One try per dispatcher poll, so about half an hour. An unknown issue number looks the same as a
- * failed lookup, so retries must end.
+ * One try per 3-minute dispatcher poll, so about half an hour. An unknown issue number looks the
+ * same as a failed lookup, so retries must end.
  */
-const MAX_FAILED_DELIVERIES = 30;
+const MAX_FAILED_DELIVERIES = 10;
 
 /** The optional `followUps` field of an agent's structured output. */
 export function FollowUpsSchema() {
@@ -92,6 +92,29 @@ function formatHandoffComment(prNumber: number, notes: PendingFollowUps["notes"]
 _Written by the agents that worked on PR #${prNumber}, for whoever picks up this ticket. This is background to verify against the current code, not an acceptance criterion or an owner decision._
 
 ${lines.join("\n")}`;
+}
+
+/**
+ * Whether a merged PR still owes this ticket its comment, so nothing may start the ticket yet. Posts
+ * nothing: the dispatcher delivers. Call it inside a `step`, after reading the ticket's blockers: a
+ * PR that merges after this check had not unblocked the ticket when they were read.
+ */
+export function isAwaitingFollowUps(
+  policy: RepoPolicy,
+  issueNumber: number,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const waiting = yield* T3.store.entries(pendingPrefix(policy), PendingFollowUpsSchema());
+    for (const { value: pending } of waiting) {
+      if (pending.closed || !ticketsOf(pending.notes).includes(issueNumber)) continue;
+      const pr = yield* tryViewPr(policy.repo, pending.prNumber);
+      // A PR that cannot be read may have merged.
+      if (!pr) return true;
+      // A PR never comments on the tickets it closes itself.
+      if (pr.state === "MERGED" && !extractWorkflowPrIssueNumbers(pr).includes(issueNumber)) return true;
+    }
+    return false;
+  });
 }
 
 /** Adds an agent's follow-ups to the ones waiting for this PR to merge. Must be called inside a `step`. */

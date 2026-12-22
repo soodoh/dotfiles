@@ -9537,6 +9537,50 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    it("starts no ticket that another merged PR still owes a comment, whichever path would start it", async () => {
+      await withFakeWorkflowHarness(
+        ghWith([ticket(177, { labels: ["ready-for-agent"] }), ticket(179, { labels: ["ready-for-agent"] })], {
+          // Merged after its lifecycle run stopped, so its note is still waiting.
+          "600": { ...prFixture(600, "sha-600"), state: "MERGED", body: "Closes #176", headRefName: "t3/issue-176-work" },
+          "601": { ...prFixture(601, "sha-601"), body: "Closes #178", headRefName: "t3/issue-178-work" },
+        }),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: () => passingReview(),
+        },
+        async ({ readGh, writeGh, storeMap, startedRuns, runWorkflow }) => {
+          const waiting = (prNumber: number, issueNumber: number) =>
+            storeMap.set(`pr-follow-ups/openbudget/${prNumber}`, {
+              prNumber,
+              notes: [{ issueNumber, note: `For ${issueNumber}.`, stage: "review" }],
+              failedDeliveries: 0,
+              closed: false,
+            });
+          waiting(600, 177);
+          // #601 is still open, so its note holds nothing back.
+          waiting(601, 179);
+          const registry: WorkflowRegistry = { implement: { name: "implement", version: 1 } };
+          const startedIssues = () =>
+            startedRuns.splice(0).map((r) => (r.payload as { issueNumber: number }).issueNumber);
+
+          prRepo(readGh, writeGh).publishPrHead();
+          const res = await runWorkflow(registerPrLifecycleWorkflow(registry), { repo, prNumber: 650 }, "run-1");
+          assert.equal(res.outcome, "completed");
+          assert.deepEqual(startedIssues(), [179]);
+
+          await withOnlyRepoEnabled("openbudget", () =>
+            runWorkflow(registerSweepWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+          );
+          assert.deepEqual(startedIssues(), [179]);
+          assert.equal(handoffs(readGh()).length, 0);
+
+          await dispatch(runWorkflow, { ...registry, prLifecycle: { name: "pr-lifecycle", version: 3 } });
+          assert.deepEqual(handoffs(readGh()).map((c) => c.issueNumber), [177]);
+          assert.ok(startedIssues().includes(177));
+        },
+      );
+    });
+
     it("does not relay follow-ups from a review of an external author's PR", async () => {
       await withFakeWorkflowHarness(
         ghWith([ticket(177)]),

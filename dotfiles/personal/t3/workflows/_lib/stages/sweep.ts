@@ -5,6 +5,7 @@ import {
   isTrustedPrAuthor,
   WORKFLOW_LABELS,
 } from "../config.ts";
+import { isAwaitingFollowUps } from "../follow-ups.ts";
 import {
   findOpenPrForIssue,
   listOpenIssues,
@@ -82,6 +83,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
               const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
               if (existingPr) continue;
+              if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
 
               const isSpec = issue.labels.includes(WORKFLOW_LABELS.spec);
               if (isSpec) {

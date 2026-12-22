@@ -323,7 +323,7 @@ function laterCommentsOmittedNotice(ghCommentsCmd: string): string {
 }
 
 // Room for roughly one short follow-up comment (header plus a line of text) beyond the omission notice.
-const MIN_FOLLOW_UP_COMMENT_CHARS = 140;
+const MIN_LATER_COMMENT_CHARS = 140;
 
 function renderCommentsWithinBudget(
   comments: ReadonlyArray<GhComment>,
@@ -482,19 +482,19 @@ function formatOwnerCommentSections(
       : "";
   const sections = [`##### Triage Agent Brief\n${supersededNote}${boundedBrief}`];
 
-  const followUps = relevantComments.slice(latestBriefIdx + 1);
-  if (followUps.length > 0) {
+  const laterComments = relevantComments.slice(latestBriefIdx + 1);
+  if (laterComments.length > 0) {
     const remainingBudget = maxCommentChars - boundedBrief.length;
-    const minFollowUpBudget =
-      earlierCommentsOmittedNotice(ghCommentsCmd).length + MIN_FOLLOW_UP_COMMENT_CHARS;
-    if (remainingBudget >= minFollowUpBudget) {
-      const renderedFollowUps = renderCommentsWithinBudget(
-        followUps,
+    const minLaterBudget =
+      earlierCommentsOmittedNotice(ghCommentsCmd).length + MIN_LATER_COMMENT_CHARS;
+    if (remainingBudget >= minLaterBudget) {
+      const renderedLater = renderCommentsWithinBudget(
+        laterComments,
         remainingBudget,
         ghCommentsCmd,
         "newest",
       );
-      sections.push(`##### Follow-up Issue Comments\n${renderedFollowUps}`);
+      sections.push(`##### Follow-up Issue Comments\n${renderedLater}`);
     } else {
       sections.push(
         `##### Follow-up Issue Comments\n_(Follow-up issue comments omitted to fit prompt budget; run \`${ghCommentsCmd}\` for full thread.)_`,
