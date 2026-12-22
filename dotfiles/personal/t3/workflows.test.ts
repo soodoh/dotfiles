@@ -112,7 +112,9 @@ import {
   buildChildTicketLabels,
   extractParentSpecNumber,
   findDuplicateDrafts,
+  findOpenExternalBlockers,
   findOpenSpecChildren,
+  formatBlockedByPreview,
   formatChildTicketBody,
   orderDraftTickets,
   registerToTicketsWorkflow,
@@ -1627,6 +1629,79 @@ process.stdout.write(JSON.stringify(payloads[num]));
       [52, 55],
     );
   });
+
+  it("wires validated external #N blockers alongside intra-spec ones", () => {
+    const idMap = new Map<string, number>([
+      ["T1", 346],
+      ["T2", 347],
+    ]);
+    // `blockedBy: ["T1", "#173"]` blocks on both the created T1 and the existing #173.
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["T1", "#173"],
+        externalBlockers: [173],
+        idMap,
+        parentNumber: 56,
+        childNumber: 347,
+        parentOpenBlockers: [52],
+      }),
+      [346, 173],
+    );
+    // An external blocker alone does not suppress blockers inherited from the parent spec.
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["#173"],
+        externalBlockers: [173],
+        idMap,
+        parentNumber: 56,
+        childNumber: 346,
+        parentOpenBlockers: [52, 173],
+      }),
+      [52, 173],
+    );
+    // Self and parent references never become edges, even if they reach the resolver.
+    assert.deepEqual(
+      resolveChildTicketBlockers({
+        ticketBlockedBy: ["#56", "#347", "#173"],
+        externalBlockers: [56, 347, 173, 173],
+        idMap,
+        parentNumber: 56,
+        childNumber: 347,
+        parentOpenBlockers: [],
+      }),
+      [173],
+    );
+  });
+
+  it("keeps only open, non-parent #N references as external blockers", () => {
+    const open = [
+      { number: 173, title: "Upstream", milestone: "M1 Walking skeleton" },
+      { number: 56, title: "Parent spec" },
+      { number: 90, title: "Other" },
+    ];
+    const found = findOpenExternalBlockers(
+      [
+        { draftId: "T1", blockedBy: ["#173", "#56"] },
+        // #200 is closed or unknown (absent from the open list); T9 is a draft ID, not a ref.
+        { draftId: "T2", blockedBy: ["T1", "#200", "#173", "#90", "173", "#0"] },
+      ],
+      open,
+      56,
+    );
+    assert.deepEqual(
+      found.map((i) => i.number),
+      [173, 90],
+    );
+    assert.equal(found[0]?.milestone, "M1 Walking skeleton");
+  });
+
+  it("flags #N references that will be ignored in the approval preview", () => {
+    assert.equal(formatBlockedByPreview(["T1", "#173"], new Set([173])), "T1, #173");
+    assert.equal(
+      formatBlockedByPreview(["T1", "#200"], new Set([173])),
+      "T1, #200 (ignored: not an open issue)",
+    );
+  });
 });
 
 describe("to-tickets milestone gating", () => {
@@ -1706,6 +1781,39 @@ describe("to-tickets milestone gating", () => {
     assert.match(plan.errors.join("\n"), /T3 has no `M<n>` milestone/);
     assert.match(plan.errors.join("\n"), /T4 names M4, but the repo has no milestone titled M4/);
     assert.match(plan.errors.join("\n"), /T1 \(M1\) is blocked by T2 \(M2\), a later milestone/);
+  });
+});
+
+describe("to-tickets external blockers vs milestone gates", () => {
+  const index = {
+    milestones: ["M1 Walking skeleton", "M2 Local daily driver", "M3 Remote daily driver"],
+    gates: [],
+  };
+
+  it("refuses an external blocker in a later milestone, which would deadlock on the gates", () => {
+    const plan = planMilestoneGating(
+      [
+        { draftId: "T1", blockedBy: ["#173", "#174", "#175"], milestone: "M2" },
+        { draftId: "T2", blockedBy: ["#999"], milestone: "M1" },
+      ],
+      index,
+      [
+        { number: 173, milestone: "M3 Remote daily driver" },
+        { number: 174, milestone: "M1 Walking skeleton" },
+        { number: 175 },
+      ],
+    );
+    assert.ok(!plan.ok);
+    assert.deepEqual(plan.errors, ["T1 (M2) is blocked by #173 (M3), a later milestone"]);
+  });
+
+  it("accepts external blockers from the same or an earlier milestone", () => {
+    const plan = planMilestoneGating(
+      [{ draftId: "T1", blockedBy: ["#173"], milestone: "M2" }],
+      index,
+      [{ number: 173, milestone: "M2 Local daily driver" }],
+    );
+    assert.ok(plan.ok);
   });
 });
 
@@ -1916,6 +2024,8 @@ describe("t3 workflows duplicate-ticket guards", () => {
     const spec = { ...issue(419, "Spec", "body"), comments: [] };
     const planBrief = buildToTicketsPlanBrief(policy, spec, [{ number: 421, title: "Slice 1" }]);
     assert.match(planBrief, /- #421: Slice 1/);
+    assert.match(planBrief, /blockedBy: \["T1", "#173"\]/);
+    assert.match(planBrief, /already exists in `soodoh\/openbudget`/);
 
     const triageBrief = buildTriageBrief(policy, { ...issue(426, "Slice 1 dup", "x"), comments: [] }, true, {
       siblings: [{ number: 421, title: "Slice 1" }],
