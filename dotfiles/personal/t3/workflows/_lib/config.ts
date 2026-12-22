@@ -76,6 +76,12 @@ export interface AttemptBudgets {
  */
 export const REPO_WORK_LIMIT = 5;
 
+/**
+ * No new agent starts while the worktrees' disk has less free space than this. A full disk cuts off
+ * every running agent, and one Rust worktree's build output alone can grow by about 3 GB.
+ */
+export const MIN_FREE_DISK_BYTES = 10 * 1024 ** 3;
+
 /** PR reviews running at once, across every repo. */
 export const REVIEW_LIMIT = 6;
 

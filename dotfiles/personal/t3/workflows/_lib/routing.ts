@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { MIN_FREE_DISK_BYTES } from "./config.ts";
 import { runCommandAsync } from "./exec.ts";
+import { resolveT3WorktreesRootDir } from "./worktree.ts";
 
 export type ModelTier = "standard" | "strong";
 export const PROVIDER_ROUTE_IDS = ["claudeAgent", "antigravity", "antigravityClaude"] as const;
@@ -59,6 +61,7 @@ export const QUOTA_LONG_HORIZON_MS = 6 * 60 * 60_000;
 export const QUOTA_UNKNOWN_RESET_WAIT_MS = 15 * 60_000;
 export const QUOTA_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 export const MAX_QUOTA_WAIT_ROUNDS = 200;
+export const LOW_DISK_WAIT_MS = 10 * 60_000;
 
 /**
  * Routes across two personal subscriptions and three quota pools:
@@ -749,6 +752,32 @@ async function readAllUsageAsync(nowMs: number): Promise<ProviderUsageReading[]>
   return [...anthropic, ...antigravity].filter((reading) => active.has(reading.providerKey));
 }
 
+/** Free bytes on the worktrees' disk, or `null` when it can't be read. */
+function readFreeWorktreeDiskBytes(): number | null {
+  try {
+    const stats = fs.statfsSync(resolveT3WorktreesRootDir());
+    return stats.bavail * stats.bsize;
+  } catch {
+    return null;
+  }
+}
+
+/** Turns an available route into a wait while the disk is low. An unreadable disk doesn't hold agents. */
+export function holdRouteOnLowDisk(
+  check: RouteCheckResult,
+  freeBytes: number | null,
+): RouteCheckResult {
+  if (check.primary === null || freeBytes === null || freeBytes >= MIN_FREE_DISK_BYTES) return check;
+  const freeGb = (freeBytes / 1024 ** 3).toFixed(1);
+  return {
+    primary: null,
+    fallback: null,
+    readings: check.readings,
+    waitMs: LOW_DISK_WAIT_MS,
+    waitReason: `Only ${freeGb} GB free on the worktrees' disk; waiting for ${MIN_FREE_DISK_BYTES / 1024 ** 3} GB`,
+  };
+}
+
 export function checkRouteForStage(
   tier: ModelTier,
   seed: string,
@@ -758,7 +787,7 @@ export function checkRouteForStage(
     try: async () => {
       const nowMs = Date.now();
       const readings = await readAllUsageAsync(nowMs);
-      return evaluateRouteAvailability(
+      const check = evaluateRouteAvailability(
         tier,
         readings,
         seed,
@@ -767,6 +796,7 @@ export function checkRouteForStage(
         MAX_USAGE_PERCENT,
         ACTIVE_ROUTES,
       );
+      return holdRouteOnLowDisk(check, readFreeWorktreeDiskBytes());
     },
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
   });
