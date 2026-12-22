@@ -49,7 +49,11 @@ export interface RouteCheckResult {
   readonly waitReason?: string;
 }
 
-export const MAX_USAGE_PERCENT = 90;
+/**
+ * Agents start until a quota pool reads this full, then wait for its reset. Temporarily 100 at the
+ * owner's request, to use the whole Claude subscription; set back to 90 to keep a reserve.
+ */
+export const MAX_USAGE_PERCENT = 100;
 export const MAX_SNAPSHOT_AGE_MS = 30 * 60_000;
 export const QUOTA_RESET_BUFFER_MS = 60_000;
 export const QUOTA_MIN_WAIT_MS = 60_000;

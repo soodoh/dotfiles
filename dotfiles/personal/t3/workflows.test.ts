@@ -2464,7 +2464,7 @@ describe("t3 workflows routing & usage caps", () => {
             {
               name: "Claude and GPT models",
               buckets: [
-                { id: "cg-5h", remaining_fraction: 0.04, reset_time: new Date(claudeReset).toISOString() },
+                { id: "cg-5h", remaining_fraction: 0, reset_time: new Date(claudeReset).toISOString() },
                 { id: "cg-weekly", remaining_fraction: 0.5 },
               ],
             },
@@ -2478,7 +2478,7 @@ describe("t3 workflows routing & usage caps", () => {
     const claudePool = parseAgyUsageJson(agyGroups, nowMs, "antigravity-claude");
     assert.deepEqual(
       [claudePool.providerKey, claudePool.status, claudePool.usedPercent, claudePool.resetAtMs],
-      ["antigravity-claude", "exhausted", 96, claudeReset],
+      ["antigravity-claude", "exhausted", 100, claudeReset],
     );
 
     // An account whose agy usage has no Claude/GPT group is not mistaken for its Gemini pool.
@@ -2551,7 +2551,7 @@ describe("t3 workflows routing & usage caps", () => {
                   id: "seven_day",
                   kind: "weekly",
                   scoped: false,
-                  usedPercent: 99.0,
+                  usedPercent: 100,
                   resetAt: nowMs + 86_400_000,
                 },
                 {
@@ -2569,7 +2569,7 @@ describe("t3 workflows routing & usage caps", () => {
     });
     const cliProxyParsed = parseAiUsageSnapshot(cliProxySnap, nowMs, "anthropic")!;
     assert.equal(cliProxyParsed.status, "exhausted");
-    assert.equal(cliProxyParsed.usedPercent, 99);
+    assert.equal(cliProxyParsed.usedPercent, 100);
 
     // Expired windows are ignored; empty accounts yield unknown rather than ok.
     const expiredWindowSnap = JSON.stringify({
@@ -2617,7 +2617,7 @@ describe("t3 workflows routing & usage caps", () => {
     const fiveHourReset = nowMs + 12 * 60_000;
     const weeklyReset = nowMs + 3 * 86_400_000;
 
-    // Only the 5-hour window is >= 90%, so resetAtMs tracks the 5-hour reset (not the 3-day weekly reset).
+    // Only the 5-hour window is used up, so resetAtMs tracks the 5-hour reset (not the 3-day weekly reset).
     const fiveHourExhausted = JSON.stringify({
       generatedAt: nowMs - 5_000,
       providers: [
@@ -2628,7 +2628,7 @@ describe("t3 workflows routing & usage caps", () => {
             {
               id: "acct-1",
               windows: [
-                { id: "five_hour", scoped: false, usedPercent: 95, resetAt: fiveHourReset },
+                { id: "five_hour", scoped: false, usedPercent: 100, resetAt: fiveHourReset },
                 { id: "seven_day", scoped: false, usedPercent: 40, resetAt: weeklyReset },
               ],
             },
@@ -2640,7 +2640,7 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(parsed5h.status, "exhausted");
     assert.equal(parsed5h.resetAtMs, fiveHourReset);
 
-    // When both 5-hour and weekly are >= 90%, account remains blocked until BOTH reset (max).
+    // When both 5-hour and weekly are used up, the account remains blocked until BOTH reset (max).
     // Across multiple accounts, capacity returns as soon as the earliest account resets (min).
     const multiAccount = JSON.stringify({
       generatedAt: nowMs - 5_000,
@@ -2652,8 +2652,8 @@ describe("t3 workflows routing & usage caps", () => {
             {
               id: "acct-1",
               windows: [
-                { id: "five_hour", scoped: false, usedPercent: 95, resetAt: fiveHourReset },
-                { id: "seven_day", scoped: false, usedPercent: 93, resetAt: weeklyReset },
+                { id: "five_hour", scoped: false, usedPercent: 100, resetAt: fiveHourReset },
+                { id: "seven_day", scoped: false, usedPercent: 100, resetAt: weeklyReset },
               ],
             },
             {
@@ -2662,7 +2662,7 @@ describe("t3 workflows routing & usage caps", () => {
                 {
                   id: "five_hour",
                   scoped: false,
-                  usedPercent: 92,
+                  usedPercent: 100,
                   resetAt: Math.floor((nowMs + 45 * 60_000) / 1000), // epoch seconds
                 },
                 { id: "seven_day", scoped: false, usedPercent: 30, resetAt: weeklyReset },
@@ -2688,7 +2688,7 @@ describe("t3 workflows routing & usage caps", () => {
               buckets: [
                 {
                   id: "gemini-5h",
-                  remaining_fraction: 0.05,
+                  remaining_fraction: 0,
                   reset_time: new Date(nowMs + 20 * 60_000).toISOString(),
                 },
                 {
@@ -2710,7 +2710,7 @@ describe("t3 workflows routing & usage caps", () => {
     });
     const agyParsed = parseAgyUsageJson(agyExhausted, nowMs);
     assert.equal(agyParsed.status, "exhausted");
-    assert.equal(agyParsed.usedPercent, 95);
+    assert.equal(agyParsed.usedPercent, 100);
     assert.equal(agyParsed.resetAtMs, nowMs + 20 * 60_000);
 
     // Wait interval policy: exact reset + 60s buffer when <= 30m, 30m cap <= 6h, 60m cap > 6h, 15m unknown.
@@ -5764,8 +5764,8 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
         // Critical: skipped triage run's onEnd must NOT strip `agent-working` owned by `implement`!
         assert.equal(readGh().issues["363"]?.labels.includes("agent-working"), true);
 
-        // #364 sleeps on exhausted quota (95%), acquires ready-for-agent during sleep, and skips upon wake!
-        setUsagePercent(95);
+        // #364 sleeps on exhausted quota (100%), acquires ready-for-agent during sleep, and skips upon wake!
+        setUsagePercent(100);
         const quotaRaced = await runWorkflow(triage, {
           repo: "soodoh/openbudget",
           issueNumber: 364,
