@@ -472,6 +472,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     headSha: Schema.String,
     baseRubricDir: Schema.optional(Schema.String),
     baseRubricFiles: Schema.optional(Schema.Array(Schema.String)),
+    baseRubricIndex: Schema.optional(Schema.String),
   });
 
   const ReviewCiCheckSchema = Schema.Struct({
@@ -1428,7 +1429,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                         elevatedFiles,
                         baseRubric:
                           reviewWorktree.baseRubricDir && reviewWorktree.baseRubricFiles
-                            ? { dir: reviewWorktree.baseRubricDir, files: reviewWorktree.baseRubricFiles }
+                            ? {
+                                dir: reviewWorktree.baseRubricDir,
+                                files: reviewWorktree.baseRubricFiles,
+                                index: reviewWorktree.baseRubricIndex,
+                              }
                             : undefined,
                         history: { reviewNumber, ledger: ledgerBefore },
                         ciChecks,
