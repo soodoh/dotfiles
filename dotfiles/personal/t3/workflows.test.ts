@@ -8847,17 +8847,19 @@ describe("t3 workflows PR review convergence and budgets", () => {
     });
 
     describe("a failing standing with no failed check listed", () => {
+      type Rows = NonNullable<FakeGhState["prChecks"]>[string];
       /**
        * Runs PR #650 while the wait reports failing CI. `checks` is what `gh pr checks` lists then;
        * `onSleep` may change it, and returning true lets the wait's standing catch up to passing.
        */
       const drive = async (scenario: {
-        readonly checks: NonNullable<FakeGhState["prChecks"]>[string];
+        readonly checks: Rows;
         readonly onSleep?: (
           sleeps: number,
-          setChecks: (checks: NonNullable<FakeGhState["prChecks"]>[string]) => void,
+          setChecks: (checks: Rows) => void,
         ) => boolean;
-        readonly answer?: (setChecks: (checks: NonNullable<FakeGhState["prChecks"]>[string]) => void) => string;
+        readonly answer?: (setChecks: (checks: Rows) => void) => string;
+        readonly ciBudgetSpent?: boolean;
       }) => {
         const agents: string[] = [];
         const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
@@ -8871,7 +8873,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           {
             onPrWait: () => ({ state: "open", checks: standing, mergeability: "mergeable" }),
             onSleep: (_name, readGh, writeGh) => {
-              assert.ok(++sleeps <= 20, "unbounded wait");
+              assert.ok(++sleeps <= 40, "unbounded wait");
               if (scenario.onSleep?.(sleeps, (checks) => setChecks(readGh, writeGh, checks))) standing = "passing";
             },
             onAgentTry: (name) => {
@@ -8895,6 +8897,16 @@ describe("t3 workflows PR review convergence and budgets", () => {
           async ({ readGh, writeGh, storeMap, runWorkflow }) => {
             prRepo(readGh, writeGh).publishPrHead();
             setChecks(readGh, writeGh, scenario.checks);
+            if (scenario.ciBudgetSpent) {
+              storeMap.set("pr-fix-budget/openbudget/650", {
+                ciFixesUsed: 99,
+                reviewFixesUsed: 0,
+                conflictFixesUsed: 0,
+                ciGranted: 0,
+                reviewGranted: 0,
+                conflictGranted: 0,
+              });
+            }
             const result = await runWorkflow(
               registerPrLifecycleWorkflow({}),
               { repo: "soodoh/openbudget", prNumber: 650 },
@@ -8960,6 +8972,26 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(run.merges, 0);
         assert.equal(run.asks.length, 1);
         assert.match(run.asks[0]!.title, /reads as failing, but its checks could not be read/);
+      });
+
+      it("says so when checks are still running as the wait runs out", async () => {
+        const run = await drive({ checks: [pass("Lint"), queued("Test (macos-latest)")] });
+        assert.deepEqual(run.agents, []);
+        assert.match(run.asks[0]!.title, /no check has failed and some are still running/);
+      });
+
+      it("reads the checks again before spending a granted round", async () => {
+        const run = await drive({
+          checks: [failedGate],
+          ciBudgetSpent: true,
+          // The checks went green while the ask waited for the operator.
+          answer: (set) => {
+            set(green);
+            return "grant_round";
+          },
+        });
+        assert.deepEqual(run.agents, ["review-2"]);
+        assert.equal(run.outcome, "completed");
       });
 
       it("starts the CI fix once a failed check shows up", async () => {

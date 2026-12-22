@@ -245,7 +245,8 @@ type MergeResult =
 /**
  * Version 2 waits for every head check to settle before review and before merge. Version 3 also
  * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
- * starts a CI fix only once a check is listed as failed. Earlier versions stay registered until their runs finish: T3 replays a run from the top, so a check read
+ * starts a CI fix only once a check is listed as failed. Earlier versions stay registered until
+ * their runs finish: T3 replays a run from the top, so a check read
  * its journal never recorded would run live, and could start a fix agent ahead of the owner's
  * recorded answer.
  */
@@ -739,15 +740,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
         });
 
+      /** Where `settleChecks` left a head. */
+      type SettledChecks = {
+        readonly standing: T3WorkflowTypes.PullRequestStanding;
+        readonly assessment: HeadChecksAssessment;
+      };
+
       /** Whether the settled checks of an open, mergeable PR call for a CI fix. */
       const isCiFailing = (
-        {
-          standing,
-          assessment,
-        }: {
-          readonly standing: T3WorkflowTypes.PullRequestStanding;
-          readonly assessment: HeadChecksAssessment;
-        },
+        { standing, assessment }: SettledChecks,
         overridden: ReadonlyArray<string> = [],
       ) =>
         standing.state === "open" &&
@@ -763,10 +764,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        */
       const recoverAbandonedChecks = (
         label: string,
-        initial: {
-          readonly standing: T3WorkflowTypes.PullRequestStanding;
-          readonly assessment: HeadChecksAssessment;
-        },
+        initial: SettledChecks,
         overridden: ReadonlyArray<string> = [],
       ) =>
         Effect.gen(function* () {
@@ -803,33 +801,33 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           return settled;
         });
 
+      const readChecksToConfirm = (stepName: string) =>
+        step(
+          stepName,
+          { returns: Schema.Array(ReviewCiCheckSchema) },
+          getHeadChecks(policy.repo, pr.number),
+        );
+
       /**
        * The wait's standing can read failing while no check on the head has failed, as just after a
        * re-run, and a CI fix would have nothing to repair. Settles again until a failed check is
        * listed or the standing catches up. `mismatch` says what was read instead when neither
        * happens within MAX_STALLED_CHECK_RETRIES; checks still running cost no retry.
        */
-      const confirmFailedCheck = (
-        label: string,
-        initial: {
-          readonly standing: T3WorkflowTypes.PullRequestStanding;
-          readonly assessment: HeadChecksAssessment;
-        },
-      ) =>
+      const confirmFailedCheck = (label: string, initial: SettledChecks) =>
         Effect.gen(function* () {
           let settled = initial;
           let retries = 0;
           for (let poll = 0; isCiFailing(settled); poll++) {
-            const checks = yield* step(
-              `confirm-failed-checks-${label}-${poll}`,
-              { returns: Schema.Array(ReviewCiCheckSchema) },
-              getHeadChecks(policy.repo, pr.number),
-            );
+            const checks = yield* readChecksToConfirm(`confirm-failed-checks-${label}-${poll}`);
             if (failedCheckNames(checks).length > 0) break;
             const running = checks.some(isPendingCheck);
             if (running ? poll >= CHECKS_SETTLE_POLLS : retries >= MAX_STALLED_CHECK_RETRIES) {
-              const mismatch =
-                checks.length === 0 ? "its checks could not be read" : "no check failed";
+              const mismatch = running
+                ? "no check has failed and some are still running"
+                : checks.length === 0
+                  ? "its checks could not be read"
+                  : "no check failed";
               return { ...settled, mismatch };
             }
             if (!running) retries++;
@@ -1050,9 +1048,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
         // 3. Handle failing CI checks.
         if (mismatch) {
+          const problem = `reads as failing, but ${mismatch}`;
           const decision = yield* ask(`escalate-ci-unconfirmed-${round}`, {
             kind: "escalate",
-            title: `CI on ${policy.id}#${pr.number} reads as failing, but ${mismatch}`,
+            title: `CI on ${policy.id}#${pr.number} ${problem}`,
             choices: buildEscalationChoices("ci", false),
             links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
             timeout: "7 days",
@@ -1061,7 +1060,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             maxTotalLoops++;
             continue;
           }
-          return yield* stop(`CI on PR #${pr.number} reads as failing, but ${mismatch}; handed off to human`);
+          return yield* stop(`CI on PR #${pr.number} ${problem}; handed off to human`);
         }
         if (standing.checks === "failing" || checksAssessment === "failing") {
           const ciDetails = yield* step(
@@ -1087,6 +1086,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               maxCiFixes += roundsToGrant(ciFixesUsed, maxCiFixes);
               maxTotalLoops++;
               operatorNote = ciDecision.value.reason?.trim() ?? "";
+              // The ask can wait days: spend the granted round only if a check still reads failed.
+              if (confirmFailures) {
+                const latest = yield* readChecksToConfirm(`confirm-failed-checks-granted-${round}`);
+                if (failedCheckNames(latest).length === 0) {
+                  yield* saveFixBudget(`save-fix-budget-grant-${round}`);
+                  maxTotalLoops++;
+                  continue;
+                }
+              }
             } else if (ciDecision.value.choice === "retry") {
               maxTotalLoops++;
               continue;
