@@ -44,6 +44,7 @@ import {
 } from "./workflows/_lib/config.ts";
 import {
   assessHeadChecks,
+  findMergeBlocker,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
   extractClosingIssueNumbers,
@@ -1117,6 +1118,33 @@ process.exitCode = reply.exitCode;
     assert.equal(assessHeadChecks("none", [], false), "settled");
     // `gh` failing to list checks must not stall a PR the wait already reports as passing.
     assert.equal(assessHeadChecks("passing", [], true), "settled");
+  });
+
+  it("never calls a head mergeable over a failed, cancelled, unfinished or unreadable check", () => {
+    const pass = { name: "Lint", state: "SUCCESS", bucket: "pass" };
+    const fail = { name: "CI gate", state: "FAILURE", bucket: "fail" };
+    const cancel = { name: "Visual / app", state: "CANCELLED", bucket: "cancel" };
+    const pending = { name: "Test", state: "IN_PROGRESS", bucket: "pending" };
+    const skipped = { name: "Deploy", state: "SKIPPED", bucket: "skipping" };
+
+    assert.equal(findMergeBlocker([pass, skipped]), null);
+    assert.deepEqual(findMergeBlocker([pass, fail, cancel, pending]), {
+      kind: "failing",
+      names: ["CI gate", "Visual / app"],
+    });
+    assert.deepEqual(findMergeBlocker([pass, pending]), { kind: "pending", names: ["Test"] });
+    assert.deepEqual(findMergeBlocker([]), { kind: "unreadable", names: [] });
+
+    // An operator override covers the checks it named and nothing else.
+    assert.equal(findMergeBlocker([pass, fail], ["CI gate"]), null);
+    assert.deepEqual(findMergeBlocker([fail, cancel], ["CI gate"]), { kind: "failing", names: ["Visual / app"] });
+    assert.deepEqual(findMergeBlocker([fail, pending], ["CI gate"]), { kind: "pending", names: ["Test"] });
+    assert.deepEqual(findMergeBlocker([], ["CI gate"]), { kind: "unreadable", names: [] });
+
+    // The settle gate has to pass an overridden failure too, whatever the wait's standing says.
+    assert.equal(assessHeadChecks("failing", [fail, pass], false, ["CI gate"]), "settled");
+    assert.equal(assessHeadChecks("failing", [fail, pending], false, ["CI gate"]), "pending");
+    assert.equal(assessHeadChecks("failing", [fail, cancel], false, ["CI gate"]), "failing");
   });
 
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
@@ -3270,7 +3298,7 @@ describe("t3 workflows arch-review change signals & serialization", () => {
 });
 
 describe("t3 workflow loader contract", () => {
-  it("loads agent-workflows.ts under Node type-stripping and registers every workflow, keeping pr-lifecycle version 1 for old runs", async () => {
+  it("loads agent-workflows.ts under Node type-stripping and registers every workflow, keeping earlier pr-lifecycle versions for old runs", async () => {
     const registered: Array<{
       readonly name: string;
       readonly version: number;
@@ -3340,14 +3368,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 10);
-      assert.equal(mod.default.length, 10);
+      assert.equal(registered.length, 11);
+      assert.equal(mod.default.length, 11);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "retro",
@@ -3359,8 +3388,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 10);
-      assert.ok(keys.has("pr-lifecycle@1") && keys.has("pr-lifecycle@2"));
+      assert.equal(keys.size, 11);
+      assert.ok([1, 2, 3].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -4445,7 +4474,7 @@ interface FakeGhState {
   failBlockedByFor?: number[];
   /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
   mergeRefusals?: Record<string, string>;
-  /** `gh pr checks` rows per PR. */
+  /** `gh pr checks` rows per PR; a PR with no entry has one passing check. */
   prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
   /** Actions job ids GitHub abandoned without a runner. */
   abandonedJobs?: string[];
@@ -4482,7 +4511,7 @@ async function withFakeWorkflowHarness<T>(
     onAgentTry?: (name: string, agentOpts: Record<string, unknown>, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
     onEnterWithin?: (pool: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
     onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>) => void;
-    onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
+    onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, askOpts: Record<string, unknown>) => unknown;
     initialUsagePercent?: number;
     existingRuns?: Array<T3WorkflowTypes.RunSummary>;
     /** What `pullRequests.wait` yields: the PR's standing, or null for a timeout. */
@@ -4753,7 +4782,8 @@ if (args[0] === "pr" && args[1] === "merge") {
 
 if (args[0] === "pr" && args[1] === "checks") {
   save();
-  process.stdout.write(JSON.stringify((state.prChecks || {})[String(args[2])] || []));
+  const rows = (state.prChecks || {})[String(args[2])] ?? [{ name: "ci", state: "SUCCESS", bucket: "pass" }];
+  process.stdout.write(JSON.stringify(rows));
   process.exit(0);
 }
 
@@ -5086,13 +5116,13 @@ process.stdout.write("{}\\n");
           return res;
         }),
     },
-    ask: (name: string) =>
+    ask: (name: string, askOpts: Record<string, unknown>) =>
       wrapAsync(async () => {
         if (activeJournal && activeJournal.has(`ask:${name}`)) {
           return activeJournal.get(`ask:${name}`);
         }
         const res = options.onAsk
-          ? options.onAsk(name, readGh, writeGh)
+          ? options.onAsk(name, readGh, writeGh, askOpts)
           : { _tag: "None" };
         activeJournal?.set(`ask:${name}`, res);
         return res;
@@ -8428,7 +8458,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    it("gives a PR whose checks never register a bounded wait, then treats the repo as having no CI", async () => {
+    it("gives a PR whose checks never register a bounded wait, then asks instead of merging", async () => {
       const origSetTimeout = globalThis.setTimeout;
       globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
         origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
@@ -8442,18 +8472,24 @@ describe("t3 workflows PR review convergence and budgets", () => {
               value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
               thread: { threadId: `t-${name}` },
             }),
+            onAsk: (name) => {
+              assert.equal(name, "escalate-merge-1-1");
+              return { _tag: "None" };
+            },
           },
           async ({ readGh, writeGh, runWorkflow }) => {
             const { publishPrHead } = prRepo(readGh, writeGh);
             publishPrHead();
+            setChecks(readGh, writeGh, []);
 
             const result = await runWorkflow(
               registerPrLifecycleWorkflow({}),
               { repo: "soodoh/openbudget", prNumber: 650 },
               "run-1",
             );
-            assert.equal(result.outcome, "completed");
-            assert.equal(readGh().prs!["650"]!.state, "MERGED");
+            assert.equal(result.outcome, "stopped");
+            assert.match((result as { reason: string }).reason, /No check could be read/);
+            assert.equal(mergeCount(readGh()), 0);
             // Six registration polls before review plus one read per wait: a bounded, finite wait.
             const checkReads = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "checks");
             assert.ok(checkReads.length >= 7 && checkReads.length <= 12, `${checkReads.length} reads`);
@@ -8494,6 +8530,204 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.equal(mergeCount(readGh()), 0);
         },
       );
+    });
+  });
+
+  describe("never merging over a failed check", () => {
+    const pass = (name: string) => ({ name, state: "SUCCESS", bucket: "pass" });
+    const fail = (name: string) => ({ name, state: "FAILURE", bucket: "fail" });
+    const cancelled = (name: string) => ({ name, state: "CANCELLED", bucket: "cancel" });
+    const pending = (name: string) => ({ name, state: "IN_PROGRESS", bucket: "pending" });
+    type Checks = NonNullable<FakeGhState["prChecks"]>[string];
+    type Ask = { name: string; title: string; choices: Array<{ value: string; description: string }>; data: Record<string, unknown> };
+
+    /**
+     * Runs PR #650 through the lifecycle. The checks pass until the review runs, which leaves them as
+     * `duringReview`; `answer` replies to each ask and may change the checks first.
+     */
+    const drive = async (scenario: {
+      readonly duringReview?: Checks;
+      readonly verdict?: "pass" | "human";
+      readonly ciBudgetSpent?: boolean;
+      readonly refuseMerge?: Checks;
+      readonly duringStalledWait?: Checks;
+      readonly answer?: (ask: Ask, setChecks: (checks: Checks) => void) => string | undefined;
+    }) => {
+      const agents: string[] = [];
+      const asks: Ask[] = [];
+      let outcome = "";
+      let merges = 0;
+      let merged = false;
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: (readGh, writeGh) => {
+            const state = readGh();
+            // Only the stalled-checks wait follows a merge attempt.
+            if (scenario.duringStalledWait && state.calls.some((c) => c.args[1] === "merge")) {
+              state.prChecks = { "650": scenario.duringStalledWait };
+              writeGh(state);
+            }
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          },
+          onAgentTry: (name, _opts, readGh, writeGh) => {
+            agents.push(name);
+            if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
+            if (scenario.duringReview) {
+              const state = readGh();
+              state.prChecks = { "650": scenario.duringReview };
+              writeGh(state);
+            }
+            return {
+              outcome: "done",
+              value: { verdict: scenario.verdict ?? "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name, readGh, writeGh, askOpts) => {
+            const ask = { data: {}, ...askOpts, name } as Ask;
+            asks.push(ask);
+            // A lifecycle that never stops asking fails the test instead of hanging it.
+            assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
+            const choice = scenario.answer?.(ask, (checks) => {
+              const state = readGh();
+              state.prChecks = { "650": checks };
+              writeGh(state);
+            });
+            return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          const state = readGh();
+          state.prChecks = { "650": [pass("CI gate")] };
+          if (scenario.refuseMerge) {
+            state.mergeRefusals = { "650": "Required status check is expected." };
+            state.checksOnRefusedMerge = { "650": scenario.refuseMerge };
+          }
+          writeGh(state);
+          if (scenario.ciBudgetSpent) {
+            storeMap.set("pr-fix-budget/openbudget/650", {
+              ciFixesUsed: 99,
+              reviewFixesUsed: 0,
+              conflictFixesUsed: 0,
+              ciGranted: 0,
+              reviewGranted: 0,
+              conflictGranted: 0,
+            });
+          }
+          const result = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          outcome = result.outcome === "completed" ? "completed" : result.reason;
+          merges = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge").length;
+          merged = readGh().prs!["650"]!.state === "MERGED";
+        },
+      );
+      return { agents, asks, outcome, merges, merged, askNames: asks.map((a) => a.name) };
+    };
+    const fixes = (agents: ReadonlyArray<string>) => agents.filter((name) => name.startsWith("fix-ci-"));
+
+    for (const [label, check] of [["failed", fail("Lint")], ["was cancelled", cancelled("Lint")]] as const) {
+      it(`sends a check that ${label} during review to the CI fix instead of merging`, async () => {
+        const run = await drive({ duringReview: [pass("CI gate"), check] });
+        assert.equal(run.merges, 0);
+        assert.ok(fixes(run.agents).length > 0, run.agents.join(","));
+        assert.deepEqual(run.askNames, []);
+      });
+    }
+
+    it("escalates a check that failed during review once the CI fix budget is spent", async () => {
+      const run = await drive({ duringReview: [fail("Lint")], ciBudgetSpent: true });
+      assert.equal(run.merges, 0);
+      assert.deepEqual(run.agents, ["review-1"]);
+      assert.deepEqual(run.askNames, ["escalate-ci-2"]);
+    });
+
+    it("asks instead of merging when no check can be read, and merges once a retry reads passing ones", async () => {
+      const held = await drive({ duringReview: [] });
+      assert.equal(held.merges, 0);
+      assert.deepEqual(held.askNames, ["escalate-merge-1-1"]);
+      assert.match(held.asks[0]!.title, /No check could be read/);
+
+      const retried = await drive({
+        duringReview: [],
+        answer: (ask, setChecks) => {
+          if (ask.name === "escalate-merge-1-2") setChecks([pass("CI gate")]);
+          return "retry";
+        },
+      });
+      assert.deepEqual(retried.askNames, ["escalate-merge-1-1", "escalate-merge-1-2"]);
+      assert.equal(retried.outcome, "completed");
+      assert.equal(retried.merges, 1);
+    });
+
+    it("does not retry a refused merge over a check that failed meanwhile", async () => {
+      // The operator's retry.
+      const operator = await drive({
+        refuseMerge: [pass("CI gate")],
+        answer: (_ask, setChecks) => {
+          setChecks([fail("CI gate")]);
+          return "retry";
+        },
+      });
+      assert.equal(operator.merges, 1);
+      assert.deepEqual(operator.askNames, ["escalate-merge-1-1"]);
+      assert.ok(fixes(operator.agents).length > 0, operator.agents.join(","));
+
+      // The automatic retry after waiting for pending checks.
+      const auto = await drive({ refuseMerge: [pending("CI gate")], duringStalledWait: [fail("CI gate")] });
+      assert.equal(auto.merges, 1);
+      assert.deepEqual(auto.askNames, []);
+      assert.ok(fixes(auto.agents).length > 0, auto.agents.join(","));
+    });
+
+    const failedDuringReview = [pass("Typecheck"), fail("CI gate"), cancelled("Visual / app")];
+
+    it("names failed checks in the merge ask and merges over them only on the explicit override", async () => {
+      const run = await drive({
+        verdict: "human",
+        duringReview: failedDuringReview,
+        answer: () => "merge_failed_checks",
+      });
+      const [ask] = run.asks;
+      assert.equal(ask!.name, "approve-merge-1");
+      assert.match(ask!.title, /CI gate, Visual \/ app/);
+      assert.deepEqual(ask!.choices.map((c) => c.value), ["merge_failed_checks", "fix", "hold"]);
+      assert.match(ask!.choices[0]!.description, /CI gate, Visual \/ app/);
+      assert.match(JSON.stringify(ask!.data.failedChecks), /CI gate.*Visual \/ app/);
+      assert.equal(run.outcome, "completed");
+      assert.equal(run.merges, 1);
+      assert.deepEqual(run.agents, ["review-1"]);
+    });
+
+    it("limits the override to the checks it named", async () => {
+      const run = await drive({
+        verdict: "human",
+        duringReview: [fail("CI gate")],
+        answer: (ask, setChecks) => {
+          if (ask.name !== "approve-merge-1") return undefined;
+          setChecks([fail("CI gate"), fail("Lint")]);
+          return "merge_failed_checks";
+        },
+      });
+      assert.equal(run.merges, 0);
+      assert.ok(fixes(run.agents).length > 0, run.agents.join(","));
+    });
+
+    it("does not let a plain merge approval cover a check that fails while the ask is open", async () => {
+      const run = await drive({
+        verdict: "human",
+        answer: (_ask, setChecks) => {
+          setChecks([fail("CI gate")]);
+          return "merge";
+        },
+      });
+      assert.deepEqual(run.asks[0]!.choices.map((c) => c.value), ["merge", "fix", "hold"]);
+      assert.equal(run.merges, 0);
+      assert.ok(fixes(run.agents).length > 0, run.agents.join(","));
     });
   });
 });

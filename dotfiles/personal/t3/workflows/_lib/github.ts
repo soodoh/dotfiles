@@ -1636,6 +1636,32 @@ export function isFailedCheck(check: ReviewCiCheck): boolean {
   return check.bucket === "fail" || check.bucket === "cancel";
 }
 
+/** Names of the failed or cancelled checks, once each. */
+export function failedCheckNames(checks: ReadonlyArray<ReviewCiCheck>): ReadonlyArray<string> {
+  return [...new Set(checks.filter(isFailedCheck).map((check) => check.name))];
+}
+
+export interface MergeBlocker {
+  readonly kind: "failing" | "pending" | "unreadable";
+  readonly names: ReadonlyArray<string>;
+}
+
+/**
+ * Why a head must not be merged on these checks, or null when it may. The workflows' account bypasses
+ * repo rulesets, so GitHub does not enforce this. `getHeadChecks` returns [] when its lookup fails,
+ * so an empty list blocks too. `overridden` names the failed checks an operator chose to merge over.
+ */
+export function findMergeBlocker(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  overridden: ReadonlyArray<string> = [],
+): MergeBlocker | null {
+  if (checks.length === 0) return { kind: "unreadable", names: [] };
+  const failed = failedCheckNames(checks).filter((name) => !overridden.includes(name));
+  if (failed.length > 0) return { kind: "failing", names: failed };
+  const pending = checks.filter(isPendingCheck).map((check) => check.name);
+  return pending.length > 0 ? { kind: "pending", names: pending } : null;
+}
+
 /**
  * Where a PR head's checks stand before review or merge:
  * - `failing`: a check failed or was cancelled (route to the CI fix, even while others still run);
@@ -1650,8 +1676,12 @@ export function assessHeadChecks(
   standing: "passing" | "failing" | "pending" | "none",
   checks: ReadonlyArray<ReviewCiCheck>,
   registrationOpen: boolean,
+  overridden: ReadonlyArray<string> = [],
 ): HeadChecksAssessment {
-  if (standing === "failing" || checks.some(isFailedCheck)) return "failing";
+  const failed = failedCheckNames(checks);
+  // A failing standing is excused only when the override names every failed check it can stand for.
+  const excused = failed.length > 0 && failed.every((name) => overridden.includes(name));
+  if (!excused && (standing === "failing" || failed.length > 0)) return "failing";
   if (standing === "pending" || checks.some(isPendingCheck)) return "pending";
   if (standing === "none" && checks.length === 0 && registrationOpen) return "registering";
   return "settled";

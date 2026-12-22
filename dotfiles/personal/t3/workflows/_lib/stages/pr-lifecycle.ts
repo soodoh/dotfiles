@@ -28,6 +28,8 @@ import {
   commentOnIssue,
   editIssueLabels,
   extractClosingIssueNumbers,
+  failedCheckNames,
+  findMergeBlocker,
   findOpenPrForIssue,
   findSupersedingMergedPr,
   getFailedChecksSummary,
@@ -38,6 +40,7 @@ import {
   inspectPrDiff,
   type HeadChecksAssessment,
   isCommitOnRemoteBranch,
+  isFailedCheck,
   isPrDiffEmpty,
   listOpenIssues,
   listPrComments,
@@ -124,7 +127,7 @@ export function buildEscalationChoices(
   canGrantAgentRound: boolean,
 ): ReadonlyArray<T3WorkflowTypes.AskChoiceObject> {
   if (kind === "merge") {
-    // The review already passed; only GitHub refused the merge, so no agent round can help.
+    // The review already passed and no check failed, so no agent round can help.
     return [
       { value: "retry", description: "I cleared the blocker; retry the merge at the reviewed head" },
       { value: "hold", description: "Stop workflow and handle manually" },
@@ -228,14 +231,22 @@ export function loadLinkedIssuesForReview(
 /** Automatic merge retries per round after a refusal from pending or abandoned checks. */
 export const MAX_STALLED_CHECK_RETRIES = 2;
 
+type MergeResult =
+  | { readonly outcome: "merged" }
+  | { readonly outcome: "refused"; readonly reason: string }
+  /** The checks changed under the merge: the next round waits for them or fixes CI. */
+  | { readonly outcome: "next_round" };
+
 /**
- * Version 2 waits for every head check to settle before review and before merge. Version 1 is the
- * body without those gates, registered until its runs finish: T3 replays a run from the top, so a
- * check read its journal never recorded would run live, and could start a fix agent ahead of the
- * owner's recorded answer.
+ * Version 2 waits for every head check to settle before review and before merge. Version 3 also
+ * reads the checks in the step that merges, and asks before merging over a failed one. Earlier
+ * versions stay registered until their runs finish: T3 replays a run from the top, so a check read
+ * its journal never recorded would run live, and could start a fix agent ahead of the owner's
+ * recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 = 2) {
-  const settleGates = version === 2;
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 = 3) {
+  const settleGates = version >= 2;
+  const guardMerges = version >= 3;
   const {
     workflow,
     step,
@@ -376,6 +387,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     state: Schema.String,
     bucket: Schema.optional(Schema.String),
     link: Schema.optional(Schema.String),
+  });
+
+  const MergeBlockerSchema = Schema.Struct({
+    kind: Schema.Literals(["failing", "pending", "unreadable"]),
+    names: Schema.Array(Schema.String),
   });
 
   const FixOutcomeSchema = Schema.Struct({
@@ -661,7 +677,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        * (`awaitRegistration`) waits for checks to register; by the merge gate none means no CI. `label` keeps
        * step names distinct per call site and poll, so a replayed run reads its own journal.
        */
-      const settleChecks = (label: string, awaitRegistration: boolean) =>
+      const settleChecks = (
+        label: string,
+        awaitRegistration: boolean,
+        overridden: ReadonlyArray<string> = [],
+      ) =>
         Effect.gen(function* () {
           let registrationPolls = 0;
           for (let poll = 0; ; poll++) {
@@ -693,6 +713,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               standing.checks,
               headChecks,
               awaitRegistration && registrationPolls < CHECKS_REGISTRATION_POLLS,
+              overridden,
             );
             if (assessment === "settled" || assessment === "failing") return { standing, assessment };
 
@@ -723,6 +744,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           readonly standing: T3WorkflowTypes.PullRequestStanding;
           readonly assessment: HeadChecksAssessment;
         },
+        overridden: ReadonlyArray<string> = [],
       ) =>
         Effect.gen(function* () {
           let settled = initial;
@@ -733,7 +755,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               standing.state === "open" &&
               standing.mergeability !== "conflicting" &&
               pr.mergeable !== "CONFLICTING" &&
-              (standing.checks === "failing" || assessment === "failing");
+              // Under an override the wait still says failing; the assessment accounts for it.
+              ((overridden.length === 0 && standing.checks === "failing") || assessment === "failing");
             if (!failing) break;
             const stalled = yield* step(
               `rerun-abandoned-${label}-${poll}`,
@@ -759,10 +782,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               if (stalled.pending === 0) attempts++;
               yield* sleep(`rerun-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
             }
-            settled = yield* settleChecks(`rerun-${label}-${poll}`, false);
+            settled = yield* settleChecks(`rerun-${label}-${poll}`, false, overridden);
           }
           return settled;
         });
+
+      // Rounds spent on a check that started between the settle gate and the merge.
+      let pendingAtMerge = 0;
 
       for (let round = 1; round <= maxTotalLoops; round++) {
         if (round > 1) {
@@ -1484,6 +1510,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           author: pr.author,
         });
         const requiresHumanApproval = reasons.length > 0;
+        // Failed checks the operator chose to merge over, at this round's reviewed head only.
+        let overriddenChecks: ReadonlyArray<string> = [];
 
         if (requiresHumanApproval) {
           const stateBeforeApproval = yield* step(
@@ -1495,11 +1523,27 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             return yield* stop(`PR #${pr.number} is already ${stateBeforeApproval}`);
           }
 
+          // A check can fail while the review runs.
+          const failedChecks = guardMerges
+            ? (yield* step(
+                `read-approval-checks-${round}`,
+                { returns: Schema.Array(ReviewCiCheckSchema) },
+                getHeadChecks(policy.repo, pr.number),
+              )).filter(isFailedCheck)
+            : [];
+          const failedNames = failedCheckNames(failedChecks);
+          const failedList = failedNames.join(", ");
+
           const mergeDecision = yield* ask(`approve-merge-${round}`, {
             kind: "merge",
-            title: `Merge ${policy.id}#${pr.number}? (${reasons.join("; ")})`,
+            title:
+              failedNames.length > 0
+                ? `Merge ${policy.id}#${pr.number} over failed checks: ${failedList}? (${reasons.join("; ")})`
+                : `Merge ${policy.id}#${pr.number}? (${reasons.join("; ")})`,
             choices: [
-              { value: "merge", description: "Squash-merge PR now" },
+              failedNames.length > 0
+                ? { value: "merge_failed_checks", description: `Squash-merge anyway over failed checks: ${failedList}` }
+                : { value: "merge", description: "Squash-merge PR now" },
               { value: "fix", description: "Request agent fixes with instructions", requireReason: true },
               { value: "hold", description: "Leave open for manual handling" },
             ],
@@ -1508,6 +1552,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               findings: findings.map(formatFinding),
               elevatedFiles,
               hardFloorReasons,
+              ...(failedChecks.length > 0 ? { failedChecks } : {}),
               ...(risk ? { risk } : {}),
               ...(humanDecision?.reason ? { humanReason: humanDecision.reason } : {}),
               ...(humanDecision?.recommendedOption
@@ -1593,6 +1638,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             maxTotalLoops++;
             continue;
           }
+
+          if (mergeDecision.value.choice === "merge_failed_checks") {
+            overriddenChecks = failedNames;
+          }
         }
 
         // 7. Squash-merge PR and trigger post-merge cleanup + unblock!
@@ -1623,20 +1672,67 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
           // Checks can start or re-queue while a human weighs the merge ask; never merge on them.
           if (settleGates) {
-            const settled = yield* settleChecks(`merge-${round}`, false);
-            const gate = yield* recoverAbandonedChecks(`merge-${round}`, settled);
+            const settled = yield* settleChecks(`merge-${round}`, false, overriddenChecks);
+            const gate = yield* recoverAbandonedChecks(`merge-${round}`, settled, overriddenChecks);
             if (gate.assessment === "failing") {
               maxTotalLoops++;
               continue;
             }
           }
-          const mergeAttempt = yield* step.try(
-            `merge-pr-${round}`,
-            { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-            mergePrAtHead(policy.repo, pr.number, inspection.headSha),
-          );
+          /**
+           * The only way this round merges. The checks are read inside the merging step, so every
+           * try, including a step retry or a resumed run, sees them as they stand.
+           */
+          const attemptMerge = (stepName: string) =>
+            Effect.gen(function* () {
+              const options = { retry: { times: 2, schedule: Schedule.exponential("5 seconds") } };
+              const merge = mergePrAtHead(policy.repo, pr.number, inspection.headSha);
+              if (!guardMerges) {
+                const unguarded = yield* step.try(stepName, { ...options, returns: Schema.Void }, merge);
+                return (
+                  unguarded.outcome === "done"
+                    ? { outcome: "merged" }
+                    : { outcome: "refused", reason: unguarded.reason }
+                ) satisfies MergeResult;
+              }
+              const attempt = yield* step.try(
+                stepName,
+                { ...options, returns: Schema.NullOr(MergeBlockerSchema) },
+                Effect.gen(function* () {
+                  const checks = yield* getHeadChecks(policy.repo, pr.number);
+                  const blocker = findMergeBlocker(checks, overriddenChecks);
+                  if (!blocker) yield* merge;
+                  return blocker;
+                }),
+              );
+              if (attempt.outcome === "failed") {
+                return { outcome: "refused", reason: attempt.reason } satisfies MergeResult;
+              }
+              const blocker = attempt.value;
+              if (!blocker) return { outcome: "merged" } satisfies MergeResult;
+              // A failed check goes to the CI fix. A running one gets a few rounds to finish, unless
+              // an override is in hand, which the next round would not carry.
+              const waitForPending =
+                blocker.kind === "pending" &&
+                overriddenChecks.length === 0 &&
+                pendingAtMerge++ < MAX_STALLED_CHECK_RETRIES;
+              if (blocker.kind === "failing" || waitForPending) {
+                maxTotalLoops++;
+                return { outcome: "next_round" } satisfies MergeResult;
+              }
+              return {
+                outcome: "refused",
+                reason:
+                  blocker.kind === "pending"
+                    ? `Checks are still running: ${blocker.names.join(", ")}`
+                    : "No check could be read for the reviewed head",
+              } satisfies MergeResult;
+            });
 
-          if (mergeAttempt.outcome === "failed") {
+          const mergeAttempt = yield* attemptMerge(`merge-pr-${round}`);
+          if (mergeAttempt.outcome === "next_round") continue;
+
+          if (mergeAttempt.outcome === "refused") {
             const afterMergeErr = yield* step(
               `verify-after-merge-error-${round}`,
               { returns: PrSnapshotSchema },
@@ -1657,7 +1753,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               // someone to clear the blocker. Ask, then retry at the reviewed head; never stop on a
               // step that a resume could only fail again.
               let refusal = mergeAttempt.reason;
-              let rerouteToConflictFix = false;
+              let nextRound = false;
               // A refusal from checks still running, or from an Actions job GitHub abandoned without a
               // runner, clears itself: re-run the abandoned jobs, wait for checks, and merge again
               // before asking anyone.
@@ -1712,16 +1808,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 );
                 if (beforeAuto !== "open") {
                   autoMerged = beforeAuto === "merged";
-                  rerouteToConflictFix = beforeAuto === "conflicting";
+                  nextRound = beforeAuto === "conflicting";
                   break;
                 }
-                const autoRetry = yield* step.try(
-                  `merge-pr-${round}-auto-${auto}`,
-                  { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
-                );
-                if (autoRetry.outcome === "done") {
-                  autoMerged = true;
+                const autoRetry = yield* attemptMerge(`merge-pr-${round}-auto-${auto}`);
+                if (autoRetry.outcome !== "refused") {
+                  autoMerged = autoRetry.outcome === "merged";
+                  nextRound = autoRetry.outcome === "next_round";
                   break;
                 }
                 const afterAuto = yield* recheckForAutoMerge(
@@ -1730,12 +1823,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 );
                 if (afterAuto !== "open") {
                   autoMerged = afterAuto === "merged";
-                  rerouteToConflictFix = afterAuto === "conflicting";
+                  nextRound = afterAuto === "conflicting";
                   break;
                 }
                 refusal = autoRetry.reason;
               }
-              for (let attempt = 1; !autoMerged && !rerouteToConflictFix; attempt++) {
+              for (let attempt = 1; !autoMerged && !nextRound; attempt++) {
                 const decision = yield* ask(`escalate-merge-${round}-${attempt}`, {
                   kind: "escalate",
                   title: `Merge of ${policy.id}#${pr.number} was refused: ${summarizeMergeRefusal(refusal)}`,
@@ -1761,12 +1854,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   return yield* stopHeadMoved(beforeRetry.headRefOid, "while the merge was refused");
                 }
 
-                const retry = yield* step.try(
-                  `merge-pr-${round}-retry-${attempt}`,
-                  { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("5 seconds") } },
-                  mergePrAtHead(policy.repo, pr.number, inspection.headSha),
-                );
-                if (retry.outcome === "done") break;
+                const retry = yield* attemptMerge(`merge-pr-${round}-retry-${attempt}`);
+                if (retry.outcome !== "refused") {
+                  nextRound = retry.outcome === "next_round";
+                  break;
+                }
 
                 const afterRetry = yield* step(
                   `verify-after-merge-retry-${round}-${attempt}`,
@@ -1781,12 +1873,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   return yield* stopHeadMoved(afterRetry.headRefOid, "during merge");
                 }
                 if (afterRetry.mergeable === "CONFLICTING" && round < maxTotalLoops) {
-                  rerouteToConflictFix = true;
+                  nextRound = true;
                   break;
                 }
                 refusal = retry.reason;
               }
-              if (rerouteToConflictFix) continue;
+              if (nextRound) continue;
             }
           }
 
