@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   computeFileOverlapBlockers,
@@ -3357,6 +3359,60 @@ describe("t3 workflows arch-review change signals & serialization", () => {
     const now = Date.parse("2026-12-13T09:11:00Z");
     assert.equal(isArchDismissedActive("2026-11-01T00:00:00Z", now), true);
     assert.equal(isArchDismissedActive("2026-09-01T00:00:00Z", now), false);
+  });
+});
+
+describe("test-slot.sh", () => {
+  const script = fileURLToPath(new URL("./test-slot.sh", import.meta.url));
+  const hasFlock = spawnSync("sh", ["-c", "command -v flock"]).status === 0;
+
+  async function withSlotDir(fn: (dir: string, env: NodeJS.ProcessEnv) => Promise<void>) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-test-slot-"));
+    // Set explicitly so the test also works when it runs inside a slot itself.
+    const env = { ...process.env, T3_TEST_SLOT_HELD: "", T3_TEST_SLOT_DIR: path.join(dir, "slots") };
+    try {
+      await fn(dir, env);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("never runs more commands at once than there are slots", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (dir, env) => {
+        const command = `mkdir ${dir}/run.$$; ls -d ${dir}/run.* | wc -l >> ${dir}/counts; sleep 0.3; rmdir ${dir}/run.$$`;
+      await Promise.all(
+        Array.from({ length: 5 }, () =>
+          promisify(execFile)(script, ["sh", "-c", command], { env: { ...env, T3_TEST_SLOTS: "2" } }),
+        ),
+      );
+      const counts = fs.readFileSync(`${dir}/counts`, "utf8").trim().split("\n").map(Number);
+      assert.equal(counts.length, 5);
+      assert.ok(Math.max(...counts) <= 2, `ran ${Math.max(...counts)} at once`);
+    });
+  });
+
+  it("passes on the exit code, and a leftover daemon doesn't keep the slot", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (_dir, env) => {
+      const one = { ...env, T3_TEST_SLOTS: "1", T3_TEST_SLOT_MAX_WAIT: "20" };
+      const failing = spawnSync(script, ["sh", "-c", "sleep 5 >/dev/null 2>&1 & exit 7"], { env: one });
+      assert.equal(failing.status, 7);
+      const next = spawnSync(script, ["true"], { env: one, encoding: "utf8" });
+      assert.equal(next.status, 0);
+      assert.equal(next.stderr, "", "the slot must be free right away");
+    });
+  });
+
+  it("doesn't wait for a second slot inside one, and runs anyway after the longest wait", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (_dir, env) => {
+      const one = { ...env, T3_TEST_SLOTS: "1", T3_TEST_SLOT_MAX_WAIT: "30" };
+      const nested = spawnSync(script, [script, "echo", "inner"], { env: one, encoding: "utf8", timeout: 10_000 });
+      assert.equal(nested.stdout, "inner\n");
+
+      const noWait = { ...one, T3_TEST_SLOT_MAX_WAIT: "0" };
+      const late = spawnSync(script, ["echo", "ran"], { env: noWait, encoding: "utf8" });
+      assert.equal(late.stdout, "ran\n");
+      assert.match(late.stderr, /running anyway/);
+    });
   });
 });
 

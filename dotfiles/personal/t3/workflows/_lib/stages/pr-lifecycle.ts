@@ -14,7 +14,6 @@ import {
   type MergePolicy,
   type RepoPolicy,
   WORKFLOW_LABELS,
-  REPO_WORK_LIMIT,
   REVIEW_LIMIT,
 } from "../config.ts";
 import {
@@ -100,6 +99,7 @@ import {
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
+  withCodingSlot,
 } from "./shared.ts";
 import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
@@ -944,9 +944,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
           const conflictDetails =
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
-          const conflictFix = yield* within(
-            `repo-work:${policy.id}`,
-            { limit: REPO_WORK_LIMIT },
+          const conflictFix = yield* withCodingSlot(
+            policy.id,
             runFixAgent({
               name: `fix-conflict-${round}`,
               tier: "standard",
@@ -1029,9 +1028,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           ciFixesUsed++;
           yield* saveFixBudget(`save-fix-budget-ci-${round}`);
           const ciFixDetails = operatorNote ? `${ciDetails}\n\nOperator note: ${operatorNote}` : ciDetails;
-          const ciFix = yield* within(
-            `repo-work:${policy.id}`,
-            { limit: REPO_WORK_LIMIT },
+          const ciFix = yield* withCodingSlot(
+            policy.id,
             runFixAgent({
               name: `fix-ci-${round}`,
               tier: "standard",
@@ -1418,9 +1416,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               .join("\n\n");
             const reviewFixDetails = `${reviewSummary}\n\n${findingsText}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
-            const reviewFix = yield* within(
-              `repo-work:${policy.id}`,
-              { limit: REPO_WORK_LIMIT },
+            const reviewFix = yield* withCodingSlot(
+              policy.id,
               runFixAgent({
                 name: freshStrongFix ? `fix-review-${round}-fresh` : `fix-review-${round}`,
                 tier: freshStrongFix ? "strong" : "standard",
@@ -1573,9 +1570,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return yield* stop("cannot run unattended fix on external PR");
             }
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
-            const ownerFix = yield* within(
-              `repo-work:${policy.id}`,
-              { limit: REPO_WORK_LIMIT },
+            const ownerFix = yield* withCodingSlot(
+              policy.id,
               runFixAgent({
                 name: `fix-owner-${round}`,
                 tier: "standard",
