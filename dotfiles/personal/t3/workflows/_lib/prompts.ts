@@ -702,10 +702,11 @@ const PNG_REVIEW_TOOLS = `- To measure and skim PNGs, use \`ffprobe\` and \`ffmp
 \`\`\`sh
 T=$(mktemp -d); i=0
 for f in <dir>/*.png; do
-  ffmpeg -v error -nostdin -i "$f" -vf 'scale=480:480:force_original_aspect_ratio=decrease,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png"
-  echo "$i $f"; i=$((i+1))
+  ffmpeg -v error -nostdin -i "$f" -vf 'scale=480:480:force_original_aspect_ratio=decrease,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
+    { echo "$i $f"; i=$((i+1)); }
 done
 ffmpeg -v error -nostdin -i "$T/%03d.png" -vf tile=5x4 "$T/sheet-%d.png"
+ls "$T"/sheet-*.png
 \`\`\`
 - Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.`;
 

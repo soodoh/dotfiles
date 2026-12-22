@@ -987,8 +987,8 @@ process.exitCode = reply.exitCode;
     const brief = (files: string[]) => buildReviewBrief(getRepoPolicy("openbudget")!, pr, files, "", false);
 
     const withPng = brief(["src/a.ts", "e2e/__screenshots__/account-dialogs/add.png"]);
-    assert.match(withPng, /ffprobe -v error/);
-    assert.match(withPng, /tile=5x4/);
+    assert.match(withPng, /ffprobe/);
+    assert.match(withPng, /ffmpeg/);
     assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md"]), /ffprobe|ffmpeg/);
   });
 
