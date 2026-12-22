@@ -4981,6 +4981,27 @@ if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
 }
 
 if (args[0] === "api" && args[1] === "graphql") {
+  const batched = [...args.join("\\n").matchAll(/issue(\\d+): issue\\(number/g)].map((m) => m[1]);
+  if (batched.length > 0) {
+    save();
+    const failing = batched.find((n) => state.graphqlErrors && state.graphqlErrors[n]);
+    if (failing) {
+      process.stderr.write(state.graphqlErrors[failing].message + "\\n");
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({
+      data: {
+        repository: Object.fromEntries(batched.map((n) => {
+          const rel = state.relations[n] || { openBlockers: [], subIssueCount: 0 };
+          return ["issue" + n, {
+            blockedBy: { nodes: rel.openBlockers.map((b) => ({ number: b, state: "OPEN" })) },
+            subIssuesSummary: { total: rel.subIssueCount },
+          }];
+        })),
+      },
+    }));
+    process.exit(0);
+  }
   const fVals = getFlagValues("-F");
   const numArg = fVals.find((v) => v.startsWith("number=")) || "number=0";
   const num = numArg.split("=")[1];
@@ -5661,6 +5682,46 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
         assert.equal(startedRuns.length, 0);
       },
     );
+  });
+
+
+  it("rules out blocked ready tickets in one GitHub query instead of one each", async () => {
+    const at = "2026-12-13T13:00:00Z";
+    const ready = (number: number) => ({
+      number,
+      title: `Ticket ${number}`,
+      body: "Details.",
+      url: `https://github.com/soodoh/openbudget/issues/${number}`,
+      state: "OPEN" as const,
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: at,
+      createdAt: at,
+    });
+    const state: FakeGhState = {
+      nextIssueNumber: 500,
+      issues: { "80": ready(80), "81": ready(81), "82": ready(82), "83": ready(83) },
+      relations: {
+        "80": { openBlockers: [79], subIssueCount: 0 },
+        "81": { openBlockers: [79], subIssueCount: 0 },
+        "82": { openBlockers: [], subIssueCount: 2 },
+        "83": { openBlockers: [], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+    await withFakeWorkflowHarness(state, {}, async ({ runWorkflow, startedRuns, readGh }) => {
+      const registry: WorkflowRegistry = {};
+      registry.implement = registerImplementWorkflow(registry);
+      const dispatcher = registerDispatcherWorkflow(registry);
+      await withOnlyRepoEnabled("openbudget", () => runWorkflow(dispatcher, { scheduledAt: at }));
+
+      assert.deepEqual(startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber), [83]);
+      const queries = readGh().calls.filter((c) => c.args[0] === "api" && c.args[1] === "graphql");
+      const single = queries.filter((c) => c.args.some((arg) => arg.startsWith("number=")));
+      assert.equal(queries.length - single.length, 1);
+      assert.ok(single.every((c) => c.args.includes("number=83")), "blocked tickets need no query of their own");
+    });
   });
 
   it("excludes split parents and stale-label children from dispatcher triage and re-checks live labels before launching triage-agent", async () => {
