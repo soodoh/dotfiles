@@ -234,6 +234,7 @@ ${TEST_SLOT_NOTE}
 - For \`outcome: "implemented"\`, \`summary\` becomes the PR body and the squash commit message. Describe the change and its verification as a reader of the merged commit needs them. The workflow adds the \`Closes\` line and handles pushing, so leave both out.
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
+- When \`tdd\` asks you to confirm test seams with the user, take them from the ticket's acceptance criteria and the repo's testing docs, list them in \`summary\` with one line each, and proceed.
 - When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale.
 ${visualGuidance}
 

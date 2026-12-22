@@ -2069,19 +2069,31 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  const issue = {
+    number: 419,
+    title: "Spec",
+    body: "Body",
+    url: "https://github.com/soodoh/openbudget/issues/419",
+    state: "OPEN",
+    author: "soodoh",
+    labels: [],
+    updatedAt: "2026-12-14T00:00:00Z",
+    createdAt: "2026-12-14T00:00:00Z",
+    comments: [],
+  };
+
+  // `tdd` waits for the user to confirm test seams, and an unattended implement run has none (#567).
+  it("tells the implement agent how to choose test seams without a user", () => {
+    for (const policy of MANAGED_REPOS) {
+      const brief = buildImplementBrief(policy, issue);
+      const rule = brief.split("\n").find((line) => line.includes("confirm test seams")) ?? "";
+      for (const part of [/acceptance criteria/, /testing docs/, /`summary`/, /proceed/]) {
+        assert.match(rule, part, policy.id);
+      }
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
-    const issue = {
-      number: 419,
-      title: "Spec",
-      body: "Body",
-      url: "https://github.com/soodoh/openbudget/issues/419",
-      state: "OPEN",
-      author: "soodoh",
-      labels: [],
-      updatedAt: "2026-12-14T00:00:00Z",
-      createdAt: "2026-12-14T00:00:00Z",
-      comments: [],
-    };
     const pr = {
       number: 177,
       title: "feat",
