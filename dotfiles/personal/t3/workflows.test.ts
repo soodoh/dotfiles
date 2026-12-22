@@ -1630,19 +1630,21 @@ const payloads = {
     ]
   }
 };
-for (const [number, kind, state, title] of [
+for (const [number, kind, state, title, login = "soodoh"] of [
   [32, "issues", "CLOSED", "Workflow definitions: format and engine"],
   [38, "pull", "OPEN", "Define thread terms"],
   [39, "pull", "MERGED", "Already merged"],
   [41, "issues", "OPEN", "Second referenced"],
   [42, "issues", "OPEN", "Third referenced"],
   [43, "issues", "OPEN", "Fourth referenced"],
+  [44, "issues", "OPEN", "Outsider issue", "random-user"],
+  [45, "pull", "OPEN", "Outsider PR", "random-user"],
 ]) {
   payloads[number] = {
     number, title, state,
     body: "Body of #" + number + ".",
     url: "https://github.com/soodoh/stead/" + kind + "/" + number,
-    author: { login: "soodoh" },
+    author: { login },
     labels: [{ name: "arch-review" }],
     updatedAt: "2026-12-10T09:00:00Z",
     createdAt: "2026-12-10T08:30:00Z",
@@ -1764,7 +1766,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
       );
       assert.match(dependent.context, /^#### Unmerged dependencies\n- #38: Define thread terms \(OPEN\)$/m);
       assert.doesNotMatch(dependent.context, /Already merged|Body of #38|#40\b|referenced \(not closed/);
-      assert.match(dependent.context, /Referenced but not loaded[^\n]*: #999$/m);
+      assert.match(dependent.context, /Linked but not loaded[^\n]*: #999$/m);
 
       // Referenced issues have their own cap, so they never crowd out the closed ones.
       const many = await runEffectAsync(
@@ -1773,7 +1775,21 @@ process.stdout.write(JSON.stringify(payloads[num]));
       assert.match(many.context, /Original #298 body\./);
       assert.match(many.context, /Body of #42\./);
       assert.doesNotMatch(many.context, /Body of #43\./);
-      assert.match(many.context, /Referenced but not loaded[^\n]*: #43$/m);
+      assert.match(many.context, /Linked but not loaded[^\n]*: #43$/m);
+
+      // Anyone can open an issue or PR here, and a mention must not carry their text to an agent.
+      const outsider = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [], pr("Unrelated to #44; after #45. From #32, #41, #42.")),
+      );
+      assert.doesNotMatch(outsider.context, /Outsider|Body of #4[45]|Decision for #4[45]/);
+      assert.match(outsider.context, /^- #45 .*untrusted author.*\(OPEN\)$/m);
+      assert.match(outsider.context, /untrusted author, so not spec\): #44$/m);
+      // The skipped issue takes none of the referenced cap.
+      assert.match(outsider.context, /Body of #42\./);
+
+      // Closed issues over the cap are named rather than silently cut.
+      const overflow = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 41]));
+      assert.match(overflow.context, /Linked but not loaded[^\n]*: #41$/m);
 
       // Renovate bodies quote upstream changelogs, whose numbers are not this repo's.
       const renovate = await runEffectAsync(

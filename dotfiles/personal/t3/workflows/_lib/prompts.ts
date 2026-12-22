@@ -677,6 +677,9 @@ Otherwise, a reasonable and well-tested change to these paths may pass.`;
 const STALE_DESCRIPTION_NOTE =
   "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
+const REFERENCED_ISSUE_NOTE =
+  "When the PR closes an issue, that issue's brief is the contract. An issue marked 'referenced (not closed by this PR)' is background: its unmet criteria are not findings unless the PR says it delivers or records that issue.";
+
 export function buildReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -712,6 +715,7 @@ Follow the base branch's \`code-review\` skill (see Review Rubric) to review thi
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or the base-branch \`${REVIEW_DIFF_SCRIPT}\`, see Review Rubric) against the base-branch repository standards and ticket requirements.
 - When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
+- ${REFERENCED_ISSUE_NOTE}
 
 ${REVIEW_SEVERITY_RUBRIC}${elevatedSection}${historySection}
 
@@ -864,7 +868,7 @@ function buildOwnerDecisionsSection(context: {
   return `
 
 ### Spec and Owner Decisions
-The reviewer grades against this context. Owner decisions here are settled: follow them, and never undo one to satisfy a finding (dispute the finding instead).
+The reviewer grades against this context. Owner decisions here are settled: follow them, and never undo one to satisfy a finding (dispute the finding instead).${context.linkedIssueContext ? ` ${REFERENCED_ISSUE_NOTE}` : ""}
 
 ${parts.join("\n\n")}`;
 }

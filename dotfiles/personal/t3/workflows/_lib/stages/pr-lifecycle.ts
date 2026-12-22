@@ -240,6 +240,9 @@ const MAX_REFERENCE_LOOKUPS = 10;
 /**
  * Linked Issue Context for a review: the issues the PR closes, then, given `pr`, the issues its body
  * only refers to and the referenced PRs still open. `labels` are the closed issues' alone.
+ *
+ * A mention is enough to be referenced, and the context reaches full-access fix agents, so an
+ * untrusted author's referenced issue or PR contributes no text, only its number.
  */
 export function loadLinkedIssuesForReview(
   policy: RepoPolicy,
@@ -266,13 +269,23 @@ export function loadLinkedIssuesForReview(
         : [];
     let referencedIssues = 0;
     const unmerged: string[] = [];
-    const notLoaded = referenced.slice(MAX_REFERENCE_LOOKUPS);
+    const untrusted: number[] = [];
+    const notLoaded = [
+      ...linkedNumbers.slice(MAX_ISSUES_PER_KIND),
+      ...referenced.slice(MAX_REFERENCE_LOOKUPS),
+    ];
+    const listNumbers = (numbers: ReadonlyArray<number>) =>
+      [...numbers].sort((a, b) => a - b).map((num) => `#${num}`).join(", ");
     for (const num of referenced.slice(0, MAX_REFERENCE_LOOKUPS)) {
       const found = yield* tryViewIssueWithComments(policy.repo, num);
       if (!found) {
         notLoaded.push(num);
       } else if (found.url.includes("/pull/")) {
-        if (found.state === "OPEN") unmerged.push(`- #${found.number}: ${found.title} (${found.state})`);
+        if (found.state !== "OPEN") continue;
+        const title = isTrustedIssueAuthor(found, policy) ? `: ${found.title}` : " (title withheld: untrusted author)";
+        unmerged.push(`- #${found.number}${title} (${found.state})`);
+      } else if (!isTrustedIssueAuthor(found, policy)) {
+        untrusted.push(num);
       } else if (referencedIssues < MAX_ISSUES_PER_KIND) {
         referencedIssues += 1;
         chunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
@@ -283,11 +296,11 @@ export function loadLinkedIssuesForReview(
     if (unmerged.length > 0) chunks.push(`#### Unmerged dependencies\n${unmerged.join("\n")}`);
     if (notLoaded.length > 0) {
       chunks.push(
-        `Referenced but not loaded (lookup failed or over the limit; \`gh issue view <N> -R ${policy.repo} --comments\` reads one): ${notLoaded
-          .sort((a, b) => a - b)
-          .map((num) => `#${num}`)
-          .join(", ")}`,
+        `Linked but not loaded (lookup failed or over the limit; \`gh issue view <N> -R ${policy.repo} --comments\` reads one): ${listNumbers(notLoaded)}`,
       );
+    }
+    if (untrusted.length > 0) {
+      chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
     return { context: chunks.join("\n\n"), labels: [...labelSet] };
   });
