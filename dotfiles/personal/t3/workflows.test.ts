@@ -86,6 +86,8 @@ import {
   parseAgyUsageJson,
   parseAiUsageSnapshot,
   type ProviderUsageReading,
+  ACTIVE_ROUTES,
+  isActiveRoute,
   ROUTE_CATALOG,
 } from "./workflows/_lib/routing.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
@@ -221,15 +223,15 @@ async function runAsyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): Promise<A> 
 }
 
 describe("t3 workflows config & guardrails", () => {
-  it("pauses openfit, openbudget, and openstudy; enables auto-merge stead and dotfiles without dotfiles auto-triage or meta-retro", () => {
+  it("enables every managed repo, with dotfiles auto-merging but without auto-triage or meta-retro", () => {
     const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["stead", "dotfiles"]);
+    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]);
 
     const retroRepos = getRetroRepos().map((r) => r.id);
-    assert.deepEqual(retroRepos, ["stead"]);
+    assert.deepEqual(retroRepos, ["openfit", "openbudget", "openstudy", "stead"]);
 
     const archReviewRepos = getArchReviewRepos().map((r) => r.id);
-    assert.deepEqual(archReviewRepos, ["stead"]);
+    assert.deepEqual(archReviewRepos, ["openfit", "openbudget", "openstudy", "stead"]);
 
     const dotfiles = getDotfilesRepoPolicy();
     assert.equal(dotfiles.repo, "soodoh/dotfiles");
@@ -238,10 +240,6 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(dotfiles.retroEnabled, false);
     assert.equal(dotfiles.archReviewEnabled, false);
     assert.equal(dotfiles.mergePolicy, "auto");
-
-    for (const id of ["openfit", "openbudget", "openstudy"]) {
-      assert.equal(getRepoPolicy(id)?.enabled, false, `expected ${id} to be paused`);
-    }
 
     const stead = getRepoPolicy("stead")!;
     assert.equal(stead.repo, "soodoh/stead");
@@ -2233,6 +2231,30 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(biased.primary.model, "gemini-4-carbon-high");
     assert.equal(biased.fallback?.instanceId, "claudeAgent");
     assert.equal(biased.fallback?.model, "claude-sonnet-5-6");
+  });
+
+  it("runs live stages on Claude only while the agy routes are switched off", () => {
+    assert.deepEqual(ACTIVE_ROUTES.map((r) => r.id), ["claudeAgent"]);
+    assert.equal(isActiveRoute("antigravity"), false);
+    const nowMs = Date.now();
+    const route = (tier: "standard" | "strong", anthropic: Partial<ProviderUsageReading>, preferred?: "antigravity") =>
+      evaluateRouteAvailability(
+        tier,
+        [{ providerKey: "anthropic", status: "ok", usedPercent: 60, source: "test", ...anthropic }],
+        "seed",
+        nowMs,
+        preferred,
+        undefined,
+        ACTIVE_ROUTES,
+      );
+    // Even for work that prefers an agy route, such as a re-review by the previous reviewer.
+    const strong = route("strong", {}, "antigravity");
+    assert.deepEqual([strong.primary?.instanceId, strong.primary?.model, strong.fallback], ["claudeAgent", "claude-opus-5-6", null]);
+    assert.equal(route("standard", {}).primary?.model, "claude-sonnet-5-6");
+    // Over budget, it waits for the Claude reset instead of falling back to agy.
+    const waiting = route("strong", { status: "exhausted", usedPercent: 95, resetAtMs: nowMs + 20 * 60_000 });
+    assert.equal(waiting.primary, null);
+    assert.ok((waiting.waitMs ?? 0) >= 20 * 60_000);
   });
 
   it("gates agy's Opus/Sonnet on its Claude/GPT pool independently of its Gemini pool", () => {
@@ -6054,8 +6076,9 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
           "run-triage-1",
         );
         assert.equal(retryLostClaim.outcome, "skipped");
-        // Primary + fallback ran on attempt 1 (2 calls), retry-1 never launched!
-        assert.equal(triageAttempts, 2);
+        // Every active route ran once on attempt 1 (primary, then a fallback if there is one);
+        // retry-1 never launched!
+        assert.equal(triageAttempts, Math.min(ACTIVE_ROUTES.length, 2));
         assert.equal(readGh().issues["82"]?.labels.includes("agent-working"), true);
         assert.deepEqual(storeMap.get("working-claim/soodoh/openbudget#82"), {
           runId: "run-other-active",
@@ -7850,6 +7873,53 @@ describe("t3 workflows PR review convergence and budgets", () => {
         }
       },
     );
+  });
+
+  it("fixes a PR in a fresh Claude thread when a switched-off provider wrote it, but continues Claude's own", async () => {
+    // One PR each: fix rounds are counted per PR, and from the second on a fix is always fresh.
+    for (const implementProvider of ["antigravity", "claudeAgent"] as const) {
+      const fixes: Array<{ thread: unknown; model: unknown }> = [];
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, opts) => {
+            if (name.startsWith("fix-")) {
+              fixes.push({
+                thread: opts.thread,
+                model: (opts.model as { instanceId?: string } | undefined)?.instanceId,
+              });
+              return { outcome: "failed", reason: "stop after launch" };
+            }
+            return {
+              outcome: "done",
+              value: {
+                verdict: "changes",
+                summary: "Needs work.",
+                findings: [{ id: "R1-1", severity: "blocking", file: "feature.txt", line: 1, scenario: "wrong total", fix: "sum it" }],
+                runNotes: "",
+              },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: () => ({ _tag: "None" }),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650, implementThreadId: "impl-thread", implementProvider },
+            "run-1",
+          );
+        },
+      );
+      assert.ok(fixes.length > 0);
+      if (implementProvider === "claudeAgent") {
+        assert.ok(fixes[0]!.thread, "expected the Claude thread to be continued");
+      } else {
+        assert.deepEqual(fixes[0], { thread: undefined, model: "claudeAgent" });
+      }
+    }
   });
 
   it("re-runs an Actions job abandoned without a runner and merges without asking, but asks for a real failure", async () => {

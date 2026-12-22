@@ -15,6 +15,7 @@ import {
   type RepoPolicy,
   WORKFLOW_LABELS,
   REPO_WORK_LIMIT,
+  REVIEW_LIMIT,
 } from "../config.ts";
 import {
   addPrLabelsBestEffort,
@@ -78,7 +79,12 @@ import {
   type ReviewVerdict,
   roundsToGrant,
 } from "../pr-review-state.ts";
-import { isQuotaOrRateLimitError, PROVIDER_ROUTE_IDS, type ProviderRouteId } from "../routing.ts";
+import {
+  isActiveRoute,
+  isQuotaOrRateLimitError,
+  PROVIDER_ROUTE_IDS,
+  type ProviderRouteId,
+} from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
@@ -548,7 +554,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             returns: FixOutcomeSchema,
             timeout: "45 minutes",
           };
-          const thread = input.fresh ? undefined : activeThread;
+          // A thread keeps its provider, so one on a route since switched off is not continued.
+          const threadRouteOff =
+            activeThreadProvider !== undefined && !isActiveRoute(activeThreadProvider);
+          const thread = input.fresh || threadRouteOff ? undefined : activeThread;
           const attempt = yield* runAgentWithFallback({
             name: input.name,
             ...common,
@@ -1008,7 +1017,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry) {
             const runReview = (suffix: string, seed: string) =>
               within(
                 "agent-pool:review",
-                { limit: 3 },
+                { limit: REVIEW_LIMIT },
                 Effect.gen(function* () {
                   const reviewWorktree = yield* step(
                     `prepare-review-worktree-${round}${suffix}`,

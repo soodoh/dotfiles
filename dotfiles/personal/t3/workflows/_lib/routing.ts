@@ -109,6 +109,22 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
   },
 ];
 
+/**
+ * Routes switched off for now: every agent runs on the Claude subscription (Sonnet 5.6 / Opus 5.6).
+ * Remove an id to bring that route back. The catalog keeps the entries, so recorded runs still decode.
+ */
+const DISABLED_ROUTE_IDS: ReadonlySet<ProviderRouteId> = new Set(["antigravity", "antigravityClaude"]);
+
+/** The routes live stages choose from. */
+export const ACTIVE_ROUTES: ReadonlyArray<RouteModelConfig> = ROUTE_CATALOG.filter(
+  (route) => !DISABLED_ROUTE_IDS.has(route.id),
+);
+
+/** Whether agent threads started on this route may still be continued. */
+export function isActiveRoute(id: ProviderRouteId): boolean {
+  return ACTIVE_ROUTES.some((route) => route.id === id);
+}
+
 export function modelForRoute(route: RouteModelConfig, tier: ModelTier): T3WorkflowTypes.AgentModel {
   return tier === "strong" ? route.strong : route.standard;
 }
@@ -145,11 +161,12 @@ export function chooseRoute(
   seed: string,
   preferredProvider?: ProviderRouteId,
   maxPercent: number = MAX_USAGE_PERCENT,
+  routes: ReadonlyArray<RouteModelConfig> = ROUTE_CATALOG,
 ): RouteDecision | null {
   const byProvider = new Map(readings.map((r) => [r.providerKey, r]));
   const readingFor = (route: RouteModelConfig) => byProvider.get(route.providerKey);
 
-  const eligible = ROUTE_CATALOG.filter((route) => {
+  const eligible = routes.filter((route) => {
     const reading = readingFor(route);
     if (!reading) return true;
     if (reading.status === "reauth_required" || reading.status === "exhausted") return false;
@@ -687,8 +704,9 @@ export function evaluateRouteAvailability(
   nowMs: number,
   preferredProvider?: ProviderRouteId,
   maxPercent: number = MAX_USAGE_PERCENT,
+  routes: ReadonlyArray<RouteModelConfig> = ROUTE_CATALOG,
 ): RouteCheckResult {
-  const decision = chooseRoute(tier, readings, seed, preferredProvider, maxPercent);
+  const decision = chooseRoute(tier, readings, seed, preferredProvider, maxPercent, routes);
   if (decision) {
     return {
       primary: decision.primary,
@@ -722,11 +740,13 @@ export function evaluateRouteAvailability(
 }
 
 async function readAllUsageAsync(nowMs: number): Promise<ProviderUsageReading[]> {
+  // Read only the pools an active route draws on: a disabled route's pool must not decide a wait.
+  const active = new Set(ACTIVE_ROUTES.map((route) => route.providerKey));
   const [anthropic, antigravity] = await Promise.all([
-    readAnthropicUsageAsync(nowMs),
-    readAntigravityUsageAsync(nowMs),
+    active.has("anthropic") ? readAnthropicUsageAsync(nowMs).then((r) => [r]) : [],
+    ANTIGRAVITY_POOLS.some((pool) => active.has(pool)) ? readAntigravityUsageAsync(nowMs) : [],
   ]);
-  return [anthropic, ...antigravity];
+  return [...anthropic, ...antigravity].filter((reading) => active.has(reading.providerKey));
 }
 
 export function checkRouteForStage(
@@ -738,7 +758,15 @@ export function checkRouteForStage(
     try: async () => {
       const nowMs = Date.now();
       const readings = await readAllUsageAsync(nowMs);
-      return evaluateRouteAvailability(tier, readings, seed, nowMs, preferredProvider);
+      return evaluateRouteAvailability(
+        tier,
+        readings,
+        seed,
+        nowMs,
+        preferredProvider,
+        MAX_USAGE_PERCENT,
+        ACTIVE_ROUTES,
+      );
     },
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
   });
@@ -753,7 +781,14 @@ export function selectModelForStage(
     try: async () => {
       const nowMs = Date.now();
       const readings = await readAllUsageAsync(nowMs);
-      const decision = chooseRoute(tier, readings, seed, preferredProvider);
+      const decision = chooseRoute(
+        tier,
+        readings,
+        seed,
+        preferredProvider,
+        MAX_USAGE_PERCENT,
+        ACTIVE_ROUTES,
+      );
       if (!decision) {
         const detail = formatUsageReadings(readings);
         throw new Error(`All configured model routes are over budget or unavailable: ${detail}`);

@@ -74,7 +74,13 @@ export interface AttemptBudgets {
  * pool. Every run gets its own worktree and build output, so the cap is about AI quota, merge conflicts
  * between parallel PRs, and CI runners rather than safety.
  */
-export const REPO_WORK_LIMIT = 3;
+export const REPO_WORK_LIMIT = 5;
+
+/** PR reviews running at once, across every repo. */
+export const REVIEW_LIMIT = 6;
+
+/** Issue triages running at once, across every repo. */
+export const TRIAGE_LIMIT = 4;
 
 export const MAX_AUTO_TICKETS = 8;
 
@@ -322,9 +328,7 @@ function projectPath(name: string): string {
 /**
  * Managed repositories.
  *
- * `openfit`, `openbudget`, and `openstudy` are temporarily paused
- * (`enabled: false`) to conserve LLM usage; flip them back to `enabled: true`
- * to resume.
+ * Set a repo's `enabled: false` to pause it, for example to conserve LLM usage.
  *
  * `stead` verifies with `mise run check`, the same entry point its Linux PR CI runs. Its
  * recorded protocol and harness fixtures are elevated so a re-recording is risk-assessed;
@@ -353,7 +357,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/openfit",
     projectPath: projectPath("openfit"),
     defaultBranch: "main",
-    enabled: false,
+    enabled: true,
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
@@ -385,7 +389,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/openbudget",
     projectPath: projectPath("openbudget"),
     defaultBranch: "main",
-    enabled: false,
+    enabled: true,
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
@@ -405,7 +409,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     repo: "soodoh/openstudy",
     projectPath: projectPath("openstudy"),
     defaultBranch: "main",
-    enabled: false,
+    enabled: true,
     autoTriage: true,
     retroEnabled: true,
     archReviewEnabled: true,
