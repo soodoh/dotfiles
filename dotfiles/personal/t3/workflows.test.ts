@@ -935,9 +935,9 @@ process.exitCode = reply.exitCode;
       buildFixBrief(openbudget, samplePr, trigger, "details"),
     );
     for (const brief of [openbudgetImpl, ...openbudgetFixes]) {
-      assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh components`/);
-      assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh app`/);
-      assert.match(brief, /`bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
+      assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh components`/);
+      assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh app`/);
+      assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
       // Server-only work must not pay for the container run.
       assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
     }
@@ -3897,6 +3897,44 @@ describe("test-slot.sh", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  it("is in front of every visual test command that implement and fix agents are given", () => {
+    const previous = process.env.T3_DOTFILES_PROJECT;
+    process.env.T3_DOTFILES_PROJECT = fileURLToPath(new URL("../../..", import.meta.url));
+    try {
+      for (const id of ["openfit", "openbudget"]) {
+        const policy = getRepoPolicy(id)!;
+        const target = {
+          number: 1,
+          title: "feat: change a page",
+          body: "",
+          url: `https://github.com/${policy.repo}/issues/1`,
+          state: "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-14T00:00:00Z",
+          createdAt: "2026-12-14T00:00:00Z",
+        };
+        const pr = {
+          ...target,
+          isDraft: false,
+          isCrossRepository: false,
+          headRefName: "t3/page",
+          headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+          baseRefName: "main",
+          mergeable: "MERGEABLE",
+        };
+        for (const brief of [buildImplementBrief(policy, target), buildFixBrief(policy, pr, "ci", "details")]) {
+          const commands = [...brief.matchAll(/`([^`\n]*visual-test\.sh [^`\n]*)`/g)].map((match) => match[1]!);
+          assert.equal(commands.length, 3, "components, app and --update");
+          for (const command of commands) assert.match(command, /^\S+\/test-slot\.sh /);
+        }
+      }
+    } finally {
+      if (previous === undefined) delete process.env.T3_DOTFILES_PROJECT;
+      else process.env.T3_DOTFILES_PROJECT = previous;
+    }
+  });
 
   it("never runs more commands at once than there are slots", { skip: !hasFlock }, async () => {
     await withSlotDir(async (dir, env) => {
