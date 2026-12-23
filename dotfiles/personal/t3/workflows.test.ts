@@ -2327,6 +2327,53 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // On a loaded host a different unrelated test fails each full run, so demanding a green one loops (#606).
+  it("lets implement and fix agents settle an unrelated full-run failure by rerunning the failed files", () => {
+    const pr = {
+      number: 611,
+      title: "feat",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/611",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/x",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-22T00:00:00Z",
+      labels: [],
+    };
+    const lineWith = (brief: string, text: string) => brief.split("\n").find((line) => line.includes(text));
+    for (const policy of MANAGED_REPOS) {
+      const briefs = [
+        buildImplementBrief(policy, issue),
+        ...(["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+          buildFixBrief(policy, pr, trigger, "details"),
+        ),
+      ];
+      const rules = new Set(briefs.map((brief) => lineWith(brief, "When a full run fails")));
+      assert.equal(rules.size, 1, policy.id);
+      const [rule] = rules;
+      for (const part of [
+        /rerun just the failed files/,
+        /all pass and .*touches the code they test/,
+        /file fails again.*real failure/,
+        /Never skip or weaken a test/,
+        /tests and its error in `runNotes`/,
+      ]) {
+        assert.match(rule ?? "", part, policy.id);
+      }
+
+      // The fix-only sections also demand passing checks, so they must defer to the rule.
+      const reviewFix = buildFixBrief(policy, pr, "review", "details");
+      assert.match(lineWith(reviewFix, "Never commit with a failing check") ?? "", /rerun rule/, policy.id);
+      const renovateFix = buildFixBrief(policy, { ...pr, author: "app/renovate" }, "ci", "details");
+      assert.match(lineWith(renovateFix, "Every check must pass") ?? "", /rerun rule/, policy.id);
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
     const pr = {
       number: 177,
