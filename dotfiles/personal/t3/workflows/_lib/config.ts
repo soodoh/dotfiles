@@ -134,7 +134,9 @@ export const WORKFLOW_LABELS = {
   specSplit: "spec:split",
   retro: "retro",
   archReview: "arch-review",
+  /** Issues without a tier label run on the standard tier. */
   tierStrong: "tier:strong",
+  tierSmall: "tier:small",
   /** Triage's agent run failed; the dispatcher retries with backoff before a human is asked. */
   triageFailed: "triage-failed",
   /** PR auto-merged after the reviewer risk-assessed changes to Elevated-Review Paths. */
@@ -148,8 +150,19 @@ export const ISSUE_CLAIM_LABELS = [
   WORKFLOW_LABELS.agentWaiting,
 ] as const;
 
-export function isStrongTier(labels: ReadonlyArray<string>): boolean {
-  return labels.includes(WORKFLOW_LABELS.tierStrong);
+/** The model tier an issue's labels ask for; the larger one if both are set. */
+export function tierOfLabels(labels: ReadonlyArray<string>): "small" | "standard" | "strong" {
+  if (labels.includes(WORKFLOW_LABELS.tierStrong)) return "strong";
+  return labels.includes(WORKFLOW_LABELS.tierSmall) ? "small" : "standard";
+}
+
+/** The label for an agent's own sizing of an issue, if it is not standard. */
+export function tierLabelFor(sizing: {
+  readonly strong: boolean;
+  readonly small: boolean | undefined;
+}): string | undefined {
+  if (sizing.strong) return WORKFLOW_LABELS.tierStrong;
+  return sizing.small ? WORKFLOW_LABELS.tierSmall : undefined;
 }
 
 export const DEFAULT_TRUSTED_OPERATORS: ReadonlyArray<string> = [

@@ -1103,6 +1103,35 @@ describe("reset", () => {
 		expect(consumed).toHaveLength(0);
 	});
 
+	test("notifies once before a banked reset expires, even while reads fail", async () => {
+		let failing = false;
+		const h = setup({
+			providers: ["openai"],
+			routes: cliproxyRoutes({
+				credentials: () => [credential("codex", "aaa")],
+				upstream: {
+					[USAGE]: () => (failing ? json({}, 503) : json(usage(20))),
+					[CREDITS]: () =>
+						json({ credits: [credit("soon", 1), credit("later", 9)] }),
+				},
+			}),
+		});
+		const expiring = () =>
+			h.notifications.filter((text) => text.includes("still unused"));
+		await h.service.refresh();
+		h.advance(21 * 60 * 60_000);
+		await h.service.refresh();
+		expect(expiring()).toEqual([]);
+		failing = true;
+		for (let i = 0; i < 3; i++) {
+			h.advance(30 * 60_000);
+			await h.service.refresh();
+		}
+		h.advance(10 * 60_000);
+		await h.service.refresh();
+		expect(expiring()).toHaveLength(1);
+	});
+
 	test("a spent reset is not offered again when the follow-up read fails", async () => {
 		let consumed = false;
 		const h = setup({
