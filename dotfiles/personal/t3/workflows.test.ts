@@ -2417,6 +2417,52 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Triage and review worktrees are not installed, and the main checkout can hold another version (#622).
+  it("tells only triage and review agents how to read a dependency's source without installing", () => {
+    const pr = {
+      number: 624,
+      title: "feat",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/624",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/x",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-22T00:00:00Z",
+      labels: [],
+    };
+    const noteIn = (brief: string) => brief.split("\n").find((line) => line.includes("npm pack"));
+    for (const policy of MANAGED_REPOS) {
+      const review = buildReviewBrief(policy, pr, [], "", false);
+      const notes = new Set([noteIn(buildTriageBrief(policy, issue, true)), noteIn(review)]);
+      assert.equal(notes.size, 1, policy.id);
+      const [note] = notes;
+      for (const part of [
+        /exact version from the lockfile/,
+        /temp directory outside the worktree.*`npm pack <name>@<version> --ignore-scripts`/,
+        /public registry.*not Git, URL,? or file dependencies/,
+        /main checkout's `node_modules`.*different version/,
+        /reading source only: do not install the package or run/,
+      ]) {
+        assert.match(note ?? "", part, policy.id);
+      }
+      assert.match(review, /Do NOT install packages or execute PR code/, policy.id);
+
+      // Implement and fix worktrees are installed.
+      const installed = [
+        buildImplementBrief(policy, issue),
+        ...(["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+          buildFixBrief(policy, pr, trigger, "details"),
+        ),
+      ];
+      for (const brief of installed) assert.equal(noteIn(brief), undefined, policy.id);
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
     const pr = {
       number: 177,
