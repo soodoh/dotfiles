@@ -68,6 +68,14 @@ When you find a reproducible defect in existing behavior that this PR does not f
 - Make \`title\` name the defect. In \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), give the steps to reproduce it, the expected and actual result, and the files involved.${recorded}`;
 }
 
+/** For a review of a PR with recorded new issues: another issue may have been opened since. */
+function buildCoveredNewIssuesGuidance(policy: RepoPolicy): string {
+  return `### Recorded Defects Another Issue Now Covers
+An issue can be opened after a defect was recorded. Search open issues for each title listed under "Already recorded for this PR": \`gh issue list -R ${policy.repo} --search "<words from the title>"\`.
+- Return each one that another open issue covers, so that fixing that issue fixes the defect, in \`coveredNewIssues\` as \`{ title, issueNumber }\`, with the title as listed. The workflow then does not file it. An issue this PR closes does not count.
+- When the recorded defect adds a fact that issue lacks, also return the fact in \`followUps\`.`;
+}
+
 /** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
 export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined): string {
   if (!staleBun) return brief;
@@ -935,7 +943,9 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
   changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
 }
-${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}
+${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}${
+  keepsFollowUps && extras.recordedNewIssues?.length ? `\n${buildCoveredNewIssuesGuidance(policy)}\n` : ""
+}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}

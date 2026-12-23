@@ -20,6 +20,7 @@ import {
   REVIEW_LIMIT,
 } from "../config.ts";
 import {
+  CoveredNewIssuesSchema,
   deliverFollowUps,
   FollowUpsSchema,
   isAwaitingFollowUps,
@@ -39,6 +40,7 @@ import {
   commentOnIssue,
   editIssueLabels,
   extractClosingIssueNumbers,
+  extractWorkflowPrIssueNumbers,
   extractReferencedNumbers,
   failedCheckNames,
   findMergeBlocker,
@@ -503,6 +505,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     followUps: Schema.optional(FollowUpsSchema()),
     /** Existing defects no ticket covers, filed as issues when the PR merges. */
     newIssues: Schema.optional(NewIssuesSchema()),
+    /** Recorded new issues that another open issue covers, which are then not filed. */
+    coveredNewIssues: Schema.optional(CoveredNewIssuesSchema()),
   });
 
   const DispositionStatusSchema = Schema.Literals(["fixed", "disputed", "out_of_scope"]);
@@ -817,11 +821,14 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       ) =>
         Effect.gen(function* () {
           if (!trustedAuthor && !renovateAuthor) return;
-          if (!found.followUps?.length && !found.newIssues?.length) return;
+          // An issue this PR closes covers nothing: it closes at merge, taking the defect with it.
+          const ownIssues = extractWorkflowPrIssueNumbers(pr);
+          const coveredNewIssues = found.coveredNewIssues?.filter((c) => !ownIssues.includes(c.issueNumber));
+          if (!found.followUps?.length && !found.newIssues?.length && !coveredNewIssues?.length) return;
           yield* step(
             `save-follow-ups-${source}`,
             { returns: Schema.Void },
-            saveFollowUps(policy, pr.number, stage, found),
+            saveFollowUps(policy, pr.number, stage, { ...found, coveredNewIssues }),
           );
         });
 
@@ -1705,7 +1712,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             ledger = updatedLedger;
 
             // Before the ledger is saved: a new run on this head reuses the saved review, which carries
-            // neither of these.
+            // none of these.
             yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value);
             yield* step(
               `save-review-ledger-${round}`,
