@@ -195,14 +195,14 @@ function findCoveredNewIssues(
   covered: ReadonlyArray<CoveredNewIssue>,
 ): T3WorkflowTypes.Effect<ReadonlyArray<PendingNewIssue>> {
   return Effect.gen(function* () {
-    const found: PendingNewIssue[] = [];
+    const matched: PendingNewIssue[] = [];
     for (const { title, issueNumber } of covered) {
-      const entry = findTicketWithSameTitle(title, recorded);
-      if (!entry || !Number.isInteger(issueNumber) || issueNumber <= 0) continue;
+      const defect = findTicketWithSameTitle(title, recorded);
+      if (!defect || !Number.isInteger(issueNumber) || issueNumber <= 0) continue;
       const issue = yield* tryViewIssue(policy.repo, issueNumber);
-      if (issue && isOpenIssueIn(policy, issue)) found.push(entry);
+      if (issue && isOpenIssueIn(policy, issue)) matched.push(defect);
     }
-    return found;
+    return matched;
   });
 }
 
