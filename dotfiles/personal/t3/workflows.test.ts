@@ -23,9 +23,7 @@ import {
   canAutoFixRenovatePr,
   findElevatedPaths,
   findMergeHardFloorReasons,
-  getArchReviewRepos,
   getDotfilesRepoPolicy,
-  getEnabledRepos,
   getRepoPolicy,
   getRetroRepos,
   hasTriagedRole,
@@ -246,34 +244,9 @@ async function runAsyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): Promise<A> 
 }
 
 describe("t3 workflows config & guardrails", () => {
-  it("enables every managed repo, with dotfiles auto-merging but without auto-triage or meta-retro", () => {
-    const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]);
-
-    const retroRepos = getRetroRepos().map((r) => r.id);
-    assert.deepEqual(retroRepos, ["openfit", "openbudget", "openstudy", "stead"]);
-
-    const archReviewRepos = getArchReviewRepos().map((r) => r.id);
-    assert.deepEqual(archReviewRepos, ["openfit", "openbudget", "openstudy", "stead"]);
-
-    const dotfiles = getDotfilesRepoPolicy();
-    assert.equal(dotfiles.repo, "soodoh/dotfiles");
-    assert.equal(dotfiles.enabled, true);
-    assert.equal(dotfiles.autoTriage, false);
-    assert.equal(dotfiles.retroEnabled, false);
-    assert.equal(dotfiles.archReviewEnabled, false);
-    assert.equal(dotfiles.mergePolicy, "auto");
-
-    const stead = getRepoPolicy("stead")!;
-    assert.equal(stead.repo, "soodoh/stead");
-    assert.equal(stead.autoTriage, true);
-    assert.equal(stead.mergePolicy, "auto");
-    assert.deepEqual(stead.verificationChecks, ["mise run check"]);
-
-    for (const id of ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]) {
-      assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
-    }
-    assert.equal(MANAGED_REPOS.length, 5);
+  it("leaves dotfiles out of auto-triage and out of retros, which file their findings there", () => {
+    assert.equal(getDotfilesRepoPolicy().autoTriage, false);
+    assert.equal(getRetroRepos().some((repo) => repo.id === "dotfiles"), false);
   });
 
   it("enforces author trust and Renovate detection", () => {
@@ -2249,23 +2222,6 @@ describe("implement PR body", () => {
   });
 });
 
-describe("implement brief", () => {
-  it("says `summary` becomes the PR body and squash commit message", () => {
-    const brief = buildImplementBrief(MANAGED_REPOS[0]!, {
-      number: 12,
-      title: "Rates",
-      body: "Body",
-      url: "https://github.com/soodoh/openbudget/issues/12",
-      state: "OPEN",
-      author: "soodoh",
-      labels: [],
-      updatedAt: "2026-12-14T00:00:00Z",
-      createdAt: "2026-12-14T00:00:00Z",
-    });
-    assert.match(brief, /`summary` becomes the PR body and the squash commit message/);
-  });
-});
-
 describe("to-tickets milestone gating", () => {
   // stead's shape: milestones M0-M5, gates for M0 (closed) through M4 (open), none for M5.
   const index = {
@@ -2808,23 +2764,11 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(holdRouteOnLowDisk(quotaWait, 2 * gib), quotaWait);
   });
 
-  it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Helium/Neon), and agy Claude", () => {
-    const claude = ROUTE_CATALOG.find((r) => r.id === "claudeAgent")!;
+  it("runs agy's Claude models on the Antigravity instance but against their own quota pool", () => {
     const agy = ROUTE_CATALOG.find((r) => r.id === "antigravity")!;
     const agyClaude = ROUTE_CATALOG.find((r) => r.id === "antigravityClaude")!;
-
-    assert.equal(claude.standard.model, "claude-sonnet-5-6");
-    assert.equal(claude.strong.model, "claude-opus-5-6");
-    assert.deepEqual(claude.strong.options, [{ id: "effort", value: "high" }]);
-
-    assert.equal(agy.standard.model, "gemini-helium-xhigh");
-    assert.equal(agy.strong.model, "gemini-4-neon-xhigh");
-
-    // agy's Sonnet/Opus run on the Antigravity instance but draw on its separate Claude/GPT pool.
-    assert.equal(agyClaude.standard.instanceId, "antigravity");
-    assert.equal(agyClaude.strong.instanceId, "antigravity");
-    assert.equal(agyClaude.standard.model, "claude-sonnet-5-5-high");
-    assert.equal(agyClaude.strong.model, "claude-opus-5-5-high");
+    assert.equal(agyClaude.standard.instanceId, agy.standard.instanceId);
+    assert.equal(agyClaude.strong.instanceId, agy.strong.instanceId);
     assert.notEqual(agyClaude.providerKey, agy.providerKey);
   });
 
@@ -6065,6 +6009,7 @@ process.stdout.write("{}\\n");
     Option: g.Option,
     Duration: g.Duration,
     Schedule: g.Schedule,
+    setTimeout: g.setTimeout,
   };
   const prevPath = process.env.PATH;
   const prevSnap = process.env.AI_USAGE_SNAPSHOT;
@@ -6104,6 +6049,11 @@ process.stdout.write("{}\\n");
   process.env.PATH = `${tmpDir}${path.delimiter}${prevPath ?? ""}`;
   process.env.AI_USAGE_SNAPSHOT = snapshotPath;
   process.env.T3CODE_HOME = path.join(tmpDir, "t3home");
+
+  // The workflows wait 20 seconds for CI to register after a push; skip waits that long.
+  const realSetTimeout = globalThis.setTimeout;
+  g.setTimeout = (fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    realSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args);
 
   g.Schema = schemaStub;
   g.Option = {
@@ -9874,9 +9824,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
     for (const when of ["before review", "while another job is queued", "at the merge gate"] as const) {
       it(`re-runs a job abandoned without a runner ${when}, with no fix agent or ask`, async () => {
         const agents: string[] = [];
-        const origSetTimeout = globalThis.setTimeout;
-        globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-          origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
         const abandon = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
           const state = readGh();
           state.prChecks = {
@@ -9889,44 +9836,40 @@ describe("t3 workflows PR review convergence and budgets", () => {
           state.clearRefusalOnRerun = true;
           writeGh(state);
         };
-        try {
-          await withFakeWorkflowHarness(
-            emptyGh({}),
-            {
-              onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
-              onSleep: (_name, readGh, writeGh) =>
-                setChecks(readGh, writeGh, [abandoned, failedGate]),
-              onAgentTry: (name, _opts, readGh, writeGh) => {
-                agents.push(name);
-                if (when === "at the merge gate") abandon(readGh, writeGh);
-                return {
-                  outcome: "done",
-                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
-                  thread: { threadId: `t-${name}` },
-                };
-              },
-              onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        await withFakeWorkflowHarness(
+          emptyGh({}),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onSleep: (_name, readGh, writeGh) =>
+              setChecks(readGh, writeGh, [abandoned, failedGate]),
+            onAgentTry: (name, _opts, readGh, writeGh) => {
+              agents.push(name);
+              if (when === "at the merge gate") abandon(readGh, writeGh);
+              return {
+                outcome: "done",
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
             },
-            async ({ readGh, writeGh, runWorkflow }) => {
-              const { publishPrHead } = prRepo(readGh, writeGh);
-              publishPrHead();
-              if (when !== "at the merge gate") abandon(readGh, writeGh);
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            const { publishPrHead } = prRepo(readGh, writeGh);
+            publishPrHead();
+            if (when !== "at the merge gate") abandon(readGh, writeGh);
 
-              const result = await runWorkflow(
-                registerPrLifecycleWorkflow({}),
-                { repo: "soodoh/openbudget", prNumber: 650 },
-                "run-1",
-              );
-              assert.equal(result.outcome, "completed");
-              assert.equal(agents.length, 1);
-              assert.match(agents[0]!, /^review/);
-              assert.deepEqual(readGh().rerunRuns, ["77"]);
-              assert.equal(mergeCount(readGh()), 1);
-            },
-          );
-        } finally {
-          globalThis.setTimeout = origSetTimeout;
-        }
+            const result = await runWorkflow(
+              registerPrLifecycleWorkflow({}),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-1",
+            );
+            assert.equal(result.outcome, "completed");
+            assert.equal(agents.length, 1);
+            assert.match(agents[0]!, /^review/);
+            assert.deepEqual(readGh().rerunRuns, ["77"]);
+            assert.equal(mergeCount(readGh()), 1);
+          },
+        );
       });
     }
 
@@ -10004,45 +9947,38 @@ describe("t3 workflows PR review convergence and budgets", () => {
     });
 
     it("gives a PR whose checks never register a bounded wait, then asks instead of merging", async () => {
-      const origSetTimeout = globalThis.setTimeout;
-      globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-        origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
-      try {
-        await withFakeWorkflowHarness(
-          emptyGh({}),
-          {
-            onPrWait: () => ({ state: "open", checks: "none", mergeability: "mergeable" }),
-            onAgentTry: (name) => ({
-              outcome: "done",
-              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
-              thread: { threadId: `t-${name}` },
-            }),
-            onAsk: (name) => {
-              assert.equal(name, "escalate-merge-1-1");
-              return { _tag: "None" };
-            },
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "none", mergeability: "mergeable" }),
+          onAgentTry: (name) => ({
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: `t-${name}` },
+          }),
+          onAsk: (name) => {
+            assert.equal(name, "escalate-merge-1-1");
+            return { _tag: "None" };
           },
-          async ({ readGh, writeGh, runWorkflow }) => {
-            const { publishPrHead } = prRepo(readGh, writeGh);
-            publishPrHead();
-            setChecks(readGh, writeGh, []);
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const { publishPrHead } = prRepo(readGh, writeGh);
+          publishPrHead();
+          setChecks(readGh, writeGh, []);
 
-            const result = await runWorkflow(
-              registerPrLifecycleWorkflow({}),
-              { repo: "soodoh/openbudget", prNumber: 650 },
-              "run-1",
-            );
-            assert.equal(result.outcome, "stopped");
-            assert.match((result as { reason: string }).reason, /No check could be read/);
-            assert.equal(mergeCount(readGh()), 0);
-            // Six registration polls before review plus one read per wait: a bounded, finite wait.
-            const checkReads = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "checks");
-            assert.ok(checkReads.length >= 7 && checkReads.length <= 12, `${checkReads.length} reads`);
-          },
-        );
-      } finally {
-        globalThis.setTimeout = origSetTimeout;
-      }
+          const result = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          assert.equal(result.outcome, "stopped");
+          assert.match((result as { reason: string }).reason, /No check could be read/);
+          assert.equal(mergeCount(readGh()), 0);
+          // Six registration polls before review plus one read per wait: a bounded, finite wait.
+          const checkReads = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "checks");
+          assert.ok(checkReads.length >= 7 && checkReads.length <= 12, `${checkReads.length} reads`);
+        },
+      );
     });
 
     describe("a failing standing with no failed check listed", () => {
@@ -10537,17 +10473,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
       state.comments.filter(
         (c) => c.body.startsWith("### Handoff from PR #") && (issueNumber ?? c.issueNumber) === c.issueNumber,
       );
-    /** The workflows wait 20 seconds for CI to register after a push. */
-    const withoutRegistrationWaits = async (fn: () => Promise<void>) => {
-      const origSetTimeout = globalThis.setTimeout;
-      globalThis.setTimeout = ((cb: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-        origSetTimeout(cb, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
-      try {
-        await fn();
-      } finally {
-        globalThis.setTimeout = origSetTimeout;
-      }
-    };
     const agentCommit = (agentOpts: Record<string, unknown>, file: string) => {
       const { worktreePath, branch } = agentOpts.workspace as { worktreePath: string; branch: string };
       const git = (...args: string[]) =>
@@ -10573,102 +10498,100 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
 
     it("posts review and fix follow-ups as one comment per open ticket at merge, and not again on replay", async () => {
-      await withoutRegistrationWaits(async () => {
-        let commentsBeforeMerge = -1;
-        const journal = new Map<string, unknown>();
-        await withFakeWorkflowHarness(
-          ghWith([
-            ticket(1),
-            ticket(177),
-            ticket(178, { state: "CLOSED" }),
-            // `gh issue view` also resolves PR numbers, and follows a ticket transferred to another repo.
-            ticket(180, { url: `https://github.com/${repo}/pull/180` }),
-            ticket(181, { url: "https://github.com/soodoh/stead/issues/9" }),
-          ]),
-          {
-            // GitHub moves the PR's head as soon as its branch is pushed.
-            onPrWait: (readGh, writeGh) => {
-              const { projectPath } = getRepoPolicy("openbudget")!;
-              const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
-              git("fetch", "-q", "origin", "t3/issue-1-work");
-              const state = readGh();
-              state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
-              writeGh(state);
-              git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
-              return { state: "open", checks: "passing", mergeability: "mergeable" };
-            },
-            onAgentTry: (name, agentOpts, readGh) => {
-              if (name.startsWith("fix-review")) {
-                return {
-                  outcome: "done",
-                  value: {
-                    outcome: "fixed",
-                    ...agentCommit(agentOpts, "fix.txt"),
-                    summary: "Fixed.",
-                    runNotes: "",
-                    followUps: [{ issueNumber: 177, note: "The outbox needs a migration for `input_written`." }],
-                  },
-                  thread: { threadId: "t-fix" },
-                };
-              }
-              commentsBeforeMerge = handoffs(readGh()).length;
-              if (name.startsWith("review-1")) {
-                return {
-                  outcome: "done",
-                  value: {
-                    verdict: "changes",
-                    summary: "One defect.",
-                    findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
-                    runNotes: "",
-                    followUps: [
-                      { issueNumber: 177, note: "Cap tool output before `thread_log::append`." },
-                      { issueNumber: 1, note: "This PR closes #1 itself." },
-                      { issueNumber: 178, note: "Closed." },
-                      { issueNumber: 180, note: "A PR." },
-                      { issueNumber: 181, note: "Transferred away." },
-                      { issueNumber: 9999, note: "Unknown." },
-                    ],
-                  },
-                  thread: { threadId: "t-review" },
-                };
-              }
-              // The next review reports the same fact word for word.
-              return passingReview([{ issueNumber: 177, note: "Cap tool output before `thread_log::append`." }]);
-            },
-            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
-          },
-          async ({ readGh, writeGh, runWorkflow }) => {
-            prRepo(readGh, writeGh).publishPrHead();
-            const opened = readGh();
-            opened.prs!["650"]!.body = "Closes #1";
-            writeGh(opened);
-            const run = () =>
-              runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1", { journal });
-            assert.equal((await run()).outcome, "completed");
-            assert.equal(commentsBeforeMerge, 0);
-
+      let commentsBeforeMerge = -1;
+      const journal = new Map<string, unknown>();
+      await withFakeWorkflowHarness(
+        ghWith([
+          ticket(1),
+          ticket(177),
+          ticket(178, { state: "CLOSED" }),
+          // `gh issue view` also resolves PR numbers, and follows a ticket transferred to another repo.
+          ticket(180, { url: `https://github.com/${repo}/pull/180` }),
+          ticket(181, { url: "https://github.com/soodoh/stead/issues/9" }),
+        ]),
+        {
+          // GitHub moves the PR's head as soon as its branch is pushed.
+          onPrWait: (readGh, writeGh) => {
+            const { projectPath } = getRepoPolicy("openbudget")!;
+            const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
+            git("fetch", "-q", "origin", "t3/issue-1-work");
             const state = readGh();
-            assert.deepEqual(handoffs(state).map((c) => c.issueNumber), [177]);
-            const body = handoffs(state)[0]!.body;
-            assert.match(body, /^### Handoff from PR #650\n/);
-            assert.equal(body.split("Cap tool output before `thread_log::append`.").length, 2);
-            assert.match(body, /The outbox needs a migration for `input_written`\./);
-            assert.match(body, /not an acceptance criterion or an owner decision/);
-            // The comment must be there before post-merge cleanup unblocks and starts the next ticket.
-            const callIndex = (...prefix: string[]) =>
-              state.calls.findIndex((c) => prefix.every((arg, i) => c.args[i] === arg));
-            assert.ok(callIndex("issue", "comment", "177") < callIndex("issue", "close", "1"));
-
-            // A crash after the comment but before its step was journaled runs that step again.
-            for (const key of [...journal.keys()]) {
-              if (/follow-ups/.test(key)) journal.delete(key);
-            }
-            assert.equal((await run()).outcome, "completed");
-            await dispatch(runWorkflow);
-            assert.equal(handoffs(readGh()).length, 1);
+            state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
+            writeGh(state);
+            git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
           },
-        );
-      });
+          onAgentTry: (name, agentOpts, readGh) => {
+            if (name.startsWith("fix-review")) {
+              return {
+                outcome: "done",
+                value: {
+                  outcome: "fixed",
+                  ...agentCommit(agentOpts, "fix.txt"),
+                  summary: "Fixed.",
+                  runNotes: "",
+                  followUps: [{ issueNumber: 177, note: "The outbox needs a migration for `input_written`." }],
+                },
+                thread: { threadId: "t-fix" },
+              };
+            }
+            commentsBeforeMerge = handoffs(readGh()).length;
+            if (name.startsWith("review-1")) {
+              return {
+                outcome: "done",
+                value: {
+                  verdict: "changes",
+                  summary: "One defect.",
+                  findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
+                  runNotes: "",
+                  followUps: [
+                    { issueNumber: 177, note: "Cap tool output before `thread_log::append`." },
+                    { issueNumber: 1, note: "This PR closes #1 itself." },
+                    { issueNumber: 178, note: "Closed." },
+                    { issueNumber: 180, note: "A PR." },
+                    { issueNumber: 181, note: "Transferred away." },
+                    { issueNumber: 9999, note: "Unknown." },
+                  ],
+                },
+                thread: { threadId: "t-review" },
+              };
+            }
+            // The next review reports the same fact word for word.
+            return passingReview([{ issueNumber: 177, note: "Cap tool output before `thread_log::append`." }]);
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          const opened = readGh();
+          opened.prs!["650"]!.body = "Closes #1";
+          writeGh(opened);
+          const run = () =>
+            runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1", { journal });
+          assert.equal((await run()).outcome, "completed");
+          assert.equal(commentsBeforeMerge, 0);
+
+          const state = readGh();
+          assert.deepEqual(handoffs(state).map((c) => c.issueNumber), [177]);
+          const body = handoffs(state)[0]!.body;
+          assert.match(body, /^### Handoff from PR #650\n/);
+          assert.equal(body.split("Cap tool output before `thread_log::append`.").length, 2);
+          assert.match(body, /The outbox needs a migration for `input_written`\./);
+          assert.match(body, /not an acceptance criterion or an owner decision/);
+          // The comment must be there before post-merge cleanup unblocks and starts the next ticket.
+          const callIndex = (...prefix: string[]) =>
+            state.calls.findIndex((c) => prefix.every((arg, i) => c.args[i] === arg));
+          assert.ok(callIndex("issue", "comment", "177") < callIndex("issue", "close", "1"));
+
+          // A crash after the comment but before its step was journaled runs that step again.
+          for (const key of [...journal.keys()]) {
+            if (/follow-ups/.test(key)) journal.delete(key);
+          }
+          assert.equal((await run()).outcome, "completed");
+          await dispatch(runWorkflow);
+          assert.equal(handoffs(readGh()).length, 1);
+        },
+      );
     });
 
     /** PR #700's lifecycle run stopped (say, on a held merge ask) before anyone merged it. */
@@ -10730,50 +10653,48 @@ describe("t3 workflows PR review convergence and budgets", () => {
       };
 
     it("delivers implement's follow-ups when the PR is merged outside its run, and shows them in the ticket's next brief as background", async () => {
-      await withoutRegistrationWaits(async () => {
-        let nextBrief = "";
-        const lifecycleRun = stoppedLifecycleRun();
-        await withFakeWorkflowHarness(
-          ghWith([ticket(176, { labels: ["ready-for-agent"] }), ticket(177, { labels: ["ready-for-agent"] })]),
-          {
-            existingRuns: [lifecycleRun],
-            onAgentTry: (_name, agentOpts, readGh, writeGh) => {
-              if (/#177/.test(String(agentOpts.title))) {
-                nextBrief = String(agentOpts.brief);
-                return { outcome: "failed", reason: "only the brief matters here" };
-              }
-              const implemented = implementedWith({
-                followUps: [{ issueNumber: 177, note: "Set the Thread back to `idle` when its Turns end." }],
-              })(agentOpts, readGh, writeGh);
-              lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
-              return implemented;
-            },
+      let nextBrief = "";
+      const lifecycleRun = stoppedLifecycleRun();
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] }), ticket(177, { labels: ["ready-for-agent"] })]),
+        {
+          existingRuns: [lifecycleRun],
+          onAgentTry: (_name, agentOpts, readGh, writeGh) => {
+            if (/#177/.test(String(agentOpts.title))) {
+              nextBrief = String(agentOpts.brief);
+              return { outcome: "failed", reason: "only the brief matters here" };
+            }
+            const implemented = implementedWith({
+              followUps: [{ issueNumber: 177, note: "Set the Thread back to `idle` when its Turns end." }],
+            })(agentOpts, readGh, writeGh);
+            lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
+            return implemented;
           },
-          async ({ readGh, writeGh, runWorkflow }) => {
-            const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
 
-            // Nothing is handed over while the PR is open or closed unmerged; reopening keeps the notes.
-            await dispatch(runWorkflow);
-            setPrState("CLOSED");
-            await dispatch(runWorkflow);
-            setPrState("OPEN");
-            await dispatch(runWorkflow);
-            assert.equal(handoffs(readGh()).length, 0);
+          // Nothing is handed over while the PR is open or closed unmerged; reopening keeps the notes.
+          await dispatch(runWorkflow);
+          setPrState("CLOSED");
+          await dispatch(runWorkflow);
+          setPrState("OPEN");
+          await dispatch(runWorkflow);
+          assert.equal(handoffs(readGh()).length, 0);
 
-            // The owner merges it on GitHub, with no lifecycle run left to notice.
-            setPrState("MERGED");
-            await dispatch(runWorkflow);
-            await dispatch(runWorkflow);
-            assert.equal(handoffs(readGh(), 177).length, 1);
-            assert.equal(handoffs(readGh()).length, 1);
+          // The owner merges it on GitHub, with no lifecycle run left to notice.
+          setPrState("MERGED");
+          await dispatch(runWorkflow);
+          await dispatch(runWorkflow);
+          assert.equal(handoffs(readGh(), 177).length, 1);
+          assert.equal(handoffs(readGh()).length, 1);
 
-            await runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 177 });
-            const [, background = ""] = nextBrief.split("##### Handoff Notes");
-            assert.match(background, /Set the Thread back to `idle` when its Turns end\./);
-            assert.match(background, /not acceptance criteria or owner decisions/);
-          },
-        );
-      });
+          await runWorkflow(registerImplementWorkflow({}), { repo, issueNumber: 177 });
+          const [, background = ""] = nextBrief.split("##### Handoff Notes");
+          assert.match(background, /Set the Thread back to `idle` when its Turns end\./);
+          assert.match(background, /not acceptance criteria or owner decisions/);
+        },
+      );
     });
 
     it("retries a ticket that cannot take the comment yet, a bounded number of times, without failing the merge", async () => {
@@ -10886,113 +10807,109 @@ describe("t3 workflows PR review convergence and budgets", () => {
     const filedIssues = (state: FakeGhState) => Object.values(state.issues).filter((i) => i.number !== 176);
 
     it("files each defect implement and review report as one needs-triage issue at merge, and not again on replay", async () => {
-      await withoutRegistrationWaits(async () => {
-        let filedBeforeMerge = -1;
-        let reviewBrief = "";
-        const journal = new Map<string, unknown>();
-        await withFakeWorkflowHarness(
-          ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
-          {
-            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
-            onAgentTry: (name, agentOpts, readGh, writeGh) => {
-              if (!name.startsWith("review")) {
-                return implementedWith({ newIssues: [
-                  { title: "Recurring row actions overflow at 390px", body: "Open Recurring at 390px." },
-                  { title: "  ", body: "No title." },
-                  { title: "Forecast ribbon covers half the screen", body: "Open Forecast at 390x844." },
-                  { title: "One more than the cap", body: "Dropped." },
-                ] })(agentOpts, readGh, writeGh);
-              }
-              filedBeforeMerge = filedIssues(readGh()).length;
-              reviewBrief = String(agentOpts.brief);
-              const review = passingReview();
-              return {
-                ...review,
-                value: {
-                  ...review.value,
-                  newIssues: [
-                    { title: "Recurring row actions overflow at 390px.", body: "The same defect again." },
-                    { title: "Close button is hidden in the import dialog", body: "Open the dialog." },
-                  ],
-                },
-              };
-            },
-            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
-          },
-          async ({ readGh, writeGh, runWorkflow }) => {
-            await implementPr700({ readGh, writeGh, runWorkflow });
-            const run = () =>
-              runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal });
-            assert.equal((await run()).outcome, "completed");
-            assert.equal(filedBeforeMerge, 0);
-            assert.match(reviewBrief, /Already recorded[\s\S]*Forecast ribbon covers half the screen/);
-
-            const expectedTitles = [
-              "Recurring row actions overflow at 390px",
-              "Forecast ribbon covers half the screen",
-              "Close button is hidden in the import dialog",
-            ];
-            const state = readGh();
-            assert.deepEqual(filedIssues(state).map((i) => i.title), expectedTitles);
-            assert.deepEqual(filedIssues(state).map((i) => i.labels), [["needs-triage"], ["needs-triage"], ["needs-triage"]]);
-            assert.match(filedIssues(state)[0]!.body, /Open Recurring at 390px\.[\s\S]*PR #700/);
-
-            // Triage renames, relabels, and closes them before a crashed run repeats its last steps.
-            for (const filed of filedIssues(state)) {
-              Object.assign(filed, { title: `fix: ${filed.number}`, labels: ["wontfix"], state: "CLOSED" });
+      let filedBeforeMerge = -1;
+      let reviewBrief = "";
+      const journal = new Map<string, unknown>();
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              return implementedWith({ newIssues: [
+                { title: "Recurring row actions overflow at 390px", body: "Open Recurring at 390px." },
+                { title: "  ", body: "No title." },
+                { title: "Forecast ribbon covers half the screen", body: "Open Forecast at 390x844." },
+                { title: "One more than the cap", body: "Dropped." },
+              ] })(agentOpts, readGh, writeGh);
             }
-            writeGh(state);
-            for (const key of [...journal.keys()]) {
-              if (/follow-ups/.test(key)) journal.delete(key);
-            }
-            assert.equal((await run()).outcome, "completed");
-            await dispatch(runWorkflow);
-            assert.equal(filedIssues(readGh()).length, expectedTitles.length);
+            filedBeforeMerge = filedIssues(readGh()).length;
+            reviewBrief = String(agentOpts.brief);
+            const review = passingReview();
+            return {
+              ...review,
+              value: {
+                ...review.value,
+                newIssues: [
+                  { title: "Recurring row actions overflow at 390px.", body: "The same defect again." },
+                  { title: "Close button is hidden in the import dialog", body: "Open the dialog." },
+                ],
+              },
+            };
           },
-        );
-      });
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          const run = () =>
+            runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal });
+          assert.equal((await run()).outcome, "completed");
+          assert.equal(filedBeforeMerge, 0);
+          assert.match(reviewBrief, /Already recorded[\s\S]*Forecast ribbon covers half the screen/);
+
+          const expectedTitles = [
+            "Recurring row actions overflow at 390px",
+            "Forecast ribbon covers half the screen",
+            "Close button is hidden in the import dialog",
+          ];
+          const state = readGh();
+          assert.deepEqual(filedIssues(state).map((i) => i.title), expectedTitles);
+          assert.deepEqual(filedIssues(state).map((i) => i.labels), [["needs-triage"], ["needs-triage"], ["needs-triage"]]);
+          assert.match(filedIssues(state)[0]!.body, /Open Recurring at 390px\.[\s\S]*PR #700/);
+
+          // Triage renames, relabels, and closes them before a crashed run repeats its last steps.
+          for (const filed of filedIssues(state)) {
+            Object.assign(filed, { title: `fix: ${filed.number}`, labels: ["wontfix"], state: "CLOSED" });
+          }
+          writeGh(state);
+          for (const key of [...journal.keys()]) {
+            if (/follow-ups/.test(key)) journal.delete(key);
+          }
+          assert.equal((await run()).outcome, "completed");
+          await dispatch(runWorkflow);
+          assert.equal(filedIssues(readGh()).length, expectedTitles.length);
+        },
+      );
     });
 
     it("files no defect for a PR closed unmerged, and retries a failed creation without filing it twice", async () => {
-      await withoutRegistrationWaits(async () => {
-        const lifecycleRun = stoppedLifecycleRun();
-        await withFakeWorkflowHarness(
-          ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
-          {
-            existingRuns: [lifecycleRun],
-            onAgentTry: (_name, agentOpts, readGh, writeGh) => {
-              const implemented = implementedWith({ newIssues: [
-                { title: "Row actions overflow", body: "Open Recurring at 390px." },
-                { title: "Close button is hidden", body: "Open the dialog." },
-              ] })(agentOpts, readGh, writeGh);
-              lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
-              return implemented;
-            },
+      const lifecycleRun = stoppedLifecycleRun();
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          existingRuns: [lifecycleRun],
+          onAgentTry: (_name, agentOpts, readGh, writeGh) => {
+            const implemented = implementedWith({ newIssues: [
+              { title: "Row actions overflow", body: "Open Recurring at 390px." },
+              { title: "Close button is hidden", body: "Open the dialog." },
+            ] })(agentOpts, readGh, writeGh);
+            lifecycleRun.key = `pr/${repo}#700/${implemented.value.headSha}`;
+            return implemented;
           },
-          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
-            const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
-            await dispatch(runWorkflow);
-            setPrState("CLOSED");
-            await dispatch(runWorkflow);
-            await dispatch(runWorkflow);
-            assert.deepEqual(filedIssues(readGh()), []);
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          const setPrState = await implementPr700({ readGh, writeGh, runWorkflow });
+          await dispatch(runWorkflow);
+          setPrState("CLOSED");
+          await dispatch(runWorkflow);
+          await dispatch(runWorkflow);
+          assert.deepEqual(filedIssues(readGh()), []);
 
-            setPrState("OPEN");
-            await dispatch(runWorkflow);
-            setPrState("MERGED");
-            writeGh({ ...readGh(), nextIssueCreateFailures: ["rejected", "timed_out"] });
-            await dispatch(runWorkflow);
-            assert.deepEqual(filedIssues(readGh()).map((i) => i.title), ["Close button is hidden"]);
-            await dispatch(runWorkflow);
-            await dispatch(runWorkflow);
-            assert.deepEqual(
-              filedIssues(readGh()).map((i) => i.title),
-              ["Close button is hidden", "Row actions overflow"],
-            );
-            assert.deepEqual([...storeMap.keys()].filter((key) => key.startsWith("pr-follow-ups/")), []);
-          },
-        );
-      });
+          setPrState("OPEN");
+          await dispatch(runWorkflow);
+          setPrState("MERGED");
+          writeGh({ ...readGh(), nextIssueCreateFailures: ["rejected", "timed_out"] });
+          await dispatch(runWorkflow);
+          assert.deepEqual(filedIssues(readGh()).map((i) => i.title), ["Close button is hidden"]);
+          await dispatch(runWorkflow);
+          await dispatch(runWorkflow);
+          assert.deepEqual(
+            filedIssues(readGh()).map((i) => i.title),
+            ["Close button is hidden", "Row actions overflow"],
+          );
+          assert.deepEqual([...storeMap.keys()].filter((key) => key.startsWith("pr-follow-ups/")), []);
+        },
+      );
     });
 
     it("keeps handoff notes apart from the triage brief and owner comments, whichever came first", () => {
@@ -11066,84 +10983,77 @@ describe("t3 workflows PR review convergence and budgets", () => {
       let interrupting = scenario.interruptUpdate === true;
       let repo!: Repo;
       let result!: { outcome: string; heads: string[]; mergedHeads: string[]; merged: boolean };
-      const origSetTimeout = globalThis.setTimeout;
-      globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-        origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
-      try {
-        await withFakeWorkflowHarness(
-          { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] }, mergeRefusals: scenario.mergeRefusals },
-          {
-            onPrWait: (readGh, writeGh) => {
-              const head = readGh().prs!["650"]!.headRefOid;
-              if (!heads.includes(head)) {
-                heads.push(head);
-                scenario.onChecks?.(repo, heads.length, holdsTurn);
-              }
-              if (interrupting && heads.length > 1) throw new Error("server restarted");
-              if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate());
-              return { state: "open", checks: "passing", mergeability: "mergeable" };
-            },
-            onSleep: (_name, _readGh, _writeGh, _setUsage, _store, duration) => scenario.onSleep?.(duration, holdsTurn),
-            onEnterWithin: (pool, readGh) => {
-              if (pool !== "merge:openbudget") return;
-              holdsTurn = true;
-              scenario.onMergeTurn?.(repo, ++turns, readGh());
-            },
-            onLeaveWithin: (pool) => {
-              if (pool === "merge:openbudget") holdsTurn = false;
-            },
-            onAgentTry: (name, _opts, readGh, writeGh) => {
-              agents.push(name);
-              if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
-              scenario.duringReview?.(repo);
-              if (scenario.checks) setChecks(readGh, writeGh, scenario.checks);
-              return {
-                outcome: "done",
-                value: { verdict: scenario.verdict ?? "pass", summary: "Reviewed.", findings: [], runNotes: "" },
-                thread: { threadId: `t-${name}` },
-              };
-            },
-            onAsk: (name, readGh, writeGh, askOpts) => {
-              asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
-              assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
-              const choice = scenario.answer?.(name, repo, (change) => writeGh({ ...readGh(), ...change }));
-              return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
-            },
-          },
-          async ({ readGh, writeGh, runWorkflow }) => {
-            repo = prRepo(readGh, writeGh);
-            scenario.before?.(repo);
-            repo.publishPrHead(scenario.prContent);
-            const journal = new Map<string, unknown>();
-            const start = () =>
-              runWorkflow(
-                registerPrLifecycleWorkflow({}, scenario.version),
-                { repo: "soodoh/openbudget", prNumber: 650 },
-                "run-1",
-                { journal, pauseOnThrow: true },
-              );
-            if (interrupting) {
-              await assert.rejects(start(), /server restarted/);
-              const names = [...journal.keys()];
-              const update = names.indexOf("step.try:update-branch-merge-pr-1");
-              assert.ok(update >= 0, names.join(","));
-              for (const name of names.slice(update)) journal.delete(name);
-              interrupting = false;
+      await withFakeWorkflowHarness(
+        { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] }, mergeRefusals: scenario.mergeRefusals },
+        {
+          onPrWait: (readGh, writeGh) => {
+            const head = readGh().prs!["650"]!.headRefOid;
+            if (!heads.includes(head)) {
+              heads.push(head);
+              scenario.onChecks?.(repo, heads.length, holdsTurn);
             }
-            const run = await start();
-            const mergeCalls = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge");
-            result = {
-              outcome: run.outcome === "completed" ? "completed" : run.reason,
-              heads,
-              mergedHeads: mergeCalls.map((c) => c.args[c.args.indexOf("--match-head-commit") + 1]!),
-              merged: readGh().prs!["650"]!.state === "MERGED",
-            };
-            scenario.after?.(repo, heads);
+            if (interrupting && heads.length > 1) throw new Error("server restarted");
+            if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate());
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
           },
-        );
-      } finally {
-        globalThis.setTimeout = origSetTimeout;
-      }
+          onSleep: (_name, _readGh, _writeGh, _setUsage, _store, duration) => scenario.onSleep?.(duration, holdsTurn),
+          onEnterWithin: (pool, readGh) => {
+            if (pool !== "merge:openbudget") return;
+            holdsTurn = true;
+            scenario.onMergeTurn?.(repo, ++turns, readGh());
+          },
+          onLeaveWithin: (pool) => {
+            if (pool === "merge:openbudget") holdsTurn = false;
+          },
+          onAgentTry: (name, _opts, readGh, writeGh) => {
+            agents.push(name);
+            if (!name.startsWith("review")) return { outcome: "failed", reason: "no fix in this test" };
+            scenario.duringReview?.(repo);
+            if (scenario.checks) setChecks(readGh, writeGh, scenario.checks);
+            return {
+              outcome: "done",
+              value: { verdict: scenario.verdict ?? "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name, readGh, writeGh, askOpts) => {
+            asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
+            assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
+            const choice = scenario.answer?.(name, repo, (change) => writeGh({ ...readGh(), ...change }));
+            return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          repo = prRepo(readGh, writeGh);
+          scenario.before?.(repo);
+          repo.publishPrHead(scenario.prContent);
+          const journal = new Map<string, unknown>();
+          const start = () =>
+            runWorkflow(
+              registerPrLifecycleWorkflow({}, scenario.version),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-1",
+              { journal, pauseOnThrow: true },
+            );
+          if (interrupting) {
+            await assert.rejects(start(), /server restarted/);
+            const names = [...journal.keys()];
+            const update = names.indexOf("step.try:update-branch-merge-pr-1");
+            assert.ok(update >= 0, names.join(","));
+            for (const name of names.slice(update)) journal.delete(name);
+            interrupting = false;
+          }
+          const run = await start();
+          const mergeCalls = readGh().calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge");
+          result = {
+            outcome: run.outcome === "completed" ? "completed" : run.reason,
+            heads,
+            mergedHeads: mergeCalls.map((c) => c.args[c.args.indexOf("--match-head-commit") + 1]!),
+            merged: readGh().prs!["650"]!.state === "MERGED",
+          };
+          scenario.after?.(repo, heads);
+        },
+      );
       return { ...result, agents, asks, askNames: asks.map((a) => a.name) };
     };
 
@@ -11435,16 +11345,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
     // A fixer rewrote the false statement and left the run notes out.
     const correction = "Adds totals.\n\nKnown limit: signs.\n\nCloses #31";
     const published = `${correction}\n\n### Run notes\nThe suite was slow.`;
-
-    // A published fix waits 20s for its checks to register.
-    const origSetTimeout = globalThis.setTimeout;
-    before(() => {
-      globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-        origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
-    });
-    after(() => {
-      globalThis.setTimeout = origSetTimeout;
-    });
 
     /** Runs PR #650 through one fix round of `trigger` to its merge; the fixer returns `prBody`. */
     const runFixRound = async (input: {

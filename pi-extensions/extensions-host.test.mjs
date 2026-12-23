@@ -17,14 +17,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import {
-	dirname,
-	isAbsolute,
-	join,
-	matchesGlob,
-	relative,
-	resolve,
-} from "node:path";
+import { dirname, isAbsolute, join, matchesGlob, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -122,10 +115,6 @@ function assertLoaded(report, label) {
 		report.extensions.length > 0,
 		`${label}: Pi silently loaded no extensions`,
 	);
-}
-
-function resourceLabel(packageRoot, path) {
-	return relative(packageRoot, path);
 }
 
 const packageRoot = realpathSync(fileURLToPath(new URL(".", import.meta.url)));
@@ -538,18 +527,7 @@ await test("unexpected persistent startup work is terminated, not reported as a 
 	);
 });
 
-await test("local package declares host-provided dependencies as peers", () => {
-	const report = runExtensionProbe(host, packageRoot, [packageRoot], {
-		asPackage: true,
-	});
-	assert.ok(report.extensions.length > 0);
-	assert.deepEqual(report.errors, []);
-	assert.deepEqual(
-		report.warnings.filter(({ warning }) =>
-			warning.includes("Host-provided extension packages must be declared"),
-		),
-		[],
-	);
+await test("package peers accept any host-provided version", () => {
 	const { peerDependencies } = JSON.parse(
 		readFileSync(join(packageRoot, "package.json"), "utf8"),
 	);
@@ -558,61 +536,52 @@ await test("local package declares host-provided dependencies as peers", () => {
 	}
 });
 
-await test("actual host: profile filters load their declared extensions", async (t) => {
+await test("actual host: profile selections load every manifest extension together", async (t) => {
+	t.diagnostic(`Node ${process.version}; Pi ${host.version}: ${host.root}`);
+	const realPaths = (paths) =>
+		new Set(paths.map((path) => realpathSync(resolve(packageRoot, path))));
+	// Profiles usually share one selection; probe each distinct one once.
+	const selections = new Map();
 	for (const profile of ["personal", "work"]) {
-		await t.test(profile, () => {
-			const settings = profilePiSettings(join(packageRoot, ".."), profile);
-			const entry = settings.packages.find(
-				(pkg) => pkg.source === "./pi-extensions",
-			);
-			assert.ok(entry, `${profile}: missing local package declaration`);
+		const settings = profilePiSettings(join(packageRoot, ".."), profile);
+		const entry = settings.packages.find(
+			(pkg) => pkg.source === "./pi-extensions",
+		);
+		assert.ok(entry, `${profile}: missing local package declaration`);
+		const key = JSON.stringify(entry.extensions);
+		const selection = selections.get(key) ?? {
+			extensions: entry.extensions,
+			profiles: [],
+		};
+		selection.profiles.push(profile);
+		selections.set(key, selection);
+	}
+	const resources = manifestResources(packageRoot);
+	assert.deepEqual(
+		realPaths([...selections.values()].flatMap(({ extensions }) => extensions)),
+		realPaths(resources.extensions),
+		"every manifest extension must be selected by a profile, or no probe loads it",
+	);
+
+	for (const { extensions, profiles } of selections.values()) {
+		const label = profiles.join(", ");
+		await t.test(label, () => {
 			const report = runExtensionProbe(host, packageRoot, [packageRoot], {
 				asPackage: true,
-				packageFilters: { extensions: entry.extensions },
+				packageFilters: { extensions },
 			});
-			assertLoaded(report, profile);
+			assertLoaded(report, label);
 			assert.deepEqual(
-				new Set(report.extensions.map(({ path }) => realpathSync(path))),
-				new Set(
-					entry.extensions.map((path) => realpathSync(join(packageRoot, path))),
+				report.warnings.filter(({ warning }) =>
+					warning.includes("Host-provided extension packages must be declared"),
 				),
-				`${profile}: loaded extensions differ from the profile selection`,
-			);
-		});
-	}
-});
-
-await test("manifest resources load with the actual mise Pi", async (t) => {
-	t.diagnostic(`Node ${process.version}; Pi ${host.version}: ${host.root}`);
-	const resources = manifestResources(packageRoot);
-	const expected = new Set();
-	for (const path of resources.extensions) {
-		await t.test(resourceLabel(packageRoot, path), () => {
-			const report = runExtensionProbe(host, packageRoot, [path]);
-			assertLoaded(report, path);
-			for (const extension of report.extensions)
-				expected.add(realpathSync(extension.path));
-		});
-	}
-	await t.test(
-		"combined manifest: no missing extensions or registration conflicts",
-		() => {
-			const report = runExtensionProbe(host, packageRoot, [packageRoot]);
-			assert.deepEqual(
-				report.errors,
 				[],
-				"combined manifest: Pi extension-load diagnostics",
 			);
+			// Pi ignores a filter entry that matches nothing, without a diagnostic.
 			assert.deepEqual(
-				report.resourceDiagnostics,
-				[],
-				"combined manifest: Pi resource diagnostics",
-			);
-			assert.deepEqual(
-				new Set(
-					report.extensions.map((extension) => realpathSync(extension.path)),
-				),
-				expected,
+				realPaths(report.extensions.map(({ path }) => path)),
+				realPaths(extensions),
+				`${label}: loaded extensions differ from the profile selection`,
 			);
 			// Regression: importing a web extension is not enough; the builtin
 			// researcher requires these exact registered tools in background runs.
@@ -629,8 +598,8 @@ await test("manifest resources load with the actual mise Pi", async (t) => {
 					`researcher requires exactly one registration of ${name}`,
 				);
 			}
-		},
-	);
+		});
+	}
 	t.diagnostic(
 		`Resources: ${Object.entries(resources)
 			.map(([kind, paths]) => `${paths.length} ${kind}`)

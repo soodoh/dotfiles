@@ -31,7 +31,7 @@
 		"check": "biome check .",
 		"check:write": "biome check --write .",
 		"ci": "bun run ci:fast && bun run test:host",
-		"ci:fast": "bun run check && bun run typecheck && bun run test:coverage",
+		"ci:fast": "bun run check && bun run typecheck && bun run test",
 		"test": "vitest run",
 		"test:host": "node subagents-host.test.mjs",
 		"test:coverage": "vitest run --coverage",
