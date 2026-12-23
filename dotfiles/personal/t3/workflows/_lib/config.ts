@@ -376,7 +376,7 @@ export function resolveLiveCheckoutPath(): string {
 }
 
 /**
- * The command an agent runs for a verification check. Full test suites go through `test-slot.sh`, which
+ * The command an agent runs for a check. Full test suites and visual tests go through `test-slot.sh`, which
  * makes them take turns across every worktree on the machine.
  */
 export function verificationCommand(check: string): string {
