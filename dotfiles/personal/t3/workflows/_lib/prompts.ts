@@ -142,6 +142,10 @@ Retro findings are inferred from run notes and can rest on a wrong premise. Befo
 const SMALL_TIER_CRITERIA =
   "the change is mechanical and confined to a file or two, the issue already says exactly what to do, and existing tests or checks would catch a mistake (for example a copy fix, a rename, or a config value). When unsure, return false";
 
+/** Triage and review worktrees are not installed, and the main checkout can lag behind the lockfile. */
+const DEPENDENCY_SOURCE_NOTE =
+  "- This worktree has no `node_modules`. To read a dependency's source, take its exact version from the lockfile, then, from a new temp directory outside the worktree (so the worktree's `.npmrc` can't choose the registry), run `npm pack <name>@<version> --ignore-scripts`, extract the tarball, and read it. This works only for versions from the public registry, not Git, URL, or file dependencies. The main checkout's `node_modules` can hold a different version, so compare its `package.json` version with the lockfile before relying on it. This is for reading source only: do not install the package or run any of its code.";
+
 export function buildTriageBrief(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
@@ -160,10 +164,12 @@ ${readSkill(policy, "triage")} to classify this issue without editing files or p
 ${trustNotice}
 
 - Check \`AGENTS.md\`, \`GLOSSARY.md\`, and \`docs/agents/\` if present.
+${DEPENDENCY_SOURCE_NOTE}
 - Set \`isSpec: true\` if this issue is a multi-ticket specification that should go through \`to-tickets\` before implementation, or when one PR would clearly exceed the size target: ${TICKET_SIZE_TARGET}.
 - Set \`needsStrongModel: true\` if the work is cross-cutting, architectural, or spans many modules.
 - Set \`fitsSmallModel: true\` only if ${SMALL_TIER_CRITERIA}.
 - If the issue is blocked by an existing open issue, include its number in \`blockerIssueNumbers\`.
+- The implement stage cannot push. When a criterion needs a live CI run, a deploy or a merge, give the closest local check in \`summary\` as the criterion that replaces it, and name the live check as a post-merge check that does not block the PR.
 - Do NOT mutate GitHub labels or post comments yourself—return the structured output and the workflow will apply them deterministically.
 
 ### Duplicate check (required before \`ready-for-agent\`)
@@ -228,7 +234,7 @@ function buildVisualTestingGuidance(
   stage: "implement" | "fix",
 ): string {
   if (policy.visualTesting) {
-    const compareList = policy.visualTesting.compareCommands.map((c) => `- \`${c}\``).join("\n");
+    const compareList = policy.visualTesting.compareCommands.map((c) => `- \`${verificationCommand(c)}\``).join("\n");
     const triggerNote =
       stage === "implement"
         ? "When your changes affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:"
@@ -239,7 +245,7 @@ function buildVisualTestingGuidance(
 - ${triggerNote}
 ${compareList}
 - On any screenshot mismatch, inspect the diff evidence (\`*-expected.png\`, \`*-actual.png\`, \`*-diff.png\`, or Vitest attachments) to determine whether the delta is an intentional, reasonable consequence of this ticket or an unintentional regression.
-- If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${policy.visualTesting.updateHint}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
+- If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${verificationCommand(policy.visualTesting.updateHint)}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
 - If **unintentional or defective** (layout break, clipping, overlap, wrong theme/contrast, or an unrelated screen changed): fix the code instead of updating the reference.
 - Never modify visual-harness configs, tolerances, masks, or base images to make a visual check pass unless the ticket explicitly asks for it.`;
   }
@@ -251,7 +257,7 @@ ${compareList}
 }
 
 /** How implement and fix agents run full test suites, and what a failure in one means. */
-const TEST_SLOT_NOTE = `- Start every full test suite run through \`test-slot.sh\` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
+const TEST_SLOT_NOTE = `- Start every full test suite and visual test run through \`test-slot.sh\` where this brief shows it, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
 - When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
 export function buildImplementBrief(
@@ -858,6 +864,7 @@ Follow the base branch's \`code-review\` skill (see Review Rubric) to review thi
 - Start both review sub-agents in one message with \`run_in_background: false\` (Claude \`Agent\`), or wait for them to finish (Codex \`spawn_agent\` then wait). Never end the turn while a sub-agent is running.
 
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
+${DEPENDENCY_SOURCE_NOTE}
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or the base-branch \`${REVIEW_DIFF_SCRIPT}\`, see Review Rubric) against the base-branch repository standards and ticket requirements.
 - When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
 - ${REFERENCED_ISSUE_NOTE}
@@ -1095,6 +1102,7 @@ ${readSkill(policy, "retro")}, plus the \`writing-for-agents\` skill, to synthes
 - Classify each finding as:
   - \`project_issue\`: deterministic check gap, flaky/slow check, missing \`AGENTS.md\` pointer, or recurring environment friction in \`${policy.repo}\`.
   - \`dotfiles_improvement\`: shared T3 workflow, prompt, routing, or skill improvement belonging in \`soodoh/dotfiles\`. Cite the existing \`soodoh/dotfiles\` paths it changes; infrastructure that lives elsewhere (for example a home-lab compose file) is not a \`dotfiles_improvement\`.
+- Write acceptance criteria that an agent can check in a local worktree, without pushing. Put anything that needs a live CI run, a deploy or a merge under a separate \`Post-merge check\` heading.
 - Do NOT duplicate these already-open \`retro\` issues:
 ${openRetroIssueTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
 - Do NOT re-suggest these recently dismissed/closed proposals (30-day cooldown):

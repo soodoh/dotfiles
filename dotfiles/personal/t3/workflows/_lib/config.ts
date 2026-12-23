@@ -109,9 +109,10 @@ export const TOTAL_WORK_LIMIT = 6;
 
 /**
  * No new agent starts while the worktrees' disk has less free space than this. A full disk cuts off
- * every running agent, and one Rust worktree's build output alone can grow by about 3 GB.
+ * every running agent, and builds already under way keep growing: a stead worktree's build output is
+ * usually 7-11 GB and has reached 21 GB.
  */
-export const MIN_FREE_DISK_BYTES = 10 * 1024 ** 3;
+export const MIN_FREE_DISK_BYTES = 30 * 1024 ** 3;
 
 /** PR reviews running at once, across every repo. */
 export const REVIEW_LIMIT = 6;
@@ -376,7 +377,7 @@ export function resolveLiveCheckoutPath(): string {
 }
 
 /**
- * The command an agent runs for a verification check. Full test suites go through `test-slot.sh`, which
+ * The command an agent runs for a check. Full test suites and visual tests go through `test-slot.sh`, which
  * makes them take turns across every worktree on the machine.
  */
 export function verificationCommand(check: string): string {
