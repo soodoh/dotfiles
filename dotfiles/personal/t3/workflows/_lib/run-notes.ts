@@ -133,7 +133,8 @@ export function recordRunNote(
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
     const createdAt = new Date().toISOString();
-    const key = `${runNotePrefix(repoId)}${createdAt}_${note.runId}`;
+    // One run can record two notes in the same millisecond, and the second must not replace the first.
+    const key = `${runNotePrefix(repoId)}${createdAt}_${note.runId}_${note.stage}_${note.outcome}`;
     const entry = T3.store.entry(key, RunNoteSchema());
     yield* entry.set({ ...note, createdAt });
   });

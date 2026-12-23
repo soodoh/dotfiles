@@ -76,11 +76,13 @@ import {
   listOpenPrs,
   loadIssueRelationsBatch,
   prLinksIssue,
+  publishPrBodyCorrection,
   type GhIssueSummary,
 } from "../github.ts";
 import {
   buildFixBrief,
   buildReviewBrief,
+  canCorrectPrDescription,
   formatLinkedIssueContext,
   formatOwnerPrComments,
   formatParentSpec,
@@ -568,6 +570,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     summary: Schema.String,
     question: Schema.optional(Schema.String),
     runNotes: Schema.String,
+    /** The whole PR description, corrected, when the fix made a statement in it false. */
+    prBody: Schema.optional(Schema.String),
     /** Review fixes: the fixer's claim for each blocking finding id. */
     dispositions: Schema.optional(
       Schema.Array(
@@ -807,6 +811,37 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             `save-follow-ups-${source}`,
             { returns: Schema.Void },
             saveFollowUps(policy, pr.number, stage, found),
+          );
+        });
+
+      /**
+       * Publishes a pushed fix's corrected description. It never fails the fix round: a Run Note
+       * says why the old description stayed. Steps run only for a fix that returned one, so a
+       * journal from before `prBody` replays unchanged.
+       */
+      const correctPrDescription = (source: string, prBody: string | undefined) =>
+        Effect.gen(function* () {
+          if (!prBody?.trim() || !canCorrectPrDescription(policy, pr)) return;
+          const published = yield* step.try(
+            `publish-pr-body-${source}`,
+            { returns: Schema.String },
+            publishPrBodyCorrection(policy, pr, prBody),
+          );
+          const kept =
+            published.outcome === "done" ? published.value : `the update failed: ${published.reason}`;
+          if (!kept) return;
+          yield* step(
+            `note-pr-body-${source}`,
+            { returns: Schema.Void },
+            recordRunNote(policy.id, {
+              runId: run.id,
+              repo: policy.repo,
+              stage: "fix",
+              targetRef: `PR #${pr.number}`,
+              outcome: "pr-body-kept",
+              notes: `Kept the description of PR #${pr.number}: ${kept}.`,
+              fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
+            }),
           );
         });
 
@@ -1261,6 +1296,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
+          yield* correctPrDescription(`conflict-${round}`, conflictFix.value.prBody);
           yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value);
           continue;
         }
@@ -1371,6 +1407,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
+          yield* correctPrDescription(`ci-${round}`, ciFix.value.prBody);
           yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
 
           yield* step(
@@ -1802,6 +1839,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
+            yield* correctPrDescription(`review-fix-${round}`, reviewFix.value.prBody);
             yield* keepFollowUps(`review-fix-${round}`, "fix", reviewFix.value);
             continue;
           }
@@ -1960,6 +1998,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
+            yield* correctPrDescription(`owner-fix-${round}`, ownerFix.value.prBody);
             yield* keepFollowUps(`owner-fix-${round}`, "fix", ownerFix.value);
             maxTotalLoops++;
             continue;

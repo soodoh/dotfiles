@@ -166,6 +166,50 @@ export function extractClosingIssueNumbers(text: string): ReadonlyArray<number> 
   return [...found];
 }
 
+/** Markdown without what GitHub's rendering reads no references in. */
+function withoutCodeAndComments(markdown: string): string {
+  return markdown
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*?^[ \t]*\1[^\n]*$/gm, " ")
+    .replace(/(`+)[^\n]*?\1/g, " ");
+}
+
+/** Every `owner/repo#N` a closing keyword in `text` names, in any form GitHub accepts. */
+function closingReferences(
+  text: string,
+  { repo, formerRepos = [] }: Pick<RepoPolicy, "repo" | "formerRepos">,
+): ReadonlyArray<string> {
+  const pattern =
+    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/|([\w.-]+\/[\w.-]+)#|#|GH-)(\d+)\b/gi;
+  const ownNames = new Set([repo, ...formerRepos].map((name) => name.toLowerCase()));
+  const found = new Set<string>();
+  for (const [, urlRepo, namedRepo, num] of text.matchAll(pattern)) {
+    const named = (urlRepo ?? namedRepo ?? repo).toLowerCase();
+    found.add(`${ownNames.has(named) ? repo.toLowerCase() : named}#${Number(num)}`);
+  }
+  return [...found];
+}
+
+/**
+ * Whether two PR bodies close the same issues, however each is read: rendered on the PR page, as the
+ * raw squash commit message (where code hides nothing), and by the workflow itself.
+ */
+export function closesSameIssues(
+  policy: Pick<RepoPolicy, "repo" | "formerRepos">,
+  before: string,
+  after: string,
+): boolean {
+  const readings = (body: string) =>
+    JSON.stringify(
+      [
+        closingReferences(withoutCodeAndComments(body), policy),
+        closingReferences(body, policy),
+        extractClosingIssueNumbers(body),
+      ].map((found) => [...found].sort()),
+    );
+  return readings(before) === readings(after);
+}
+
 /**
  * Issue and PR numbers a body refers to without necessarily closing them: URLs under any of
  * `repos` (the repo's current and former names) and bare `#N`, in order of first mention. Like
@@ -178,11 +222,7 @@ export function extractReferencedNumbers(
 ): ReadonlyArray<number> {
   const names = repos.map((repo) => repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   const sameRepoUrl = new RegExp(`^https?://github\\.com/(?:${names})/(?:issues|pull)/(\\d+)(?![\\w-])`, "i");
-  const prose = text
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*?^[ \t]*\1[^\n]*$/gm, " ")
-    .replace(/(`+)[^\n]*?\1/g, " ")
-    .replace(/\[(?:[^[\]]|\[[^[\]]*\])*\]\(\s*<?(https?:\/\/[^)\s>]+)[^)]*\)/g, " $1 ");
+  const prose = withoutCodeAndComments(text).replace(/\[(?:[^[\]]|\[[^[\]]*\])*\]\(\s*<?(https?:\/\/[^)\s>]+)[^)]*\)/g, " $1 ");
   const found = new Set<number>();
   for (const [, url, bare] of prose.matchAll(/(https?:\/\/[^\s)\]>"']+)|(?<![\w#&.\\])#(\d+)(?!\w|-\w)/g)) {
     const num = Number(url ? sameRepoUrl.exec(url)?.[1] : bare);
@@ -1621,6 +1661,34 @@ export function getPrState(repo: string, number: number): T3WorkflowTypes.Effect
       { allowFailure: true },
     );
     return res.exitCode === 0 ? res.stdout.trim().toUpperCase() : "";
+  });
+}
+
+/**
+ * Replaces a PR description with a fix agent's correction, keeping the workflow's run notes when the
+ * correction left them out. Yields why the old description stayed, or "" when nothing is left to do.
+ */
+export function publishPrBodyCorrection(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "number" | "body">,
+  correction: string,
+): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    const runNotesHeading = /^### Run notes[ \t]*\r?$/m;
+    const runNotesAt = pr.body.search(runNotesHeading);
+    const next =
+      runNotesAt < 0 || runNotesHeading.test(correction)
+        ? correction
+        : `${correction.trimEnd()}\n\n${pr.body.slice(runNotesAt)}`;
+    if (!closesSameIssues(policy, pr.body, next)) {
+      return "the correction adds or drops a closing reference";
+    }
+    const current = (yield* viewPr(policy.repo, pr.number)).body;
+    // A retried step whose earlier attempt already published has nothing left to do.
+    if (current === next) return "";
+    if (current !== pr.body) return "the description was edited while the fix ran";
+    yield* runGh(["pr", "edit", String(pr.number), "-R", policy.repo, "--body", next]);
+    return "";
   });
 }
 
