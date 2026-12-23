@@ -9249,6 +9249,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
     assert.match(second, /src\/a\.ts:9 already rounds/);
     // The reviewer diffs against the head it last saw, not just the base.
     assert.ok(second.includes(firstReviewSha.slice(0, 12)));
+    // Both rounds look for the whole set behind a finding, and the fixer repeats that search, so
+    // the next round does not find another member of it.
+    for (const brief of [first, second]) {
+      assert.match(brief, /one case of a set[^\n]*find the rest of the set before you submit/);
+      assert.match(brief, /one finding that lists every member that fails and names the search you used/);
+    }
+    const fix = buildFixBrief(policy, pr, "review", "R1-1: round the total");
+    assert.match(fix, /repeat its search and fix every member that fails in the code this PR adds or changes/);
+    assert.match(fix, /That counts as the smallest change\. List the members you checked in the finding's `evidence`/);
   });
 
   it("keeps the diff script's generated paths out of the re-review interdiff, but lists the ones that changed", () => {
