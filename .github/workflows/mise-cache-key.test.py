@@ -240,6 +240,30 @@ class MiseCacheKeyTests(unittest.TestCase):
             lock.write_text(original_lock)
         self.assertEqual(list(home.glob(".local/share/mise/installs/*")), [])
 
+    def test_python_update_reinstalls_only_pipx_tools_beside_it(self) -> None:
+        config = self.root / "mise.toml"
+        lock = self.root / "mise.lock"
+
+        def snapshot(python: str) -> dict:
+            config.write_text(
+                f'[tools]\nnode = "24.0.0"\npython = "{python}"\n"pipx:yamllint" = "1.38.0"\n'
+            )
+            lock.write_text("".join(
+                f'[[tools."{tool}"]]\nversion = "{version}"\nbackend = "{backend}"\n'
+                for tool, version, backend in (
+                    ("node", "24.0.0", "core:node"),
+                    ("python", python, "core:python"),
+                    ("pipx:yamllint", "1.38.0", "pipx:yamllint"),
+                )
+            ))
+            return self.helper.snapshot(self.root, "Linux", "X64")
+
+        before = snapshot("3.15.3")
+        self.assertEqual(
+            self.helper.reinstall_tools(before, snapshot("3.16.0")),
+            ["pipx:yamllint@1.38.0", "python@3.16.0"],
+        )
+
     def test_native_resolution_keeps_distinct_root_and_task_versions(self) -> None:
         config = self.root / "mise.toml"
         lock = self.root / "mise.lock"
@@ -801,13 +825,16 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
         jobs = self.workflow["jobs"]
         self.assertFalse({"needs", "if"} & set(jobs["ubuntu"]))
         self.assertEqual(jobs["macos"]["needs"], "changes")
-        # always(): a failed `changes` job must run macOS rather than skip it.
+        # !cancelled(): a failed `changes` job must run macOS rather than skip it,
+        # while a superseded run must not hold a scarce macOS runner.
         self.assertEqual(
             jobs["macos"]["if"],
-            "${{ always() && needs.changes.outputs.macos != 'false' }}",
+            "${{ !cancelled() && needs.changes.outputs.macos != 'false' }}",
         )
         scope = next(s for s in jobs["changes"]["steps"] if s.get("id") == "scope")
-        self.assertEqual(scope["if"], "github.event_name == 'pull_request'")
+        # Retargeting to main keeps earlier check results, so a pull request into
+        # another branch must not skip.
+        self.assertEqual(scope["if"], "github.base_ref == 'main'")
 
         workflow = "dotfiles/personal/t3/workflows/_lib/github.ts"
         helper = "dotfiles/macos/helper.swift"

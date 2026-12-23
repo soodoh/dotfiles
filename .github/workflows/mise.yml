@@ -30,7 +30,8 @@ jobs:
       # The T3 workflows deploy only to Linux, and hosted macOS runners are scarce.
       - name: Skip macOS for pull requests that touch only the T3 workflows
         id: scope
-        if: github.event_name == 'pull_request'
+        # Only against main: retargeting a pull request does not rerun this. Empty on push.
+        if: github.base_ref == 'main'
         shell: bash
         run: |
           # HEAD is the pull request's merge commit; its first parent is the base.
@@ -153,8 +154,9 @@ jobs:
   macos:
     needs: changes
     # GitHub accepts a skipped required check for merging, so skip only on an
-    # explicit "false": a failed or missing answer still runs macOS.
-    if: ${{ always() && needs.changes.outputs.macos != 'false' }}
+    # explicit "false": a failed or missing answer still runs macOS. Unlike
+    # always(), !cancelled() lets a superseded run give up its macOS runner.
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:

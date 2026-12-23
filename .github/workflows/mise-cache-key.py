@@ -219,6 +219,9 @@ def cache_inputs(
 
     policy_tools: dict[str, Any] = {}
     identity_tools: dict[str, Any] = {}
+    # A pipx environment links to the Python it was created with, so it needs a
+    # reinstall when that Python is replaced.
+    python = [entry.version for entry in resolved["root"].get("python", [])]
     for source, tools in resolved.items():
         policy_tools[source] = {}
         identity_tools[source] = {}
@@ -233,7 +236,11 @@ def cache_inputs(
                 for entry in resolved_entries
             ]
             identity_tools[source][tool] = [
-                {"version": entry.version, "lock": entry.lock_entries}
+                {
+                    "version": entry.version,
+                    "lock": entry.lock_entries,
+                    **({"python": python} if tool.startswith("pipx:") else {}),
+                }
                 for entry in resolved_entries
             ]
 

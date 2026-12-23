@@ -156,8 +156,8 @@ mise run validate:agents:integration
 
 Unit tests cover full report sequences, overlap, restoration, mode guards,
 unavailable evidence, registry ownership/reload, unmodified upstream providers,
-transport failure, coalescing and shutdown. Isolated host tests load both
-profile filters with and without legacy hooks, exercise Pi's actual native
+transport failure, coalescing and shutdown. Isolated host tests load each
+distinct profile selection beside a legacy hook, exercise Pi's actual native
 prompt wrappers and the installed completion notifier. A separate full-entrypoint
 test checks upstream registration and disposal across reloads in both extension
 orders. Core activity, run records, dialog outcomes and socket transport are
