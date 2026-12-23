@@ -1,4 +1,10 @@
-import { getRepoPolicy, isTrustedIssueAuthor, MAX_AUTO_TICKETS, WORKFLOW_LABELS } from "../config.ts";
+import {
+  getRepoPolicy,
+  isTrustedIssueAuthor,
+  MAX_AUTO_TICKETS,
+  tierLabelFor,
+  WORKFLOW_LABELS,
+} from "../config.ts";
 import {
   addSubIssueAndBlockers,
   commentOnIssue,
@@ -29,11 +35,12 @@ import {
 } from "./shared.ts";
 
 export function buildChildTicketLabels(
-  ticket: { readonly strongTier: boolean },
+  ticket: { readonly strongTier: boolean; readonly smallTier?: boolean },
   parentLabels: ReadonlyArray<string>,
 ): ReadonlyArray<string> {
   const labels: string[] = [WORKFLOW_LABELS.readyForAgent];
-  if (ticket.strongTier) labels.push(WORKFLOW_LABELS.tierStrong);
+  const tierLabel = tierLabelFor({ strong: ticket.strongTier, small: ticket.smallTier });
+  if (tierLabel) labels.push(tierLabel);
   if (parentLabels.includes(WORKFLOW_LABELS.archReview)) {
     labels.push(WORKFLOW_LABELS.archReview);
   }
@@ -396,6 +403,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     blockedBy: Schema.Array(Schema.String),
     strongTier: Schema.Boolean,
     // Optional so plans journaled before these fields still decode.
+    smallTier: Schema.optional(Schema.Boolean),
     estimatedAddedLines: Schema.optional(Schema.Number),
     schemaMigration: Schema.optional(Schema.Boolean),
     /** `M<n>`, required when the repo policy enables `milestoneGates`. */
@@ -651,9 +659,11 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           .map((t) => {
             const dup = duplicateDrafts.get(t.draftId);
             if (dup) {
-              return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
+              const tierLabel = tierLabelFor({ strong: t.strongTier, small: t.smallTier });
+            return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
             }
-            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${t.strongTier ? " `[tier:strong]`" : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}`;
+            const tierLabel = tierLabelFor({ strong: t.strongTier, small: t.smallTier });
+            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${tierLabel ? ` \`[${tierLabel}]\`` : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}`;
           })
           .join("\n");
 

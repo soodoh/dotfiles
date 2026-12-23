@@ -7,7 +7,7 @@ import { MIN_FREE_DISK_BYTES } from "./config.ts";
 import { runCommandAsync } from "./exec.ts";
 import { resolveT3WorktreesRootDir } from "./worktree.ts";
 
-export const MODEL_TIERS = ["standard", "strong"] as const;
+export const MODEL_TIERS = ["small", "standard", "strong"] as const;
 export type ModelTier = (typeof MODEL_TIERS)[number];
 export const PROVIDER_ROUTE_IDS = ["claudeAgent", "antigravity", "antigravityClaude"] as const;
 export type ProviderRouteId = (typeof PROVIDER_ROUTE_IDS)[number];
@@ -25,6 +25,7 @@ type AntigravityPoolKey = Exclude<UsagePoolKey, "anthropic">;
 export interface RouteModelConfig {
   readonly id: ProviderRouteId;
   readonly providerKey: UsagePoolKey;
+  readonly small: T3WorkflowTypes.AgentModel;
   readonly standard: T3WorkflowTypes.AgentModel;
   readonly strong: T3WorkflowTypes.AgentModel;
 }
@@ -94,6 +95,11 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
   {
     id: "claudeAgent",
     providerKey: "anthropic",
+    small: {
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-5-6",
+      options: [{ id: "effort", value: "medium" }],
+    },
     standard: {
       instanceId: "claudeAgent",
       model: "claude-sonnet-5-6",
@@ -108,6 +114,10 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
   {
     id: "antigravity",
     providerKey: "antigravity",
+    small: {
+      instanceId: "antigravity",
+      model: "gemini-helium-high",
+    },
     standard: {
       instanceId: "antigravity",
       model: "gemini-helium-xhigh",
@@ -120,6 +130,10 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
   {
     id: "antigravityClaude",
     providerKey: "antigravity-claude",
+    small: {
+      instanceId: "antigravity",
+      model: "claude-sonnet-5-5-high",
+    },
     standard: {
       instanceId: "antigravity",
       model: "claude-sonnet-5-5-high",
@@ -148,7 +162,7 @@ export function isActiveRoute(id: ProviderRouteId): boolean {
 }
 
 export function modelForRoute(route: RouteModelConfig, tier: ModelTier): T3WorkflowTypes.AgentModel {
-  return tier === "strong" ? route.strong : route.standard;
+  return route[tier];
 }
 
 function stableHash(input: string): number {

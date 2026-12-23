@@ -3,6 +3,7 @@ import {
   isTrustedIssueAuthor,
   needsAutoTriage,
   resolveTriageRole,
+  tierLabelFor,
   WORKFLOW_LABELS,
   TRIAGE_LIMIT,
 } from "../config.ts";
@@ -108,6 +109,8 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     nextRole: Schema.Literals(["ready-for-agent", "ready-for-human", "needs-info", "wontfix"]),
     isSpec: Schema.Boolean,
     needsStrongModel: Schema.Boolean,
+    // Optional so results journaled before this field still decode.
+    fitsSmallModel: Schema.optional(Schema.Boolean),
     blockerIssueNumbers: Schema.Array(Schema.Number),
     likelyDuplicateOf: Schema.Array(Schema.Number),
     summary: Schema.String,
@@ -246,7 +249,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         { limit: TRIAGE_LIMIT },
         runAgentWithFallback({
           name: "triage-agent",
-          tier: "standard",
+          tier: "small",
           seed: `${policy.repo}#${initialIssue.number}:triage`,
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
@@ -448,7 +451,11 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
 
       const addLabels: string[] = [effectiveRole];
       if (result.isSpec) addLabels.push(WORKFLOW_LABELS.spec);
-      if (result.needsStrongModel) addLabels.push(WORKFLOW_LABELS.tierStrong);
+      const tierLabel = tierLabelFor({
+        strong: result.needsStrongModel,
+        small: result.fitsSmallModel,
+      });
+      if (tierLabel) addLabels.push(tierLabel);
 
       yield* step(
         "apply-triage-labels",
@@ -477,7 +484,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         voided(commentOnIssue(
           policy.repo,
           issue.number,
-          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${result.needsStrongModel ? "\n- **Tier:** `strong`" : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
+          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${tierLabel ? `\n- **Tier:** \`${tierLabel.replace("tier:", "")}\`` : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
         )),
       );
 
