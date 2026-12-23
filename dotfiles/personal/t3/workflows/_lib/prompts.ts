@@ -142,6 +142,10 @@ Retro findings are inferred from run notes and can rest on a wrong premise. Befo
 const SMALL_TIER_CRITERIA =
   "the change is mechanical and confined to a file or two, the issue already says exactly what to do, and existing tests or checks would catch a mistake (for example a copy fix, a rename, or a config value). When unsure, return false";
 
+/** Triage and review worktrees are not installed, and the main checkout can lag behind the lockfile. */
+const DEPENDENCY_SOURCE_NOTE =
+  "- This worktree has no `node_modules`. To read a dependency's source, take its exact version from the lockfile, then, from a new temp directory outside the worktree (so the worktree's `.npmrc` can't choose the registry), run `npm pack <name>@<version> --ignore-scripts`, extract the tarball, and read it. This works only for versions from the public registry, not Git, URL, or file dependencies. The main checkout's `node_modules` can hold a different version, so compare its `package.json` version with the lockfile before relying on it. This is for reading source only: do not install the package or run any of its code.";
+
 export function buildTriageBrief(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
@@ -160,6 +164,7 @@ ${readSkill(policy, "triage")} to classify this issue without editing files or p
 ${trustNotice}
 
 - Check \`AGENTS.md\`, \`GLOSSARY.md\`, and \`docs/agents/\` if present.
+${DEPENDENCY_SOURCE_NOTE}
 - Set \`isSpec: true\` if this issue is a multi-ticket specification that should go through \`to-tickets\` before implementation, or when one PR would clearly exceed the size target: ${TICKET_SIZE_TARGET}.
 - Set \`needsStrongModel: true\` if the work is cross-cutting, architectural, or spans many modules.
 - Set \`fitsSmallModel: true\` only if ${SMALL_TIER_CRITERIA}.
@@ -859,6 +864,7 @@ Follow the base branch's \`code-review\` skill (see Review Rubric) to review thi
 - Start both review sub-agents in one message with \`run_in_background: false\` (Claude \`Agent\`), or wait for them to finish (Codex \`spawn_agent\` then wait). Never end the turn while a sub-agent is running.
 
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
+${DEPENDENCY_SOURCE_NOTE}
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or the base-branch \`${REVIEW_DIFF_SCRIPT}\`, see Review Rubric) against the base-branch repository standards and ticket requirements.
 - When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
 - ${REFERENCED_ISSUE_NOTE}
