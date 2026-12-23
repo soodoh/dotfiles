@@ -155,9 +155,11 @@ export function scanConflictMarkers(unifiedDiff: string): boolean {
   return false;
 }
 
+const CLOSING_KEYWORD = "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)";
+
 export function extractClosingIssueNumbers(text: string): ReadonlyArray<number> {
   const found = new Set<number>();
-  const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
+  const pattern = new RegExp(`\\b${CLOSING_KEYWORD}\\s+#(\\d+)\\b`, "gi");
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
     const num = Number(match[1]);
@@ -171,6 +173,8 @@ function withoutCodeAndComments(markdown: string): string {
   return markdown
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*?^[ \t]*\1[^\n]*$/gm, " ")
+    // A fence left open runs to the end. Backticks after the marker make it inline code instead.
+    .replace(/^[ \t]*(?:`{3,}(?![^\n]*`)|~{3,})[\s\S]*/m, " ")
     .replace(/(`+)[^\n]*?\1/g, " ");
 }
 
@@ -179,8 +183,11 @@ function closingReferences(
   text: string,
   { repo, formerRepos = [] }: Pick<RepoPolicy, "repo" | "formerRepos">,
 ): ReadonlyArray<string> {
-  const pattern =
-    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/|([\w.-]+\/[\w.-]+)#|#|GH-)(\d+)\b/gi;
+  const url = String.raw`<?https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/`;
+  const pattern = new RegExp(
+    String.raw`\b${CLOSING_KEYWORD}(?:\s*:\s*|\s+)(?:${url}|([\w.-]+/[\w.-]+)#|#|GH-)(\d+)\b`,
+    "gi",
+  );
   const ownNames = new Set([repo, ...formerRepos].map((name) => name.toLowerCase()));
   const found = new Set<string>();
   for (const [, urlRepo, namedRepo, num] of text.matchAll(pattern)) {

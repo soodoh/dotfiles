@@ -11215,6 +11215,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly prBody?: string;
       readonly author?: string;
       readonly failEdit?: boolean;
+      readonly duringReview?: (pr: FakeGhPrState) => void;
       readonly duringFix?: (pr: FakeGhPrState) => void;
     }) => {
       const { trigger } = input;
@@ -11242,6 +11243,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
             if (name.startsWith("review-")) {
               reviews++;
               const first = reviews === 1;
+              if (first && input.duringReview) {
+                const state = readGh();
+                input.duringReview(state.prs!["650"]!);
+                writeGh(state);
+              }
               const value =
                 first && trigger === "review"
                   ? {
@@ -11353,6 +11359,20 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.match(run.kept.join(), /edited while the fix ran/);
     });
 
+    it("corrects a description edited before the fix started, such as during the review", async () => {
+      const edited = `${description}\n\nOwner: ship it.`;
+      const run = await runFixRound({
+        trigger: "review",
+        prBody: `${correction}\n\nOwner: ship it.`,
+        duringReview: (pr) => {
+          pr.body = edited;
+        },
+      });
+      assert.ok(run.fixBrief.includes(edited));
+      assert.match(run.body, /Known limit: signs\.[\s\S]*Owner: ship it\./);
+      assert.deepEqual(run.kept, []);
+    });
+
     it("finishes the fix round when the description update fails", async () => {
       const run = await runFixRound({ trigger: "review", prBody: correction, failEdit: true });
       assert.equal(run.outcome, "completed");
@@ -11379,6 +11399,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         "FIXED GH-9",
         "resolves soodoh/openbudget#31",
         "Fixes https://github.com/soodoh/stead/issues/9",
+        "Closes <https://www.github.com/soodoh/stead/issues/9>",
         // The squash commit message is not markdown, so code does not hide a keyword there.
         "`closes #9`",
       ]) {
@@ -11389,6 +11410,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
         "Summary.\n\nRefs #31",
         // GitHub's PR page reads no keyword inside code.
         "Summary.\n\n```\nCloses #31\n```",
+        // Nor after a fence left open, which runs to the end of the description.
+        "Summary.\n\n```\nlog\n\nCloses #31",
         // The workflow reads only `keyword #N`, so this would unlink the issue from the run.
         "Summary.\n\nCloses: #31",
       ]) {

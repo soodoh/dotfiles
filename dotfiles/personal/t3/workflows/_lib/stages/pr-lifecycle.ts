@@ -815,17 +815,34 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         });
 
       /**
+       * The PR as a fix starts: its description can have been edited since the round loaded it,
+       * across CI waits, a review, or a days-long ask. A failed read keeps the round's snapshot.
+       */
+      const loadFixPr = (source: string) =>
+        Effect.gen(function* () {
+          if (!canCorrectPrDescription(policy, pr)) return pr;
+          const loaded = yield* step.try(
+            `load-fix-pr-body-${source}`,
+            { returns: Schema.String },
+            Effect.gen(function* () {
+              return (yield* viewPr(policy.repo, pr.number)).body;
+            }),
+          );
+          return loaded.outcome === "done" ? { ...pr, body: loaded.value } : pr;
+        });
+
+      /**
        * Publishes a pushed fix's corrected description. It never fails the fix round: a Run Note
        * says why the old description stayed. Steps run only for a fix that returned one, so a
        * journal from before `prBody` replays unchanged.
        */
-      const correctPrDescription = (source: string, prBody: string | undefined) =>
+      const correctPrDescription = (source: string, fixPr: GhPrSummary, prBody: string | undefined) =>
         Effect.gen(function* () {
-          if (!prBody?.trim() || !canCorrectPrDescription(policy, pr)) return;
+          if (!prBody?.trim() || !canCorrectPrDescription(policy, fixPr)) return;
           const published = yield* step.try(
             `publish-pr-body-${source}`,
             { returns: Schema.String },
-            publishPrBodyCorrection(policy, pr, prBody),
+            publishPrBodyCorrection(policy, fixPr, prBody),
           );
           const kept =
             published.outcome === "done" ? published.value : `the update failed: ${published.reason}`;
@@ -1251,6 +1268,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const conflictDetails =
             `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
           const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
+          const fixPr = yield* loadFixPr(`conflict-${round}`);
           const conflictFix = yield* withCodingSlot(
             policy.id,
             runFixAgent({
@@ -1259,7 +1277,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
               branchSlug: `pr-${pr.number}-conflict-${round}`,
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
-              brief: buildFixBrief(policy, pr, "conflict", conflictDetails, { recordedNewIssues }),
+              brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, { recordedNewIssues }),
             }),
           );
 
@@ -1296,7 +1314,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
-          yield* correctPrDescription(`conflict-${round}`, conflictFix.value.prBody);
+          yield* correctPrDescription(`conflict-${round}`, fixPr, conflictFix.value.prBody);
           yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value);
           continue;
         }
@@ -1362,6 +1380,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const ciFixDetails = ciOperatorNote ? `${ciDetails}\n\nOperator note: ${ciOperatorNote}` : ciDetails;
           ciOperatorNote = "";
           const recordedNewIssues = yield* loadRecordedNewIssues(`ci-${round}`);
+          const fixPr = yield* loadFixPr(`ci-${round}`);
           const ciFix = yield* withCodingSlot(
             policy.id,
             runFixAgent({
@@ -1370,7 +1389,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               seed: `${policy.repo}#${pr.number}:ci:${round}`,
               branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
               title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
-              brief: buildFixBrief(policy, pr, "ci", ciFixDetails, { recordedNewIssues }),
+              brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, { recordedNewIssues }),
             }),
           );
 
@@ -1407,7 +1426,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               return pushed;
             }),
           );
-          yield* correctPrDescription(`ci-${round}`, ciFix.value.prBody);
+          yield* correctPrDescription(`ci-${round}`, fixPr, ciFix.value.prBody);
           yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
 
           yield* step(
@@ -1779,6 +1798,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             const reviewFixDetails = `${reviewSummary}\n\n${findingsText}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const recordedNewIssues = yield* loadRecordedNewIssues(`review-fix-${round}`);
+            const fixPr = yield* loadFixPr(`review-fix-${round}`);
             const reviewFix = yield* withCodingSlot(
               policy.id,
               runFixAgent({
@@ -1787,7 +1807,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 seed: `${policy.repo}#${pr.number}:review-fix:${round}`,
                 branchSlug: `pr-${pr.number}-review-${reviewFixesUsed}`,
                 title: `Fix review ${policy.id}#${pr.number} (round ${reviewFixesUsed})`,
-                brief: buildFixBrief(policy, pr, "review", reviewFixDetails, {
+                brief: buildFixBrief(policy, fixPr, "review", reviewFixDetails, {
                   linkedIssueContext,
                   ownerPrComments: reviewOwnerComments,
                   recordedNewIssues,
@@ -1839,7 +1859,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
-            yield* correctPrDescription(`review-fix-${round}`, reviewFix.value.prBody);
+            yield* correctPrDescription(`review-fix-${round}`, fixPr, reviewFix.value.prBody);
             yield* keepFollowUps(`review-fix-${round}`, "fix", reviewFix.value);
             continue;
           }
@@ -1935,6 +1955,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             }
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const recordedNewIssues = yield* loadRecordedNewIssues(`owner-fix-${round}`);
+            const fixPr = yield* loadFixPr(`owner-fix-${round}`);
             const ownerFix = yield* withCodingSlot(
               policy.id,
               runFixAgent({
@@ -1943,7 +1964,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 seed: `${policy.repo}#${pr.number}:owner:${round}`,
                 branchSlug: `pr-${pr.number}-owner-${round}`,
                 title: `Operator fix ${policy.id}#${pr.number}`,
-                brief: buildFixBrief(policy, pr, "owner", mergeDecision.value.reason, {
+                brief: buildFixBrief(policy, fixPr, "owner", mergeDecision.value.reason, {
                   linkedIssueContext,
                   ownerPrComments: ownerFixComments,
                   recordedNewIssues,
@@ -1998,7 +2019,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return pushed;
               }),
             );
-            yield* correctPrDescription(`owner-fix-${round}`, ownerFix.value.prBody);
+            yield* correctPrDescription(`owner-fix-${round}`, fixPr, ownerFix.value.prBody);
             yield* keepFollowUps(`owner-fix-${round}`, "fix", ownerFix.value);
             maxTotalLoops++;
             continue;

@@ -913,7 +913,7 @@ Do not edit the PR title or description: the description is the spec the review 
 
 ### PR Title and Description
 Do not edit the PR yourself. The linked issue is the spec, and the description below can become the squash commit message, so it has to stay true.
-- When your changes (including a base-branch merge) made a statement in it false, or a finding shows one already is (migration names, known limits, behavior, test results), return \`prBody\`: the whole description with only those statements corrected. Keep every closing reference (\`Closes #N\`) as it is and add none. The workflow publishes it after the push.
+- When your changes (including a base-branch merge) made a statement in it false, or a finding shows one already is (migration names, known limits, behavior, test results), return \`prBody\`: the whole description with only those statements corrected. Keep the \`### Run notes\` section and every closing reference (\`Closes #N\`), and add no reference. The workflow publishes it after the push.
 - Otherwise omit \`prBody\`.
 
 #### Current description
