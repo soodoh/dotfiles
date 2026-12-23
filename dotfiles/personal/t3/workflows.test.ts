@@ -4143,8 +4143,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 17);
-      assert.equal(mod.default.length, 17);
+      assert.equal(registered.length, 18);
+      assert.equal(mod.default.length, 18);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4152,6 +4152,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4169,8 +4170,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 17);
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 18);
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -8932,7 +8933,8 @@ describe("t3 workflows merge races and ended PRs", () => {
     for (const journal of [undefined, new Map<string, unknown>([["step:load-pr-initial", legacySnapshot]])]) {
       const sameRepo = await runRedCi(false, journal);
       assert.deepEqual(sameRepo.res, { outcome: "stopped", reason: "CI fix failed on round 1" });
-      assert.deepEqual(sameRepo.asks, []);
+      // Only the failed fix itself asks.
+      assert.deepEqual(sameRepo.asks, ["escalate-fix-ci-1"]);
     }
 
     // A forked Renovate PR never gets an agent round: red CI goes straight to a human.
@@ -9473,6 +9475,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
         onPrWait: () => ({ state: "open", checks: "failing", mergeability: "mergeable" }),
         onAgentTry: () => ({ outcome: "failed", reason: "gave up" }),
         onAsk: (name) => {
+          // A failed fix asks too; this test is about the budget asks.
+          if (name.startsWith("escalate-fix-")) return { _tag: "None" };
           asks.push(name);
           return answer;
         },
@@ -9864,7 +9868,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
             : { outcome: "failed", reason: "no fix in this test" };
         },
         onAsk: (name) => {
-          asks.push(name);
+          // The conflict fix this test starts always fails, which asks.
+          if (!name.startsWith("escalate-fix-")) asks.push(name);
           return { _tag: "None" };
         },
       },
@@ -10229,6 +10234,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
               };
             },
             onAsk: (name, readGh, writeGh, askOpts) => {
+              // A failed fix asks too; these tests are about the asks before it.
+              if (name.startsWith("escalate-fix-")) return { _tag: "None" };
               asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
               assert.ok(asks.length <= 2, "repeated asks");
               const choice = scenario.answer?.((checks) => setChecks(readGh, writeGh, checks));
@@ -10459,6 +10466,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
             };
           },
           onAsk: (name, readGh, writeGh, askOpts) => {
+            // A failed fix asks too; these tests are about the merge.
+            if (name.startsWith("escalate-fix-")) return { _tag: "None" };
             const ask = { data: {}, ...askOpts, name } as Ask;
             asks.push(ask);
             // A lifecycle that never stops asking fails the test instead of hanging it.
@@ -10646,6 +10655,158 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(run.asks[0]!.choices.map((c) => c.value), ["merge", "fix", "hold"]);
       assert.equal(run.merges, 0);
       assert.ok(fixes(run.agents).length > 0, run.agents.join(","));
+    });
+  });
+
+  describe("asking where a run would leave its PR open", () => {
+    /** Runs PR #650 while it conflicts with main. `onFix` is what each conflict-fix agent does. */
+    const drive = async (scenario: {
+      readonly version?: 8;
+      readonly conflictFixesUsed?: number;
+      readonly onFix: (name: string, state: FakeGhState) => unknown;
+      readonly answer?: (name: string, state: FakeGhState) => { choice: string; reason?: string } | undefined;
+    }) => {
+      const asks: Array<{ name: string; title: string; choices: string[] }> = [];
+      const fixes: Array<{ name: string; brief: string }> = [];
+      let outcome = "";
+      const edit = <A>(readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, change: (state: FakeGhState) => A) => {
+        const state = readGh();
+        const result = change(state);
+        writeGh(state);
+        return result;
+      };
+      await withFakeWorkflowHarness(
+        { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] } },
+        {
+          onPrWait: (readGh) => ({
+            state: "open",
+            checks: "passing",
+            mergeability: readGh().prs!["650"]!.mergeable === "CONFLICTING" ? "conflicting" : "mergeable",
+          }),
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            if (name.startsWith("review")) {
+              return {
+                outcome: "done",
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            }
+            fixes.push({ name, brief: String((opts as { brief: string }).brief) });
+            return edit(readGh, writeGh, (state) => scenario.onFix(name, state));
+          },
+          onAsk: (name, readGh, writeGh, askOpts) => {
+            const { title, choices } = askOpts as { title: string; choices: Array<{ value: string }> };
+            asks.push({ name, title, choices: choices.map((c) => c.value) });
+            assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
+            const value = edit(readGh, writeGh, (state) => scenario.answer?.(name, state));
+            return value ? { _tag: "Some", value } : { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          edit(readGh, writeGh, (state) => {
+            state.prs!["650"]!.mergeable = "CONFLICTING";
+          });
+          storeMap.set("pr-fix-budget/openbudget/650", {
+            ciFixesUsed: 0,
+            reviewFixesUsed: 0,
+            conflictFixesUsed: scenario.conflictFixesUsed ?? 0,
+            ciGranted: 0,
+            reviewGranted: 0,
+            conflictGranted: 0,
+          });
+          const result = await runWorkflow(
+            registerPrLifecycleWorkflow({}, scenario.version),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          outcome = result.outcome === "completed" ? "completed" : result.reason;
+        },
+      );
+      return { asks, fixes, outcome };
+    };
+    const gaveUp = () => ({ outcome: "failed", reason: "the disk is full" });
+
+    it("fixes a third conflict without asking, which a version 8 run still asks about", async () => {
+      const run = await drive({ conflictFixesUsed: 2, onFix: gaveUp });
+      assert.ok(run.fixes.length > 0);
+      const old = await drive({ version: 8, conflictFixesUsed: 2, onFix: gaveUp });
+      assert.deepEqual(old.fixes, []);
+      assert.deepEqual(old.asks.map((a) => a.name), ["escalate-conflict-1"]);
+    });
+
+    it("asks with the reason when a fix agent fails, and stops only when the owner holds", async () => {
+      const run = await drive({ onFix: gaveUp });
+      assert.equal(run.asks.length, 1);
+      assert.match(run.asks[0]!.title, /conflict resolution failed on round 1: .*the disk is full/);
+      assert.deepEqual(run.asks[0]!.choices, ["grant_round", "retry", "hold"]);
+      assert.equal(run.outcome, "conflict resolution failed on round 1");
+
+      // A run journaled on version 8 stops as it did.
+      const old = await drive({ version: 8, onFix: gaveUp });
+      assert.deepEqual(old.asks, []);
+      assert.equal(old.outcome, "conflict resolution failed on round 1");
+    });
+
+    it("gives a fresh fix agent every earlier question with the owner's answer", async () => {
+      const questions = ["Keep reader A or B?", "Drop the old test?"];
+      const run = await drive({
+        onFix: () => {
+          const question = questions.shift();
+          return question
+            ? {
+                outcome: "done",
+                value: { outcome: "needs_info", branch: "", headSha: "", summary: "Unsure.", question, runNotes: "" },
+                thread: { threadId: "t-fix" },
+              }
+            : gaveUp();
+        },
+        answer: (name) =>
+          name === "escalate-fix-conflict-1"
+            ? { choice: "grant_round", reason: "B" }
+            : name === "escalate-fix-conflict-1-again-1"
+              ? { choice: "grant_round", reason: "no" }
+              : undefined,
+      });
+      assert.match(run.asks[0]!.title, /Keep reader A or B\?/);
+      const last = run.fixes.at(-1)!;
+      assert.match(last.name, /^fix-conflict-1-again-2/);
+      assert.match(last.brief, /asked: Keep reader A or B\?\n\nOperator note: B\n\n.*asked: Drop the old test\?\n\nOperator note: no/);
+      assert.doesNotMatch(run.fixes[0]!.brief, /Operator note/);
+    });
+
+    it("checks the PR again when the owner fixed it by hand", async () => {
+      const run = await drive({
+        onFix: gaveUp,
+        answer: (_name, state) => {
+          state.prs!["650"]!.mergeable = "MERGEABLE";
+          return { choice: "retry" };
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.equal(run.asks.length, 1);
+    });
+
+    it("does not ask about a PR that closed while the fix ran", async () => {
+      const run = await drive({
+        onFix: (_name, state) => {
+          state.prs!["650"]!.state = "CLOSED";
+          return gaveUp();
+        },
+      });
+      assert.deepEqual(run.asks, []);
+    });
+
+    it("asks when the pre-publish guard refuses a fix", async () => {
+      const run = await drive({
+        onFix: () => ({
+          outcome: "done",
+          value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "" },
+          thread: { threadId: "t-fix" },
+        }),
+      });
+      assert.deepEqual(run.asks.map((a) => a.name), ["escalate-guard-conflict-1"]);
+      assert.match(run.outcome, /^pre-publish guard failed/);
     });
   });
 
@@ -11263,7 +11424,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
      * anything else) while the review runs, as the run gets its turn to merge, or while an ask is open.
      */
     const drive = async (scenario: {
-      readonly version?: 4 | 5 | 7;
+      readonly version?: 4 | 5 | 7 | 8;
       /** What the PR makes of `feature.txt`. */
       readonly prContent?: string;
       readonly verdict?: "pass" | "human";
@@ -11284,7 +11445,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     }) => {
       const agents: string[] = [];
       const heads: string[] = [];
-      const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
+      const asks: Array<{ name: string; title: string; choices: Array<{ value: string }>; holdsTurn: boolean }> = [];
       let turns = 0;
       let holdsTurn = false;
       let interrupting = scenario.interruptUpdate === true;
@@ -11324,7 +11485,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             };
           },
           onAsk: (name, readGh, writeGh, askOpts) => {
-            asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
+            asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name, holdsTurn });
             assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
             const choice = scenario.answer?.(name, repo, (change) => writeGh({ ...readGh(), ...change }));
             return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
@@ -11436,22 +11597,45 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(run.mergedHeads, [run.heads[1]]);
     });
 
-    it("asks once main has outrun three updates, and a retry answer grants one more", async () => {
+    it("keeps updating a PR that main outruns, asks at the limit, and grants one more on a retry answer", async () => {
       // Someone pushes to main by hand while the checks run; no merge turn holds that back.
       const busyMain = (until: number) => (repo: Repo, head: number) => {
         if (head <= until) repo.advanceMain(`src/file-${head}.ts`);
       };
+      const patient = await drive({ onChecks: busyMain(5) });
+      assert.equal(patient.outcome, "completed");
+      assert.deepEqual(patient.askNames, []);
+
       const held = await drive({ onChecks: busyMain(99) });
       assert.equal(held.merged, false);
-      assert.equal(held.heads.length, 4);
-      assert.deepEqual(held.askNames, ["escalate-merge-4-1"]);
-      assert.match(held.asks[0]!.title, /main gained changes the checks never ran against \(src\/file-4\.ts\)/);
+      assert.deepEqual(held.askNames.length, 1);
+      assert.match(held.asks[0]!.title, /main gained changes the checks never ran against/);
 
-      const granted = await drive({ onChecks: busyMain(4), answer: () => "retry" });
+      // A version 8 run keeps the limit of three it was journaled with.
+      const granted = await drive({ version: 8, onChecks: busyMain(4), answer: () => "retry" });
       assert.equal(granted.outcome, "completed");
       assert.deepEqual(granted.askNames, ["escalate-merge-4-1"]);
       assert.equal(granted.heads.length, 5);
       assert.deepEqual(granted.mergedHeads, [granted.heads[4]]);
+    });
+
+    it("gives up its merge turn before it asks about checks that never finish", async () => {
+      let finished = false;
+      const run = await drive({
+        duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+        checksAfterUpdate: () => [
+          finished ? pass("CI gate") : { name: "CI gate", state: "IN_PROGRESS", bucket: "pending" },
+        ],
+        answer: () => {
+          finished = true;
+          return "retry";
+        },
+      });
+      assert.equal(run.asks.length, 1, run.askNames.join(","));
+      assert.match(run.asks[0]!.title, /still pending after waiting: CI gate/);
+      assert.equal(run.asks[0]!.holdsTurn, false);
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
     });
 
     it("keeps its merge turn while the updated branch's checks run, so no other PR outruns it", async () => {
