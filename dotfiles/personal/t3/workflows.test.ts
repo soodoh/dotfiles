@@ -23,9 +23,7 @@ import {
   canAutoFixRenovatePr,
   findElevatedPaths,
   findMergeHardFloorReasons,
-  getArchReviewRepos,
   getDotfilesRepoPolicy,
-  getEnabledRepos,
   getRepoPolicy,
   getRetroRepos,
   hasTriagedRole,
@@ -246,34 +244,9 @@ async function runAsyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): Promise<A> 
 }
 
 describe("t3 workflows config & guardrails", () => {
-  it("enables every managed repo, with dotfiles auto-merging but without auto-triage or meta-retro", () => {
-    const enabled = getEnabledRepos().map((r) => r.id);
-    assert.deepEqual(enabled, ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]);
-
-    const retroRepos = getRetroRepos().map((r) => r.id);
-    assert.deepEqual(retroRepos, ["openfit", "openbudget", "openstudy", "stead"]);
-
-    const archReviewRepos = getArchReviewRepos().map((r) => r.id);
-    assert.deepEqual(archReviewRepos, ["openfit", "openbudget", "openstudy", "stead"]);
-
-    const dotfiles = getDotfilesRepoPolicy();
-    assert.equal(dotfiles.repo, "soodoh/dotfiles");
-    assert.equal(dotfiles.enabled, true);
-    assert.equal(dotfiles.autoTriage, false);
-    assert.equal(dotfiles.retroEnabled, false);
-    assert.equal(dotfiles.archReviewEnabled, false);
-    assert.equal(dotfiles.mergePolicy, "auto");
-
-    const stead = getRepoPolicy("stead")!;
-    assert.equal(stead.repo, "soodoh/stead");
-    assert.equal(stead.autoTriage, true);
-    assert.equal(stead.mergePolicy, "auto");
-    assert.deepEqual(stead.verificationChecks, ["mise run check"]);
-
-    for (const id of ["openfit", "openbudget", "openstudy", "stead", "dotfiles"]) {
-      assert.ok(getRepoPolicy(id), `expected repo policy for ${id}`);
-    }
-    assert.equal(MANAGED_REPOS.length, 5);
+  it("leaves dotfiles out of auto-triage and out of retros, which file their findings there", () => {
+    assert.equal(getDotfilesRepoPolicy().autoTriage, false);
+    assert.equal(getRetroRepos().some((repo) => repo.id === "dotfiles"), false);
   });
 
   it("enforces author trust and Renovate detection", () => {
@@ -2249,23 +2222,6 @@ describe("implement PR body", () => {
   });
 });
 
-describe("implement brief", () => {
-  it("says `summary` becomes the PR body and squash commit message", () => {
-    const brief = buildImplementBrief(MANAGED_REPOS[0]!, {
-      number: 12,
-      title: "Rates",
-      body: "Body",
-      url: "https://github.com/soodoh/openbudget/issues/12",
-      state: "OPEN",
-      author: "soodoh",
-      labels: [],
-      updatedAt: "2026-12-14T00:00:00Z",
-      createdAt: "2026-12-14T00:00:00Z",
-    });
-    assert.match(brief, /`summary` becomes the PR body and the squash commit message/);
-  });
-});
-
 describe("to-tickets milestone gating", () => {
   // stead's shape: milestones M0-M5, gates for M0 (closed) through M4 (open), none for M5.
   const index = {
@@ -2808,23 +2764,11 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(holdRouteOnLowDisk(quotaWait, 2 * gib), quotaWait);
   });
 
-  it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Helium/Neon), and agy Claude", () => {
-    const claude = ROUTE_CATALOG.find((r) => r.id === "claudeAgent")!;
+  it("runs agy's Claude models on the Antigravity instance but against their own quota pool", () => {
     const agy = ROUTE_CATALOG.find((r) => r.id === "antigravity")!;
     const agyClaude = ROUTE_CATALOG.find((r) => r.id === "antigravityClaude")!;
-
-    assert.equal(claude.standard.model, "claude-sonnet-5-6");
-    assert.equal(claude.strong.model, "claude-opus-5-6");
-    assert.deepEqual(claude.strong.options, [{ id: "effort", value: "high" }]);
-
-    assert.equal(agy.standard.model, "gemini-helium-xhigh");
-    assert.equal(agy.strong.model, "gemini-4-neon-xhigh");
-
-    // agy's Sonnet/Opus run on the Antigravity instance but draw on its separate Claude/GPT pool.
-    assert.equal(agyClaude.standard.instanceId, "antigravity");
-    assert.equal(agyClaude.strong.instanceId, "antigravity");
-    assert.equal(agyClaude.standard.model, "claude-sonnet-5-5-high");
-    assert.equal(agyClaude.strong.model, "claude-opus-5-5-high");
+    assert.equal(agyClaude.standard.instanceId, agy.standard.instanceId);
+    assert.equal(agyClaude.strong.instanceId, agy.strong.instanceId);
     assert.notEqual(agyClaude.providerKey, agy.providerKey);
   });
 

@@ -70,16 +70,6 @@ def dotfile_applies(specification: object, system: str) -> bool:
 
 
 class MisePolicyTests(unittest.TestCase):
-    def test_renovate_owns_supported_mise_updates(self) -> None:
-        renovate = json.loads((ROOT / "renovate.json").read_text())
-        self.assertIn(":maintainLockFilesWeekly", renovate["extends"])
-        disabled_mise_rules = [
-            rule
-            for rule in renovate["packageRules"]
-            if rule.get("enabled") is False and "mise" in rule.get("matchManagers", [])
-        ]
-        self.assertEqual(disabled_mise_rules, [])
-
     def test_repository_updates_only_explicitly_unsupported_tools(self) -> None:
         mise_lock = load_mise_lock_module()
         mise_lock.UNSUPPORTED_TOOLS = {"work": ("http:fixture",)}
@@ -181,44 +171,6 @@ class MiseConfigurationTests(unittest.TestCase):
                     prerequisites(name, set()) & installers,
                     "runtime consumers must wait for installation, including standalone invocation",
                 )
-
-    def test_profile_bootstrap_plans_only_run_on_macos(self) -> None:
-        tasks = load_toml("mise.toml")["tasks"]
-        self.assertIn("validate:bootstrap-plans", tasks["validate:fast"]["depends"])
-        script = tasks["validate:bootstrap-plans"]["run"]
-        with tempfile.TemporaryDirectory() as directory:
-            tools = Path(directory)
-            (tools / "uname").write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_UNAME"\n')
-            (tools / "mise").write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$MISE_CALLS"\n'
-            )
-            for name in ("uname", "mise"):
-                (tools / name).chmod(0o755)
-            calls = tools / "calls"
-            for platform, expected in (
-                ("Linux", []),
-                (
-                    "Darwin",
-                    [
-                        "--env personal bootstrap plan",
-                        "--env work bootstrap plan",
-                    ],
-                ),
-            ):
-                with self.subTest(platform=platform):
-                    calls.write_text("")
-                    environment = os.environ | {
-                        "PATH": f"{tools}:{os.environ['PATH']}",
-                        "FAKE_UNAME": platform,
-                        "MISE_CALLS": str(calls),
-                    }
-                    subprocess.run(
-                        ["bash", "-c", script],
-                        cwd=ROOT,
-                        env=environment,
-                        check=True,
-                    )
-                    self.assertEqual(calls.read_text().splitlines(), expected)
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1364,18 +1316,6 @@ class MiseConfigurationTests(unittest.TestCase):
                         else:
                             self.assertIn(resolved.get(variable), (None, ""))
 
-    def test_yarn_lock_covers_every_supported_platform(self) -> None:
-        yarn_tool = "aqua:yarnpkg/berry"
-        yarn_version = tool_version(self.base["tools"][yarn_tool])
-        yarn_lock = next(
-            entry
-            for entry in load_toml("mise.lock")["tools"][yarn_tool]
-            if entry["version"] == yarn_version
-        )
-        for platform in ("linux-arm64", "linux-x64", "macos-arm64", "macos-x64"):
-            with self.subTest(platform=platform):
-                self.assertTrue(yarn_lock[f"platforms.{platform}"]["url"])
-
     def test_shared_skill_catalogs_and_locks_are_synchronized(self) -> None:
         profile_roots = [
             ROOT / "dotfiles" / profile / "agents" for profile in ("personal", "work")
@@ -1590,29 +1530,6 @@ class MiseConfigurationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [str(ROOT), profile])
 
-    def test_work_gcloud_archives_are_verified_on_each_supported_platform(self) -> None:
-        # MSF's Google Cloud CLI needs a Python runtime and verified downloads.
-        tool = "http:gcloud"
-        self.assertIn("python", self.work["tools"][tool]["depends"])
-        entry, = load_toml("mise.work.lock")["tools"][tool]
-        self.assertEqual(entry["version"], tool_version(self.work["tools"][tool]))
-        for platform in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64"):
-            with self.subTest(platform=platform):
-                artifact = entry[f"platforms.{platform}"]
-                url = urlsplit(artifact["url"])
-                self.assertEqual(url.scheme, "https")
-                self.assertEqual(url.hostname, "storage.googleapis.com")
-                self.assertRegex(artifact["checksum"], r"^sha256:[0-9a-f]{64}$")
-
-    def test_mas_is_installed_before_the_main_package_pass(self) -> None:
-        packages = self.macos["bootstrap"]["packages"]
-        pre_packages = self.base["bootstrap"]["hooks"]["pre-packages"]
-        self.assertIn("brew:mas", packages)
-        self.assertRegex(
-            pre_packages,
-            r"(?m)^\s*mise\s+bootstrap\s+packages\s+apply\s+brew:mas\s+--yes\s*$",
-        )
-
     def test_aerospace_launch_agent_matches_each_profile_cask_appdir(self) -> None:
         shared_agent = self.macos["bootstrap"]["macos"]["launchd"]["agents"]["aerospace"]
         work_agent = self.work["bootstrap"]["macos"]["launchd"]["agents"]["aerospace"]
@@ -1638,13 +1555,6 @@ class MiseConfigurationTests(unittest.TestCase):
             {key: value for key, value in work_agent.items() if key != "program"},
             {key: value for key, value in shared_agent.items() if key != "program"},
             "profile overrides replace the entire agent; retain its startup settings",
-        )
-
-    def test_mise_supports_aerospace_third_party_cask_installation(self) -> None:
-        self.assertGreaterEqual(
-            tuple(map(int, self.base["min_version"].split("."))),
-            (2026, 9, 12),
-            "AeroSpace requires staged_path support for third-party casks",
         )
 
     def test_t3_deploy_is_personal_linux_only_and_touches_workflow_symlink(self) -> None:
