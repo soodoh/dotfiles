@@ -7,7 +7,8 @@ import { MIN_FREE_DISK_BYTES } from "./config.ts";
 import { runCommandAsync } from "./exec.ts";
 import { resolveT3WorktreesRootDir } from "./worktree.ts";
 
-export type ModelTier = "standard" | "strong";
+export const MODEL_TIERS = ["standard", "strong"] as const;
+export type ModelTier = (typeof MODEL_TIERS)[number];
 export const PROVIDER_ROUTE_IDS = ["claudeAgent", "antigravity", "antigravityClaude"] as const;
 export type ProviderRouteId = (typeof PROVIDER_ROUTE_IDS)[number];
 
@@ -33,7 +34,13 @@ export interface ProviderUsageReading {
   readonly status: "ok" | "exhausted" | "reauth_required" | "unknown";
   readonly usedPercent: number | null;
   readonly source: string;
+  /** When the pool takes new work again, if it does not now. */
   readonly resetAtMs?: number | null;
+  /** Not used up, but over its weekly limit: only a pinned provider's follow-up work may use it. */
+  readonly reserved?: boolean;
+  /** Allowance that is lost at `preferUntilMs` unless used before, so this pool goes first. */
+  readonly prefer?: "expiring_reset" | "week_ends_soon";
+  readonly preferUntilMs?: number;
 }
 
 export interface RouteDecision {
@@ -51,11 +58,16 @@ export interface RouteCheckResult {
   readonly waitReason?: string;
 }
 
+const FULL_USAGE_PERCENT = 100;
 /**
- * Agents start until a quota pool reads this full, then wait for its reset. Temporarily 100 at the
- * owner's request, to use the whole Claude subscription; set back to 90 to keep a reserve.
+ * New work stops once a weekly window reads this full, which keeps a reserve for the owner and for
+ * follow-up work. The limit is lifted when the reserve would go to waste: a banked reset expires
+ * within `BANKED_RESET_HORIZON_MS`, or the week ends within `WEEK_END_HORIZON_MS`. 5-hour windows
+ * have no reserve.
  */
-export const MAX_USAGE_PERCENT = 100;
+export const WEEKLY_LIMIT_PERCENT = 90;
+const BANKED_RESET_HORIZON_MS = 7 * 24 * 60 * 60_000;
+const WEEK_END_HORIZON_MS = 12 * 60 * 60_000;
 export const MAX_SNAPSHOT_AGE_MS = 30 * 60_000;
 export const QUOTA_RESET_BUFFER_MS = 60_000;
 export const QUOTA_MIN_WAIT_MS = 60_000;
@@ -64,15 +76,19 @@ export const QUOTA_LONG_POLL_MS = 60 * 60_000;
 export const QUOTA_LONG_HORIZON_MS = 6 * 60 * 60_000;
 export const QUOTA_UNKNOWN_RESET_WAIT_MS = 15 * 60_000;
 export const QUOTA_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
-export const MAX_QUOTA_WAIT_ROUNDS = 200;
+/** Covers a whole week even at the 15-minute interval: a run that hits this limit cannot resume. */
+export const MAX_QUOTA_WAIT_ROUNDS = 800;
 export const LOW_DISK_WAIT_MS = 10 * 60_000;
 
 /**
  * Routes across two personal subscriptions and three quota pools:
  * - `claudeAgent`: Claude Sonnet 5.6 / Opus 5.6 via CLIProxyAPI (`ANTHROPIC_BASE_URL`)
- * - `antigravity`: Gemini 4 Carbon / Neon via direct OAuth (`authMethod: "oauth-personal"`)
+ * - `antigravity`: Gemini Helium / Neon via direct OAuth (`authMethod: "oauth-personal"`)
  * - `antigravityClaude`: Claude Sonnet 5.5 / Opus 5.5 on the same agy OAuth, gated by
  *   agy's Claude/GPT pool rather than its Gemini pool
+ *
+ * agy models name their effort in the slug, as `agy models` lists them: T3 passes the slug through,
+ * but drops a `thought_level` option it does not know for the model (it lists none for Helium).
  */
 export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
   {
@@ -94,11 +110,11 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
     providerKey: "antigravity",
     standard: {
       instanceId: "antigravity",
-      model: "gemini-4-carbon-high",
+      model: "gemini-helium-xhigh",
     },
     strong: {
       instanceId: "antigravity",
-      model: "gemini-4-neon-high",
+      model: "gemini-4-neon-xhigh",
     },
   },
   {
@@ -106,12 +122,11 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
     providerKey: "antigravity-claude",
     standard: {
       instanceId: "antigravity",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-5-high",
     },
     strong: {
       instanceId: "antigravity",
-      model: "claude-opus-5-5",
-      options: [{ id: "thought_level", value: "high" }],
+      model: "claude-opus-5-5-high",
     },
   },
 ];
@@ -153,12 +168,32 @@ function isConfirmed(reading: ProviderUsageReading | undefined): reading is Prov
   return reading?.status === "ok" && reading.usedPercent !== null;
 }
 
+function isUsable(reading: ProviderUsageReading | undefined): boolean {
+  if (!reading) return true;
+  if (reading.status === "reauth_required" || reading.status === "exhausted") return false;
+  return reading.usedPercent === null || reading.usedPercent < FULL_USAGE_PERCENT;
+}
+
+type PreferredUse = Pick<ProviderUsageReading, "prefer" | "preferUntilMs">;
+const PREFER_ORDER = ["expiring_reset", "week_ends_soon"] as const;
+
+/** Sorts pools whose allowance would be lost first: by reason, then by how soon. */
+function comparePreferred(a: PreferredUse, b: PreferredUse): number {
+  const rank = (r: PreferredUse) =>
+    r.prefer ? PREFER_ORDER.indexOf(r.prefer) : PREFER_ORDER.length;
+  return (
+    rank(a) - rank(b) || (a.prefer ? (a.preferUntilMs ?? 0) - (b.preferUntilMs ?? 0) : 0)
+  );
+}
+
 /**
  * Pure route selector:
- * - Excludes routes whose quota pool reading is `exhausted` (>= maxPercent) or `reauth_required`.
+ * - New work skips routes whose quota pool is used up, `reserved`, or needs a sign-in.
+ *   `preferredProvider` (a re-review by the first reviewer) may still use a reserved pool.
  * - If every route is excluded, returns `null` (fail-closed).
- * - Primary: prefers routes with confirmed healthy readings over `unknown` probes, then the
- *   routes within 15% of the most headroom, balanced uniformly across them using `seed`.
+ * - Primary: pools with allowance about to be lost first (`comparePreferred`), then the routes
+ *   within 15% of the most headroom, balanced uniformly across them using `seed`, then pools
+ *   whose usage is unknown.
  * - Fallback: the best remaining route, preferring another provider instance so one outage
  *   cannot take down both attempts.
  */
@@ -167,49 +202,42 @@ export function chooseRoute(
   readings: ReadonlyArray<ProviderUsageReading>,
   seed: string,
   preferredProvider?: ProviderRouteId,
-  maxPercent: number = MAX_USAGE_PERCENT,
   routes: ReadonlyArray<RouteModelConfig> = ROUTE_CATALOG,
 ): RouteDecision | null {
   const byProvider = new Map(readings.map((r) => [r.providerKey, r]));
   const readingFor = (route: RouteModelConfig) => byProvider.get(route.providerKey);
 
-  const eligible = routes.filter((route) => {
+  const usable = routes.filter((route) => isUsable(readingFor(route)));
+  const eligible = usable.filter((route) => readingFor(route)?.reserved !== true);
+  const pinned = preferredProvider ? usable.find((r) => r.id === preferredProvider) : undefined;
+
+  const confirmed = eligible.flatMap((route) => {
     const reading = readingFor(route);
-    if (!reading) return true;
-    if (reading.status === "reauth_required" || reading.status === "exhausted") return false;
-    if (reading.usedPercent !== null && reading.usedPercent >= maxPercent) return false;
-    return true;
+    return isConfirmed(reading) ? [{ route, reading }] : [];
   });
-
-  if (eligible.length === 0) {
-    return null;
-  }
-
-  // Confirmed routes by ascending usage, then unconfirmed probes in catalog order.
+  confirmed.sort(
+    (a, b) =>
+      comparePreferred(a.reading, b.reading) || a.reading.usedPercent - b.reading.usedPercent,
+  );
   const ranked = [
-    ...eligible
-      .filter((route) => isConfirmed(readingFor(route)))
-      .sort((a, b) => (readingFor(a)?.usedPercent ?? 0) - (readingFor(b)?.usedPercent ?? 0)),
+    ...confirmed.map(({ route }) => route),
     ...eligible.filter((route) => !isConfirmed(readingFor(route))),
   ];
 
-  const pickPrimary = (): RouteModelConfig => {
-    const forced = preferredProvider ? eligible.find((r) => r.id === preferredProvider) : undefined;
-    if (forced) return forced;
-    const leastUsed = readingFor(ranked[0]);
-    const candidates = isConfirmed(leastUsed)
-      ? ranked.filter((route) => {
-          const reading = readingFor(route);
-          return (
-            isConfirmed(reading) &&
-            reading.usedPercent - leastUsed.usedPercent < HEADROOM_BIAS_PERCENT
-          );
-        })
+  const pickPrimary = (): RouteModelConfig | undefined => {
+    if (pinned) return pinned;
+    const best = confirmed[0]?.reading;
+    if (best?.prefer) return ranked[0];
+    const candidates = best
+      ? confirmed
+          .filter(({ reading }) => reading.usedPercent - best.usedPercent < HEADROOM_BIAS_PERCENT)
+          .map(({ route }) => route)
       : ranked;
     return candidates[stableHash(`${seed}:${tier}`) % candidates.length];
   };
 
   const primaryRoute = pickPrimary();
+  if (!primaryRoute) return null;
   const remaining = ranked.filter((route) => route !== primaryRoute);
   const fallbackRoute =
     remaining.find((route) => route.standard.instanceId !== primaryRoute.standard.instanceId) ??
@@ -247,6 +275,8 @@ export function parseAgyUsageJson(
             readonly displayName?: string;
             readonly display_name?: string;
             readonly buckets?: ReadonlyArray<{
+              readonly id?: string;
+              readonly window?: string;
               readonly disabled?: boolean;
               readonly remaining_fraction?: number | string;
               readonly remainingFraction?: number | string;
@@ -280,6 +310,7 @@ export function parseAgyUsageJson(
             : Number.NaN;
       if (!Number.isFinite(remaining)) continue;
       windows.push({
+        kind: (bucket.window ?? bucket.id ?? "").endsWith("5h") ? "session" : "weekly",
         scoped: false,
         usedPercent: Math.max(0, Math.min(100, (1 - remaining) * 100)),
         resetAt: bucket.reset_time ?? bucket.resetTime ?? null,
@@ -295,13 +326,7 @@ export function parseAgyUsageJson(
         source: `agy usage --json (no ${label} buckets)`,
       };
     }
-    return {
-      providerKey: pool,
-      status: summary.usedPercent >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
-      usedPercent: summary.usedPercent,
-      resetAtMs: summary.resetAtMs,
-      source: `agy usage --json (${label})`,
-    };
+    return { providerKey: pool, ...summary, source: `agy usage --json (${label})` };
   } catch {
     return {
       providerKey: pool,
@@ -314,9 +339,19 @@ export function parseAgyUsageJson(
 }
 
 interface SnapshotUsageWindow {
+  readonly id?: string;
+  readonly kind?: string;
   readonly scoped?: boolean;
   readonly usedPercent?: number | null;
   readonly resetAt?: number | string | null;
+}
+
+/** A banked limit reset, as the usage sidecar reports it. */
+interface SnapshotBankedReset {
+  readonly expiresAt?: number | null;
+  readonly clears?: ReadonlyArray<string>;
+  readonly givesBackWeekly?: boolean;
+  readonly paused?: boolean;
 }
 
 interface SnapshotProviderEntry {
@@ -327,13 +362,17 @@ interface SnapshotProviderEntry {
   readonly windows?: ReadonlyArray<SnapshotUsageWindow>;
   readonly accounts?: ReadonlyArray<{
     readonly windows?: ReadonlyArray<SnapshotUsageWindow>;
+    /** `items` is absent while the banked resets could not be read, which lifts no limit. */
+    readonly resets?: { readonly items?: ReadonlyArray<SnapshotBankedReset> };
   }>;
 }
 
-interface UsageSummary {
+/** What a pool's or account's windows say about starting new work on it. */
+type UsageSummary = Pick<ProviderUsageReading, "reserved" | "prefer" | "preferUntilMs"> & {
+  readonly status: "ok" | "exhausted";
   readonly usedPercent: number;
   readonly resetAtMs: number | null;
-}
+};
 
 function parseTimestampMs(value: number | string | null | undefined): number | null {
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -354,77 +393,116 @@ function parseTimestampMs(value: number | string | null | undefined): number | n
   return null;
 }
 
+/** When the first banked reset that refills the whole week expires, if that is soon. */
+function expiringResetAtMs(
+  resets: ReadonlyArray<SnapshotBankedReset>,
+  nowMs: number,
+): number | null {
+  const expiries = resets.flatMap((reset) => {
+    const expiresAtMs = parseTimestampMs(reset.expiresAt);
+    // A give-back reset returns only what some models used, not the week.
+    const refillsWeek = reset.givesBackWeekly !== true && reset.clears?.includes("seven_day");
+    return refillsWeek &&
+      reset.paused !== true &&
+      expiresAtMs !== null &&
+      expiresAtMs > nowMs &&
+      expiresAtMs - nowMs < BANKED_RESET_HORIZON_MS
+      ? [expiresAtMs]
+      : [];
+  });
+  return expiries.length > 0 ? Math.min(...expiries) : null;
+}
+
 function summarizeWindows(
   windows: ReadonlyArray<SnapshotUsageWindow> | undefined,
   nowMs: number,
-  maxPercent: number = MAX_USAGE_PERCENT,
+  bankedResets: ReadonlyArray<SnapshotBankedReset> = [],
 ): UsageSummary | null {
-  if (!Array.isArray(windows) || windows.length === 0) return null;
-  const active: Array<{
-    readonly scoped: boolean;
-    readonly usedPercent: number;
-    readonly resetAtMs: number | null;
-  }> = [];
-  for (const w of windows) {
-    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
-    const resetMs = parseTimestampMs(w.resetAt);
-    if (resetMs !== null && resetMs <= nowMs) continue;
-    active.push({
-      scoped: w.scoped === true,
-      usedPercent: w.usedPercent,
-      resetAtMs: resetMs,
-    });
-  }
+  const active = (windows ?? []).flatMap((w) => {
+    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) return [];
+    const resetAtMs = parseTimestampMs(w.resetAt);
+    if (resetAtMs !== null && resetAtMs <= nowMs) return [];
+    const session = w.kind === "session" || w.id === "five_hour";
+    return [{ scoped: w.scoped === true, session, usedPercent: w.usedPercent, resetAtMs }];
+  });
   if (active.length === 0) return null;
-  const primary = active.filter((w) => !w.scoped);
-  const chosen = primary.length > 0 ? primary : active;
+  const unscoped = active.filter((w) => !w.scoped);
+  const chosen = unscoped.length > 0 ? unscoped : active;
   const maxUsed = Math.max(...chosen.map((w) => w.usedPercent));
-  const usedPercent = Math.max(0, Math.min(100, Math.round(maxUsed * 10) / 10));
 
-  // An exhausted account/pool regains capacity only once ALL blocking (>= maxPercent) windows reset.
-  const blocking = chosen.filter((w) => w.usedPercent >= maxPercent);
-  let resetAtMs: number | null = null;
-  if (blocking.length > 0 && blocking.every((w) => w.resetAtMs !== null && w.resetAtMs > nowMs)) {
-    resetAtMs = Math.max(...blocking.map((w) => w.resetAtMs as number));
+  const resetExpiresAtMs = expiringResetAtMs(bankedResets, nowMs);
+  // When each window that blocks new work stops doing so; `null` when it does not say.
+  const blockedUntil: Array<number | null> = [];
+  let weekEndsAtMs: number | null = null;
+  let full = false;
+  for (const w of chosen) {
+    const endsSoon =
+      !w.session && w.resetAtMs !== null && w.resetAtMs - nowMs <= WEEK_END_HORIZON_MS;
+    if (endsSoon) weekEndsAtMs = Math.min(weekEndsAtMs ?? Infinity, w.resetAtMs as number);
+    if (w.usedPercent >= FULL_USAGE_PERCENT) {
+      full = true;
+      blockedUntil.push(w.resetAtMs);
+    } else if (
+      !w.session &&
+      w.usedPercent >= WEEKLY_LIMIT_PERCENT &&
+      !endsSoon &&
+      resetExpiresAtMs === null
+    ) {
+      blockedUntil.push(w.resetAtMs === null ? null : w.resetAtMs - WEEK_END_HORIZON_MS);
+    }
   }
-  return { usedPercent, resetAtMs };
+
+  return {
+    status: full ? "exhausted" : "ok",
+    usedPercent: Math.max(0, Math.min(100, Math.round(maxUsed * 10) / 10)),
+    // New work can start only once EVERY blocking window lets it.
+    resetAtMs:
+      blockedUntil.length > 0 && blockedUntil.every((ms) => ms !== null)
+        ? Math.max(...(blockedUntil as number[]))
+        : null,
+    ...(blockedUntil.length > 0 && !full ? { reserved: true } : {}),
+    ...(resetExpiresAtMs !== null
+      ? { prefer: "expiring_reset" as const, preferUntilMs: resetExpiresAtMs }
+      : weekEndsAtMs !== null
+        ? { prefer: "week_ends_soon" as const, preferUntilMs: weekEndsAtMs }
+        : {}),
+  };
 }
 
-function extractEntryUsage(
-  entry: SnapshotProviderEntry,
-  nowMs: number,
-  maxPercent: number = MAX_USAGE_PERCENT,
-): UsageSummary | null {
-  if (
-    Array.isArray(entry.accounts) &&
-    entry.accounts.some((acct) => Array.isArray(acct.windows) && acct.windows.length > 0)
-  ) {
-    const perAccount = entry.accounts
-      .map((acct) => summarizeWindows(acct.windows, nowMs, maxPercent))
-      .filter((v): v is UsageSummary => v !== null);
-    if (perAccount.length > 0) {
-      // Across multiple accounts in a pool, effective headroom is governed by the least-used account,
-      // and capacity returns as soon as the earliest exhausted account resets.
-      const usedPercent = Math.min(...perAccount.map((acct) => acct.usedPercent));
-      const knownResets = perAccount
-        .filter((acct) => acct.usedPercent >= maxPercent && acct.resetAtMs !== null)
-        .map((acct) => acct.resetAtMs as number);
-      const resetAtMs =
-        usedPercent >= maxPercent && knownResets.length > 0 ? Math.min(...knownResets) : null;
-      return { usedPercent, resetAtMs };
-    }
-    return null;
+/** Combines the accounts of one pool, which serves work while any of its accounts can. */
+function summarizeAccounts(accounts: ReadonlyArray<UsageSummary>): UsageSummary | null {
+  const open = accounts.filter((a) => a.status === "ok" && !a.reserved);
+  const reserved = accounts.filter((a) => a.reserved);
+  const group = open.length > 0 ? open : reserved.length > 0 ? reserved : accounts;
+  const best = [...group].sort((a, b) => a.usedPercent - b.usedPercent)[0];
+  if (!best) return null;
+  const resets = open.length > 0 ? [] : accounts.flatMap((a) => a.resetAtMs ?? []);
+  // With no open account, a full one about to be reset still says when to look again.
+  const preferred = (open.length > 0 ? open : accounts)
+    .filter((a) => a.prefer)
+    .sort((a, b) => comparePreferred(a, b))[0];
+  return {
+    status: best.status,
+    usedPercent: best.usedPercent,
+    resetAtMs: resets.length > 0 ? Math.min(...resets) : null,
+    ...(best.reserved ? { reserved: true } : {}),
+    ...(preferred ? { prefer: preferred.prefer, preferUntilMs: preferred.preferUntilMs } : {}),
+  };
+}
+
+function extractEntryUsage(entry: SnapshotProviderEntry, nowMs: number): UsageSummary | null {
+  if (entry.accounts?.some((acct) => (acct.windows?.length ?? 0) > 0)) {
+    return summarizeAccounts(
+      entry.accounts.flatMap(
+        (acct) => summarizeWindows(acct.windows, nowMs, acct.resets?.items) ?? [],
+      ),
+    );
   }
-  if (Array.isArray(entry.windows) && entry.windows.length > 0) {
-    return summarizeWindows(entry.windows, nowMs, maxPercent);
+  if (entry.windows && entry.windows.length > 0) {
+    return summarizeWindows(entry.windows, nowMs);
   }
-  if (typeof entry.usedPercent === "number" && Number.isFinite(entry.usedPercent)) {
-    return {
-      usedPercent: Math.max(0, Math.min(100, Math.round(entry.usedPercent * 10) / 10)),
-      resetAtMs: null,
-    };
-  }
-  return null;
+  // A bare percentage may be the 5-hour window's, which has no reserve.
+  return summarizeWindows([{ kind: "session", usedPercent: entry.usedPercent }], nowMs);
 }
 
 export function parseAiUsageSnapshot(
@@ -464,13 +542,7 @@ export function parseAiUsageSnapshot(
         source: "ai-usage snapshot (no windows)",
       };
     }
-    return {
-      providerKey,
-      status: summary.usedPercent >= MAX_USAGE_PERCENT ? "exhausted" : "ok",
-      usedPercent: summary.usedPercent,
-      resetAtMs: summary.resetAtMs,
-      source: "ai-usage snapshot",
-    };
+    return { providerKey, ...summary, source: "ai-usage snapshot" };
   } catch {
     return null;
   }
@@ -568,9 +640,11 @@ async function readAntigravityUsageAsync(nowMs: number): Promise<ProviderUsageRe
   const fromSnapshot = fs.existsSync(snapshotPath)
     ? parseAiUsageSnapshot(fs.readFileSync(snapshotPath, "utf8"), nowMs, "antigravity")
     : null;
-  // The snapshot reports only agy's tightest pool, which settles every pool when it shows
-  // headroom or a sign-in problem; otherwise ask agy which pool is short.
-  if (fromSnapshot && (fromSnapshot.status === "ok" || fromSnapshot.status === "reauth_required")) {
+  // The snapshot reports only agy's tightest pool, which settles every pool when it shows plain
+  // headroom or a sign-in problem; otherwise ask agy which pool it means.
+  const plainHeadroom =
+    fromSnapshot?.status === "ok" && !fromSnapshot.reserved && !fromSnapshot.prefer;
+  if (fromSnapshot && (plainHeadroom || fromSnapshot.status === "reauth_required")) {
     return forEachAntigravityPool(fromSnapshot);
   }
 
@@ -697,9 +771,10 @@ export function formatUsageReadings(readings: ReadonlyArray<ProviderUsageReading
     .map((r) => {
       const resetSuffix =
         r.resetAtMs !== null && r.resetAtMs !== undefined
-          ? `, resets ${new Date(r.resetAtMs).toISOString()}`
+          ? `, ${r.reserved ? "available" : "resets"} ${new Date(r.resetAtMs).toISOString()}`
           : "";
-      return `${r.providerKey}=${r.status}(${r.usedPercent ?? "?"}%${resetSuffix})`;
+      const reserveSuffix = r.reserved ? `, over the ${WEEKLY_LIMIT_PERCENT}% weekly limit` : "";
+      return `${r.providerKey}=${r.status}(${r.usedPercent ?? "?"}%${reserveSuffix}${resetSuffix})`;
     })
     .join(", ");
 }
@@ -710,7 +785,8 @@ export function formatUsageReadings(readings: ReadonlyArray<ProviderUsageReading
  * - Throws immediately when NO provider is quota-exhausted (e.g. all require re-auth),
  *   so operator attention is surfaced right away instead of sleeping indefinitely.
  * - Otherwise returns a wait decision with the next sleep interval derived from the
- *   earliest exhausted provider reset timestamp.
+ *   earliest time a used-up or reserved pool takes work again. A used-up pool with an expiring
+ *   banked reset is re-checked sooner, since that reset is spent as soon as it is full.
  */
 export function evaluateRouteAvailability(
   tier: ModelTier,
@@ -718,10 +794,9 @@ export function evaluateRouteAvailability(
   seed: string,
   nowMs: number,
   preferredProvider?: ProviderRouteId,
-  maxPercent: number = MAX_USAGE_PERCENT,
   routes: ReadonlyArray<RouteModelConfig> = ROUTE_CATALOG,
 ): RouteCheckResult {
-  const decision = chooseRoute(tier, readings, seed, preferredProvider, maxPercent, routes);
+  const decision = chooseRoute(tier, readings, seed, preferredProvider, routes);
   if (decision) {
     return {
       primary: decision.primary,
@@ -731,7 +806,10 @@ export function evaluateRouteAvailability(
   }
 
   const exhaustedReadings = readings.filter(
-    (r) => r.status === "exhausted" || (r.usedPercent !== null && r.usedPercent >= maxPercent),
+    (r) =>
+      r.status === "exhausted" ||
+      r.reserved === true ||
+      (r.usedPercent !== null && r.usedPercent >= FULL_USAGE_PERCENT),
   );
   const detail = formatUsageReadings(readings);
   if (exhaustedReadings.length === 0) {
@@ -742,7 +820,11 @@ export function evaluateRouteAvailability(
     .map((r) => r.resetAtMs ?? null)
     .filter((ms): ms is number => ms !== null && Number.isFinite(ms) && ms > nowMs);
   const earliestResetAtMs = futureResets.length > 0 ? Math.min(...futureResets) : null;
-  const waitMs = computeQuotaWaitMs(earliestResetAtMs, nowMs);
+  const resetSpendExpected = exhaustedReadings.some((r) => r.prefer === "expiring_reset");
+  const waitMs = Math.min(
+    computeQuotaWaitMs(earliestResetAtMs, nowMs),
+    resetSpendExpected ? QUOTA_UNKNOWN_RESET_WAIT_MS : Infinity,
+  );
 
   return {
     primary: null,
@@ -805,7 +887,6 @@ export function checkRouteForStage(
         seed,
         nowMs,
         preferredProvider,
-        MAX_USAGE_PERCENT,
         ACTIVE_ROUTES,
       );
       return holdRouteOnLowDisk(check, readFreeWorktreeDiskBytes());
@@ -828,7 +909,6 @@ export function selectModelForStage(
         readings,
         seed,
         preferredProvider,
-        MAX_USAGE_PERCENT,
         ACTIVE_ROUTES,
       );
       if (!decision) {
@@ -862,6 +942,9 @@ const ProviderUsageReadingSchema = () =>
     usedPercent: Schema.NullOr(Schema.Number),
     source: Schema.String,
     resetAtMs: Schema.optional(Schema.NullOr(Schema.Number)),
+    reserved: Schema.optional(Schema.Boolean),
+    prefer: Schema.optional(Schema.Literals(PREFER_ORDER)),
+    preferUntilMs: Schema.optional(Schema.Number),
   });
 
 export const RouteDecisionSchema = () =>
