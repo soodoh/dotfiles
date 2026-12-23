@@ -3,7 +3,8 @@
  * until the PR merges:
  * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
  *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
- * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue.
+ * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue. A review
+ *   drops one that another open issue has come to cover since it was reported.
  */
 import { isTrustedOperator, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
 import {
@@ -29,10 +30,18 @@ export interface NewIssue {
   readonly body: string;
 }
 
+/** A recorded new issue that the open issue `issueNumber` covers. */
+export interface CoveredNewIssue {
+  readonly title: string;
+  readonly issueNumber: number;
+}
+
 /** The optional output fields of a stage that works on a PR. */
 export interface OutOfScopeFindings {
   readonly followUps?: ReadonlyArray<FollowUp>;
   readonly newIssues?: ReadonlyArray<NewIssue>;
+  /** Only reviews return these. */
+  readonly coveredNewIssues?: ReadonlyArray<CoveredNewIssue>;
 }
 
 export type FollowUpStage = "implement" | "fix" | "review";
@@ -71,6 +80,11 @@ export function FollowUpsSchema() {
 /** The optional `newIssues` field of an agent's structured output. */
 export function NewIssuesSchema() {
   return Schema.Array(Schema.Struct({ title: Schema.String, body: Schema.String }));
+}
+
+/** The optional `coveredNewIssues` field of a review's structured output. */
+export function CoveredNewIssuesSchema() {
+  return Schema.Array(Schema.Struct({ title: Schema.String, issueNumber: Schema.Number }));
 }
 
 function PendingFollowUpsSchema() {
@@ -167,7 +181,35 @@ export function isAwaitingFollowUps(
   });
 }
 
-/** Adds what an agent reported to what waits for this PR to merge. Must be called inside a `step`. */
+/** `gh issue view` also resolves PR numbers and follows issues transferred to another repo. */
+const isOpenIssueIn = (policy: RepoPolicy, issue: { readonly url: string; readonly state: string }) =>
+  issue.state === "OPEN" && issue.url.toLowerCase().includes(`/${policy.repo.toLowerCase()}/issues/`);
+
+/**
+ * The recorded new issues that an open issue in this repo covers. One whose covering issue cannot be
+ * read stays recorded, so a wrong number cannot lose a defect.
+ */
+function findCoveredNewIssues(
+  policy: RepoPolicy,
+  recorded: ReadonlyArray<PendingNewIssue>,
+  covered: ReadonlyArray<CoveredNewIssue>,
+): T3WorkflowTypes.Effect<ReadonlyArray<PendingNewIssue>> {
+  return Effect.gen(function* () {
+    const found: PendingNewIssue[] = [];
+    for (const { title, issueNumber } of covered) {
+      const entry = findTicketWithSameTitle(title, recorded);
+      if (!entry || !Number.isInteger(issueNumber) || issueNumber <= 0) continue;
+      const issue = yield* tryViewIssue(policy.repo, issueNumber);
+      if (issue && isOpenIssueIn(policy, issue)) found.push(entry);
+    }
+    return found;
+  });
+}
+
+/**
+ * Adds what an agent reported to what waits for this PR to merge, and drops the recorded new issues
+ * it found covered. Must be called inside a `step`.
+ */
 export function saveFollowUps(
   policy: RepoPolicy,
   prNumber: number,
@@ -187,17 +229,22 @@ export function saveFollowUps(
       if (notes.some((n) => n.issueNumber === issueNumber && n.note === note)) continue;
       notes.push({ issueNumber, note, stage });
     }
-    const newIssues = Option.isSome(saved) ? [...(saved.value.newIssues ?? [])] : [];
+    const recorded = Option.isSome(saved) ? (saved.value.newIssues ?? []) : [];
+    const covered = yield* findCoveredNewIssues(policy, recorded, found.coveredNewIssues ?? []);
+    const newIssues = recorded.filter((i) => !covered.includes(i));
     for (const { title: rawTitle, body: rawBody } of found.newIssues ?? []) {
       const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, MAX_NEW_ISSUE_TITLE_CHARS);
       const body = rawBody.trim();
       if (!normalizeTicketTitle(title) || !body) continue;
       // Another stage, or a retried step, can report the same defect again.
-      if (findTicketWithSameTitle(title, newIssues)) continue;
+      if (findTicketWithSameTitle(title, [...covered, ...newIssues])) continue;
       if (newIssues.filter((i) => i.stage === stage).length >= MAX_NEW_ISSUES_PER_STAGE) break;
       newIssues.push({ title, body, stage });
     }
-    if (notes.length === 0 && newIssues.length === 0) return;
+    if (notes.length === 0 && newIssues.length === 0) {
+      if (covered.length > 0) yield* entry.delete;
+      return;
+    }
     yield* entry.set({ prNumber, notes, newIssues, failedDeliveries: 0, closed: false });
   });
 }
@@ -226,9 +273,7 @@ function deliverToTicket(
   return Effect.gen(function* () {
     const issue = yield* tryViewIssue(policy.repo, issueNumber);
     if (!issue) return false;
-    // `gh issue view` also resolves PR numbers and follows issues transferred to another repo.
-    const inRepo = issue.url.toLowerCase().includes(`/${policy.repo.toLowerCase()}/issues/`);
-    if (issue.state !== "OPEN" || !inRepo) return true;
+    if (!isOpenIssueIn(policy, issue)) return true;
     const comments = yield* tryListIssueComments(policy.repo, issueNumber);
     if (!comments) return false;
     const alreadyPosted = comments.some(
