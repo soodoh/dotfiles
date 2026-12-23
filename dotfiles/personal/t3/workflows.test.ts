@@ -2357,13 +2357,12 @@ describe("t3 workflow prompt skill references", () => {
         /all pass and .*touches the code they test/,
         /file fails again.*real failure/,
         /Never skip or weaken a test/,
-        /`runNotes`/,
-        /error/,
+        /tests and its error in `runNotes`/,
       ]) {
         assert.match(rule ?? "", part, policy.id);
       }
 
-      // Each "a check must pass" demand has to defer to the rule, or agents keep chasing a green run.
+      // The fix-only sections also demand passing checks, so they must defer to the rule.
       const reviewFix = buildFixBrief(policy, pr, "review", "details");
       assert.match(lineWith(reviewFix, "Never commit with a failing check") ?? "", /rerun rule/, policy.id);
       const renovateFix = buildFixBrief(policy, { ...pr, author: "app/renovate" }, "ci", "details");
