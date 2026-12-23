@@ -1,8 +1,15 @@
 import { MANAGED_REPOS } from "../config.ts";
 import { runGhJson } from "../exec.ts";
-import { cleanupFinishedWorktreesAsync, type WorktreePr } from "../worktree-cleanup.ts";
+import {
+  cleanupFinishedWorktreesAsync,
+  clearIdleCargoTargetsAsync,
+  type WorktreePr,
+} from "../worktree-cleanup.ts";
 
-/** Frees the disk space of finished work: each worktree holds its own dependencies and build output. */
+/**
+ * Frees the disk space of finished work, since each worktree holds its own dependencies and build output,
+ * and of build output that idle worktrees of open PRs hold.
+ */
 export function registerCleanupWorkflow() {
   const { workflow, step, title, tags, every, Tick } = T3;
 
@@ -38,12 +45,11 @@ export function registerCleanupWorkflow() {
               "number,state,headRefName,headRefOid",
             ]);
             return yield* Effect.tryPromise({
-              try: () =>
-                cleanupFinishedWorktreesAsync({
-                  projectPath: policy.projectPath,
-                  prs,
-                  nowMs: Date.now(),
-                }),
+              try: async () => {
+                const input = { projectPath: policy.projectPath, nowMs: Date.now() };
+                const finished = await cleanupFinishedWorktreesAsync({ ...input, prs });
+                return [...finished, ...(await clearIdleCargoTargetsAsync(input))];
+              },
               catch: (error) => (error instanceof Error ? error : new Error(String(error))),
             });
           }),

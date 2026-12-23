@@ -161,6 +161,7 @@ import {
 } from "./workflows/_lib/worktree.ts";
 import {
   cleanupFinishedWorktreesAsync,
+  clearIdleCargoTargetsAsync,
   ENDED_WORKTREE_MIN_IDLE_MS,
   NO_PR_WORKTREE_MIN_IDLE_MS,
   requiredIdleMs,
@@ -2359,6 +2360,24 @@ describe("t3 workflow prompt skill references", () => {
     comments: [],
   };
 
+  const pr = {
+    number: 177,
+    title: "feat",
+    body: "",
+    url: "https://github.com/soodoh/openbudget/pull/177",
+    state: "OPEN",
+    isDraft: false,
+    author: "soodoh",
+    isCrossRepository: false,
+    headRefName: "t3/x",
+    headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+    baseRefName: "main",
+    mergeable: "MERGEABLE",
+    updatedAt: "2026-12-14T00:00:00Z",
+    labels: [],
+  };
+  const lineWith = (brief: string, text: string) => brief.split("\n").find((line) => line.includes(text));
+
   // `tdd` waits for the user to confirm test seams, and an unattended implement run has none (#567).
   it("tells the implement agent how to choose test seams without a user", () => {
     for (const policy of MANAGED_REPOS) {
@@ -2372,23 +2391,6 @@ describe("t3 workflow prompt skill references", () => {
 
   // On a loaded host a different unrelated test fails each full run, so demanding a green one loops (#606).
   it("lets implement and fix agents settle an unrelated full-run failure by rerunning the failed files", () => {
-    const pr = {
-      number: 611,
-      title: "feat",
-      body: "",
-      url: "https://github.com/soodoh/openbudget/pull/611",
-      state: "OPEN",
-      isDraft: false,
-      author: "soodoh",
-      isCrossRepository: false,
-      headRefName: "t3/x",
-      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
-      baseRefName: "main",
-      mergeable: "MERGEABLE",
-      updatedAt: "2026-12-22T00:00:00Z",
-      labels: [],
-    };
-    const lineWith = (brief: string, text: string) => brief.split("\n").find((line) => line.includes(text));
     for (const policy of MANAGED_REPOS) {
       const briefs = [
         buildImplementBrief(policy, issue),
@@ -2417,23 +2419,37 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Triage and review worktrees are not installed, and the main checkout can hold another version (#622).
+  it("tells only triage and review agents how to read a dependency's source without installing", () => {
+    const noteIn = (brief: string) => lineWith(brief, "npm pack");
+    for (const policy of MANAGED_REPOS) {
+      const review = buildReviewBrief(policy, pr, [], "", false);
+      const notes = new Set([noteIn(buildTriageBrief(policy, issue, true)), noteIn(review)]);
+      assert.equal(notes.size, 1, policy.id);
+      const [note] = notes;
+      for (const part of [
+        /exact version from the lockfile/,
+        /temp directory outside the worktree.*`npm pack <name>@<version> --ignore-scripts`/,
+        /public registry.*not Git, URL,? or file dependencies/,
+        /main checkout's `node_modules`.*different version/,
+        /reading source only: do not install the package or run/,
+      ]) {
+        assert.match(note ?? "", part, policy.id);
+      }
+      assert.match(review, /Do NOT install packages or execute PR code/, policy.id);
+
+      // Implement and fix worktrees are installed.
+      const installed = [
+        buildImplementBrief(policy, issue),
+        ...(["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+          buildFixBrief(policy, pr, trigger, "details"),
+        ),
+      ];
+      for (const brief of installed) assert.equal(noteIn(brief), undefined, policy.id);
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
-    const pr = {
-      number: 177,
-      title: "feat",
-      body: "",
-      url: "https://github.com/soodoh/openbudget/pull/177",
-      state: "OPEN",
-      isDraft: false,
-      author: "soodoh",
-      isCrossRepository: false,
-      headRefName: "t3/x",
-      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
-      baseRefName: "main",
-      mergeable: "MERGEABLE",
-      updatedAt: "2026-12-14T00:00:00Z",
-      labels: [],
-    };
     const briefs = [
       buildTriageBrief(policy, issue, true),
       buildToTicketsPlanBrief(policy, issue),
@@ -4471,6 +4487,60 @@ describe("t3 workflows writable worktree provisioning", () => {
         await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: muchLater, env }),
         [noPr.worktreePath],
       );
+    });
+  });
+
+  it("clears Cargo's build output from idle worktrees, but not from one an agent is using", async () => {
+    const { spawn } = await import("node:child_process");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      fs.writeFileSync(path.join(seedDir, "README.md"), "# Repo\n");
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "docs: readme"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+
+      const env = { T3CODE_HOME: t3HomeDir };
+      const provision = async (branchSlug: string, tag?: string) => {
+        const { worktreePath } = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          branchSlug,
+          env,
+        });
+        fs.mkdirSync(path.join(worktreePath, "target", "debug"), { recursive: true });
+        fs.writeFileSync(path.join(worktreePath, "target", "debug", "app"), "output\n");
+        if (tag) fs.writeFileSync(path.join(worktreePath, "target", "CACHEDIR.TAG"), tag);
+        return worktreePath;
+      };
+      const cargoTag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+      const idle = await provision("issue-1-idle", cargoTag);
+      fs.writeFileSync(path.join(idle, "notes.md"), "unsaved\n");
+      const sourceDir = await provision("issue-2-source-dir");
+      const busy = await provision("issue-3-busy", cargoTag);
+      const agent = spawn("sleep", ["60"], { cwd: busy, stdio: "ignore" });
+      try {
+        await new Promise((resolve) => agent.once("spawn", resolve));
+        const nowMs = Date.now();
+        assert.deepEqual(await clearIdleCargoTargetsAsync({ projectPath: projectDir, nowMs, env }), []);
+
+        const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
+        const cleared = await clearIdleCargoTargetsAsync({ projectPath: projectDir, nowMs: later, env });
+        // Running processes are only visible through `/proc`, so on macOS nothing marks `busy`.
+        const seesProcesses = fs.existsSync("/proc");
+        assert.deepEqual(
+          [...cleared].sort(),
+          [idle, ...(seesProcesses ? [] : [busy])].map((dir) => path.join(dir, "target")).sort(),
+        );
+        assert.equal(fs.existsSync(path.join(idle, "target")), false);
+        assert.equal(fs.existsSync(path.join(idle, "notes.md")), true);
+        assert.equal(fs.existsSync(path.join(sourceDir, "target", "debug", "app")), true);
+      } finally {
+        agent.kill();
+      }
     });
   });
 

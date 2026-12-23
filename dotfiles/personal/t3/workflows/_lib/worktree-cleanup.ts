@@ -4,7 +4,10 @@ import * as path from "node:path";
 import { runCommandAsync } from "./exec.ts";
 import { removeWritableWorktreeAsync, resolveT3WorktreesRootDir } from "./worktree.ts";
 
-/** Grace after the last commit or checkout, so a run that is still wrapping up keeps its files. */
+/**
+ * Grace after the last commit or checkout, so a run that is still wrapping up keeps its files. An open
+ * PR's Cargo build output goes after the same time.
+ */
 export const ENDED_WORKTREE_MIN_IDLE_MS = 60 * 60_000;
 
 /**
@@ -78,49 +81,66 @@ function isInside(dir: string, parent: string): boolean {
   return dir === parent || dir.startsWith(parent + path.sep);
 }
 
+interface CleanupInput {
+  readonly projectPath: string;
+  readonly prs: ReadonlyArray<WorktreePr>;
+  readonly nowMs: number;
+  readonly env?: Record<string, string | undefined>;
+}
+
+/** T3's own worktrees of the project, with the time since each one's last commit or checkout. */
+async function listT3Worktrees(
+  input: Omit<CleanupInput, "prs">,
+): Promise<ReadonlyArray<ListedWorktree & { readonly idleMs: number }>> {
+  const rawRoot = resolveT3WorktreesRootDir(input.env);
+  if (!fs.existsSync(rawRoot) || !fs.existsSync(input.projectPath)) return [];
+  const root = fs.realpathSync.native(rawRoot);
+  const listed = await runGit(input, input.projectPath, ["worktree", "list", "--porcelain"]);
+  if (listed.exitCode !== 0) return [];
+
+  const worktrees: Array<ListedWorktree & { readonly idleMs: number }> = [];
+  for (const worktree of parseWorktreeList(listed.stdout)) {
+    const { worktreePath } = worktree;
+    if (!isInside(worktreePath, root) || !path.basename(worktreePath).startsWith("t3-")) continue;
+    if (!fs.existsSync(worktreePath)) continue;
+    const headLog = await runGit(input, worktreePath, ["rev-parse", "--git-path", "logs/HEAD"]);
+    if (headLog.exitCode !== 0) continue;
+    const headLogPath = path.resolve(worktreePath, headLog.stdout.trim());
+    if (!fs.existsSync(headLogPath)) continue;
+    worktrees.push({ ...worktree, idleMs: input.nowMs - fs.statSync(headLogPath).mtimeMs });
+  }
+  return worktrees;
+}
+
+function runGit(input: Pick<CleanupInput, "env">, cwd: string, args: ReadonlyArray<string>) {
+  return runCommandAsync("git", ["--no-optional-locks", ...args], {
+    cwd,
+    env: input.env,
+    allowFailure: true,
+  });
+}
+
+function hasProcessInside(dir: string): boolean {
+  return processWorkingDirs().some((cwd) => isInside(cwd, dir));
+}
+
 /**
  * Removes the T3 worktrees of merged and closed PRs, and long-idle ones that never had a PR, and returns
  * their paths. A worktree stays when removing it could lose work or break a running agent: uncommitted or
  * untracked files, a commit GitHub doesn't have, a recent commit, or a process running inside it.
  */
-export async function cleanupFinishedWorktreesAsync(input: {
-  readonly projectPath: string;
-  readonly prs: ReadonlyArray<WorktreePr>;
-  readonly nowMs: number;
-  readonly env?: Record<string, string | undefined>;
-}): Promise<ReadonlyArray<string>> {
-  const rawRoot = resolveT3WorktreesRootDir(input.env);
-  if (!fs.existsSync(rawRoot) || !fs.existsSync(input.projectPath)) return [];
-  const root = fs.realpathSync.native(rawRoot);
-  const git = (cwd: string, args: ReadonlyArray<string>) =>
-    runCommandAsync("git", ["--no-optional-locks", ...args], {
-      cwd,
-      env: input.env,
-      allowFailure: true,
-    });
-
-  const listed = await git(input.projectPath, ["worktree", "list", "--porcelain"]);
-  if (listed.exitCode !== 0) return [];
-
+export async function cleanupFinishedWorktreesAsync(input: CleanupInput): Promise<ReadonlyArray<string>> {
   const removed: string[] = [];
-  for (const worktree of parseWorktreeList(listed.stdout)) {
-    const { worktreePath, headSha, branch } = worktree;
-    if (!isInside(worktreePath, root) || !path.basename(worktreePath).startsWith("t3-")) continue;
+  for (const { worktreePath, headSha, branch, idleMs } of await listT3Worktrees(input)) {
     const minIdleMs = requiredIdleMs(branch, input.prs);
-    if (minIdleMs === null || !fs.existsSync(worktreePath)) continue;
+    if (minIdleMs === null || idleMs < minIdleMs) continue;
 
-    const headLog = await git(worktreePath, ["rev-parse", "--git-path", "logs/HEAD"]);
-    if (headLog.exitCode !== 0) continue;
-    const headLogPath = path.resolve(worktreePath, headLog.stdout.trim());
-    if (!fs.existsSync(headLogPath)) continue;
-    if (input.nowMs - fs.statSync(headLogPath).mtimeMs < minIdleMs) continue;
-
-    const status = await git(worktreePath, ["status", "--porcelain"]);
+    const status = await runGit(input, worktreePath, ["status", "--porcelain"]);
     if (status.exitCode !== 0 || status.stdout.trim() !== "") continue;
 
     // GitHub keeps a PR's head commit after its branch is deleted.
     if (!input.prs.some((pr) => pr.headRefOid === headSha)) {
-      const remoteRefs = await git(input.projectPath, [
+      const remoteRefs = await runGit(input, input.projectPath, [
         "for-each-ref",
         "--count=1",
         `--contains=${headSha}`,
@@ -129,10 +149,40 @@ export async function cleanupFinishedWorktreesAsync(input: {
       if (remoteRefs.exitCode !== 0 || remoteRefs.stdout.trim() === "") continue;
     }
 
-    if (processWorkingDirs().some((dir) => isInside(dir, worktreePath))) continue;
+    if (hasProcessInside(worktreePath)) continue;
 
     await removeWritableWorktreeAsync(input.projectPath, { worktreePath, branch }, input.env);
     removed.push(worktreePath);
   }
   return removed;
+}
+
+/**
+ * Deletes Cargo's build output from T3 worktrees that no agent is using, and returns the deleted paths. A
+ * PR can wait hours for its turn to merge with 8 to 20 GB of it; a later fix round builds it again. Only a
+ * directory Cargo itself tagged as a cache goes, never a source directory that is also named `target`.
+ */
+export async function clearIdleCargoTargetsAsync(
+  input: Omit<CleanupInput, "prs">,
+): Promise<ReadonlyArray<string>> {
+  const cleared: string[] = [];
+  for (const { worktreePath, idleMs } of await listT3Worktrees(input)) {
+    const target = path.join(worktreePath, "target");
+    if (idleMs < ENDED_WORKTREE_MIN_IDLE_MS || !isCargoCache(target) || hasProcessInside(worktreePath)) {
+      continue;
+    }
+    // Not the synchronous call: this many files would block the T3 server that runs the workflows.
+    await fs.promises.rm(target, { recursive: true, force: true });
+    cleared.push(target);
+  }
+  return cleared;
+}
+
+function isCargoCache(dir: string): boolean {
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return false;
+    return /created by cargo/i.test(fs.readFileSync(path.join(dir, "CACHEDIR.TAG"), "utf8"));
+  } catch {
+    return false;
+  }
 }
