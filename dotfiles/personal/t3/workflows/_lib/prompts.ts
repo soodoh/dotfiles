@@ -673,6 +673,7 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
 - \`severity: "advisory"\` for everything else: style, naming, SSOT or refactor suggestions, PR title or description wording, and speculative concerns without a concrete scenario. At most 3 new ones; repeating an open advisory finding from an earlier review does not count toward that limit. They are posted on the PR and never block the merge.
 - This severity rule overrides the \`code-review\` skill's "do not merge or rerank" instruction: rank every finding you report. No blocking findings is the preferred outcome.
 - Before raising a blocking finding about how an external API, library, or tool behaves, check it against a primary source (docs, source, or release notes).
+- When a blocking finding is one case of a set (texts a tool injects, states a record can be in, callers of a changed function), find the rest of the set before you submit: search the source that defines it, and check each member against the code. Report them as one finding that lists every member that fails and names the search you used.
 - \`verdict: "pass"\` when no finding is blocking (advisory findings may remain); \`verdict: "changes"\` when at least one is. The workflow derives \`pass\` or \`changes\` from the severities.
 - \`verdict: "human"\` when a genuine human decision, irreversible or policy exception, or a dependency change that no fix can adopt requires operator review. A breaking dependency change that code or config changes can adopt is blocking findings, not \`"human"\`. With \`human\`, set \`humanReason\` (\`product_decision\`, \`breaking_public_contract\`, \`security_or_trust_boundary\`, \`irreversible_data_change\`, \`spec_conflict\`, or \`dependency_major_breaking\`; use \`spec_conflict\` when none fits) and \`recommendedOption\`: the option you recommend, stated so the owner can approve it as written.
 - Owner decisions in Linked Issue Context are settled; never re-raise them.
@@ -972,6 +973,7 @@ const REVIEW_FIX_SECTION = `
 
 ### Review Findings Contract
 - Fix every blocking finding with the smallest change inside this PR's scope. Advisory findings are optional: fix one only when it is trivial and in scope.
+- When a finding is one case of a set, repeat its search and fix every member that fails in the code this PR adds or changes. That counts as the smallest change. List the members you checked in the finding's \`evidence\`.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
 - Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
