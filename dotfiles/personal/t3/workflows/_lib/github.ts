@@ -2440,6 +2440,29 @@ export function waitForNewPrHead(
   });
 }
 
+/**
+ * Whether `headSha` is `reviewedSha` with the base merged in and nothing else: git makes the same
+ * merge of the two on its own, without a conflict. A commit on top, or an edit inside the merge, is not.
+ */
+export function isCleanBaseMerge(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "number" | "baseRefName" | "headRefOid">,
+  reviewedSha: string,
+  headSha: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const { baseRef } = yield* fetchPrRefs(policy, pr);
+    const git = (...args: string[]) => runGit(policy.projectPath, args, { allowFailure: true });
+    const [, ...parents] = (yield* git("rev-list", "--parents", "-n", "1", headSha)).stdout.trim().split(" ");
+    const [first, base] = parents;
+    if (parents.length !== 2 || first !== reviewedSha || !base) return false;
+    if ((yield* git("merge-base", "--is-ancestor", base, baseRef)).exitCode !== 0) return false;
+    const merged = yield* git("merge-tree", "--write-tree", first, base);
+    const actual = yield* git("rev-parse", "--verify", `${headSha}^{tree}`);
+    return merged.exitCode === 0 && actual.exitCode === 0 && merged.stdout.trim() === actual.stdout.trim();
+  });
+}
+
 export function inspectPrDiff(
   policy: RepoPolicy,
   pr: GhPrSummary,
