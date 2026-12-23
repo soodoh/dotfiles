@@ -146,6 +146,11 @@ jobs:
         with:
           path: ${{ steps.nvim-cache-key.outputs.path }}
           key: ${{ steps.nvim-cache-key.outputs.primary-key }}
+      # Fallback restores carry replaced versions along; don't save them again.
+      - name: Prune unused tools before saving
+        if: success() && steps.mise-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: mise prune --tools --yes
       - name: Record mise cache inputs
         run: python3 .github/workflows/mise-cache-key.py --mode record
       - name: Save mise tool cache
@@ -254,6 +259,11 @@ jobs:
         with:
           path: ${{ steps.nvim-cache-key.outputs.path }}
           key: ${{ steps.nvim-cache-key.outputs.primary-key }}
+      # Fallback restores carry replaced versions along; don't save them again.
+      - name: Prune unused tools before saving
+        if: success() && steps.mise-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: mise prune --tools --yes
       - name: Record mise cache inputs
         run: python3 .github/workflows/mise-cache-key.py --mode record
       - name: Save mise tool cache
