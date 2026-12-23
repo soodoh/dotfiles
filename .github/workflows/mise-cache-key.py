@@ -288,12 +288,14 @@ def build_keys(
             safe_component(os_name),
             safe_component(architecture),
             safe_component(image),
-            f"mise-{safe_component(mise_version)}",
             f"policy-{canonical_hash(policy)}",
         )
     )
+    # GitHub matches restore keys by prefix. The mise version comes after the
+    # boundary so a CLI update reuses the installed tools, as it does on a workstation.
+    version = f"mise-{safe_component(mise_version)}"
     return {
-        "primary-key": f"{boundary}-tools-{canonical_hash(identity)}",
+        "primary-key": f"{boundary}-{version}-tools-{canonical_hash(identity)}",
         "restore-key": f"{boundary}-",
         "policy-hash": canonical_hash(policy),
         "tools-hash": canonical_hash(identity),

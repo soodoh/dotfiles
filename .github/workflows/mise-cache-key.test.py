@@ -120,7 +120,9 @@ class MiseCacheKeyTests(unittest.TestCase):
         path.write_text(path.read_text().replace("2026.8.6", "2026.8.7"))
         self.assertEqual(keys("2026.9.1"), before)
         after = keys("2026.9.2 linux-x64 (2026-09-02)")
-        self.assertNotEqual(after["restore-key"], before["restore-key"])
+        self.assertNotEqual(after["primary-key"], before["primary-key"])
+        # Otherwise every CLI update rebuilds all tools, some of them from source.
+        self.assertTrue(before["primary-key"].startswith(after["restore-key"]))
 
     def test_invalid_or_failed_cli_version_cannot_produce_a_cache_key(self) -> None:
         for output in ("", "unknown", "2026.9.1-beta linux-x64"):
@@ -373,7 +375,6 @@ class MiseCacheKeyTests(unittest.TestCase):
             self.keys(os_name="macOS", architecture="ARM64", image="macos26"),
             self.keys(architecture="ARM64"),
             self.keys(image="ubuntu26"),
-            self.keys(mise_version="2026.10.0"),
         )
         for keys in alternatives:
             with self.subTest(key=keys["restore-key"]):
