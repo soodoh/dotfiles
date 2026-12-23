@@ -19,13 +19,14 @@ import {
   MAX_NEW_ISSUE_BODY_CHARS,
   MAX_NEW_ISSUES_PER_STAGE,
 } from "./follow-ups.ts";
-import type {
-  GhComment,
-  GhIssueSummary,
-  GhIssueWithComments,
-  GhPrSummary,
-  ReviewCiCheck,
-  ReviewParentSpecs,
+import {
+  extractClosingIssueNumbers,
+  type GhComment,
+  type GhIssueSummary,
+  type GhIssueWithComments,
+  type GhPrSummary,
+  type ReviewCiCheck,
+  type ReviewParentSpecs,
 } from "./github.ts";
 import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
@@ -778,12 +779,12 @@ function buildParentSpecSection(parentSpecs: ReviewParentSpecs | undefined): str
 ${lines.join("\n")}${scopeNote}`;
 }
 
-/** The workflow writes a PR description once; later fix rounds and base merges leave it as is. */
+/** A fix round corrects only what its agent notices, so later commits can leave the description behind. */
 const STALE_DESCRIPTION_NOTE =
-  "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
+  "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
 /** Review shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
-const PNG_REVIEW_TOOLS = `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
+const pngReviewTools = (baseRef: string) => `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
 - For many PNGs, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file first, because tiling mixed sizes drops images, and prints each tile's number (from 0, left to right, then top to bottom):
 \`\`\`sh
 T=$(mktemp -d); i=0
@@ -794,7 +795,27 @@ done
 ffmpeg -v error -nostdin -i "$T/%03d.png" -vf tile=5x4 "$T/sheet-%d.png"
 ls "$T"/sheet-*.png
 \`\`\`
-- Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.`;
+- Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.
+- To find what changed in each modified PNG, compare it with its base version. Do not judge this by eye or by dimensions:
+\`\`\`sh
+B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d)
+size() { ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$1"; }
+git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png' | while IFS= read -r f; do
+  git show "$B:$f" > "$T/base.png"
+  a=$(size "$T/base.png"); b=$(size "$f")
+  if [ "$a" != "$b" ]; then r="size $a -> $b"
+  elif out=$(ffmpeg -hide_banner -nostdin -i "$T/base.png" -i "$f" -lavfi '[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0' -f null - 2>&1); then
+    r=$(printf '%s\\n' "$out" | grep -o 'crop=[0-9:]*') || r=identical
+  else r='NOT COMPARED'
+  fi
+  echo "$f $r"
+done
+\`\`\`
+- \`crop=w:h:x:y\` is the box around every changed pixel, alpha included, so two distant changes give one large box. Only \`identical\` means the pixels match: \`size …\` and \`NOT COMPARED\` images have not been compared.
+- To view a box at full size, or any part of a tall capture (\`iw:900:0:1800\` is 900px starting 1800px down; a window that runs past the bottom is silently moved up to fit), crop it and open the printed file. For the base version, crop the file written by \`git show "$(git merge-base origin/${baseRef} HEAD):<png>" > <base.png>\`:
+\`\`\`sh
+C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"
+\`\`\``;
 
 const REFERENCED_ISSUE_NOTE =
   "When the PR closes an issue, that issue's brief is the contract. An issue marked 'referenced (not closed by this PR)' is background: its unmet criteria are not findings unless the PR says it delivers or records that issue.";
@@ -854,12 +875,12 @@ Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or
 From a sub-agent without a shell, do not accept claims that depend on one; re-check any claim you cannot trace to a file it could read. Remove \`REVIEW_DIR\` after aggregating the reports.${buildParentSpecSection(extras.parentSpecs)}
 
 ### Visual & Snapshot Diffs
-- When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show origin/${pr.baseRefName}:<path>\` against the PR file) rather than treating binary image diffs as opaque.
+- When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show "$(git merge-base origin/${pr.baseRefName} HEAD):<path>"\` against the PR file) rather than treating binary image diffs as opaque.
 - Intentional, reasonable visual updates that are in scope of the ticket (or a necessary consequence of it) and look visually clean **must receive \`verdict: "pass"\`** so the PR can auto-merge. Do **not** escalate to \`verdict: "human"\` merely because screenshot references changed.
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect this PR is responsible for (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
 - A visual defect that predates this PR is blocking only when this PR worsens it or its ticket asks for it to be fixed. Otherwise it is advisory, even when a new baseline shows it and whether or not the PR description mentions it${keepsFollowUps ? "; also return it in \`newIssues\`, or in \`followUps\` when an open ticket covers it" : ""}. To tell, compare the base reference image, or when the PR adds the first one, check whether the code that renders the defect is the same on \`origin/${pr.baseRefName}\`. This rule takes precedence over the severity rubric above.
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
-  changedFiles.some((f) => f.endsWith(".png")) ? `\n${PNG_REVIEW_TOOLS}` : ""
+  changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
 }
 ${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}
 ### PR #${pr.number}: ${pr.title}
@@ -890,8 +911,40 @@ const REVIEW_FIX_SECTION = `
 - Fix every blocking finding with the smallest change inside this PR's scope. Advisory findings are optional: fix one only when it is trivial and in scope.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
-- Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.
-- Do not edit the PR title or description: they are the spec the review grades against.`;
+- Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
+
+/**
+ * Whether fix rounds may correct a PR's description. With a linked issue the issue is the spec;
+ * otherwise the description is, and Renovate and external authors own theirs.
+ */
+export function canCorrectPrDescription(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "author" | "body" | "isCrossRepository" | "headRefName">,
+): boolean {
+  return (
+    !isRenovateBot(pr.author) &&
+    isTrustedPrAuthor(pr, policy) &&
+    extractClosingIssueNumbers(pr.body).length > 0
+  );
+}
+
+function buildPrDescriptionSection(policy: RepoPolicy, pr: GhPrSummary): string {
+  if (!canCorrectPrDescription(policy, pr)) {
+    return `
+
+### PR Title and Description
+Do not edit the PR title or description: the description is the spec the review grades against.`;
+  }
+  return `
+
+### PR Title and Description
+Do not edit the PR yourself. The linked issue is the spec, and the description below can become the squash commit message, so it has to stay true.
+- When your changes (including a base-branch merge) made a statement in it false, or a finding shows one already is (migration names, known limits, behavior, test results), return \`prBody\`: the whole description with only those statements corrected. Keep the \`### Run notes\` section and every closing reference (\`Closes #N\`), and add no reference. The workflow publishes it after the push.
+- Otherwise omit \`prBody\`.
+
+#### Current description
+${pr.body}`;
+}
 
 function buildRenovateFixSection(pr: GhPrSummary): string {
   if (!isRenovateBot(pr.author)) return "";
@@ -979,7 +1032,7 @@ ${TEST_SLOT_NOTE}
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 
 ### Trigger Details (${trigger})
-${details}${buildOwnerDecisionsSection(context)}`;
+${details}${buildOwnerDecisionsSection(context)}${buildPrDescriptionSection(policy, pr)}`;
 }
 
 function buildOwnerDecisionsSection(context: {
