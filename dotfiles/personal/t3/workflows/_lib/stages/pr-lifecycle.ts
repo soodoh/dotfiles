@@ -50,6 +50,7 @@ import {
   getPrMergeCommitSha,
   getPrState,
   inspectPrDiff,
+  isCleanBaseMerge,
   type HeadChecksAssessment,
   isCommitOnRemoteBranch,
   isFailedCheck,
@@ -400,18 +401,20 @@ function writeParentSpecsForReview(
  * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
  * time, and updates the branch and re-runs its checks when the base gained commits they never ran
  * against. Version 6 keeps its turn to merge while those checks run, so no other PR merges in between
- * and makes them stale again. Version 7 retries an agent whose turn was cut short. Earlier versions
- * stay registered until their runs finish: T3 replays a run from the top,
+ * and makes them stale again. Version 7 retries an agent whose turn was cut short. Version 8
+ * also merges in that turn when the base changed lines next to the PR's own, instead of reviewing the
+ * PR again. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
  * so a check read its journal never recorded would run live, and could start a fix agent ahead of
  * the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 = 7) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 = 8) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
   const guardBase = version >= 5;
   const holdMergeTurn = version >= 6;
   const retryInterrupted = version >= 7;
+  const acceptCleanMerges = version >= 8;
   const {
     workflow,
     step,
@@ -2161,7 +2164,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             );
           /**
            * Checks and merges the head a base update just made, while the run still holds the repo's
-           * merge turn. Returns false for anything but the patch this round reviewed with passing
+           * merge turn. Returns false for anything but the change this round reviewed with passing
            * checks: the next round then takes the head through every gate, without the turn.
            */
           const mergeUpdatedHead = (stepName: string) =>
@@ -2181,13 +2184,23 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   return yield* inspectPrDiff(policy, yield* viewPr(policy.repo, pr.number));
                 }),
               );
-              const samePatch =
-                inspection.patchId !== "" &&
-                updated.patchId === inspection.patchId &&
-                // The base can change what these say about the same patch.
+              // The base can change what these say about the same patch.
+              const sameGates =
                 JSON.stringify([updated.protectedFiles, updated.hardFloorReasons]) ===
-                  JSON.stringify([inspection.protectedFiles, inspection.hardFloorReasons]);
-              if (!samePatch) return false;
+                JSON.stringify([inspection.protectedFiles, inspection.hardFloorReasons]);
+              // An empty patch id means no diff, or one that could not be read.
+              if (inspection.patchId === "" || updated.patchId === "" || !sameGates) return false;
+              if (updated.patchId !== inspection.patchId) {
+                // The patch id covers the lines around each change, so the base can alter it too.
+                const clean =
+                  acceptCleanMerges &&
+                  (yield* step(
+                    `check-clean-merge-turn-${stepName}`,
+                    { returns: Schema.Boolean },
+                    isCleanBaseMerge(policy, pr, inspection.headSha, updated.headSha),
+                  ));
+                if (!clean) return false;
+              }
               const merged = yield* guardedMerge(`${stepName}-updated`, updated.headSha, []);
               if (merged.outcome === "done") return merged.value === null;
               // The merge can land and still report an error.
