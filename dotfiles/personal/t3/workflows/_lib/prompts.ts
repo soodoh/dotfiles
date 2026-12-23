@@ -7,6 +7,7 @@ import {
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
   matchesRepoPath,
+  resolveLiveCheckoutPath,
   reviewIndexPaths,
   type RepoPolicy,
   verificationCommand,
@@ -71,6 +72,25 @@ export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined
   if (!staleBun) return brief;
   return `## Stale Bun on PATH
 \`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Start every shell command that runs a verification check or the PR title lint with \`export PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
+
+${brief}`;
+}
+
+/** Points a new attempt at whatever `discardFailedWorktree` kept of earlier ones. */
+export function withPartialWorkNotice(
+  brief: string,
+  attempts: ReadonlyArray<{ readonly branch: string; readonly worktreePath: string }>,
+): string {
+  if (attempts.length === 0) return brief;
+  const places = attempts.map(
+    ({ branch, worktreePath }) => `- branch \`${branch}\`, or \`${worktreePath}\` if that directory still exists`,
+  );
+  return `## Partial work from an interrupted attempt
+An earlier attempt at this task was cut off. Look for what it left before you start:
+
+${places.join("\n")}
+
+If the directory exists, its work could not be saved to the branch: read it there, and change nothing in it. Otherwise read \`git diff HEAD...<branch>\`; a missing branch means there was no work. Copy over by hand what is sound, check it for conflict markers, treat it as unverified, and commit it as your own work on your current branch. Do not merge or cherry-pick the branch: it can hold unfinished merges. If your task is to merge the base branch, run that merge yourself and take only resolved files from the earlier attempt.
 
 ${brief}`;
 }
@@ -993,11 +1013,25 @@ The reviewer grades against this context. Owner decisions here are settled: foll
 ${parts.join("\n\n")}`;
 }
 
+function buildUndeployedSection(commits: ReadonlyArray<string> | null): string {
+  if (commits?.length === 0) return "";
+  const body =
+    commits === null
+      ? "The lookup failed, so this brief has no list. Friction in the notes may already be fixed by a merged `soodoh/dotfiles` commit."
+      : `These \`soodoh/dotfiles\` commits are merged but not in the live checkout, so runs don't have them yet. Read these before proposing a \`dotfiles_improvement\` (\`git -C ${resolveLiveCheckoutPath()} show <hash>\`), and don't file friction that one of them already fixes.
+${commits.map((c) => `- ${c}`).join("\n")}`;
+  return `
+
+### Merged but not deployed
+${body}`;
+}
+
 export function buildRetroBrief(
   policy: RepoPolicy,
   notes: ReadonlyArray<RunNoteRecord>,
   openRetroIssueTitles: ReadonlyArray<string>,
   dismissedTitles: ReadonlyArray<string>,
+  undeployedCommits: ReadonlyArray<string> | null = [],
 ): string {
   const formattedNotes = notes
     .map(
@@ -1025,7 +1059,7 @@ ${readSkill(policy, "retro")}, plus the \`writing-for-agents\` skill, to synthes
 - Do NOT duplicate these already-open \`retro\` issues:
 ${openRetroIssueTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
 - Do NOT re-suggest these recently dismissed/closed proposals (30-day cooldown):
-${dismissedTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
+${dismissedTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}${buildUndeployedSection(undeployedCommits)}
 
 ### Snapshotted Run Notes (${notes.length})
 ${formattedNotes}`;

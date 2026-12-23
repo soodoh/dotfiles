@@ -8,6 +8,7 @@
         "copilot/gpt-6.2-sol",
         "copilot/gpt-6.2-astra",
         "copilot/gemini-4-neon",
+        "copilot/gemini-helium",
         "claude-opus-5-6",
         "claude-sonnet-5-6",
         "claude-haiku-5-5",

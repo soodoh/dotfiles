@@ -23,13 +23,7 @@
         "copilot/gemini-4-neon": {
           "contextWindow": 983040
         },
-        "copilot/gemini-4-carbon": {
-          "contextWindow": 936000
-        },
-        "copilot/gemini-4-argon": {
-          "contextWindow": 983040
-        },
-        "copilot/gemini-4-hydrogen": {
+        "copilot/gemini-helium": {
           "contextWindow": 983040
         },
         "gpt-6.2-astra": {
