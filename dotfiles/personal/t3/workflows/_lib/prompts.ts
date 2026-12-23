@@ -138,6 +138,9 @@ function buildRetroPremiseCheck(policy: RepoPolicy, issue: GhIssueSummary): stri
 Retro findings are inferred from run notes and can rest on a wrong premise. Before any role but \`needs-info\` or \`wontfix\`, list every file, config, and runtime artifact the finding depends on and verify each one exists in \`${policy.repo}\` (this worktree is its default branch, or use \`gh api repos/${policy.repo}/contents/<path>\`). If any is missing, for example a Docker Compose file or service config that lives outside this repo, return \`nextRole: "needs-info"\` and name each missing artifact in \`summary\`.`;
 }
 
+const SMALL_TIER_CRITERIA =
+  "the change is mechanical and confined to a file or two, the issue already says exactly what to do, and existing tests or checks would catch a mistake (for example a copy fix, a rename, or a config value). When unsure, return false";
+
 export function buildTriageBrief(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
@@ -158,6 +161,7 @@ ${trustNotice}
 - Check \`AGENTS.md\`, \`GLOSSARY.md\`, and \`docs/agents/\` if present.
 - Set \`isSpec: true\` if this issue is a multi-ticket specification that should go through \`to-tickets\` before implementation, or when one PR would clearly exceed the size target: ${TICKET_SIZE_TARGET}.
 - Set \`needsStrongModel: true\` if the work is cross-cutting, architectural, or spans many modules.
+- Set \`fitsSmallModel: true\` only if ${SMALL_TIER_CRITERIA}.
 - If the issue is blocked by an existing open issue, include its number in \`blockerIssueNumbers\`.
 - Do NOT mutate GitHub labels or post comments yourself—return the structured output and the workflow will apply them deterministically.
 
@@ -195,6 +199,7 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Identify logical dependencies and shared-file/one-way-decision chains; express dependencies between this spec's tickets using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles.
 - To make a ticket wait on an issue that already exists in \`${policy.repo}\` (for example a ticket created from an upstream spec that was already split), put its number in \`blockedBy\` as \`"#N"\` next to the draft IDs (e.g. \`blockedBy: ["T1", "#173"]\`). Only name issues you have verified are OPEN, never this spec (#${issue.number}), and do not list such cross-spec dependencies only in \`summary\`: the workflow wires a \`#N\` entry as a real blocker and ignores one that is closed or not an issue. Verify with \`gh issue view N -R ${policy.repo}\`.
 - Mark complex architectural tickets with \`strongTier: true\`.
+- Mark a ticket with \`smallTier: true\` only if ${SMALL_TIER_CRITERIA}.
 - Size each ticket to a soft target: ${TICKET_SIZE_TARGET}. Split a slice that would clearly exceed it, and give each ticket an \`estimatedAddedLines\` estimate on that basis.
 - Set \`schemaMigration: true\` on every ticket that adds a database schema migration. The workflow chains those tickets in plan order with \`blockedBy\`, so their migrations land one at a time.
 - Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.${

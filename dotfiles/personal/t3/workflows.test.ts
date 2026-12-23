@@ -32,7 +32,6 @@ import {
   isElevatedPath,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
-  isStrongTier,
   isTrustedIssueAuthor,
   isTrustedOperator,
   isTrustedPrAuthor,
@@ -44,6 +43,7 @@ import {
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
   reviewIndexPaths,
+  tierOfLabels,
 } from "./workflows/_lib/config.ts";
 import {
   assessHeadChecks,
@@ -96,7 +96,6 @@ import {
   parseAiUsageSnapshot,
   type ProviderUsageReading,
   ACTIVE_ROUTES,
-  isActiveRoute,
   ROUTE_CATALOG,
   holdRouteOnLowDisk,
 } from "./workflows/_lib/routing.ts";
@@ -714,9 +713,10 @@ describe("t3 workflows config & guardrails", () => {
       needsAutoTriage({ author: "soodoh", labels: ["needs-triage", "agent-working"] }),
       false,
     );
-    assert.equal(isStrongTier(["tier:strong"]), true);
-    assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), false); // retired label
-    assert.equal(isStrongTier(["ready-for-agent"]), false);
+    assert.equal(tierOfLabels(["tier:strong"]), "strong");
+    assert.equal(tierOfLabels(["ready-for-agent", "tier:small"]), "small");
+    assert.equal(tierOfLabels(["tier:small", "tier:strong"]), "strong");
+    assert.equal(tierOfLabels(["ready-for-agent"]), "standard");
     assert.equal(hasTriagedRole(["ready-for-agent", "spec"]), true);
     assert.equal(hasTriagedRole(["enhancement", "spec", "spec:split"]), true);
     assert.equal(hasTriagedRole(["ready-for-agent", "needs-triage"]), false);
@@ -1965,11 +1965,15 @@ process.stdout.write(JSON.stringify(payloads[num]));
 
   it("prepares atomic child ticket labels, deduplicates Parent spec footers, and propagates parent blockers to root children", () => {
     // Atomic labels at issue creation time always include ready-for-agent plus tier/origin tags.
+    assert.deepEqual(buildChildTicketLabels({ strongTier: false, smallTier: true }, ["spec"]), [
+      "ready-for-agent",
+      "tier:small",
+    ]);
     assert.deepEqual(buildChildTicketLabels({ strongTier: false }, ["enhancement", "spec"]), [
       "ready-for-agent",
     ]);
     assert.deepEqual(
-      buildChildTicketLabels({ strongTier: true }, ["spec", "arch-review", "retro"]),
+      buildChildTicketLabels({ strongTier: true, smallTier: true }, ["spec", "arch-review", "retro"]),
       ["ready-for-agent", "tier:strong", "arch-review", "retro"],
     );
 
@@ -2767,9 +2771,8 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(biased.fallback?.model, "claude-sonnet-5-6");
   });
 
-  it("runs live stages on Claude only while the agy routes are switched off", () => {
-    assert.deepEqual(ACTIVE_ROUTES.map((r) => r.id), ["claudeAgent"]);
-    assert.equal(isActiveRoute("antigravity"), false);
+  it("never uses a route that is switched off", () => {
+    const claudeOnly = ROUTE_CATALOG.filter((r) => r.id === "claudeAgent");
     const nowMs = Date.now();
     const route = (tier: "standard" | "strong", anthropic: Partial<ProviderUsageReading>, preferred?: "antigravity") =>
       evaluateRouteAvailability(
@@ -2778,7 +2781,7 @@ describe("t3 workflows routing & usage caps", () => {
         "seed",
         nowMs,
         preferred,
-        ACTIVE_ROUTES,
+        claudeOnly,
       );
     // Even for work that prefers an agy route, such as a re-review by the previous reviewer.
     const strong = route("strong", {}, "antigravity");
@@ -5436,6 +5439,21 @@ async function withFakeWorkflowHarness<T>(
   const ghBinPath = path.join(tmpDir, "gh");
 
   const setUsagePercent = (pct: number): void => {
+    // A full snapshot makes routing ask agy for each pool, so keep the real agy out of tests.
+    const buckets = [{ id: "weekly", window: "weekly", remaining_fraction: 1 - pct / 100 }];
+    const usage = {
+      command: {
+        data: {
+          groups: [
+            { name: "Gemini Models", buckets },
+            { name: "Claude and GPT models", buckets },
+          ],
+        },
+      },
+    };
+    fs.writeFileSync(path.join(tmpDir, "agy"), `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(usage)}\nJSON\n`, {
+      mode: 0o755,
+    });
     fs.writeFileSync(
       snapshotPath,
       JSON.stringify({
@@ -9377,7 +9395,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
       assert.deepEqual(
         reviews,
-        version === 6 ? ["review-1", "review-1-rerun"] : ["review-1", "review-1-retry-1", "review-1-retry-2"],
+        (version === 6
+          ? ["review-1", "review-1-rerun"]
+          : ["review-1", "review-1-retry-1", "review-1-retry-2"]
+        ).flatMap((name) => [name, `${name}-fallback`]),
       );
     }
   });
@@ -9454,7 +9475,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     );
   });
 
-  it("fixes a PR in a fresh Claude thread when a switched-off provider wrote it, but continues Claude's own", async () => {
+  it("fixes a PR in the thread that wrote it, whichever provider that was", async () => {
     // One PR each: fix rounds are counted per PR, and from the second on a fix is always fresh.
     for (const implementProvider of ["antigravity", "claudeAgent"] as const) {
       const fixes: Array<{ thread: unknown; model: unknown }> = [];
@@ -9493,11 +9514,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         },
       );
       assert.ok(fixes.length > 0);
-      if (implementProvider === "claudeAgent") {
-        assert.ok(fixes[0]!.thread, "expected the Claude thread to be continued");
-      } else {
-        assert.deepEqual(fixes[0], { thread: undefined, model: "claudeAgent" });
-      }
+      assert.deepEqual(fixes[0]!.thread, { threadId: "impl-thread" }, implementProvider);
     }
   });
 
@@ -10093,7 +10110,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             },
             onWaitAfterAnswer: (set) => set([failedGate]),
           });
-          assert.deepEqual(run.agents, ["fix-ci-2"]);
+          assert.deepEqual(run.agents, ["fix-ci-2", "fix-ci-2-fallback"]);
           assert.match(run.briefs[0]!, /Operator note: pin the runner image/);
         });
       }
@@ -10106,7 +10123,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             return false;
           },
         });
-        assert.deepEqual(run.agents, ["fix-ci-1"]);
+        assert.deepEqual(run.agents, ["fix-ci-1", "fix-ci-1-fallback"]);
         assert.equal(run.ciFixesUsed, 1);
       });
     });
