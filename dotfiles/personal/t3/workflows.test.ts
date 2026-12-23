@@ -32,7 +32,6 @@ import {
   isElevatedPath,
   isRenovateBot,
   isRenovateUsesOnlyDiff,
-  isStrongTier,
   isTrustedIssueAuthor,
   isTrustedOperator,
   isTrustedPrAuthor,
@@ -44,6 +43,7 @@ import {
   REVIEW_DIFF_SCRIPT,
   REVIEW_RUBRIC_DOCS,
   reviewIndexPaths,
+  tierOfLabels,
 } from "./workflows/_lib/config.ts";
 import {
   assessHeadChecks,
@@ -714,9 +714,10 @@ describe("t3 workflows config & guardrails", () => {
       needsAutoTriage({ author: "soodoh", labels: ["needs-triage", "agent-working"] }),
       false,
     );
-    assert.equal(isStrongTier(["tier:strong"]), true);
-    assert.equal(isStrongTier(["ready-for-agent", "model:opus"]), false); // retired label
-    assert.equal(isStrongTier(["ready-for-agent"]), false);
+    assert.equal(tierOfLabels(["tier:strong"]), "strong");
+    assert.equal(tierOfLabels(["ready-for-agent", "tier:small"]), "small");
+    assert.equal(tierOfLabels(["tier:small", "tier:strong"]), "strong");
+    assert.equal(tierOfLabels(["ready-for-agent"]), "standard");
     assert.equal(hasTriagedRole(["ready-for-agent", "spec"]), true);
     assert.equal(hasTriagedRole(["enhancement", "spec", "spec:split"]), true);
     assert.equal(hasTriagedRole(["ready-for-agent", "needs-triage"]), false);
@@ -1965,11 +1966,15 @@ process.stdout.write(JSON.stringify(payloads[num]));
 
   it("prepares atomic child ticket labels, deduplicates Parent spec footers, and propagates parent blockers to root children", () => {
     // Atomic labels at issue creation time always include ready-for-agent plus tier/origin tags.
+    assert.deepEqual(buildChildTicketLabels({ strongTier: false, smallTier: true }, ["spec"]), [
+      "ready-for-agent",
+      "tier:small",
+    ]);
     assert.deepEqual(buildChildTicketLabels({ strongTier: false }, ["enhancement", "spec"]), [
       "ready-for-agent",
     ]);
     assert.deepEqual(
-      buildChildTicketLabels({ strongTier: true }, ["spec", "arch-review", "retro"]),
+      buildChildTicketLabels({ strongTier: true, smallTier: true }, ["spec", "arch-review", "retro"]),
       ["ready-for-agent", "tier:strong", "arch-review", "retro"],
     );
 
