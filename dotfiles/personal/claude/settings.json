@@ -89,6 +89,11 @@
         "model": "copilot/gemini-4-neon",
         "label": "Gemini 4 Neon (Copilot)",
         "description": "GitHub Copilot"
+      },
+      {
+        "model": "copilot/gemini-helium",
+        "label": "Gemini Helium (Copilot)",
+        "description": "GitHub Copilot"
       }
     ]
   }

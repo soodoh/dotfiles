@@ -109,6 +109,7 @@ import {
 } from "../pr-review-state.ts";
 import {
   isActiveRoute,
+  isInterruptedTurnError,
   isQuotaOrRateLimitError,
   PROVIDER_ROUTE_IDS,
   type ProviderRouteId,
@@ -390,16 +391,18 @@ function writeParentSpecsForReview(
  * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
  * time, and updates the branch and re-runs its checks when the base gained commits they never ran
  * against. Version 6 keeps its turn to merge while those checks run, so no other PR merges in between
- * and makes them stale again. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
+ * and makes them stale again. Version 7 retries an agent whose turn was cut short. Earlier versions
+ * stay registered until their runs finish: T3 replays a run from the top,
  * so a check read its journal never recorded would run live, and could start a fix agent ahead of
  * the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 = 6) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 = 7) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
   const guardBase = version >= 5;
   const holdMergeTurn = version >= 6;
+  const retryInterrupted = version >= 7;
   const {
     workflow,
     step,
@@ -765,6 +768,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             brief: input.brief,
             returns: FixOutcomeSchema,
             timeout: "45 minutes",
+            retryInterrupted,
           };
           // A thread keeps its provider, so one on a route since switched off is not continued.
           const threadRouteOff =
@@ -1542,6 +1546,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                     runtimeMode: "full-access",
                     title: `Review ${policy.id}#${pr.number} (round ${round})`,
                     timeout: "30 minutes",
+                    retryInterrupted,
                   });
 
                   yield* step(
@@ -1556,10 +1561,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
             let reviewAttempt = yield* runReview("", `${policy.repo}#${pr.number}:review`);
             // Partial coverage (a sub-agent that never reported, a missing tool) and a failed
-            // attempt other than a quota error (a transient outage) get one re-run.
+            // attempt that was not already retried (a quota error or a cut-off turn) get one re-run.
             if (
               (reviewAttempt.outcome === "done" && reviewAttempt.value.verdict === "incomplete") ||
-              (reviewAttempt.outcome === "failed" && !isQuotaOrRateLimitError(reviewAttempt.reason))
+              (reviewAttempt.outcome === "failed" &&
+                !isQuotaOrRateLimitError(reviewAttempt.reason) &&
+                !(retryInterrupted && isInterruptedTurnError(reviewAttempt.reason)))
             ) {
               reviewAttempt = yield* runReview("-rerun", `${policy.repo}#${pr.number}:review:retry`);
             }
