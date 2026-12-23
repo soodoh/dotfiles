@@ -137,6 +137,13 @@ const CHECKS_REGISTRATION_POLLS = 6;
 /** Durable sleeps between re-checks when the checks wait returns while a check is still unfinished. */
 const CHECKS_SETTLE_POLLS = 30;
 const CHECKS_SETTLE_SLEEP = "3 minutes";
+/**
+ * While a run holds the repo's merge turn, every PR behind it waits too. After one normal sleep, when CI
+ * is likely to finish, it re-checks this often, this many times. Slow CI then gets the normal sleep
+ * again, because each re-check spends GitHub API quota.
+ */
+const MERGE_TURN_FAST_SLEEP = "30 seconds";
+const MERGE_TURN_FAST_POLLS = 10;
 /** Pause before re-reading a failing standing that no finished check explains. */
 const UNCONFIRMED_FAILURE_SLEEP = "1 minute";
 
@@ -938,9 +945,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         label: string,
         awaitRegistration: boolean,
         overridden: ReadonlyArray<string> = [],
+        holdsMergeTurn = false,
       ) =>
         Effect.gen(function* () {
+          const maxPolls = CHECKS_SETTLE_POLLS + (holdsMergeTurn ? MERGE_TURN_FAST_POLLS : 0);
           let registrationPolls = 0;
+          let pendingSleeps = 0;
           for (let poll = 0; ; poll++) {
             const waited = yield* pullRequests.wait(
               poll === 0 ? `wait-checks-${label}` : `wait-checks-${label}-${poll}`,
@@ -970,7 +980,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             );
             if (assessment === "settled" || assessment === "failing") return { standing, assessment };
 
-            if (poll >= CHECKS_SETTLE_POLLS) {
+            if (poll >= maxPolls) {
               return yield* stop(`CI checks on PR #${pr.number} were still ${assessment} after waiting`);
             }
             if (assessment === "registering") {
@@ -981,7 +991,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 waitForChecksRegistration(),
               );
             } else {
-              yield* sleep(`checks-pending-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
+              const fast = holdsMergeTurn && pendingSleeps > 0 && pendingSleeps <= MERGE_TURN_FAST_POLLS;
+              pendingSleeps++;
+              yield* sleep(
+                `checks-pending-sleep-${label}-${poll}`,
+                fast ? MERGE_TURN_FAST_SLEEP : CHECKS_SETTLE_SLEEP,
+              );
             }
           }
         });
@@ -2153,7 +2168,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             Effect.gen(function* () {
               const settled = yield* recoverAbandonedChecks(
                 `turn-${stepName}`,
-                yield* settleChecks(`turn-${stepName}`, true),
+                yield* settleChecks(`turn-${stepName}`, true, [], true),
               );
               const { standing } = settled;
               if (standing.state !== "open" || standing.mergeability === "conflicting" || isCiFailing(settled)) {
