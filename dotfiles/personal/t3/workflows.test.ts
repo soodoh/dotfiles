@@ -5495,7 +5495,7 @@ async function withFakeWorkflowHarness<T>(
     onAgentTry?: (name: string, agentOpts: Record<string, unknown>, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
     onEnterWithin?: (pool: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
     onLeaveWithin?: (pool: string) => void;
-    onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>) => void;
+    onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>, duration: string) => void;
     onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, askOpts: Record<string, unknown>) => unknown;
     initialUsagePercent?: number;
     existingRuns?: Array<T3WorkflowTypes.RunSummary>;
@@ -6209,9 +6209,9 @@ process.stdout.write("{}\\n");
         return res;
       }),
     wait: () => wrapAsync(async () => ({ _tag: "None" })),
-    sleep: (name: string) =>
+    sleep: (name: string, duration: string) =>
       wrapAsync(async () => {
-        options.onSleep?.(name, readGh, writeGh, setUsagePercent, storeMap);
+        options.onSleep?.(name, readGh, writeGh, setUsagePercent, storeMap, duration);
         return undefined;
       }),
     within: (pool: string, _opts: unknown, body: unknown) =>
@@ -11042,7 +11042,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly answer?: (ask: string, repo: Repo, setState: (change: Partial<FakeGhState>) => void) => string | undefined;
       /** What the checks turn into while the review runs. */
       readonly checks?: NonNullable<FakeGhState["prChecks"]>[string];
-      readonly checksAfterUpdate?: NonNullable<FakeGhState["prChecks"]>[string];
+      readonly checksAfterUpdate?: () => NonNullable<FakeGhState["prChecks"]>[string];
+      readonly onSleep?: (duration: string, holdsTurn: boolean) => void;
       readonly mergeRefusals?: FakeGhState["mergeRefusals"];
       /** Restarts the run as if the server died after the branch update but before its step was journaled. */
       readonly interruptUpdate?: boolean;
@@ -11070,9 +11071,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
                 scenario.onChecks?.(repo, heads.length, holdsTurn);
               }
               if (interrupting && heads.length > 1) throw new Error("server restarted");
-              if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate);
+              if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate());
               return { state: "open", checks: "passing", mergeability: "mergeable" };
             },
+            onSleep: (_name, _readGh, _writeGh, _setUsage, _store, duration) => scenario.onSleep?.(duration, holdsTurn),
             onEnterWithin: (pool, readGh) => {
               if (pool !== "merge:openbudget") return;
               holdsTurn = true;
@@ -11189,7 +11191,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     it("sends a check that fails on the updated base to the CI fix instead of merging", async () => {
       const run = await drive({
         duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
-        checksAfterUpdate: [fail("Typecheck")],
+        checksAfterUpdate: () => [fail("Typecheck")],
       });
       assert.equal(run.merged, false);
       assert.deepEqual(run.mergedHeads, []);
@@ -11248,6 +11250,36 @@ describe("t3 workflows PR review convergence and budgets", () => {
       const before = await drive({ ...scenario, version: 5 });
       assert.equal(before.merged, false);
       assert.deepEqual(before.askNames, ["escalate-merge-4-1"]);
+    });
+
+    it("notices finished CI within 30 seconds during a merge turn, but doesn't keep polling slow CI that fast", async () => {
+      /** Merges after CI that takes `ciMinutes`; returns the minutes slept and the number of re-checks. */
+      const waitFor = async (ciMinutes: number) => {
+        let minutes = 0;
+        let sleeps = 0;
+        const run = await drive({
+          duringReview: (repo) => repo.advanceMain("src/other.ts"),
+          checksAfterUpdate: () => [
+            minutes >= ciMinutes ? pass("CI gate") : { name: "CI gate", state: "IN_PROGRESS", bucket: "pending" },
+          ],
+          onSleep: (duration, holdsTurn) => {
+            assert.ok(holdsTurn, "only the updated head has pending checks");
+            const [amount, unit] = duration.split(" ");
+            minutes += unit!.startsWith("second") ? Number(amount) / 60 : Number(amount);
+            sleeps++;
+          },
+        });
+        assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+        return { minutes, sleeps };
+      };
+
+      for (const ciMinutes of [4.2, 5.6, 7.9]) {
+        const { minutes } = await waitFor(ciMinutes);
+        assert.ok(minutes - ciMinutes <= 0.5, `${ciMinutes} min of CI noticed after ${minutes}`);
+      }
+      // An hour of CI, such as a queue for macOS runners, still merges and costs few extra re-checks.
+      const slow = await waitFor(60);
+      assert.ok(slow.sleeps <= 60 / 3 + 10, `${slow.sleeps} re-checks`);
     });
 
     it("reviews a commit pushed while the run holds its merge turn before merging it", async () => {
