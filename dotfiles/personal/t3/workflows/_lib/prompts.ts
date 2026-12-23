@@ -229,7 +229,7 @@ function buildVisualTestingGuidance(
   stage: "implement" | "fix",
 ): string {
   if (policy.visualTesting) {
-    const compareList = policy.visualTesting.compareCommands.map((c) => `- \`${c}\``).join("\n");
+    const compareList = policy.visualTesting.compareCommands.map((c) => `- \`${verificationCommand(c)}\``).join("\n");
     const triggerNote =
       stage === "implement"
         ? "When your changes affect rendered UI, styles, or visual tests, run the visual compare checks in the foreground:"
@@ -240,7 +240,7 @@ function buildVisualTestingGuidance(
 - ${triggerNote}
 ${compareList}
 - On any screenshot mismatch, inspect the diff evidence (\`*-expected.png\`, \`*-actual.png\`, \`*-diff.png\`, or Vitest attachments) to determine whether the delta is an intentional, reasonable consequence of this ticket or an unintentional regression.
-- If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${policy.visualTesting.updateHint}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
+- If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${verificationCommand(policy.visualTesting.updateHint)}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
 - If **unintentional or defective** (layout break, clipping, overlap, wrong theme/contrast, or an unrelated screen changed): fix the code instead of updating the reference.
 - Never modify visual-harness configs, tolerances, masks, or base images to make a visual check pass unless the ticket explicitly asks for it.`;
   }
@@ -252,7 +252,7 @@ ${compareList}
 }
 
 /** How implement and fix agents run full test suites, and what a failure in one means. */
-const TEST_SLOT_NOTE = `- Start every full test suite run through \`test-slot.sh\` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
+const TEST_SLOT_NOTE = `- Start every full test suite and visual test run through \`test-slot.sh\` where this brief shows it, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
 - When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
 export function buildImplementBrief(
