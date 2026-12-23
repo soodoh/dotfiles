@@ -50,6 +50,7 @@ import {
   findMergeBlocker,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
+  closesSameIssues,
   extractClosingIssueNumbers,
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
@@ -1352,7 +1353,7 @@ process.exitCode = reply.exitCode;
       labels: [],
     };
     const note =
-      "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
+      "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
     // The note sits inside the section the reviewer copies into spec.md.
     const linked = buildReviewBrief(policy, pr, ["README.md"], "#### #547: Qualify it", false);
@@ -5451,6 +5452,8 @@ interface FakeGhState {
   parents?: Record<string, number>;
   /** PRs whose `gh pr merge` GitHub refuses with this message, like an unmet ruleset requirement. */
   mergeRefusals?: Record<string, string>;
+  /** `gh pr edit --body` fails, as on a GitHub outage. */
+  failPrBodyEdit?: boolean;
   /** Rows the next `gh pr checks` reads of a PR return, one entry each, before `prChecks` applies. */
   nextPrChecks?: Record<string, Array<Array<{ name: string; state: string; bucket: string }>>>;
   /** `gh pr checks` rows per PR; a PR with no entry has one passing check. */
@@ -5760,6 +5763,18 @@ if (args[0] === "pr" && args[1] === "view") {
     process.exit(1);
   }
   process.stdout.write(args.includes("--jq") ? pr.state + "\\n" : JSON.stringify(toRawPr(pr)));
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "edit" && args.includes("--body")) {
+  const pr = (state.prs || {})[String(args[2])];
+  if (!pr || state.failPrBodyEdit) {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  pr.body = getFlagValues("--body")[0];
+  save();
   process.exit(0);
 }
 
@@ -11319,6 +11334,239 @@ describe("t3 workflows PR review convergence and budgets", () => {
       });
       assert.equal(run.outcome, "completed");
       assert.deepEqual(run.mergedHeads, run.heads);
+    });
+  });
+
+  describe("PR description corrections from fix rounds", () => {
+    const description = [
+      "Adds totals.",
+      "Known limit: none.",
+      "Closes #31",
+      "### Run notes\nThe suite was slow.",
+    ].join("\n\n");
+    // A fixer rewrote the false statement and left the run notes out.
+    const correction = "Adds totals.\n\nKnown limit: signs.\n\nCloses #31";
+    const published = `${correction}\n\n### Run notes\nThe suite was slow.`;
+
+    // A published fix waits 20s for its checks to register.
+    const origSetTimeout = globalThis.setTimeout;
+    before(() => {
+      globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        origSetTimeout(fn, ms && ms >= 10_000 ? 0 : ms, ...args)) as typeof setTimeout;
+    });
+    after(() => {
+      globalThis.setTimeout = origSetTimeout;
+    });
+
+    /** Runs PR #650 through one fix round of `trigger` to its merge; the fixer returns `prBody`. */
+    const runFixRound = async (input: {
+      readonly trigger: "review" | "ci" | "conflict" | "owner";
+      readonly body?: string;
+      readonly prBody?: string;
+      readonly author?: string;
+      readonly failEdit?: boolean;
+      readonly duringReview?: (pr: FakeGhPrState) => void;
+      readonly duringFix?: (pr: FakeGhPrState) => void;
+    }) => {
+      const { trigger } = input;
+      let fixed = false;
+      let reviews = 0;
+      let fixBrief = "";
+      let result: { outcome: string; body: string; merged: boolean; kept: string[] } | undefined;
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({
+            state: "open",
+            checks: trigger === "ci" && !fixed ? "failing" : "passing",
+            mergeability: trigger === "conflict" && !fixed ? "conflicting" : "mergeable",
+          }),
+          onAsk: (name) => ({
+            _tag: "Some",
+            value:
+              name.startsWith("approve-merge-") && trigger === "owner" && !fixed
+                ? { choice: "fix", reason: "Handle signs." }
+                : { choice: "merge" },
+          }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            const thread = { threadId: `t-${name}` };
+            if (name.startsWith("review-")) {
+              reviews++;
+              const first = reviews === 1;
+              if (first && input.duringReview) {
+                const state = readGh();
+                input.duringReview(state.prs!["650"]!);
+                writeGh(state);
+              }
+              const value =
+                first && trigger === "review"
+                  ? {
+                      verdict: "changes",
+                      summary: "One defect.",
+                      findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong sign", fix: "negate it" }],
+                      runNotes: "",
+                    }
+                  : { verdict: first && trigger === "owner" ? "human" : "pass", summary: "s", findings: [], runNotes: "" };
+              return { outcome: "done", value, thread };
+            }
+            fixBrief = String(agentOpts.brief);
+            fixed = true;
+            const branch = `t3/fix-${trigger}`;
+            const { projectPath } = getRepoPolicy("openbudget")!;
+            const git = (...args: string[]) =>
+              execFileSync(
+                "git",
+                ["-C", projectPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+                { encoding: "utf8" },
+              ).trim();
+            git("fetch", "-q", "origin", "t3/issue-1-work");
+            git("checkout", "-q", "--detach", "FETCH_HEAD");
+            fs.writeFileSync(path.join(projectPath, "fix.txt"), `${trigger}\n`);
+            git("add", "fix.txt");
+            git("commit", "-q", "-m", "fix: signs");
+            git("branch", "-f", branch, "HEAD");
+            git("push", "-q", "-f", "origin", "HEAD:refs/pull/650/head");
+            const headSha = git("rev-parse", "HEAD");
+            const state = readGh();
+            state.prs!["650"]!.headRefOid = headSha;
+            state.prChecks = {};
+            input.duringFix?.(state.prs!["650"]!);
+            writeGh(state);
+            const value = { outcome: "fixed", branch, headSha, summary: "s", runNotes: "", prBody: input.prBody };
+            return { outcome: "done", value, thread };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          const state = readGh();
+          Object.assign(state.prs!["650"]!, { body: input.body ?? description, author: input.author ?? "soodoh" });
+          state.issues = {
+            "31": {
+              number: 31,
+              title: "Totals",
+              body: "Totals keep their sign.",
+              url: "https://github.com/soodoh/openbudget/issues/31",
+              state: "OPEN",
+              author: "soodoh",
+              labels: [],
+              updatedAt: "2026-12-13T12:00:00Z",
+              createdAt: "2026-12-13T11:00:00Z",
+            },
+          };
+          if (trigger === "ci") state.prChecks = { "650": [{ name: "ci", state: "FAILURE", bucket: "fail" }] };
+          state.failPrBodyEdit = input.failEdit;
+          writeGh(state);
+          const run = await runWorkflow(registerPrLifecycleWorkflow({}), { repo: "soodoh/openbudget", prNumber: 650 });
+          const pr = readGh().prs!["650"]!;
+          const kept = [...storeMap.values()]
+            .map((value) => value as { outcome?: string; notes?: string })
+            .filter((note) => note.outcome === "pr-body-kept")
+            .map((note) => note.notes ?? "");
+          result = { outcome: run.outcome, body: pr.body, merged: pr.state === "MERGED", kept };
+        },
+      );
+      return { ...result!, fixBrief };
+    };
+
+    for (const trigger of ["review", "ci", "conflict", "owner"] as const) {
+      it(`publishes a ${trigger} fix's corrected description after the push, keeping the run notes`, async () => {
+        const run = await runFixRound({ trigger, prBody: correction });
+        // The fixer can only correct a description it was given.
+        assert.ok(run.fixBrief.includes(description));
+        assert.equal(run.body, published);
+        assert.equal(run.merged, true);
+        assert.deepEqual(run.kept, []);
+      });
+    }
+
+    it("leaves the description alone without a linked issue and on Renovate PRs", async () => {
+      for (const scenario of [{ body: "Adds totals." }, { author: "app/renovate" }]) {
+        const run = await runFixRound({ trigger: "ci", prBody: correction, ...scenario });
+        assert.equal(run.body, scenario.body ?? description);
+        assert.equal(run.merged, true);
+        assert.doesNotMatch(run.fixBrief, /prBody/);
+        assert.match(run.fixBrief, /Do not edit the PR title or description/);
+      }
+    });
+
+    it("keeps the old description, and records why, when the correction changes what the PR closes", async () => {
+      const run = await runFixRound({ trigger: "review", prBody: `${correction}\n\nCloses: #9` });
+      assert.equal(run.body, description);
+      assert.equal(run.merged, true);
+      assert.match(run.kept.join(), /closing reference/);
+    });
+
+    it("keeps an edit made to the description while the fix ran", async () => {
+      const edited = `${description}\n\nOwner: ship it.`;
+      const run = await runFixRound({
+        trigger: "ci",
+        prBody: correction,
+        duringFix: (pr) => {
+          pr.body = edited;
+        },
+      });
+      assert.equal(run.body, edited);
+      assert.match(run.kept.join(), /edited while the fix ran/);
+    });
+
+    it("corrects a description edited before the fix started, such as during the review", async () => {
+      const edited = `${description}\n\nOwner: ship it.`;
+      const run = await runFixRound({
+        trigger: "review",
+        prBody: `${correction}\n\nOwner: ship it.`,
+        duringReview: (pr) => {
+          pr.body = edited;
+        },
+      });
+      assert.ok(run.fixBrief.includes(edited));
+      assert.match(run.body, /Known limit: signs\.[\s\S]*Owner: ship it\./);
+      assert.deepEqual(run.kept, []);
+    });
+
+    it("finishes the fix round when the description update fails", async () => {
+      const run = await runFixRound({ trigger: "review", prBody: correction, failEdit: true });
+      assert.equal(run.outcome, "completed");
+      assert.equal(run.merged, true);
+      assert.equal(run.body, description);
+      assert.match(run.kept.join(), /HTTP 502/);
+    });
+
+    it("asks for no correction on an external author's PR", () => {
+      const pr = { ...prFixture(650, "a".repeat(40)), body: description, isDraft: false, mergeable: "MERGEABLE", updatedAt: "", labels: [] };
+      const brief = (author: string) => buildFixBrief(getRepoPolicy("openbudget")!, { ...pr, author }, "ci", "details");
+      assert.match(brief("soodoh"), /prBody/);
+      assert.doesNotMatch(brief("stranger"), /prBody/);
+    });
+
+    it("counts every form of closing reference GitHub or the workflow reads", () => {
+      const policy = { repo: "soodoh/stead", formerRepos: ["soodoh/hame"] };
+      const body = "Summary.\n\nCloses #31";
+      const same = (next: string) => closesSameIssues(policy, body, next);
+      assert.equal(same("Reworded.\n\nCloses #31\nfixes soodoh/hame#31"), true);
+      assert.equal(same("Mentions #9 and `code`.\n\nCloses #31"), true);
+      for (const added of [
+        "Closes: #9",
+        "FIXED GH-9",
+        "resolves soodoh/openbudget#31",
+        "Fixes https://github.com/soodoh/stead/issues/9",
+        "Closes <https://www.github.com/soodoh/stead/issues/9>",
+        // The squash commit message is not markdown, so code does not hide a keyword there.
+        "`closes #9`",
+      ]) {
+        assert.equal(same(`${body}\n\n${added}`), false, added);
+      }
+      for (const dropped of [
+        "Summary.",
+        "Summary.\n\nRefs #31",
+        // GitHub's PR page reads no keyword inside code.
+        "Summary.\n\n```\nCloses #31\n```",
+        // Nor after a fence left open, which runs to the end of the description.
+        "Summary.\n\n```\nlog\n\nCloses #31",
+        // The workflow reads only `keyword #N`, so this would unlink the issue from the run.
+        "Summary.\n\nCloses: #31",
+      ]) {
+        assert.equal(same(dropped), false, dropped);
+      }
     });
   });
 });

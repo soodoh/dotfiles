@@ -19,13 +19,14 @@ import {
   MAX_NEW_ISSUE_BODY_CHARS,
   MAX_NEW_ISSUES_PER_STAGE,
 } from "./follow-ups.ts";
-import type {
-  GhComment,
-  GhIssueSummary,
-  GhIssueWithComments,
-  GhPrSummary,
-  ReviewCiCheck,
-  ReviewParentSpecs,
+import {
+  extractClosingIssueNumbers,
+  type GhComment,
+  type GhIssueSummary,
+  type GhIssueWithComments,
+  type GhPrSummary,
+  type ReviewCiCheck,
+  type ReviewParentSpecs,
 } from "./github.ts";
 import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
@@ -778,9 +779,9 @@ function buildParentSpecSection(parentSpecs: ReviewParentSpecs | undefined): str
 ${lines.join("\n")}${scopeNote}`;
 }
 
-/** The workflow writes a PR description once; later fix rounds and base merges leave it as is. */
+/** A fix round corrects only what its agent notices, so later commits can leave the description behind. */
 const STALE_DESCRIPTION_NOTE =
-  "Written when the PR opened. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
+  "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
 /** Review shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
 const pngReviewTools = (baseRef: string) => `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
@@ -910,8 +911,40 @@ const REVIEW_FIX_SECTION = `
 - Fix every blocking finding with the smallest change inside this PR's scope. Advisory findings are optional: fix one only when it is trivial and in scope.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
-- Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.
-- Do not edit the PR title or description: they are the spec the review grades against.`;
+- Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
+
+/**
+ * Whether fix rounds may correct a PR's description. With a linked issue the issue is the spec;
+ * otherwise the description is, and Renovate and external authors own theirs.
+ */
+export function canCorrectPrDescription(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "author" | "body" | "isCrossRepository" | "headRefName">,
+): boolean {
+  return (
+    !isRenovateBot(pr.author) &&
+    isTrustedPrAuthor(pr, policy) &&
+    extractClosingIssueNumbers(pr.body).length > 0
+  );
+}
+
+function buildPrDescriptionSection(policy: RepoPolicy, pr: GhPrSummary): string {
+  if (!canCorrectPrDescription(policy, pr)) {
+    return `
+
+### PR Title and Description
+Do not edit the PR title or description: the description is the spec the review grades against.`;
+  }
+  return `
+
+### PR Title and Description
+Do not edit the PR yourself. The linked issue is the spec, and the description below can become the squash commit message, so it has to stay true.
+- When your changes (including a base-branch merge) made a statement in it false, or a finding shows one already is (migration names, known limits, behavior, test results), return \`prBody\`: the whole description with only those statements corrected. Keep the \`### Run notes\` section and every closing reference (\`Closes #N\`), and add no reference. The workflow publishes it after the push.
+- Otherwise omit \`prBody\`.
+
+#### Current description
+${pr.body}`;
+}
 
 function buildRenovateFixSection(pr: GhPrSummary): string {
   if (!isRenovateBot(pr.author)) return "";
@@ -999,7 +1032,7 @@ ${TEST_SLOT_NOTE}
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 
 ### Trigger Details (${trigger})
-${details}${buildOwnerDecisionsSection(context)}`;
+${details}${buildOwnerDecisionsSection(context)}${buildPrDescriptionSection(policy, pr)}`;
 }
 
 function buildOwnerDecisionsSection(context: {
