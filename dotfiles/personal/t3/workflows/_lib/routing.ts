@@ -132,10 +132,10 @@ export const ROUTE_CATALOG: ReadonlyArray<RouteModelConfig> = [
 ];
 
 /**
- * Routes switched off for now: every agent runs on the Claude subscription (Sonnet 5.6 / Opus 5.6).
- * Remove an id to bring that route back. The catalog keeps the entries, so recorded runs still decode.
+ * Routes switched off, for example while a provider has problems. Add an id to stop new work on that
+ * route. The catalog keeps the entry, so recorded runs still decode.
  */
-const DISABLED_ROUTE_IDS: ReadonlySet<ProviderRouteId> = new Set(["antigravity", "antigravityClaude"]);
+const DISABLED_ROUTE_IDS: ReadonlySet<ProviderRouteId> = new Set([]);
 
 /** The routes live stages choose from. */
 export const ACTIVE_ROUTES: ReadonlyArray<RouteModelConfig> = ROUTE_CATALOG.filter(
