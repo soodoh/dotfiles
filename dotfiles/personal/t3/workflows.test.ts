@@ -161,6 +161,7 @@ import {
 } from "./workflows/_lib/worktree.ts";
 import {
   cleanupFinishedWorktreesAsync,
+  clearIdleCargoTargetsAsync,
   ENDED_WORKTREE_MIN_IDLE_MS,
   NO_PR_WORKTREE_MIN_IDLE_MS,
   requiredIdleMs,
@@ -4486,6 +4487,60 @@ describe("t3 workflows writable worktree provisioning", () => {
         await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: muchLater, env }),
         [noPr.worktreePath],
       );
+    });
+  });
+
+  it("clears Cargo's build output from idle worktrees, but not from one an agent is using", async () => {
+    const { spawn } = await import("node:child_process");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      fs.writeFileSync(path.join(seedDir, "README.md"), "# Repo\n");
+      runQuiet("git", ["-C", seedDir, "add", "."]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "docs: readme"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+
+      const env = { T3CODE_HOME: t3HomeDir };
+      const provision = async (branchSlug: string, tag?: string) => {
+        const { worktreePath } = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          branchSlug,
+          env,
+        });
+        fs.mkdirSync(path.join(worktreePath, "target", "debug"), { recursive: true });
+        fs.writeFileSync(path.join(worktreePath, "target", "debug", "app"), "output\n");
+        if (tag) fs.writeFileSync(path.join(worktreePath, "target", "CACHEDIR.TAG"), tag);
+        return worktreePath;
+      };
+      const cargoTag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+      const idle = await provision("issue-1-idle", cargoTag);
+      fs.writeFileSync(path.join(idle, "notes.md"), "unsaved\n");
+      const sourceDir = await provision("issue-2-source-dir");
+      const busy = await provision("issue-3-busy", cargoTag);
+      const agent = spawn("sleep", ["60"], { cwd: busy, stdio: "ignore" });
+      try {
+        await new Promise((resolve) => agent.once("spawn", resolve));
+        const nowMs = Date.now();
+        assert.deepEqual(await clearIdleCargoTargetsAsync({ projectPath: projectDir, nowMs, env }), []);
+
+        const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
+        const cleared = await clearIdleCargoTargetsAsync({ projectPath: projectDir, nowMs: later, env });
+        // Running processes are only visible through `/proc`, so on macOS nothing marks `busy`.
+        const seesProcesses = fs.existsSync("/proc");
+        assert.deepEqual(
+          [...cleared].sort(),
+          [idle, ...(seesProcesses ? [] : [busy])].map((dir) => path.join(dir, "target")).sort(),
+        );
+        assert.equal(fs.existsSync(path.join(idle, "target")), false);
+        assert.equal(fs.existsSync(path.join(idle, "notes.md")), true);
+        assert.equal(fs.existsSync(path.join(sourceDir, "target", "debug", "app")), true);
+      } finally {
+        agent.kill();
+      }
     });
   });
 
