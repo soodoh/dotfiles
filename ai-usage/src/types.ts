@@ -125,6 +125,8 @@ export type ProviderState = {
 	retryAt?: number;
 	lastError?: string;
 	auth?: AuthProblem;
+	/** Resets already reported as about to expire. */
+	expiringResets?: string[];
 };
 
 /** CLIProxyAPI model ids → the provider whose account serves them. */
