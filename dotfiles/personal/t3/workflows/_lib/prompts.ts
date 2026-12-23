@@ -28,7 +28,7 @@ import {
   type ReviewCiCheck,
   type ReviewParentSpecs,
 } from "./github.ts";
-import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
+import { formatLedger, reviewContextKey, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
 import type { StaleBun } from "./worktree.ts";
@@ -332,6 +332,11 @@ export const MAX_REFERENCED_ISSUE_CHARS = 10_000;
 /** T3 refuses to start a thread whose first message is over 120,000 characters; this leaves it a margin. */
 export const MAX_BRIEF_CHARS = 110_000;
 
+/** Prints an issue's body and comments: off a TTY, `--comments` prints only the comments. */
+export function issueViewCommand(policy: RepoPolicy, issueNumber: number | "<N>"): string {
+  return `gh issue view ${issueNumber} -R ${policy.repo} --json title,body,comments`;
+}
+
 /**
  * Builds a brief around the linked issues' text, cut from its end when the brief would be too long for
  * T3 to accept. The issues the PR closes come first in that text, so background goes before the contract.
@@ -344,7 +349,7 @@ function fitIssueContext(
   const brief = build(issueContext);
   const excess = brief.length - MAX_BRIEF_CHARS;
   if (excess <= 0 || issueContext === "") return brief;
-  const notice = `\n\n...[cut to fit this brief; run \`gh issue view <N> -R ${policy.repo} --comments\` for the full text of a linked issue]`;
+  const notice = `\n\n...[cut to fit this brief; run \`${issueViewCommand(policy, "<N>")}\` for the full text of a linked issue]`;
   return build(`${issueContext.slice(0, Math.max(0, issueContext.length - excess - notice.length))}${notice}`);
 }
 
@@ -595,13 +600,13 @@ export function formatLinkedIssueContext(
   const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
   const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
   const context = `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
-  return options?.referenced
-    ? truncateMiddleWithNotice(
-        context,
-        MAX_REFERENCED_ISSUE_CHARS,
-        `gh issue view ${issue.number} -R ${policy.repo} --comments`,
-      )
-    : context;
+  if (!options?.referenced || context.length <= MAX_REFERENCED_ISSUE_CHARS) return context;
+  // The review cache is keyed on this text, so an edit inside the cut part must still change it.
+  return truncateMiddleWithNotice(
+    context.replace("\nURL: ", () => `\nFull-text version: ${reviewContextKey(context)}\nURL: `),
+    MAX_REFERENCED_ISSUE_CHARS,
+    issueViewCommand(policy, issue.number),
+  );
 }
 
 /** A parent spec as a standalone document: body and trusted comments, oldest first. */

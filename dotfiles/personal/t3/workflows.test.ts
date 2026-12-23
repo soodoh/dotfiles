@@ -1985,6 +1985,8 @@ process.stdout.write(JSON.stringify(payloads[num]));
       assert.match(outsider.context, /untrusted author, so not spec\): #44$/m);
       // The skipped issue takes none of the referenced cap.
       assert.match(outsider.context, /Body of #42\./);
+      // An oversized brief is cut from its end, so the short lists come before the referenced text.
+      assert.ok(outsider.context.indexOf("so not spec") < outsider.context.indexOf("Body of #42."));
 
       // Closed issues over the cap are named rather than silently cut.
       const overflow = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 41]));
@@ -2043,7 +2045,11 @@ process.stdout.write(JSON.stringify(payloads[num]));
     assert.ok(spec.length <= 10_000, `${spec.length} characters`);
     assert.match(spec, /Start of #97\./);
     assert.match(spec, /Decision for #97\./);
-    assert.match(spec, /gh issue view 97 -R soodoh\/openbudget --comments/);
+    assert.match(spec, /gh issue view 97 -R soodoh\/openbudget --json title,body,comments/);
+    // An edit inside the cut part changes the text the review cache is keyed on.
+    const edited = issue(97, 58_000);
+    const editedBody = `${edited.body.slice(0, 20_000)}y${edited.body.slice(20_001)}`;
+    assert.notEqual(formatLinkedIssueContext(openbudget, { ...edited, body: editedBody }, { referenced: true }), spec);
 
     // Text recorded by a run before that cap existed, or a PR that closes several long issues.
     const oversized = [issue(1, 900), issue(2, 60_000), issue(3, 60_000)]
@@ -2056,7 +2062,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
       // T3's limit is 120,000, and it adds its own instructions.
       assert.ok(brief.length <= 110_000, `${brief.length} characters`);
       assert.match(brief, /End of #1\.[\s\S]*Decision for #1\./);
-      assert.match(brief, /cut to fit this brief/);
+      assert.match(brief, /cut to fit this brief; run `gh issue view <N> -R soodoh\/openbudget --json title,body,comments`/);
       assert.doesNotMatch(brief, /End of #3\./);
     }
     assert.doesNotMatch(

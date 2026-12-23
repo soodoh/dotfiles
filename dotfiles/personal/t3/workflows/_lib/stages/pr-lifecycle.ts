@@ -87,6 +87,7 @@ import {
   formatLinkedIssueContext,
   formatOwnerPrComments,
   formatParentSpec,
+  issueViewCommand,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
@@ -287,7 +288,8 @@ export function loadLinkedIssuesForReview(
             (num) => num !== pr.number && !linkedNumbers.includes(num),
           )
         : [];
-    let referencedIssues = 0;
+    // Appended last: an oversized brief is cut from its end, and the short lists below must outlive these.
+    const referencedChunks: string[] = [];
     const unmerged: string[] = [];
     const untrusted: number[] = [];
     const notLoaded = [
@@ -306,9 +308,8 @@ export function loadLinkedIssuesForReview(
         unmerged.push(`- #${found.number}${title} (${found.state})`);
       } else if (!isTrustedIssueAuthor(found, policy)) {
         untrusted.push(num);
-      } else if (referencedIssues < MAX_ISSUES_PER_KIND) {
-        referencedIssues += 1;
-        chunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
+      } else if (referencedChunks.length < MAX_ISSUES_PER_KIND) {
+        referencedChunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
       } else {
         notLoaded.push(num);
       }
@@ -316,13 +317,13 @@ export function loadLinkedIssuesForReview(
     if (unmerged.length > 0) chunks.push(`#### Unmerged dependencies\n${unmerged.join("\n")}`);
     if (notLoaded.length > 0) {
       chunks.push(
-        `Linked but not loaded (lookup failed or over the limit; \`gh issue view <N> -R ${policy.repo} --comments\` reads one): ${listNumbers(notLoaded)}`,
+        `Linked but not loaded (lookup failed or over the limit; \`${issueViewCommand(policy, "<N>")}\` reads one): ${listNumbers(notLoaded)}`,
       );
     }
     if (untrusted.length > 0) {
       chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
-    return { context: chunks.join("\n\n"), labels: [...labelSet] };
+    return { context: [...chunks, ...referencedChunks].join("\n\n"), labels: [...labelSet] };
   });
 }
 
