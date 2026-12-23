@@ -18,7 +18,7 @@ import type {
 	ResetOutcome,
 	RunCommand,
 } from "./providers/types";
-import { buildSnapshot, type Snapshot } from "./snapshot";
+import { availableResets, buildSnapshot, type Snapshot } from "./snapshot";
 import { isRecord, readJson, writeJsonAtomic } from "./store";
 import {
 	isProviderId,
@@ -103,6 +103,9 @@ export async function defaultRunCommand(
 		clearTimeout(killTimer);
 	}
 }
+
+/** Leaves time to spend a reset by hand when nothing else did. */
+const RESET_EXPIRY_NOTICE_MS = 2 * 60 * 60_000;
 
 function backoff(failures: number): number {
 	return Math.min(MAX_BACKOFF_MS, 60_000 * 2 ** Math.max(0, failures - 1));
@@ -286,6 +289,34 @@ export class UsageService {
 		}
 	}
 
+	/** Once per reset that is about to expire unspent, even while usage reads fail. */
+	private reportExpiringResets(
+		id: ProviderId,
+		state: ProviderState,
+		now: number,
+	): void {
+		if (!this.shown(id)) return;
+		const reported = new Set(state.expiringResets);
+		const expiring: string[] = [];
+		for (const account of state.data?.accounts ?? []) {
+			if (account.disabled) continue;
+			for (const { id: reset, expiresAt } of availableResets(account, now)) {
+				if (expiresAt === undefined || expiresAt - now > RESET_EXPIRY_NOTICE_MS)
+					continue;
+				const key = `${account.id}/${reset}/${expiresAt}`;
+				expiring.push(key);
+				if (reported.has(key)) continue;
+				const minutes = Math.ceil((expiresAt - now) / 60_000);
+				this.notify(
+					id,
+					`A banked limit reset expires in ${minutes} minutes and is still unused.`,
+				);
+			}
+		}
+		if (expiring.length > 0) state.expiringResets = expiring;
+		else delete state.expiringResets;
+	}
+
 	private async refreshOne(
 		id: ProviderId,
 		state: UsageState,
@@ -298,6 +329,7 @@ export class UsageService {
 		const ctx = this.context(id, state, cliproxy, force);
 		const availability = provider.availability(ctx);
 		const now = ctx.now;
+		this.reportExpiringResets(id, current, now);
 		if (!availability.ready) {
 			delete current.auth;
 			return;
