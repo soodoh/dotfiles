@@ -147,6 +147,7 @@ as more providers share model names.
   sooner than a provider's `Retry-After`. One failing account keeps its last
   numbers while the others update. Claude's reset grants are read at most hourly
   per account.
+- **A banked limit reset about to expire** notifies once, 2 hours before.
 
 ## Several accounts
 

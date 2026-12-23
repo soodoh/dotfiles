@@ -1,6 +1,7 @@
 import { getEnabledRepos, getRepoPolicy } from "../config.ts";
 import { runGh } from "../exec.ts";
 import {
+  MODEL_TIERS,
   modelForRoute,
   PROVIDER_ROUTE_IDS,
   type ProviderRouteId,
@@ -67,14 +68,27 @@ export function registerSmokeWorkflow() {
         readonly detail: string;
       }> = [];
 
-      for (const route of routesToTest) {
-        const model = modelForRoute(route, "standard");
+      const targets = new Map<
+        string,
+        { readonly id: string; readonly provider: ProviderRouteId; readonly model: T3WorkflowTypes.AgentModel }
+      >(
+        routesToTest.flatMap((route) =>
+          MODEL_TIERS.map((tier) => {
+            const model = modelForRoute(route, tier);
+            return [
+              JSON.stringify(model),
+              { id: `${route.id}-${tier}`, provider: route.id, model },
+            ] as const;
+          }),
+        ),
+      );
+      for (const { id, provider, model } of targets.values()) {
         const timeout = "5 minutes";
         const quiet = resolveAgentQuiet({ timeout, model });
-        const attempt = yield* agent.try(`smoke-${route.id}`, {
+        const attempt = yield* agent.try(`smoke-${id}`, {
           project: targetPolicy.projectPath,
           model,
-          brief: `Smoke check: do NOT edit any files. Return { "ok": true, "echo": "${route.id}" }.`,
+          brief: `Smoke check: do NOT edit any files. Run \`git status\` once, then return { "ok": true, "echo": "${id}" }.`,
           returns: SmokeReplySchema,
           workspace: {
             type: "worktree",
@@ -83,12 +97,12 @@ export function registerSmokeWorkflow() {
           },
           interactionMode: "default",
           runtimeMode: "full-access",
-          title: `Smoke ${route.id}`,
+          title: `Smoke ${id}`,
           timeout,
           ...(quiet !== undefined ? { quiet } : {}),
         });
         results.push({
-          provider: route.id,
+          provider,
           model: model.model,
           outcome: attempt.outcome,
           detail: attempt.outcome === "done" ? attempt.value.echo : attempt.reason,

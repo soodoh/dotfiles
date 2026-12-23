@@ -123,7 +123,7 @@ function primaryWindows(data: ProviderData | undefined): UsageWindow[] {
 }
 
 /** Unspent, unexpired resets, soonest expiry first (no expiry last). */
-function availableResets(
+export function availableResets(
 	data: ProviderData | undefined,
 	now: number,
 ): ResetItem[] {

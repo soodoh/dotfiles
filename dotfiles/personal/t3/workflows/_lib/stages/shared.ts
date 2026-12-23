@@ -445,7 +445,8 @@ export function runAgentWithFallback<A>(
           stepPrefix: `${input.name}-retry-${retry}`,
           tier: input.tier,
           seed: `${input.seed}:retry:${retry}`,
-          preferredProvider: input.preferredProvider,
+          // The thread stays on its provider, so its reserve applies to this follow-up work.
+          preferredProvider: input.threadProvider ?? input.preferredProvider,
           minInitialSleepMs: QUOTA_RATE_LIMIT_COOLDOWN_MS,
         });
         attempt = yield* agent.try(`${input.name}-retry-${retry}`, continuedOptions);
