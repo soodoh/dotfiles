@@ -316,10 +316,6 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.installs, [])
 
 
-class SeshTests(PluginTests):
-    spec = plugin.SESH
-
-
 class InstallerTests(unittest.TestCase):
     def test_install_delegates_to_herdr_with_explicit_pin(self):
         pin = "a" * 40

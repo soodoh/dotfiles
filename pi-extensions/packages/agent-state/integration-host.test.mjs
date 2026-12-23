@@ -27,12 +27,9 @@ mkdirSync(join(process.cwd(), ".git"), { recursive: true });
 const endpoint = join(process.env.TMPDIR, "h.sock");
 const herdrServer = await startUnixJsonServer(endpoint);
 const requests = herdrServer.messages;
-if (mode !== "outside") {
-	process.env.HERDR_ENV = "1";
-	process.env.HERDR_SOCKET_PATH = endpoint;
-	if (mode !== "popup") process.env.HERDR_PANE_ID = "w1:p1";
-}
-if (mode === "child") process.env.PI_SUBAGENT_CHILD = "1";
+process.env.HERDR_ENV = "1";
+process.env.HERDR_SOCKET_PATH = endpoint;
+process.env.HERDR_PANE_ID = "w1:p1";
 const pi = await import(pathToFileURL(join(host.root, "dist/index.js")).href);
 const bus = pi.createEventBus();
 const jiti = await createHostJiti(
@@ -163,7 +160,7 @@ async function load() {
 				throw new Error(`Unexpected notification: ${message}`);
 			},
 		},
-		["outside", "popup", "child"].includes(mode) ? "tui" : mode,
+		mode,
 	);
 	notifier = registerNotify(
 		{

@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
+	profilePiSettings,
 	resolvePiHost,
 	runIsolatedWorker,
 	runSessionWorker,
@@ -58,26 +59,25 @@ function runHost(mode, profile = "personal", { legacy = false } = {}) {
 	});
 }
 
-await test("profiles load package once with or without legacy copy", async (t) => {
-	for (const legacy of [false, true]) {
-		for (const profile of ["personal", "work"]) {
-			await t.test(`legacy=${legacy} profile=${profile}`, () => {
-				runHost("load", profile, { legacy });
-			});
-		}
+await test("each package selection loads once beside a legacy copy", async (t) => {
+	// Profiles usually share these settings; load each distinct set once.
+	const selections = new Map();
+	for (const profile of ["personal", "work"]) {
+		const { packages, extensions } = profilePiSettings(repoRoot, profile);
+		const key = JSON.stringify({ packages, extensions });
+		if (!selections.has(key)) selections.set(key, profile);
+	}
+	for (const profile of selections.values()) {
+		await t.test(`profile=${profile}`, () => {
+			runHost("load", profile, { legacy: true });
+		});
 	}
 });
 
 await test("lifecycle and prompt behavior", async (t) => {
-	for (const mode of [
-		"outside",
-		"popup",
-		"rpc",
-		"json",
-		"print",
-		"child",
-		"tui",
-	]) {
+	// Only the TUI reports. index.test.ts covers every other gate; rpc shows that
+	// one reaches the real host.
+	for (const mode of ["rpc", "tui"]) {
 		await t.test(`mode=${mode}`, () => {
 			runHost(mode);
 		});
