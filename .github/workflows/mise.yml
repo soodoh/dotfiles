@@ -18,49 +18,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  agents-fast:
+  changes:
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    env:
-      # node-pty builds on Linux; node-gyp uses Ubuntu's system Python/gyp.
-      PYTHON: /usr/bin/python3
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.scope.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Set up mise
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
         with:
-          version: 2026.12.14
-          install: false
-          cache: false
-      - name: Install only fast-check runtimes
-        run: mise install --locked node bun
-      - name: Install native extension build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential node-gyp
-      - name: Install locked extension dependencies
-        run: bun ci --cwd pi-extensions
-      - name: Lint Pi extensions
-        run: bun run --cwd pi-extensions check
-      - name: Typecheck Pi host compatibility
-        run: bun run --cwd pi-extensions typecheck
-      - name: Test Pi extensions with coverage
-        run: bun run --cwd pi-extensions test:coverage
-      - name: Check the ai-usage service
-        run: bun ci --cwd ai-usage && bun run --cwd ai-usage ci
+          fetch-depth: 2
+      # The T3 workflows deploy only to Linux, and hosted macOS runners are scarce.
+      - name: Skip macOS for pull requests that touch only the T3 workflows
+        id: scope
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          # HEAD is the pull request's merge commit; its first parent is the base.
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
+          linux_only='^dotfiles/personal/t3/(workflows/|workflows\.test\.ts$|test-slot\.sh$)'
+          if ! grep -qvE "$linux_only" <<<"$changed"; then
+            echo "macos=false" >>"$GITHUB_OUTPUT"
+          fi
 
   ubuntu:
-    needs: agents-fast
-    # Required checks must fail, not skip (which GitHub accepts for merging).
-    if: ${{ always() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
       # Ubuntu's node-gyp installs gyp for system Python, not mise's Python.
       PYTHON: /usr/bin/python3
     steps:
-      - name: Require successful fast checks
-        env:
-          FAST_RESULT: ${{ needs.agents-fast.result }}
-        run: test "$FAST_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Pin the CLI that fixes lock generation under locked configuration.
       - name: Set up mise
@@ -146,6 +132,11 @@ jobs:
         with:
           path: ${{ steps.nvim-cache-key.outputs.path }}
           key: ${{ steps.nvim-cache-key.outputs.primary-key }}
+      # Fallback restores carry replaced versions along; don't save them again.
+      - name: Prune unused tools before saving
+        if: success() && steps.mise-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: mise prune --tools --yes
       - name: Record mise cache inputs
         run: python3 .github/workflows/mise-cache-key.py --mode record
       - name: Save mise tool cache
@@ -160,15 +151,13 @@ jobs:
           key: ${{ steps.mise-cache-key.outputs.primary-key }}
 
   macos:
-    needs: agents-fast
-    if: ${{ always() }}
+    needs: changes
+    # GitHub accepts a skipped required check for merging, so skip only on an
+    # explicit "false": a failed or missing answer still runs macOS.
+    if: ${{ always() && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      - name: Require successful fast checks
-        env:
-          FAST_RESULT: ${{ needs.agents-fast.result }}
-        run: test "$FAST_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Pin the CLI that fixes lock generation under locked configuration.
       - name: Set up mise
@@ -254,6 +243,11 @@ jobs:
         with:
           path: ${{ steps.nvim-cache-key.outputs.path }}
           key: ${{ steps.nvim-cache-key.outputs.primary-key }}
+      # Fallback restores carry replaced versions along; don't save them again.
+      - name: Prune unused tools before saving
+        if: success() && steps.mise-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: mise prune --tools --yes
       - name: Record mise cache inputs
         run: python3 .github/workflows/mise-cache-key.py --mode record
       - name: Save mise tool cache

@@ -325,6 +325,7 @@ depends = [
   "validate:agents:fast",
   "validate:usage:fast",
   "validate:t3:fast",
+  "validate:t3:workflows",
   "validate:macos:fast",
   "validate:repository",
 ]
@@ -377,7 +378,6 @@ python3 dotfiles/common/claude/settings.test.py
 claude plugin test dotfiles/common/claude/mods/model-router
 python3 dotfiles/common/pi/settings.test.py
 python3 dotfiles/common/antigravity/settings.test.py
-node --test dotfiles/personal/t3/workflows.test.ts
 if [ "$(uname -s)" = Darwin ]; then
   HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
 fi
@@ -398,6 +398,16 @@ run = "bun run --cwd pi-extensions ci:fast"
 description = "Typecheck the T3 Code workflows (tests alone miss names a path never runs)"
 depends = ["validate:agents:install"]
 run = "pi-extensions/node_modules/.bin/tsc -p dotfiles/personal/t3/workflows"
+
+[tasks."validate:t3:workflows"]
+description = "Test the T3 Code workflows (Linux-only in CI, where they deploy)"
+run = '''
+if [ -n "${CI:-}" ] && [ "$(uname -s)" = Darwin ]; then
+  echo "skipped: the T3 workflows deploy only to Linux, which the ubuntu job covers"
+  exit 0
+fi
+node --test dotfiles/personal/t3/workflows.test.ts
+'''
 
 [tasks."validate:usage:fast"]
 description = "Lint, typecheck, and test the dependency-free ai-usage service"

@@ -120,7 +120,9 @@ class MiseCacheKeyTests(unittest.TestCase):
         path.write_text(path.read_text().replace("2026.8.6", "2026.8.7"))
         self.assertEqual(keys("2026.9.1"), before)
         after = keys("2026.9.2 linux-x64 (2026-09-02)")
-        self.assertNotEqual(after["restore-key"], before["restore-key"])
+        self.assertNotEqual(after["primary-key"], before["primary-key"])
+        # Otherwise every CLI update rebuilds all tools, some of them from source.
+        self.assertTrue(before["primary-key"].startswith(after["restore-key"]))
 
     def test_invalid_or_failed_cli_version_cannot_produce_a_cache_key(self) -> None:
         for output in ("", "unknown", "2026.9.1-beta linux-x64"):
@@ -373,7 +375,6 @@ class MiseCacheKeyTests(unittest.TestCase):
             self.keys(os_name="macOS", architecture="ARM64", image="macos26"),
             self.keys(architecture="ARM64"),
             self.keys(image="ubuntu26"),
-            self.keys(mise_version="2026.10.0"),
         )
         for keys in alternatives:
             with self.subTest(key=keys["restore-key"]):
@@ -794,29 +795,81 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                 for path in (tool, manifest, rust, proxy):
                     self.assertEqual(path.read_text(), "cached")
 
-    def test_required_platform_checks_fail_closed_on_fast_check_failure(self) -> None:
-        # GitHub accepts skipped required jobs as passing. These are the two
-        # required check contexts in the repository's branch ruleset.
-        for name in ("ubuntu", "macos"):
-            job = self.workflow["jobs"][name]
-            self.assertEqual(job["needs"], "agents-fast")
-            self.assertIn(job["if"], ("always()", "${{ always() }}"))
-            gate = job["steps"][0]
-            self.assertFalse(gate.get("continue-on-error", False))
-            self.assertNotIn("if", gate)
-            self.assertEqual(
-                gate["env"]["FAST_RESULT"], "${{ needs.agents-fast.result }}"
-            )
-            for outcome in ("success", "failure", "cancelled", "skipped"):
-                with self.subTest(job=name, fast_result=outcome):
-                    result = subprocess.run(
-                        ["bash", "-euo", "pipefail", "-c", gate["run"]],
-                        env={"PATH": os.defpath, "FAST_RESULT": outcome},
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
+    def test_macos_is_skipped_only_for_linux_only_pull_requests(self) -> None:
+        # GitHub accepts skipped required jobs as passing, so a wrong skip lets an
+        # unvalidated macOS change merge. ubuntu, the other required check, never skips.
+        jobs = self.workflow["jobs"]
+        self.assertFalse({"needs", "if"} & set(jobs["ubuntu"]))
+        self.assertEqual(jobs["macos"]["needs"], "changes")
+        # always(): a failed `changes` job must run macOS rather than skip it.
+        self.assertEqual(
+            jobs["macos"]["if"],
+            "${{ always() && needs.changes.outputs.macos != 'false' }}",
+        )
+        scope = next(s for s in jobs["changes"]["steps"] if s.get("id") == "scope")
+        self.assertEqual(scope["if"], "github.event_name == 'pull_request'")
+
+        workflow = "dotfiles/personal/t3/workflows/_lib/github.ts"
+        helper = "dotfiles/macos/helper.swift"
+        for name, changes, skipped in (
+            ("workflow", {workflow: "new"}, True),
+            (
+                "workflow, its tests and test-slot",
+                {
+                    workflow: "new",
+                    "dotfiles/personal/t3/workflows.test.ts": "new",
+                    "dotfiles/personal/t3/test-slot.sh": "new",
+                },
+                True,
+            ),
+            ("T3 app settings", {"dotfiles/personal/t3/settings.json": "new"}, False),
+            ("workflow and macOS", {workflow: "new", helper: "new"}, False),
+            # Reported as a rename, only the workflow path would show.
+            ("macOS file moved", {helper: None, f"{workflow}.moved": "base\n" * 9}, False),
+            ("nothing", {}, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / "repo"
+                output = root / "output"
+                output.touch()
+                environment = {
+                    "PATH": os.environ["PATH"],
+                    "HOME": directory,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GITHUB_OUTPUT": str(output),
+                    **{
+                        f"GIT_{role}_{field}": value
+                        for role in ("AUTHOR", "COMMITTER")
+                        for field, value in (("NAME", "t"), ("EMAIL", "t@example.test"))
+                    },
+                }
+
+                def run(*command: str) -> None:
+                    subprocess.run(
+                        command, cwd=repo, env=environment, check=True,
+                        capture_output=True, timeout=10,
                     )
-                    self.assertEqual(result.returncode == 0, outcome == "success")
+
+                repo.mkdir()
+                run("git", "init", "-q", "-b", "main")
+                for path in (workflow, helper):
+                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / path).write_text("base\n" * 9)
+                run("git", "add", "-A")
+                run("git", "commit", "-qm", "base")
+                run("git", "switch", "-qc", "pr")
+                for path, content in changes.items():
+                    if content is None:
+                        (repo / path).unlink()
+                    else:
+                        (repo / path).write_text(content)
+                run("git", "add", "-A")
+                run("git", "commit", "-qm", "pr", "--allow-empty")
+                run("git", "switch", "-q", "main")
+                run("git", "merge", "-q", "--no-ff", "-m", "merge", "pr")
+                run("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", scope["run"])
+                self.assertEqual("macos=false" in output.read_text(), skipped)
 
     def test_cache_publication_happens_after_successful_validation(self) -> None:
         for job_name, job in self.workflow["jobs"].items():
