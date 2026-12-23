@@ -91,6 +91,7 @@ import {
   formatSleepDuration,
   isInterruptedTurnError,
   isQuotaOrRateLimitError,
+  MAX_QUOTA_WAIT_ROUNDS,
   parseAgyUsageJson,
   parseAiUsageSnapshot,
   type ProviderUsageReading,
@@ -2669,7 +2670,7 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(holdRouteOnLowDisk(quotaWait, 2 * gib), quotaWait);
   });
 
-  it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Carbon/Neon), and agy Claude", () => {
+  it("configures Claude (Sonnet/Opus + effort: high), Antigravity (Helium/Neon), and agy Claude", () => {
     const claude = ROUTE_CATALOG.find((r) => r.id === "claudeAgent")!;
     const agy = ROUTE_CATALOG.find((r) => r.id === "antigravity")!;
     const agyClaude = ROUTE_CATALOG.find((r) => r.id === "antigravityClaude")!;
@@ -2678,14 +2679,14 @@ describe("t3 workflows routing & usage caps", () => {
     assert.equal(claude.strong.model, "claude-opus-5-6");
     assert.deepEqual(claude.strong.options, [{ id: "effort", value: "high" }]);
 
-    assert.equal(agy.standard.model, "gemini-4-carbon-high");
-    assert.equal(agy.strong.model, "gemini-4-neon-high");
+    assert.equal(agy.standard.model, "gemini-helium-xhigh");
+    assert.equal(agy.strong.model, "gemini-4-neon-xhigh");
 
     // agy's Sonnet/Opus run on the Antigravity instance but draw on its separate Claude/GPT pool.
     assert.equal(agyClaude.standard.instanceId, "antigravity");
     assert.equal(agyClaude.strong.instanceId, "antigravity");
-    assert.equal(agyClaude.standard.model, "claude-sonnet-5-5");
-    assert.equal(agyClaude.strong.model, "claude-opus-5-5");
+    assert.equal(agyClaude.standard.model, "claude-sonnet-5-5-high");
+    assert.equal(agyClaude.strong.model, "claude-opus-5-5-high");
     assert.notEqual(agyClaude.providerKey, agy.providerKey);
   });
 
@@ -2704,7 +2705,7 @@ describe("t3 workflows routing & usage caps", () => {
     ];
     const onlyAgy = chooseRoute("strong", oneExhausted, "seed-1")!;
     assert.equal(onlyAgy.primary.instanceId, "antigravity");
-    assert.equal(onlyAgy.primary.model, "gemini-4-neon-high");
+    assert.equal(onlyAgy.primary.model, "gemini-4-neon-xhigh");
     assert.equal(onlyAgy.fallback, null);
 
     const headroomSpread: ProviderUsageReading[] = [
@@ -2714,7 +2715,7 @@ describe("t3 workflows routing & usage caps", () => {
     ];
     const biased = chooseRoute("standard", headroomSpread, "seed-any")!;
     assert.equal(biased.primary.instanceId, "antigravity");
-    assert.equal(biased.primary.model, "gemini-4-carbon-high");
+    assert.equal(biased.primary.model, "gemini-helium-xhigh");
     assert.equal(biased.fallback?.instanceId, "claudeAgent");
     assert.equal(biased.fallback?.model, "claude-sonnet-5-6");
   });
@@ -2730,7 +2731,6 @@ describe("t3 workflows routing & usage caps", () => {
         "seed",
         nowMs,
         preferred,
-        undefined,
         ACTIVE_ROUTES,
       );
     // Even for work that prefers an agy route, such as a re-review by the previous reviewer.
@@ -2750,7 +2750,7 @@ describe("t3 workflows routing & usage caps", () => {
       { providerKey: "antigravity-claude", status: "exhausted", usedPercent: 93, source: "test" },
     ];
     const geminiOnly = chooseRoute("strong", claudePoolShort, "seed-1")!;
-    assert.equal(geminiOnly.primary.model, "gemini-4-neon-high");
+    assert.equal(geminiOnly.primary.model, "gemini-4-neon-xhigh");
     assert.equal(geminiOnly.fallback, null);
 
     const geminiPoolShort: ProviderUsageReading[] = [
@@ -2761,12 +2761,12 @@ describe("t3 workflows routing & usage caps", () => {
     const agyOpus = chooseRoute("strong", geminiPoolShort, "seed-1")!;
     assert.deepEqual(
       [agyOpus.primary.instanceId, agyOpus.primary.model],
-      ["antigravity", "claude-opus-5-5"],
+      ["antigravity", "claude-opus-5-5-high"],
     );
     const agySonnet = chooseRoute("standard", geminiPoolShort, "seed-1")!;
     assert.deepEqual(
       [agySonnet.primary.instanceId, agySonnet.primary.model],
-      ["antigravity", "claude-sonnet-5-5"],
+      ["antigravity", "claude-sonnet-5-5-high"],
     );
 
     // Balanced routes: every route wins some seeds, and the fallback never shares the
@@ -2784,7 +2784,7 @@ describe("t3 workflows routing & usage caps", () => {
     }
     assert.deepEqual(
       [...primaries].sort(),
-      ["antigravity/claude-opus-5-5", "antigravity/gemini-4-neon-high", "claudeAgent/claude-opus-5-6"],
+      ["antigravity/claude-opus-5-5-high", "antigravity/gemini-4-neon-xhigh", "claudeAgent/claude-opus-5-6"],
     );
 
     // agy reports each model family as its own group; each route reads only its own.
@@ -2945,6 +2945,152 @@ describe("t3 workflows routing & usage caps", () => {
     )!;
     assert.equal(oneKnown.primary.instanceId, "antigravity");
     assert.equal(oneKnown.fallback?.instanceId, "claudeAgent");
+  });
+
+  it("reserves the last of the week unless it would be lost, and spends expiring allowance first", () => {
+    const nowMs = Date.parse("2026-12-13T12:00:00Z");
+    const hour = 60 * 60_000;
+    const day = 24 * hour;
+    const weekEnd = nowMs + 4 * day;
+    const banked = { id: "g", count: 1, usable: true, clears: ["five_hour", "seven_day"], expiresAt: nowMs + 2 * day };
+    const claude = (
+      weekly: { usedPercent: number; resetAt?: number },
+      resets?: { items?: object[]; problem?: string },
+      fiveHourPercent = 10,
+    ) =>
+      parseAiUsageSnapshot(
+        JSON.stringify({
+          generatedAt: nowMs,
+          providers: [
+            {
+              id: "anthropic",
+              auth: "ok",
+              accounts: [
+                {
+                  windows: [
+                    { id: "five_hour", kind: "session", usedPercent: fiveHourPercent, resetAt: nowMs + hour },
+                    { id: "seven_day", kind: "weekly", resetAt: weekEnd, ...weekly },
+                  ],
+                  ...(resets ? { resets } : {}),
+                },
+              ],
+            },
+          ],
+        }),
+        nowMs,
+        "anthropic",
+      )!;
+    const check = (readings: ProviderUsageReading[], preferred?: "claudeAgent" | "antigravity") =>
+      evaluateRouteAvailability("strong", readings, "seed", nowMs, preferred);
+    const agyReadings: ProviderUsageReading[] = [
+      { providerKey: "antigravity", status: "ok", usedPercent: 5, source: "test" },
+      { providerKey: "antigravity-claude", status: "ok", usedPercent: 5, source: "test" },
+    ];
+    const agyFull = agyReadings.map((r) => ({ ...r, status: "exhausted" as const, usedPercent: 100, resetAtMs: weekEnd }));
+
+    // At 90% of the week new work moves away, or waits until the reserve is released.
+    const reserved = claude({ usedPercent: 92 });
+    assert.equal(check([reserved, ...agyReadings]).primary?.instanceId, "antigravity");
+    const waiting = check([reserved, ...agyFull]);
+    assert.equal(waiting.primary, null);
+    assert.equal(waiting.resetAt, new Date(weekEnd - 12 * hour).toISOString());
+    // A re-review stays with its first reviewer until that provider is full.
+    assert.equal(check([reserved, ...agyReadings], "claudeAgent").primary?.instanceId, "claudeAgent");
+    assert.equal(
+      check([claude({ usedPercent: 100 }), ...agyReadings], "claudeAgent").primary?.instanceId,
+      "antigravity",
+    );
+    // The 5-hour window has no reserve.
+    assert.equal(claude({ usedPercent: 50 }, undefined, 97).reserved, undefined);
+
+    // An expiring reset, or the week's end, lifts the limit and puts the pool first.
+    for (const reading of [
+      claude({ usedPercent: 95 }, { items: [banked] }),
+      // An aged answer still counts while the latest read fails.
+      claude({ usedPercent: 95 }, { items: [banked], problem: "HTTP 429" }),
+      claude({ usedPercent: 95, resetAt: nowMs + 11 * hour }),
+    ]) {
+      assert.equal(check([reading, ...agyReadings]).primary?.instanceId, "claudeAgent");
+    }
+    // With both, the reset is the tighter loss.
+    const gemini: ProviderUsageReading = { ...agyReadings[0]!, prefer: "week_ends_soon", preferUntilMs: nowMs + hour };
+    assert.equal(
+      check([claude({ usedPercent: 40 }, { items: [banked] }), gemini]).primary?.instanceId,
+      "claudeAgent",
+    );
+
+    // Resets that would not refill the week in time, or could not be read, lift nothing.
+    for (const resets of [
+      { items: [] },
+      { problem: "HTTP 429" },
+      { items: [{ ...banked, expiresAt: nowMs + 8 * day }] },
+      { items: [{ ...banked, expiresAt: nowMs - hour }] },
+      { items: [{ ...banked, expiresAt: undefined }] },
+      { items: [{ ...banked, givesBackWeekly: true }] },
+      { items: [{ ...banked, clears: ["five_hour"] }] },
+      { items: [{ ...banked, paused: true }] },
+    ]) {
+      const reading = claude({ usedPercent: 92 }, resets);
+      assert.equal(reading.reserved, true, JSON.stringify(resets));
+      assert.equal(reading.prefer, undefined, JSON.stringify(resets));
+    }
+
+    // Of two pools with an expiring reset, the one that expires sooner goes first.
+    const laterReset: ProviderUsageReading = {
+      ...agyReadings[0]!,
+      prefer: "expiring_reset",
+      preferUntilMs: nowMs + 3 * day,
+    };
+    const claudeReset = claude({ usedPercent: 60 }, { items: [banked] });
+    assert.equal(check([laterReset, claudeReset]).primary?.instanceId, "claudeAgent");
+
+    // One account over its weekly limit does not close a pool with another open one.
+    const accounts = (...weekly: number[]) =>
+      parseAiUsageSnapshot(
+        JSON.stringify({
+          generatedAt: nowMs,
+          providers: [
+            {
+              id: "anthropic",
+              auth: "ok",
+              accounts: weekly.map((usedPercent) => ({
+                windows: [{ id: "seven_day", kind: "weekly", usedPercent, resetAt: weekEnd }],
+              })),
+            },
+          ],
+        }),
+        nowMs,
+        "anthropic",
+      )!;
+    assert.equal(accounts(92, 20).reserved, undefined);
+    assert.equal(accounts(92, 100).reserved, true);
+
+    // agy: only the weekly bucket has a reserve.
+    const agy = (fiveHour: number, weekly: number) =>
+      parseAgyUsageJson(
+        JSON.stringify({
+          command: {
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    { id: "gemini-weekly", window: "weekly", remaining_fraction: 1 - weekly / 100 },
+                    { id: "gemini-5h", window: "5h", remaining_fraction: 1 - fiveHour / 100 },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+        nowMs,
+      );
+    assert.equal(agy(95, 20).reserved, undefined);
+    assert.equal(agy(20, 95).reserved, true);
+
+    // Full with a reset to spend: check again within minutes, not at the week's end.
+    const aboutToReset = check([claude({ usedPercent: 100 }, { items: [banked] }), ...agyFull]);
+    assert.equal(aboutToReset.waitMs, 15 * 60_000);
   });
 
   it("extracts blocking window reset times and schedules quota sleeps across 5-hour resets", () => {
@@ -3333,7 +3479,7 @@ describe("t3 workflows routing & usage caps", () => {
         readonly readings: ReadonlyArray<ProviderUsageReading>;
       } = {
         primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
-        fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+        fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
         readings: [],
       };
 
@@ -3387,7 +3533,7 @@ describe("t3 workflows routing & usage caps", () => {
 
       // agy's Claude models draw on their own quota pool, so their threads are tagged apart from Gemini's.
       nextRoute = {
-        primary: { instanceId: "antigravity", model: "claude-opus-5-5" },
+        primary: { instanceId: "antigravity", model: "claude-opus-5-5-high" },
         fallback: null,
         readings: [],
       };
@@ -3398,7 +3544,7 @@ describe("t3 workflows routing & usage caps", () => {
 
       // 2. Short timeouts clamp `quiet <= timeout / 4` across Effect duration units so 2 correction retries still fit.
       nextRoute = {
-        primary: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+        primary: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
         fallback: null,
         readings: [],
       };
@@ -4446,7 +4592,7 @@ describe("t3 workflows writable worktree provisioning", () => {
           { primary: null, fallback: null, readings: [], waitMs: 5 * 60_000 },
           {
             primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
-            fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+            fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
             readings: [],
           },
         ];
@@ -4590,7 +4736,7 @@ describe("t3 workflows writable worktree provisioning", () => {
             fallback: null,
             readings: [],
           },
-          ...Array.from({ length: 200 }, () => ({
+          ...Array.from({ length: MAX_QUOTA_WAIT_ROUNDS }, () => ({
             primary: null,
             fallback: null,
             readings: [],
@@ -4672,7 +4818,7 @@ describe("t3 workflows writable worktree provisioning", () => {
         routeQueue = [
           {
             primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
-            fallback: { instanceId: "antigravity", model: "gemini-4-carbon-high" },
+            fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
             readings: [],
           },
         ];
@@ -7769,7 +7915,7 @@ describe("t3 workflows detached PR head review worktrees", () => {
                   }
                   if (name.endsWith("-route")) {
                     return Eff.succeed({
-                      primary: { instanceId: "antigravity", model: "gemini-4-neon-high" },
+                      primary: { instanceId: "antigravity", model: "gemini-4-neon-xhigh" },
                       fallback: null,
                       readings: [],
                     });
