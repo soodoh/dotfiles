@@ -2360,6 +2360,24 @@ describe("t3 workflow prompt skill references", () => {
     comments: [],
   };
 
+  const pr = {
+    number: 177,
+    title: "feat",
+    body: "",
+    url: "https://github.com/soodoh/openbudget/pull/177",
+    state: "OPEN",
+    isDraft: false,
+    author: "soodoh",
+    isCrossRepository: false,
+    headRefName: "t3/x",
+    headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+    baseRefName: "main",
+    mergeable: "MERGEABLE",
+    updatedAt: "2026-12-14T00:00:00Z",
+    labels: [],
+  };
+  const lineWith = (brief: string, text: string) => brief.split("\n").find((line) => line.includes(text));
+
   // `tdd` waits for the user to confirm test seams, and an unattended implement run has none (#567).
   it("tells the implement agent how to choose test seams without a user", () => {
     for (const policy of MANAGED_REPOS) {
@@ -2373,23 +2391,6 @@ describe("t3 workflow prompt skill references", () => {
 
   // On a loaded host a different unrelated test fails each full run, so demanding a green one loops (#606).
   it("lets implement and fix agents settle an unrelated full-run failure by rerunning the failed files", () => {
-    const pr = {
-      number: 611,
-      title: "feat",
-      body: "",
-      url: "https://github.com/soodoh/openbudget/pull/611",
-      state: "OPEN",
-      isDraft: false,
-      author: "soodoh",
-      isCrossRepository: false,
-      headRefName: "t3/x",
-      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
-      baseRefName: "main",
-      mergeable: "MERGEABLE",
-      updatedAt: "2026-12-22T00:00:00Z",
-      labels: [],
-    };
-    const lineWith = (brief: string, text: string) => brief.split("\n").find((line) => line.includes(text));
     for (const policy of MANAGED_REPOS) {
       const briefs = [
         buildImplementBrief(policy, issue),
@@ -2418,23 +2419,37 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Triage and review worktrees are not installed, and the main checkout can hold another version (#622).
+  it("tells only triage and review agents how to read a dependency's source without installing", () => {
+    const noteIn = (brief: string) => lineWith(brief, "npm pack");
+    for (const policy of MANAGED_REPOS) {
+      const review = buildReviewBrief(policy, pr, [], "", false);
+      const notes = new Set([noteIn(buildTriageBrief(policy, issue, true)), noteIn(review)]);
+      assert.equal(notes.size, 1, policy.id);
+      const [note] = notes;
+      for (const part of [
+        /exact version from the lockfile/,
+        /temp directory outside the worktree.*`npm pack <name>@<version> --ignore-scripts`/,
+        /public registry.*not Git, URL,? or file dependencies/,
+        /main checkout's `node_modules`.*different version/,
+        /reading source only: do not install the package or run/,
+      ]) {
+        assert.match(note ?? "", part, policy.id);
+      }
+      assert.match(review, /Do NOT install packages or execute PR code/, policy.id);
+
+      // Implement and fix worktrees are installed.
+      const installed = [
+        buildImplementBrief(policy, issue),
+        ...(["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+          buildFixBrief(policy, pr, trigger, "details"),
+        ),
+      ];
+      for (const brief of installed) assert.equal(noteIn(brief), undefined, policy.id);
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
-    const pr = {
-      number: 177,
-      title: "feat",
-      body: "",
-      url: "https://github.com/soodoh/openbudget/pull/177",
-      state: "OPEN",
-      isDraft: false,
-      author: "soodoh",
-      isCrossRepository: false,
-      headRefName: "t3/x",
-      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
-      baseRefName: "main",
-      mergeable: "MERGEABLE",
-      updatedAt: "2026-12-14T00:00:00Z",
-      labels: [],
-    };
     const briefs = [
       buildTriageBrief(policy, issue, true),
       buildToTicketsPlanBrief(policy, issue),
@@ -4047,8 +4062,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 16);
-      assert.equal(mod.default.length, 16);
+      assert.equal(registered.length, 17);
+      assert.equal(mod.default.length, 17);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4056,6 +4071,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4072,8 +4088,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 16);
-      assert.ok([1, 2, 3, 4, 5, 6, 7].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 17);
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -9249,12 +9265,18 @@ describe("t3 workflows PR review convergence and budgets", () => {
       return tip;
     };
     const contains = (head: string, sha: string) => git("merge-base", head, sha) === sha;
-    // Someone adds a commit to the PR's branch.
-    const pushToPr = (file: string) => {
+    // Someone adds a commit to the PR's branch, or with `amend` puts the change into its last commit.
+    const pushToPr = (file: string, amend = false) => {
       git("fetch", "-q", "origin", "t3/issue-1-work");
       git("checkout", "-q", "-B", "t3/issue-1-work", "FETCH_HEAD");
-      const head = commit(file);
-      git("push", "-q", "origin", "HEAD:refs/heads/t3/issue-1-work", "HEAD:refs/pull/650/head");
+      const parents = git("log", "-1", "--format=%P");
+      let head = commit(file);
+      if (amend) {
+        const tree = git("rev-parse", "HEAD^{tree}");
+        head = git("commit-tree", tree, ...parents.split(" ").flatMap((p) => ["-p", p]), "-m", "Merge main");
+        git("reset", "-q", "--hard", head);
+      }
+      git("push", "-q", "-f", "origin", "HEAD:refs/heads/t3/issue-1-work", "HEAD:refs/pull/650/head");
       const state = readGh();
       state.prs!["650"]!.headRefOid = head;
       writeGh(state);
@@ -11042,7 +11064,9 @@ describe("t3 workflows PR review convergence and budgets", () => {
      * anything else) while the review runs, as the run gets its turn to merge, or while an ask is open.
      */
     const drive = async (scenario: {
-      readonly version?: 4 | 5;
+      readonly version?: 4 | 5 | 7;
+      /** What the PR makes of `feature.txt`. */
+      readonly prContent?: string;
       readonly verdict?: "pass" | "human";
       readonly before?: (repo: Repo) => void;
       readonly duringReview?: (repo: Repo) => void;
@@ -11110,7 +11134,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         async ({ readGh, writeGh, runWorkflow }) => {
           repo = prRepo(readGh, writeGh);
           scenario.before?.(repo);
-          repo.publishPrHead();
+          repo.publishPrHead(scenario.prContent);
           const journal = new Map<string, unknown>();
           const start = () =>
             runWorkflow(
@@ -11298,6 +11322,53 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.equal(run.outcome, "completed");
       assert.deepEqual(run.agents, ["review-1", "review-2"]);
       assert.deepEqual(run.mergedHeads, [pushed]);
+    });
+
+    describe("when main changed lines next to the PR's own", () => {
+      const lines = (changes: Record<number, string>) =>
+        Array.from({ length: 9 }, (_, i) => `${changes[i + 1] ?? `line ${i + 1}`}\n`).join("");
+      const nearby = {
+        prContent: lines({ 6: "from the PR" }),
+        before: (repo: Repo) => void repo.advanceMain("feature.txt", lines({})),
+        // Two lines above the PR's change, so git merges both but the PR's diff shows new context.
+        onMergeTurn: (repo: Repo, turn: number) => {
+          if (turn === 1) repo.advanceMain("feature.txt", lines({ 4: "from main" }));
+        },
+      };
+
+      it("merges the updated branch in the same turn, without another review", async () => {
+        let turns = 0;
+        const run = await drive({
+          ...nearby,
+          onMergeTurn: (repo, turn) => {
+            turns = turn;
+            nearby.onMergeTurn(repo, turn);
+          },
+        });
+        assert.equal(run.outcome, "completed");
+        assert.equal(turns, 1);
+        assert.deepEqual(run.agents, ["review-1"]);
+        assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+
+        // A run journaled on version 7 replays the review it gave the turn up for.
+        const before = await drive({ ...nearby, version: 7 });
+        assert.deepEqual(before.agents, ["review-1", "review-2"]);
+      });
+
+      for (const [change, amend] of [["a commit on top of the update", false], ["an edit inside the merge commit", true]] as const) {
+        it(`still reviews ${change}`, async () => {
+          let pushed = "";
+          const run = await drive({
+            ...nearby,
+            onChecks: (repo, head) => {
+              if (head === 2) pushed = repo.pushToPr("src/unreviewed.ts", amend);
+            },
+          });
+          assert.equal(run.outcome, "completed");
+          assert.deepEqual(run.agents, ["review-1", "review-2"]);
+          assert.deepEqual(run.mergedHeads, [pushed]);
+        });
+      }
     });
 
     it("checks the base again when the operator retries a refused merge", async () => {
