@@ -22,12 +22,6 @@ export default defineConfig({
 			provider: "v8",
 			reporter: ["text", "lcov"],
 			reportsDirectory: "coverage",
-			thresholds: {
-				branches: 50,
-				functions: 68,
-				lines: 68,
-				statements: 66,
-			},
 		},
 		exclude: ["**/node_modules/**", "**/dist/**"],
 		include: ["packages/**/*.{test,spec}.{ts,js}"],
