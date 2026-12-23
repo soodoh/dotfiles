@@ -2767,12 +2767,12 @@ describe("t3 workflows routing & usage caps", () => {
     const available = { primary: model, fallback: null, readings: [] };
     const gib = 1024 ** 3;
 
-    const held = holdRouteOnLowDisk(available, 2 * gib);
+    const held = holdRouteOnLowDisk(available, 29 * gib);
     assert.equal(held.primary, null);
     assert.ok((held.waitMs ?? 0) > 0);
-    assert.match(held.waitReason ?? "", /2\.0 GB free/);
+    assert.match(held.waitReason ?? "", /29\.0 GB free/);
 
-    assert.equal(holdRouteOnLowDisk(available, 50 * gib), available);
+    assert.equal(holdRouteOnLowDisk(available, 30 * gib), available);
     // A disk that can't be read must not stop all work.
     assert.equal(holdRouteOnLowDisk(available, null), available);
     // A quota wait keeps its own reason and reset time.
