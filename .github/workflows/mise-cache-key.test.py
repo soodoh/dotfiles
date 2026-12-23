@@ -7,6 +7,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -819,7 +820,7 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                 for path in (tool, manifest, rust, proxy):
                     self.assertEqual(path.read_text(), "cached")
 
-    def test_macos_is_skipped_only_for_linux_only_pull_requests(self) -> None:
+    def test_macos_is_skipped_only_without_mac_specific_changes(self) -> None:
         # GitHub accepts skipped required jobs as passing, so a wrong skip lets an
         # unvalidated macOS change merge. ubuntu, the other required check, never skips.
         jobs = self.workflow["jobs"]
@@ -836,24 +837,26 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
         # another branch must not skip.
         self.assertEqual(scope["if"], "github.base_ref == 'main'")
 
+        # A listed path that has moved would silently stop triggering macOS.
+        listed = re.search(r"macos_paths=\(\n(.*?)\n\)", scope["run"], re.DOTALL)
+        for path in shlex.split(listed[1], comments=True):
+            with self.subTest(path=path):
+                self.assertTrue(
+                    subprocess.check_output(
+                        ("git", "ls-files", "--", path), cwd=ROOT, text=True, timeout=10
+                    )
+                )
+
         workflow = "dotfiles/personal/t3/workflows/_lib/github.ts"
         helper = "dotfiles/macos/helper.swift"
         for name, changes, skipped in (
-            ("workflow", {workflow: "new"}, True),
-            (
-                "workflow, its tests and test-slot",
-                {
-                    workflow: "new",
-                    "dotfiles/personal/t3/workflows.test.ts": "new",
-                    "dotfiles/personal/t3/test-slot.sh": "new",
-                },
-                True,
-            ),
-            ("T3 app settings", {"dotfiles/personal/t3/settings.json": "new"}, False),
-            ("workflow and macOS", {workflow: "new", helper: "new"}, False),
+            ("T3 workflow", {workflow: "new"}, True),
+            ("shared tool update", {"mise.toml": "new", "mise.lock": "new"}, True),
+            ("macOS file", {helper: "new"}, False),
+            ("T3 workflow and macOS file", {workflow: "new", helper: "new"}, False),
+            ("CI cache script", {".github/workflows/mise-cache-key.py": "new"}, False),
             # Reported as a rename, only the workflow path would show.
             ("macOS file moved", {helper: None, f"{workflow}.moved": "base\n" * 9}, False),
-            ("nothing", {}, False),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -890,9 +893,10 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                     if content is None:
                         (repo / path).unlink()
                     else:
+                        (repo / path).parent.mkdir(parents=True, exist_ok=True)
                         (repo / path).write_text(content)
                 run("git", "add", "-A")
-                run("git", "commit", "-qm", "pr", "--allow-empty")
+                run("git", "commit", "-qm", "pr")
                 run("git", "switch", "-q", "main")
                 run("git", "merge", "-q", "--no-ff", "-m", "merge", "pr")
                 run("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", scope["run"])
