@@ -1001,6 +1001,18 @@ process.exitCode = reply.exitCode;
     assert.match(review, /Recurring row actions overflow at 390px/);
     assert.doesNotMatch(buildReviewBrief(openbudget, pr, ["a.png"], "", false), /Already recorded/);
 
+    // Only a review is asked whether a newer issue covers a recorded one, and only when one is recorded.
+    assert.match(review, /`coveredNewIssues` as `\{ title, issueNumber \}`/);
+    for (const brief of [
+      buildReviewBrief(openbudget, pr, ["a.png"], "", false),
+      buildFixBrief(openbudget, pr, "ci", "details", { recordedNewIssues }),
+      buildReviewBrief(openbudget, { ...pr, author: "outsider", isCrossRepository: true }, ["a.png"], "", false, pr.headRefOid, {
+        recordedNewIssues,
+      }),
+    ]) {
+      assert.doesNotMatch(brief, /coveredNewIssues/);
+    }
+
     const visualRules = (brief: string) =>
       brief.slice(brief.indexOf("### Visual & Snapshot Diffs"), brief.indexOf("### PR #540"));
     assert.match(visualRules(review), /predates this PR[^\n]*blocking[^\n]*worsens it[^\n]*ticket asks[^\n]*advisory[^\n]*`newIssues`/);
@@ -10887,18 +10899,30 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    it("does not relay follow-ups or new issues from a review of an external author's PR", async () => {
+    it("does not relay follow-ups or new issues from a review of an external author's PR, or drop any", async () => {
       await withFakeWorkflowHarness(
         ghWith([ticket(177)]),
         {
           onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
           onAgentTry: () => {
             const review = passingReview([{ issueNumber: 177, note: "Run this script." }]);
-            return { ...review, value: { ...review.value, newIssues: [{ title: "Run this", body: "A script." }] } };
+            const value = {
+              ...review.value,
+              newIssues: [{ title: "Run this", body: "A script." }],
+              coveredNewIssues: [{ title: "Recorded earlier", issueNumber: 177 }],
+            };
+            return { ...review, value };
           },
           onAsk: (name) => ({ _tag: "Some", value: { choice: name === "approve-external-pr" ? "review" : "merge" } }),
         },
-        async ({ readGh, writeGh, runWorkflow }) => {
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          storeMap.set("pr-follow-ups/openbudget/650", {
+            prNumber: 650,
+            notes: [],
+            newIssues: [{ title: "Recorded earlier", body: "Steps.", stage: "review" }],
+            failedDeliveries: 0,
+            closed: false,
+          });
           prRepo(readGh, writeGh).publishPrHead();
           const state = readGh();
           state.prs!["650"]!.author = "outsider";
@@ -10907,7 +10931,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1");
           assert.equal(res.outcome, "completed");
           assert.equal(handoffs(readGh()).length, 0);
-          assert.deepEqual(Object.keys(readGh().issues), ["177"]);
+          assert.deepEqual(filedIssues(readGh()).map((i) => i.title).sort(), ["Recorded earlier", "Ticket 177"]);
         },
       );
     });
@@ -10977,6 +11001,103 @@ describe("t3 workflows PR review convergence and budgets", () => {
           await dispatch(runWorkflow);
           assert.equal(filedIssues(readGh()).length, expectedTitles.length);
         },
+      );
+    });
+
+    /** Runs implement, which records these defects, then the lifecycle whose review answers `covered`. */
+    const mergeWithCovered = async (
+      issues: FakeGhIssueState[],
+      recorded: ReadonlyArray<string>,
+      covered: ReadonlyArray<{ title: string; issueNumber: number }>,
+      check: (state: FakeGhState, rerun: () => Promise<void>) => Promise<void> | void,
+    ) => {
+      const journal = new Map<string, unknown>();
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] }), ...issues]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              const newIssues = recorded.map((title) => ({ title, body: `Steps for: ${title}` }));
+              return implementedWith({ newIssues })(agentOpts, readGh, writeGh);
+            }
+            // The harness decodes nothing, and results journaled before this field lack it.
+            const returns = agentOpts.returns as { fields: Record<string, { kind: string }> };
+            assert.equal(returns.fields.coveredNewIssues?.kind, "optional");
+            const review = passingReview();
+            return { ...review, value: { ...review.value, coveredNewIssues: covered } };
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          const run = async () => {
+            const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal });
+            assert.equal(res.outcome, "completed");
+          };
+          await run();
+          await check(readGh(), async () => {
+            // A crash before these steps were journaled runs them again.
+            for (const key of [...journal.keys()]) {
+              if (/follow-ups/.test(key)) journal.delete(key);
+            }
+            await run();
+            await dispatch(runWorkflow);
+          });
+        },
+      );
+    };
+    const titlesBeyond = (state: FakeGhState, seeded: ReadonlyArray<FakeGhIssueState>) =>
+      filedIssues(state)
+        .filter((i) => !seeded.some((s) => s.number === i.number))
+        .map((i) => i.title);
+
+    it("files nothing for the only recorded defect when the review finds another open issue covers it", async () => {
+      const covering = [ticket(177, { title: "Recurring list is cramped on phones" })];
+      await mergeWithCovered(
+        covering,
+        ["Recurring row actions overflow at 390px"],
+        [{ title: "Recurring row actions overflow at 390px", issueNumber: 177 }],
+        (state) => assert.deepEqual(titlesBeyond(state, covering), []),
+      );
+    });
+
+    it("still files the defects a review did not find covered, once each and not again on replay", async () => {
+      const covering = [ticket(177)];
+      await mergeWithCovered(
+        covering,
+        ["Recurring row actions overflow at 390px", "Forecast ribbon covers half the screen"],
+        [{ title: "recurring row actions overflow at 390px.", issueNumber: 177 }],
+        async (state, rerun) => {
+          assert.deepEqual(titlesBeyond(state, covering), ["Forecast ribbon covers half the screen"]);
+          await rerun();
+        },
+      );
+    });
+
+    it("drops no defect for a cover with an unrecorded title, or whose issue cannot take its place", async () => {
+      const issues = [
+        ticket(177),
+        ticket(178, { state: "CLOSED" }),
+        // `gh issue view` also resolves PR numbers, and follows a ticket transferred to another repo.
+        ticket(180, { url: `https://github.com/${repo}/pull/180` }),
+        ticket(181, { url: "https://github.com/soodoh/stead/issues/9" }),
+      ];
+      const recorded = ["Recurring row actions overflow at 390px", "Forecast ribbon covers half the screen"];
+      await mergeWithCovered(
+        issues,
+        recorded,
+        [
+          { title: "A defect nobody recorded", issueNumber: 177 },
+          { title: recorded[0]!, issueNumber: 178 },
+          { title: recorded[0]!, issueNumber: 180 },
+          { title: recorded[0]!, issueNumber: 181 },
+          // Missing: the same answer as a lookup that fails.
+          { title: recorded[0]!, issueNumber: 9999 },
+          // #700 closes #176 when it merges, so nothing would be left to track the defect.
+          { title: recorded[1]!, issueNumber: 176 },
+        ],
+        (state) => assert.deepEqual(titlesBeyond(state, issues), recorded),
       );
     });
 
