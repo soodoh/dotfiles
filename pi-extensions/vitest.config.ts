@@ -4,7 +4,9 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
 	test: {
 		// Leave CPU for other checks on hosted runners, and for other agents on a shared host.
-		maxWorkers: process.env.CI ? 2 : Math.max(1, Math.min(availableParallelism() - 1, 6)),
+		maxWorkers: process.env.CI
+			? 2
+			: Math.max(1, Math.min(availableParallelism() - 1, 6)),
 		coverage: {
 			exclude: [
 				"**/*.test.*",
