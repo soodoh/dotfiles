@@ -1,4 +1,4 @@
-import { getRepoPolicy, isStrongTier, isTrustedIssueAuthor, WORKFLOW_LABELS } from "../config.ts";
+import { getRepoPolicy, isTrustedIssueAuthor, tierOfLabels, WORKFLOW_LABELS } from "../config.ts";
 import { FollowUpsSchema, NewIssuesSchema, saveFollowUps } from "../follow-ups.ts";
 import {
   addSubIssueAndBlockers,
@@ -236,7 +236,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
         claimWorkingLabel(policy.repo, issue.number, run.id),
       );
 
-      const tier = isStrongTier(issue.labels) ? "strong" : "standard";
+      const tier = tierOfLabels(issue.labels);
 
       // Cap heavy work per repo and in total; see REPO_WORK_LIMIT.
       const implAttempt = yield* withCodingSlot(

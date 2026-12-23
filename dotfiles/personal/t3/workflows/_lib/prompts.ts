@@ -139,6 +139,9 @@ function buildRetroPremiseCheck(policy: RepoPolicy, issue: GhIssueSummary): stri
 Retro findings are inferred from run notes and can rest on a wrong premise. Before any role but \`needs-info\` or \`wontfix\`, list every file, config, and runtime artifact the finding depends on and verify each one exists in \`${policy.repo}\` (this worktree is its default branch, or use \`gh api repos/${policy.repo}/contents/<path>\`). If any is missing, for example a Docker Compose file or service config that lives outside this repo, return \`nextRole: "needs-info"\` and name each missing artifact in \`summary\`.`;
 }
 
+const SMALL_TIER_CRITERIA =
+  "the change is mechanical and confined to a file or two, the issue already says exactly what to do, and existing tests or checks would catch a mistake (for example a copy fix, a rename, or a config value). When unsure, return false";
+
 export function buildTriageBrief(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
@@ -159,6 +162,7 @@ ${trustNotice}
 - Check \`AGENTS.md\`, \`GLOSSARY.md\`, and \`docs/agents/\` if present.
 - Set \`isSpec: true\` if this issue is a multi-ticket specification that should go through \`to-tickets\` before implementation, or when one PR would clearly exceed the size target: ${TICKET_SIZE_TARGET}.
 - Set \`needsStrongModel: true\` if the work is cross-cutting, architectural, or spans many modules.
+- Set \`fitsSmallModel: true\` only if ${SMALL_TIER_CRITERIA}.
 - If the issue is blocked by an existing open issue, include its number in \`blockerIssueNumbers\`.
 - Do NOT mutate GitHub labels or post comments yourself—return the structured output and the workflow will apply them deterministically.
 
@@ -196,6 +200,7 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Identify logical dependencies and shared-file/one-way-decision chains; express dependencies between this spec's tickets using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles.
 - To make a ticket wait on an issue that already exists in \`${policy.repo}\` (for example a ticket created from an upstream spec that was already split), put its number in \`blockedBy\` as \`"#N"\` next to the draft IDs (e.g. \`blockedBy: ["T1", "#173"]\`). Only name issues you have verified are OPEN, never this spec (#${issue.number}), and do not list such cross-spec dependencies only in \`summary\`: the workflow wires a \`#N\` entry as a real blocker and ignores one that is closed or not an issue. Verify with \`gh issue view N -R ${policy.repo}\`.
 - Mark complex architectural tickets with \`strongTier: true\`.
+- Mark a ticket with \`smallTier: true\` only if ${SMALL_TIER_CRITERIA}.
 - Size each ticket to a soft target: ${TICKET_SIZE_TARGET}. Split a slice that would clearly exceed it, and give each ticket an \`estimatedAddedLines\` estimate on that basis.
 - Set \`schemaMigration: true\` on every ticket that adds a database schema migration. The workflow chains those tickets in plan order with \`blockedBy\`, so their migrations land one at a time.
 - Do NOT append a \`Parent spec: #${issue.number}\` footer in ticket \`body\`; the workflow attaches it deterministically.${
@@ -245,8 +250,9 @@ ${compareList}
 - If a snapshot/screenshot diff is unintentional or shows a defect, fix the code instead of re-baselining.`;
 }
 
-const TEST_SLOT_NOTE =
-  "- Start every full test suite run through `test-slot.sh` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.";
+/** How implement and fix agents run full test suites, and what a failure in one means. */
+const TEST_SLOT_NOTE = `- Start every full test suite run through \`test-slot.sh\` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
+- When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
 export function buildImplementBrief(
   policy: RepoPolicy,
@@ -885,7 +891,7 @@ const REVIEW_FIX_SECTION = `
 - Fix every blocking finding with the smallest change inside this PR's scope. Advisory findings are optional: fix one only when it is trivial and in scope.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
-- Run every verification check above and make sure each one passes before you commit. Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
+- Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
 
 /**
  * Whether fix rounds may correct a PR's description. With a linked issue the issue is the spec;
@@ -927,7 +933,7 @@ function buildRenovateFixSection(pr: GhPrSummary): string {
 ### Renovate Dependency Update
 - Adopt the new version correctly: make whatever code, config, schema, or migration changes it needs (including for removed or renamed APIs), and regenerate lockfiles with the repo's package manager. Read the release notes or changelog for the bumped versions when the cause is not obvious.
 - Keep the version bump. Never downgrade, pin back, revert, or exclude the update to dodge a break. If adopting it needs a human decision, return \`needs_info\` with the question.
-- Installing the bumped packages and running the verification checks is expected here: Renovate's \`minimumReleaseAge\` cooldown is the supply-chain mitigation. Every check must pass before you commit.
+- Installing the bumped packages and running the verification checks is expected here: Renovate's \`minimumReleaseAge\` cooldown is the supply-chain mitigation. Every check must pass before you commit, counting the rerun rule above.
 - Renovate stops rebasing a branch once someone else commits to it, so this branch is now the workflow's to maintain: add commits on top and never rebase, amend, or squash Renovate's commits.`;
 }
 
