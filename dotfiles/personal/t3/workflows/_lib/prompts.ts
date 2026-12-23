@@ -164,6 +164,7 @@ ${trustNotice}
 - Set \`needsStrongModel: true\` if the work is cross-cutting, architectural, or spans many modules.
 - Set \`fitsSmallModel: true\` only if ${SMALL_TIER_CRITERIA}.
 - If the issue is blocked by an existing open issue, include its number in \`blockerIssueNumbers\`.
+- The implement stage cannot push. When a criterion needs a live CI run, a deploy or a merge, give the closest local check in \`summary\` as the criterion that replaces it, and name the live check as a post-merge check that does not block the PR.
 - Do NOT mutate GitHub labels or post comments yourself—return the structured output and the workflow will apply them deterministically.
 
 ### Duplicate check (required before \`ready-for-agent\`)
@@ -1095,6 +1096,7 @@ ${readSkill(policy, "retro")}, plus the \`writing-for-agents\` skill, to synthes
 - Classify each finding as:
   - \`project_issue\`: deterministic check gap, flaky/slow check, missing \`AGENTS.md\` pointer, or recurring environment friction in \`${policy.repo}\`.
   - \`dotfiles_improvement\`: shared T3 workflow, prompt, routing, or skill improvement belonging in \`soodoh/dotfiles\`. Cite the existing \`soodoh/dotfiles\` paths it changes; infrastructure that lives elsewhere (for example a home-lab compose file) is not a \`dotfiles_improvement\`.
+- Write acceptance criteria that an agent can check in a local worktree, without pushing. Put anything that needs a live CI run, a deploy or a merge under a separate \`Post-merge check\` heading.
 - Do NOT duplicate these already-open \`retro\` issues:
 ${openRetroIssueTitles.map((t) => `  - ${t}`).join("\n") || "  (none)"}
 - Do NOT re-suggest these recently dismissed/closed proposals (30-day cooldown):
