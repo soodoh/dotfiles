@@ -327,6 +327,26 @@ export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
 const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 /** Separate from the owner-comment budget, so neither crowds out the other. */
 const MAX_HANDOFF_COMMENTS_CHARS = 12_000;
+/** An issue the PR only refers to is background, and it can be a spec of 100,000 characters. */
+export const MAX_REFERENCED_ISSUE_CHARS = 10_000;
+/** T3 refuses to start a thread whose first message is over 120,000 characters; this leaves it a margin. */
+export const MAX_BRIEF_CHARS = 110_000;
+
+/**
+ * Builds a brief around the linked issues' text, cut from its end when the brief would be too long for
+ * T3 to accept. The issues the PR closes come first in that text, so background goes before the contract.
+ */
+function fitIssueContext(
+  policy: RepoPolicy,
+  issueContext: string,
+  build: (issueContext: string) => string,
+): string {
+  const brief = build(issueContext);
+  const excess = brief.length - MAX_BRIEF_CHARS;
+  if (excess <= 0 || issueContext === "") return brief;
+  const notice = `\n\n...[cut to fit this brief; run \`gh issue view <N> -R ${policy.repo} --comments\` for the full text of a linked issue]`;
+  return build(`${issueContext.slice(0, Math.max(0, issueContext.length - excess - notice.length))}${notice}`);
+}
 
 export const WORKFLOW_COMMENT_PREFIXES = {
   implementFailed: "Automated implementation failed and needs human attention:",
@@ -574,7 +594,14 @@ export function formatLinkedIssueContext(
 ): string {
   const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
   const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
-  return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
+  const context = `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
+  return options?.referenced
+    ? truncateMiddleWithNotice(
+        context,
+        MAX_REFERENCED_ISSUE_CHARS,
+        `gh issue view ${issue.number} -R ${policy.repo} --comments`,
+      )
+    : context;
 }
 
 /** A parent spec as a standalone document: body and trusted comments, oldest first. */
@@ -835,6 +862,20 @@ export function buildReviewBrief(
   headSha: string = pr.headRefOid,
   extras: ReviewBriefExtras = {},
 ): string {
+  return fitIssueContext(policy, linkedIssueContext, (context) =>
+    renderReviewBrief(policy, pr, changedFiles, context, isRenovate, headSha, extras),
+  );
+}
+
+function renderReviewBrief(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+  changedFiles: ReadonlyArray<string>,
+  linkedIssueContext: string,
+  isRenovate: boolean,
+  headSha: string,
+  extras: ReviewBriefExtras,
+): string {
   const resolvedHeadSha = headSha || pr.headRefOid;
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
@@ -1000,19 +1041,35 @@ export function formatOwnerPrComments(
   );
 }
 
+type FixTrigger = "ci" | "review" | "conflict" | "owner";
+
+interface FixBriefContext {
+  /** `formatLinkedIssueContext` output for the PR's linked issues. */
+  readonly linkedIssueContext?: string;
+  /** `formatOwnerPrComments` output. */
+  readonly ownerPrComments?: string;
+  /** `listRecordedNewIssues` output. */
+  readonly recordedNewIssues?: ReadonlyArray<string>;
+}
+
 export function buildFixBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
-  trigger: "ci" | "review" | "conflict" | "owner",
+  trigger: FixTrigger,
   details: string,
-  context: {
-    /** `formatLinkedIssueContext` output for the PR's linked issues. */
-    readonly linkedIssueContext?: string;
-    /** `formatOwnerPrComments` output. */
-    readonly ownerPrComments?: string;
-    /** `listRecordedNewIssues` output. */
-    readonly recordedNewIssues?: ReadonlyArray<string>;
-  } = {},
+  context: FixBriefContext = {},
+): string {
+  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) =>
+    renderFixBrief(policy, pr, trigger, details, { ...context, linkedIssueContext }),
+  );
+}
+
+function renderFixBrief(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+  trigger: FixTrigger,
+  details: string,
+  context: FixBriefContext,
 ): string {
   const checks =
     policy.verificationChecks.length > 0
