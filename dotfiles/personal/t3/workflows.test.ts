@@ -1062,6 +1062,92 @@ process.exitCode = reply.exitCode;
     assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md"]), /ffprobe|ffmpeg/);
   });
 
+  const hasFfmpeg = spawnSync("sh", ["-c", "command -v ffmpeg && command -v ffprobe"]).status === 0;
+
+  it("gives reviewers PNG commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
+    const pr = {
+      number: 599,
+      title: "feat: refresh baselines",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/599",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/599",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "release",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-22T00:00:00Z",
+      labels: [],
+    };
+    const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["shots/a.png"], "", false);
+    const blocks = [...brief.matchAll(/```sh\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    const compare = blocks.find((b) => b.includes("bbox"))!;
+    const crop = blocks.find((b) => b.includes("-vf crop="))!;
+
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "png-brief-"));
+    const run = (script: string) => execFileSync("bash", ["-c", script], {
+        cwd: repo,
+        encoding: "utf8",
+        stdio: "pipe",
+        env: { ...process.env, TMPDIR: repo }, // the commands' `mktemp -d` output goes with the repo
+      });
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
+    // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
+    const writePng = (name: string, edits: ReadonlyArray<[x: number, y: number, channel: number]> = [], height = 48, level = 6) => {
+      const pixels = Buffer.alloc(64 * height * 4, 100);
+      for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
+      execFileSync(
+        "ffmpeg",
+        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
+          "-compression_level", String(level), path.join(repo, name)],
+        { input: pixels },
+      );
+    };
+    try {
+      const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
+      for (const name of names) writePng(name);
+      fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-qm", "base");
+      git("update-ref", "refs/remotes/origin/release", "HEAD");
+      writePng("red.png", [[7, 5, 0]]);
+      writePng("green.png", [[7, 5, 1]]);
+      writePng("blue.png", [[7, 5, 2]]);
+      writePng("alpha.png", [[7, 5, 3]]);
+      writePng("two spots.png", [[3, 1, 0], [60, 40, 2]]);
+      writePng("same.png", [], 48, 0); // new bytes, same pixels
+      writePng("taller.png", [], 50);
+      fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
+      fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
+      git("commit", "-qam", "head");
+
+      assert.deepEqual(run(compare).trim().split("\n").sort(), [
+        "alpha.png crop=1:1:7:5",
+        "blue.png crop=1:1:7:5",
+        "broken.png size 64x48 -> 0x0",
+        "green.png crop=1:1:7:5",
+        "pointer.png NOT COMPARED",
+        "red.png crop=1:1:7:5",
+        "same.png identical",
+        "taller.png size 64x48 -> 64x50",
+        "two spots.png crop=58:40:3:1",
+      ]);
+
+      // Odd offsets and sizes: the crop must be exactly the reported box.
+      const out = run(crop.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
+      const size = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", out], {
+        encoding: "utf8",
+      });
+      assert.equal(size.trim(), "58,40");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it("gives shell-less review sub-agents the PR-head diff and spec, adding lockfile changes only for Renovate PRs", () => {
     const pr = {
       number: 177,
