@@ -249,8 +249,9 @@ ${compareList}
 - If a snapshot/screenshot diff is unintentional or shows a defect, fix the code instead of re-baselining.`;
 }
 
-const TEST_SLOT_NOTE =
-  "- Start every full test suite run through `test-slot.sh` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.";
+/** How implement and fix agents run full test suites, and what a failure in one means. */
+const TEST_SLOT_NOTE = `- Start every full test suite run through \`test-slot.sh\` where it is shown above, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
+- When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
 export function buildImplementBrief(
   policy: RepoPolicy,
@@ -889,7 +890,7 @@ const REVIEW_FIX_SECTION = `
 - Fix every blocking finding with the smallest change inside this PR's scope. Advisory findings are optional: fix one only when it is trivial and in scope.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
-- Run every verification check above and make sure each one passes before you commit. Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.
+- Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.
 - Do not edit the PR title or description: they are the spec the review grades against.`;
 
 function buildRenovateFixSection(pr: GhPrSummary): string {
@@ -899,7 +900,7 @@ function buildRenovateFixSection(pr: GhPrSummary): string {
 ### Renovate Dependency Update
 - Adopt the new version correctly: make whatever code, config, schema, or migration changes it needs (including for removed or renamed APIs), and regenerate lockfiles with the repo's package manager. Read the release notes or changelog for the bumped versions when the cause is not obvious.
 - Keep the version bump. Never downgrade, pin back, revert, or exclude the update to dodge a break. If adopting it needs a human decision, return \`needs_info\` with the question.
-- Installing the bumped packages and running the verification checks is expected here: Renovate's \`minimumReleaseAge\` cooldown is the supply-chain mitigation. Every check must pass before you commit.
+- Installing the bumped packages and running the verification checks is expected here: Renovate's \`minimumReleaseAge\` cooldown is the supply-chain mitigation. Every check must pass before you commit, counting the rerun rule above.
 - Renovate stops rebasing a branch once someone else commits to it, so this branch is now the workflow's to maintain: add commits on top and never rebase, amend, or squash Renovate's commits.`;
 }
 
