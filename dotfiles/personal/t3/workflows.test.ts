@@ -2556,6 +2556,52 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Implementers saw their change outdate the glossary or an ADR and left it, so nobody owned the fix (#640).
+  it("tells implement and fix agents to correct a settled GLOSSARY.md or ADR statement, and to quote an unsettled one", () => {
+    const linked = { ...pr, body: "Closes #31" };
+    for (const policy of MANAGED_REPOS) {
+      const cases: Array<[brief: string, quoteIn: RegExp]> = [[buildImplementBrief(policy, issue), /`summary`/]];
+      for (const trigger of ["ci", "review", "conflict", "owner"] as const) {
+        cases.push([buildFixBrief(policy, linked, trigger, "details"), /`prBody`/]);
+        // Without a linked issue, or on a Renovate PR, the fix agent cannot edit the description.
+        for (const uneditable of [pr, { ...linked, author: "app/renovate" }]) {
+          const brief = buildFixBrief(policy, uneditable, trigger, "details");
+          assert.doesNotMatch(brief, /prBody/, policy.id);
+          cases.push([brief, /`runNotes`/]);
+        }
+      }
+      for (const [brief, quoteIn] of cases) {
+        const rule = lineWith(brief, "untrue or incomplete") ?? "";
+        for (const part of [
+          /`GLOSSARY\.md` or an ADR/,
+          /ticket or an owner decision already settles.*correct that statement in this PR/,
+          /reviewer assesses the risk/,
+          /Change only that statement/,
+          /nothing settles it, leave the document and quote the outdated line.*question for the owner/,
+          quoteIn,
+        ]) {
+          assert.match(rule, part, policy.id);
+        }
+      }
+      // The description section otherwise allows `prBody` only for false statements.
+      const fix = buildFixBrief(policy, linked, "ci", "details");
+      assert.match(lineWith(fix, "with that question added") ?? "", /return `prBody`/, policy.id);
+
+      for (const brief of [buildTriageBrief(policy, issue, true), buildRetroBrief(policy, [], [], [])]) {
+        assert.equal(lineWith(brief, "untrue or incomplete"), undefined, policy.id);
+      }
+    }
+  });
+
+  it("asks the reviewer for an advisory finding on an outdated GLOSSARY.md or ADR statement the PR does not mention", () => {
+    for (const policy of MANAGED_REPOS) {
+      const rule = lineWith(buildReviewBrief(policy, pr, [], "", false), "untrue or incomplete") ?? "";
+      for (const part of [/`GLOSSARY\.md` or an ADR/, /does not mention/, /advisory finding, not a blocking one/]) {
+        assert.match(rule, part, policy.id);
+      }
+    }
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
     const briefs = [
       buildTriageBrief(policy, issue, true),
