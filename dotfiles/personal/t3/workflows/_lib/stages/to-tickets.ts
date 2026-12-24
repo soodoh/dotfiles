@@ -19,7 +19,7 @@ import {
   listOpenIssues,
   loadMilestoneGateIndex,
   type MilestoneGateIndex,
-  resolveReviewWorktreesRoot,
+  planSpecFileFor,
   tryLoadMilestoneGateIndex,
   viewIssue,
   viewIssueWithComments,
@@ -524,7 +524,15 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       asks: {
         tickets: "Approve ticket breakdown",
       },
-      onEnd: clearWorkingLabelOnEnd,
+      onEnd: (payload, end) =>
+        Effect.gen(function* () {
+          const policy = getRepoPolicy(payload.repo);
+          if (policy) {
+            const specFile = planSpecFileFor(policy.projectPath, payload.issueNumber, end.id);
+            yield* Effect.sync(() => fs.rmSync(specFile, { force: true }));
+          }
+          yield* clearWorkingLabelOnEnd(payload, end);
+        }),
     },
     Effect.fn(function* (payload: IssueTargetPayload, run) {
       const policy = getRepoPolicy(payload.repo);
@@ -589,11 +597,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       );
 
       // Written outside a step, so a replay restores the file if it is gone.
-      const specFile = path.join(
-        resolveReviewWorktreesRoot(),
-        path.basename(policy.projectPath),
-        `plan-spec-${issue.number}.md`,
-      );
+      const specFile = planSpecFileFor(policy.projectPath, issue.number, run.id);
       const planBrief = yield* Effect.sync(() =>
         buildToTicketsPlanBrief(policy, issue, existingChildren, (document) => {
           fs.mkdirSync(path.dirname(specFile), { recursive: true });
@@ -626,8 +630,6 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           timeout: "30 minutes",
         }),
       );
-
-      yield* Effect.sync(() => fs.rmSync(specFile, { force: true }));
 
       if (draftAttempt.outcome === "failed") {
         yield* step(

@@ -246,9 +246,6 @@ export function buildToTicketsPlanBrief(
   existingChildren: ReadonlyArray<TicketRef> = [],
   writeSpec?: (document: string) => string,
 ): string {
-  const spec = `${issue.body || "(empty body)"}
-
-${formatIssueCommentSections(policy, issue, { mode: "spec" })}`;
   const build = (specSection: string) => `${UNATTENDED_PREAMBLE}
 
 ## Stage: To-Tickets Planning (${policy.repo}#${issue.number})
@@ -280,9 +277,9 @@ URL: ${issue.url}
 
 ${specSection}`;
 
-  const brief = build(spec);
+  const brief = build(formatSpecText(policy, issue));
   if (brief.length <= MAX_BRIEF_CHARS || !writeSpec) return brief;
-  const file = writeSpec(`# Spec #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${spec}\n`);
+  const file = writeSpec(formatSpecDocument(policy, issue, "Spec"));
   return build(
     `The spec is too long for this message, so \`${file}\` holds its body and trusted comments. Read the whole file before drafting, in parts if one read cannot take it all.`,
   );
@@ -678,10 +675,22 @@ export function formatLinkedIssueContext(
   );
 }
 
-/** A parent spec as a standalone document: body and trusted comments, oldest first. */
+/** A spec's body and trusted comments, oldest first. */
+function formatSpecText(policy: RepoPolicy, issue: GhIssueWithComments): string {
+  return `${issue.body || "(empty body)"}\n\n${formatIssueCommentSections(policy, issue, { mode: "spec" })}`;
+}
+
+function formatSpecDocument(
+  policy: RepoPolicy,
+  issue: GhIssueWithComments,
+  label: "Spec" | "Parent spec",
+): string {
+  return `# ${label} #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${formatSpecText(policy, issue)}\n`;
+}
+
+/** A parent spec as a standalone document. */
 export function formatParentSpec(policy: RepoPolicy, issue: GhIssueWithComments): string {
-  const header = `# Parent spec #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
-  return `${header}\n\n${formatIssueCommentSections(policy, issue, { mode: "spec" })}\n`;
+  return formatSpecDocument(policy, issue, "Parent spec");
 }
 
 export interface ReviewBriefExtras {

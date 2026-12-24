@@ -2857,6 +2857,12 @@ function reviewWorktreeRunToken(runId: string): string {
   return createHash("sha256").update(runId).digest("hex").slice(0, 12);
 }
 
+/** Holds a spec too long for a planning thread's first message. */
+export function planSpecFileFor(projectPath: string, issueNumber: number, runId: string): string {
+  const name = `plan-spec-${issueNumber}-${reviewWorktreeRunToken(runId)}.md`;
+  return path.join(resolveReviewWorktreesRoot(), path.basename(path.resolve(projectPath)), name);
+}
+
 /** Sibling of a review worktree that holds base-branch copies of the review rubric. */
 export function baseRubricDirFor(worktreePath: string): string {
   return `${path.resolve(worktreePath)}-base-rubric`;
