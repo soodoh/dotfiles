@@ -2,7 +2,9 @@ import { execFile } from "node:child_process";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
+import { lock } from "proper-lockfile";
 import { afterEach, describe, expect, test } from "vitest";
 
 import {
@@ -88,6 +90,20 @@ await appendPrompt("recovered", ${JSON.stringify(historyPath)});
 		await appendPrompt(prompt, historyPath);
 		expect(await readPromptHistory(historyPath)).toEqual([prompt]);
 		expect(await appendPrompt(prompt, historyPath)).toBe(false);
+	});
+
+	test("an append waits while another writer holds the lock", async () => {
+		const historyPath = join(await makeTempDir(), "history.jsonl");
+		const release = await lock(historyPath, { realpath: false });
+		const appended = appendPrompt("queued", historyPath);
+		// Longer than a burst of writers takes to drain on a slow runner.
+		await Promise.race([appended, setTimeout(500)]);
+		const whileHeld = await readPromptHistory(historyPath);
+		await release();
+
+		expect(whileHeld).toEqual([]);
+		await expect(appended).resolves.toBe(true);
+		expect(await readPromptHistory(historyPath)).toEqual(["queued"]);
 	});
 
 	test("another session writing Y does not suppress a later X", async () => {
