@@ -9,6 +9,11 @@ const HISTORY_FILE_NAME = "prompt-history.jsonl";
 const TAIL_READ_CHUNK_SIZE = 8192;
 const DEFAULT_HISTORY_PROMPT_LIMIT = 200;
 const DEFAULT_HISTORY_TAIL_BYTES = 512 * 1024;
+const LOCK_STALE_MS = 10_000;
+const LOCK_RETRY_MS = 20;
+// Outlast the stale threshold: a lock left by a dead process is then reclaimed
+// by the waiting append instead of costing it the prompt.
+const LOCK_RETRIES = (LOCK_STALE_MS + 2_000) / LOCK_RETRY_MS;
 
 export interface PromptHistoryPathOptions {
 	home?: string;
@@ -166,7 +171,13 @@ export async function appendPrompt(
 	const controller = new AbortController();
 	const release = await lock(historyPath, {
 		realpath: false,
-		retries: { retries: 5, factor: 1, minTimeout: 10, maxTimeout: 10 },
+		stale: LOCK_STALE_MS,
+		retries: {
+			retries: LOCK_RETRIES,
+			factor: 1,
+			minTimeout: LOCK_RETRY_MS,
+			maxTimeout: LOCK_RETRY_MS,
+		},
 		onCompromised(error) {
 			compromised = error;
 			controller.abort(error);
