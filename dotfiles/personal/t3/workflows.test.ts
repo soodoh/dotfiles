@@ -934,7 +934,7 @@ process.exitCode = reply.exitCode;
       );
       process.env.PATH = `${tmpDir}${path.delimiter}${previousPath ?? ""}`;
       try {
-        return await runRealEffect(() => getFailedChecksSummary("soodoh/openfit", 154));
+        return await runRealEffect(() => getFailedChecksSummary({ repo: "soodoh/openfit" }, 154));
       } finally {
         process.env.PATH = previousPath;
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -6014,6 +6014,8 @@ interface FakeGhState {
   prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
   /** Actions job ids GitHub abandoned without a runner. */
   abandonedJobs?: string[];
+  /** Workflow runs that finished; any other run reads as still going. */
+  completedRuns?: string[];
   /** Unfinished Actions jobs by id, as GitHub's REST API returns them; a null one's lookup fails. */
   actionsJobs?: Record<string, { status: string; runner_name: string | null; created_at: string } | null>;
   /** Workflow runs `gh run rerun` was called on. */
@@ -6426,6 +6428,13 @@ if (args[0] === "api" && (args[1] || "").includes("/check-runs/")) {
     process.exit(1);
   }
   process.stdout.write(JSON.stringify(checkRun));
+  process.exit(0);
+}
+
+if (args[0] === "api" && (args[1] || "").includes("/actions/runs/")) {
+  save();
+  const runId = args[1].split("/").pop();
+  process.stdout.write(((state.completedRuns || []).includes(runId) ? "completed" : "in_progress") + "\\n");
   process.exit(0);
 }
 
@@ -10818,7 +10827,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         policy.gateCheck = "CI gate";
         try {
           return await withFakeWorkflowHarness(
-            { ...emptyGh({}), abandonedJobs: ["88"], clearRefusalOnRerun: true },
+            { ...emptyGh({}), abandonedJobs: ["88"], completedRuns: ["99"], clearRefusalOnRerun: true },
             {
               // T3 reads only the required checks, and the gate is the one that is required.
               onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
@@ -10874,9 +10883,39 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(run.agents.length, 1);
       });
 
-      it("re-runs the job when the gate fails", async () => {
-        const run = await drive([abandoned, failedGate]);
-        assert.deepEqual(run.reruns, ["77"]);
+      for (const [state, bucket] of [
+        ["FAILURE", "fail"],
+        ["SKIPPED", "skipping"],
+      ] as const) {
+        it(`re-runs the job when the gate ends ${state}`, async () => {
+          const run = await drive([abandoned, job("CI gate", 91, state, bucket)]);
+          assert.deepEqual(run.reruns, ["77"]);
+        });
+      }
+
+      // A second workflow, such as a PR title lint, runs without the gate.
+      const titleJob = {
+        ...job("PR title", 88, "CANCELLED", "cancel"),
+        link: "https://github.com/soodoh/openbudget/actions/runs/99/job/88",
+      };
+
+      it("re-runs a job of a completed run that has no gate", async () => {
+        const run = await drive([titleJob, linux("SUCCESS", "pass"), passedGate]);
+        assert.deepEqual(run.reruns, ["99"]);
+      });
+
+      it("leaves a waived job out of the failed checks handed to a CI fix", async () => {
+        const policy = { repo: "soodoh/openbudget", gateCheck: "CI gate" };
+        const failed = job("Lint", 89, "FAILURE", "fail");
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), abandonedJobs: ["88"], prChecks: { "650": [abandoned, failed, passedGate] } },
+          {},
+          async () => {
+            const summary = await runRealEffect(() => getFailedChecksSummary(policy, 650));
+            assert.match(summary, /- Lint: FAILURE/);
+            assert.doesNotMatch(summary, /macos/);
+          },
+        );
       });
 
       it("keeps a macOS job that ran and failed as a failed check", async () => {

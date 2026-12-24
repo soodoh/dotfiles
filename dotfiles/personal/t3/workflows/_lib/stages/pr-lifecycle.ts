@@ -1751,7 +1751,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const ciDetails = yield* step(
             `read-failed-checks-${round}`,
             { returns: Schema.String },
-            getFailedChecksSummary(policy.repo, pr.number),
+            getFailedChecksSummary(policy, pr.number),
           );
 
           if (!canAutoFix || ciFixesUsed >= maxCiFixes) {

@@ -1895,10 +1895,16 @@ export function findOpenPrForIssue(
   });
 }
 
+/** The workflow run and job behind a check's link, or null when it is not an Actions job. */
+function parseGitHubActionsJobLink(
+  link: string | undefined,
+): { readonly runId: string; readonly jobId: string } | null {
+  const match = /\/actions\/runs\/(\d+)\/job\/(\d+)\b/.exec(link ?? "");
+  return match ? { runId: match[1]!, jobId: match[2]! } : null;
+}
+
 export function extractGitHubActionsJobId(link: string | undefined): string | null {
-  if (!link) return null;
-  const match = /\/actions\/runs\/\d+\/job\/(\d+)\b/.exec(link);
-  return match?.[1] ?? null;
+  return parseGitHubActionsJobLink(link)?.jobId ?? null;
 }
 
 /**
@@ -1964,13 +1970,13 @@ export function rerunAbandonedChecks(
     const refusedRunIds = new Set<string>();
     for (const check of checks) {
       if (check.bucket !== "fail" && check.bucket !== "cancel") continue;
-      const match = /\/actions\/runs\/(\d+)\/job\/(\d+)\b/.exec(check.link ?? "");
-      if (!match || rerunRunIds.has(match[1]!) || refusedRunIds.has(match[1]!)) continue;
-      if (!(yield* wasActionsJobAbandoned(repo, match[2]!))) continue;
-      const rerun = yield* runGh(["run", "rerun", match[1]!, "-R", repo, "--failed"], {
+      const job = parseGitHubActionsJobLink(check.link);
+      if (!job || rerunRunIds.has(job.runId) || refusedRunIds.has(job.runId)) continue;
+      if (!(yield* wasActionsJobAbandoned(repo, job.jobId))) continue;
+      const rerun = yield* runGh(["run", "rerun", job.runId, "-R", repo, "--failed"], {
         allowFailure: true,
       });
-      (rerun.exitCode === 0 ? rerunRunIds : refusedRunIds).add(match[1]!);
+      (rerun.exitCode === 0 ? rerunRunIds : refusedRunIds).add(job.runId);
     }
     return { pending, rerunRunIds: [...rerunRunIds], refused: refusedRunIds.size };
   });
@@ -2021,7 +2027,8 @@ export interface ReviewCiCheck {
 
 /**
  * Applies the repo's `gateCheck` to jobs that never got a runner: skipped once the gate of their
- * workflow run passed, and pending until it finishes. When the gate failed they stay failed.
+ * workflow run passed, and pending while that run may still register or finish it. They stay failed
+ * when the gate ended any other way, or their run completed without one.
  */
 function applyGateCheck(
   policy: Pick<RepoPolicy, "repo" | "gateCheck">,
@@ -2029,25 +2036,47 @@ function applyGateCheck(
 ): T3WorkflowTypes.Effect<ReadonlyArray<ReviewCiCheck>> {
   return Effect.gen(function* () {
     if (!policy.gateCheck) return checks;
-    const runId = (check: ReviewCiCheck) => /\/actions\/runs\/(\d+)\//.exec(check.link ?? "")?.[1];
+    const runStatuses = new Map<string, string>();
     const result: ReviewCiCheck[] = [];
     for (const check of checks) {
-      const jobId = extractGitHubActionsJobId(check.link);
-      const gate = checks.find((c) => c.name === policy.gateCheck && runId(c) === runId(check));
+      const job = parseGitHubActionsJobLink(check.link);
+      if (!job || !isFailedCheck(check)) {
+        result.push(check);
+        continue;
+      }
+      const inRun = checks.filter((c) => parseGitHubActionsJobLink(c.link)?.runId === job.runId);
+      const gate = inRun.find((c) => c.name === policy.gateCheck);
       if (
-        !jobId ||
         check === gate ||
-        !isFailedCheck(check) ||
-        (gate && isFailedCheck(gate)) ||
-        !(yield* wasActionsJobAbandoned(policy.repo, jobId))
+        (gate && gate.bucket !== "pass" && !isPendingCheck(gate)) ||
+        !(yield* wasActionsJobAbandoned(policy.repo, job.jobId))
       ) {
         result.push(check);
-      } else if (gate?.bucket === "pass") {
-        result.push({ ...check, state: "SKIPPED (no runner available)", bucket: "skipping" });
-      } else {
-        // The gate job registers only after the jobs it needs have finished.
-        result.push({ ...check, state: "PENDING", bucket: "pending" });
+        continue;
       }
+      if (gate?.bucket === "pass") {
+        result.push({ ...check, state: "SKIPPED (no runner available)", bucket: "skipping" });
+        continue;
+      }
+      // The gate job registers only after the jobs it needs have finished. A run that completed
+      // without one, such as a workflow that defines no gate, never will.
+      if (!gate && !inRun.some(isPendingCheck)) {
+        let status = runStatuses.get(job.runId);
+        if (status === undefined) {
+          // A failed lookup leaves the status empty, so the next read asks again.
+          const res = yield* runGh(
+            ["api", `repos/${policy.repo}/actions/runs/${job.runId}`, "--jq", ".status"],
+            { allowFailure: true },
+          );
+          status = res.exitCode === 0 ? res.stdout.trim() : "";
+          runStatuses.set(job.runId, status);
+        }
+        if (status === "completed") {
+          result.push(check);
+          continue;
+        }
+      }
+      result.push({ ...check, state: "PENDING", bucket: "pending" });
     }
     return result;
   });
@@ -2237,10 +2266,11 @@ export function assessHeadChecks(
 }
 
 export function getFailedChecksSummary(
-  repo: string,
+  policy: Pick<RepoPolicy, "repo" | "gateCheck">,
   prNumber: number,
 ): T3WorkflowTypes.Effect<string> {
   return Effect.gen(function* () {
+    const { repo } = policy;
     const res = yield* runGh(
       ["pr", "checks", String(prNumber), "-R", repo, "--json", "name,state,bucket,link"],
       { allowFailure: true },
@@ -2249,12 +2279,10 @@ export function getFailedChecksSummary(
       return res.stderr.trim() || "Unable to fetch PR checks details.";
     }
     try {
-      const checks = JSON.parse(res.stdout) as ReadonlyArray<{
-        readonly name: string;
-        readonly state: string;
-        readonly bucket?: string;
-        readonly link?: string;
-      }>;
+      const checks = yield* applyGateCheck(
+        policy,
+        JSON.parse(res.stdout) as ReadonlyArray<ReviewCiCheck>,
+      );
       const failed = checks.filter(
         (c) => isFailedCheck(c) || c.state === "FAILURE" || c.state === "ERROR",
       );
@@ -2265,7 +2293,8 @@ export function getFailedChecksSummary(
       );
 
       // Prefer concrete failed jobs over umbrella gate checks when attaching log excerpts.
-      const concrete = failed.filter((c) => c.name.toLowerCase() !== "ci gate");
+      const gateNames = ["ci gate", policy.gateCheck?.toLowerCase()];
+      const concrete = failed.filter((c) => !gateNames.includes(c.name.toLowerCase()));
       const toInspect = (concrete.length > 0 ? concrete : failed).slice(0, 3);
       const excerpts: string[] = [];
 
