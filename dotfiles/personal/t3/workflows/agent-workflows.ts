@@ -43,7 +43,7 @@ registry.retro = registerRetroWorkflow(registry);
 registry.archReview = registerArchReviewWorkflow(registry);
 registry.dispatcher = registerDispatcherWorkflow(registry);
 registry.smoke = registerSmokeWorkflow();
-const cleanup = registerCleanupWorkflow();
+registry.cleanup = registerCleanupWorkflow();
 
 export default [
   registry.triage,
@@ -68,5 +68,5 @@ export default [
   registry.archReview,
   registry.dispatcher,
   registry.smoke,
-  cleanup,
+  registry.cleanup,
 ];

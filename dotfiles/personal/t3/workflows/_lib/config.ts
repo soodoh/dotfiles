@@ -119,6 +119,15 @@ export const TOTAL_WORK_LIMIT = 6;
  */
 export const MIN_FREE_DISK_BYTES = 30 * 1024 ** 3;
 
+/**
+ * Below this, the dispatcher starts a cleanup without waiting for the hourly one, and the cleanup clears
+ * build output sooner. High enough above `MIN_FREE_DISK_BYTES` that agents rarely have to wait.
+ */
+export const LOW_FREE_DISK_BYTES = 60 * 1024 ** 3;
+
+/** A cleanup that found the disk low stops clearing build output once this much is free. */
+export const ENOUGH_FREE_DISK_BYTES = 90 * 1024 ** 3;
+
 /** PR reviews running at once, across every repo. */
 export const REVIEW_LIMIT = 6;
 

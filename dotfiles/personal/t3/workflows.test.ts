@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -97,6 +98,7 @@ import {
   holdRouteOnLowDisk,
 } from "./workflows/_lib/routing.ts";
 import { registerArchReviewWorkflow } from "./workflows/_lib/stages/arch-review.ts";
+import { registerCleanupWorkflow } from "./workflows/_lib/stages/cleanup.ts";
 import { registerDispatcherWorkflow } from "./workflows/_lib/stages/dispatcher.ts";
 import { buildImplementPrBody, registerImplementWorkflow } from "./workflows/_lib/stages/implement.ts";
 import {
@@ -161,9 +163,28 @@ import {
   cleanupFinishedWorktreesAsync,
   clearIdleCargoTargetsAsync,
   ENDED_WORKTREE_MIN_IDLE_MS,
+  LOW_DISK_MIN_IDLE_MS,
   NO_PR_WORKTREE_MIN_IDLE_MS,
   requiredIdleMs,
 } from "./workflows/_lib/worktree-cleanup.ts";
+
+const GIB = 1024 ** 3;
+
+/** Runs `fn` with the disk reporting this much free space, or failing to report any. */
+async function withFreeDisk<T>(freeBytes: number | null, fn: () => Promise<T>): Promise<T> {
+  const real = fs.default.statfsSync;
+  fs.default.statfsSync = (() => {
+    if (freeBytes === null) throw new Error("statfs failed");
+    return { bavail: freeBytes, bsize: 1 };
+  }) as unknown as typeof real;
+  syncBuiltinESMExports();
+  try {
+    return await fn();
+  } finally {
+    fs.default.statfsSync = real;
+    syncBuiltinESMExports();
+  }
+}
 
 function createWorkflowSchemaStub() {
   return {
@@ -3599,6 +3620,44 @@ describe("t3 workflows routing & usage caps", () => {
         "agent:implement-agent",
       ]);
 
+      // A wait for disk space has its own name; a check journaled before it did keeps the old one.
+      const model = { instanceId: "claudeAgent", model: "claude-opus-5-6" };
+      const available = { primary: model, fallback: null, readings: [] };
+      const { waitFor, ...journaledBefore } = holdRouteOnLowDisk(available, 2 * GIB);
+      assert.ok(waitFor);
+      for (const [held, waitStep] of [
+        [holdRouteOnLowDisk(available, 2 * GIB), "sleep:implement-agent-disk-wait-1:10 minutes"],
+        [journaledBefore, "sleep:implement-agent-quota-wait-1:10 minutes"],
+      ] as const) {
+        events.length = 0;
+        claimed.clear();
+        const checks: unknown[] = [held, available];
+        (g.T3 as Record<string, unknown>).step = (name: string) => {
+          events.push(`step:${name}`);
+          const value = checks.shift();
+          return {
+            [Symbol.iterator]: function* () {
+              return value;
+            },
+          };
+        };
+        runSyncGen(
+          runAgentWithFallback({
+            name: "implement-agent",
+            tier: "strong",
+            seed: "openfit#1",
+            brief: "test",
+            returns: stringCodec,
+          }),
+        );
+        assert.deepEqual(events, [
+          "step:implement-agent-route",
+          waitStep,
+          "step:implement-agent-route-2",
+          "agent:implement-agent",
+        ]);
+      }
+
       // Scenario 2: mid-turn rate limit with no fallback -> cools down & retries with unique names.
       const retryEvents: string[] = [];
       const retryClaimed = new Set<string>();
@@ -4698,10 +4757,11 @@ describe("t3 workflows writable worktree provisioning", () => {
       try {
         await new Promise((resolve) => agent.once("spawn", resolve));
         const nowMs = Date.now();
-        assert.deepEqual(await clearIdleCargoTargetsAsync({ projectPath: projectDir, nowMs, env }), []);
+        const clear = (nowMs: number) =>
+          clearIdleCargoTargetsAsync({ projectPaths: [projectDir], nowMs, readFreeBytes: () => 500 * GIB, env });
+        assert.deepEqual((await clear(nowMs)).cleared, []);
 
-        const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
-        const cleared = await clearIdleCargoTargetsAsync({ projectPath: projectDir, nowMs: later, env });
+        const { cleared } = await clear(nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000);
         // Running processes are only visible through `/proc`, so on macOS nothing marks `busy`.
         const seesProcesses = fs.existsSync("/proc");
         assert.deepEqual(
@@ -4711,6 +4771,212 @@ describe("t3 workflows writable worktree provisioning", () => {
         assert.equal(fs.existsSync(path.join(idle, "target")), false);
         assert.equal(fs.existsSync(path.join(idle, "notes.md")), true);
         assert.equal(fs.existsSync(path.join(sourceDir, "target", "debug", "app")), true);
+      } finally {
+        agent.kill();
+      }
+    });
+  });
+
+  /** A clone with worktrees whose last commit and Cargo output are as old as each test needs. */
+  async function withCargoWorktrees(
+    fn: (ctx: {
+      readonly projectDir: string;
+      readonly nowMs: number;
+      readonly addWorktree: (
+        name: string,
+        idleMinutes: number,
+        options?: { readonly writtenMinutesAgo?: number; readonly dir?: string; readonly detach?: boolean },
+      ) => string;
+      readonly addCargoTarget: (dir: string, writtenMinutesAgo: number) => string;
+      readonly clear: (readFreeBytes: () => number | null) => Promise<ReadonlyArray<string>>;
+      readonly git: (...args: string[]) => string;
+    }) => Promise<void>,
+  ): Promise<void> {
+    await withTempGitFixture("repo", async ({ tmpRoot, originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+      const git = (...args: string[]) => runQuiet("git", ["-C", projectDir, ...args]);
+      const nowMs = Date.now();
+      const setAge = (file: string, minutes: number) => {
+        const at = new Date(nowMs - minutes * 60_000);
+        fs.utimesSync(file, at, at);
+      };
+      const addCargoTarget = (dir: string, writtenMinutesAgo: number) => {
+        const target = path.join(dir, "target");
+        const deps = path.join(target, "debug", "deps");
+        fs.mkdirSync(deps, { recursive: true });
+        fs.writeFileSync(path.join(target, "CACHEDIR.TAG"), "# This file is a cache directory tag created by cargo.\n");
+        fs.writeFileSync(path.join(deps, "app.o"), "output\n");
+        // Appending to a file leaves its directories' times alone, so only the file shows the write.
+        setAge(path.join(deps, "app.o"), writtenMinutesAgo);
+        for (const old of [path.join(target, "CACHEDIR.TAG"), deps, path.dirname(deps), target]) setAge(old, 600);
+        return target;
+      };
+      await fn({
+        projectDir: fs.realpathSync.native(projectDir),
+        nowMs,
+        git,
+        addCargoTarget,
+        addWorktree: (name, idleMinutes, options = {}) => {
+          const dir = options.dir ?? path.join(t3HomeDir, "worktrees", "repo", `t3-${name}`);
+          git("worktree", "add", ...(options.detach ? ["--detach"] : ["-b", name]), dir);
+          const worktreePath = fs.realpathSync.native(dir);
+          const headLog = runQuiet("git", ["-C", worktreePath, "rev-parse", "--git-path", "logs/HEAD"]).trim();
+          setAge(path.resolve(worktreePath, headLog), idleMinutes);
+          return addCargoTarget(worktreePath, options.writtenMinutesAgo ?? 600);
+        },
+        clear: async (readFreeBytes) => {
+          const env = { T3CODE_HOME: path.join(tmpRoot, "t3home") };
+          const result = await clearIdleCargoTargetsAsync({ projectPaths: [projectDir], nowMs, readFreeBytes, env });
+          assert.deepEqual(result.failed, []);
+          return result.cleared;
+        },
+      });
+    });
+  }
+
+  it("clears sooner while the disk is low, longest idle first, until enough is free", async () => {
+    await withCargoWorktrees(async ({ addWorktree, clear }) => {
+      const recentCommit = addWorktree("recent-commit", 9);
+      const shortest = addWorktree("shortest", 12);
+      const middle = addWorktree("middle", 20);
+      const longest = addWorktree("longest", 50);
+      const building = addWorktree("building", 300, { writtenMinutesAgo: 9 });
+      const all = [recentCommit, shortest, middle, longest, building];
+      // Each deleted target frees 20 GB.
+      const gone = () => all.filter((target) => !fs.existsSync(target)).length;
+
+      assert.deepEqual(await clear(() => 60 * GIB), [], "at the warning level the hour still applies");
+      assert.deepEqual(await clear(() => null), [], "an unreadable disk doesn't count as low");
+      assert.deepEqual(await clear(() => (55 + 20 * gone()) * GIB), [longest, middle]);
+      for (const kept of [recentCommit, shortest, building]) assert.equal(fs.existsSync(kept), true, kept);
+
+      assert.deepEqual(await clear(() => 1 * GIB), [shortest], "commits and writes of the last 10 minutes hold");
+    });
+  });
+
+  it("falls back to the hour when free space can't be read partway through", async () => {
+    await withCargoWorktrees(async ({ addWorktree, clear }) => {
+      const overAnHour = addWorktree("over-an-hour", 70);
+      const underAnHour = addWorktree("under-an-hour", 50);
+      const readings = [50 * GIB];
+      assert.deepEqual(await clear(() => readings.shift() ?? null), [overAnHour]);
+      assert.equal(fs.existsSync(underAnHour), true);
+    });
+  });
+
+  it("never clears output that is being written, however much space is free", async () => {
+    await withCargoWorktrees(async ({ addWorktree, clear }) => {
+      addWorktree("building", 300, { writtenMinutesAgo: 9 });
+      const done = addWorktree("done", 300, { writtenMinutesAgo: 11 });
+      assert.deepEqual(await clear(() => 500 * GIB), [done]);
+    });
+  });
+
+  it("clears stray checkouts' build output but keeps the checkouts, and leaves the main one alone", async () => {
+    await withCargoWorktrees(async ({ projectDir, addWorktree, addCargoTarget, clear, git }) => {
+      const outside = path.join(path.dirname(projectDir), "cache");
+      const stray = addWorktree("stray", 90, { dir: path.join(outside, "stray") });
+      const detached = addWorktree("detached", 80, { dir: path.join(outside, "detached"), detach: true });
+      const locked = addWorktree("locked", 90, { dir: path.join(outside, "locked") });
+      git("worktree", "lock", path.dirname(locked));
+      const main = addCargoTarget(projectDir, 600);
+      fs.utimesSync(path.join(projectDir, ".git", "logs", "HEAD"), new Date(0), new Date(0));
+      const before = git("for-each-ref", "refs/heads");
+
+      assert.deepEqual(await clear(() => 1 * GIB), [stray, detached]);
+      for (const checkout of [stray, detached]) {
+        assert.equal(fs.existsSync(path.join(path.dirname(checkout), ".git")), true);
+      }
+      assert.equal(git("for-each-ref", "refs/heads"), before);
+      assert.equal(fs.existsSync(locked), true);
+      assert.equal(fs.existsSync(main), true);
+    });
+  });
+
+  it("keeps the output of a worktree that got a commit while others were being cleared", async () => {
+    await withCargoWorktrees(async ({ addWorktree, clear }) => {
+      const first = addWorktree("first", 300);
+      const resumed = addWorktree("resumed", 200);
+      const cleared = await clear(() => {
+        if (!fs.existsSync(first)) {
+          execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x"], {
+            cwd: path.dirname(resumed),
+            stdio: "ignore",
+          });
+        }
+        return 1 * GIB;
+      });
+      assert.deepEqual(cleared, [first]);
+      assert.equal(fs.existsSync(resumed), true);
+    });
+  });
+
+  it("clears what an interrupted delete left behind", { skip: process.getuid?.() === 0 }, async () => {
+    await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, tmpRoot, runQuiet }) => {
+      runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+      const checkout = path.join(fs.realpathSync.native(tmpRoot), "stray");
+      runQuiet("git", ["-C", projectDir, "worktree", "add", "-b", "stray", checkout]);
+      const target = path.join(checkout, "target");
+      const stuck = path.join(target, "debug");
+      fs.mkdirSync(stuck, { recursive: true });
+      fs.writeFileSync(path.join(stuck, "app"), "output\n");
+      fs.writeFileSync(path.join(target, "CACHEDIR.TAG"), "created by cargo\n");
+      const clear = () =>
+        clearIdleCargoTargetsAsync({
+          projectPaths: [projectDir],
+          nowMs: Date.now() + 2 * ENDED_WORKTREE_MIN_IDLE_MS,
+          readFreeBytes: () => null,
+        });
+
+      fs.chmodSync(stuck, 0o555);
+      try {
+        assert.deepEqual(await clear(), { cleared: [], failed: [target] });
+      } finally {
+        fs.chmodSync(stuck, 0o755);
+      }
+      assert.deepEqual(await clear(), { cleared: [target], failed: [] });
+    });
+  });
+
+  it("keeps build output that another checkout sits in", async () => {
+    await withCargoWorktrees(async ({ addWorktree, clear, git }) => {
+      const outer = addWorktree("outer", 300);
+      const inner = path.join(outer, "baseline");
+      git("worktree", "add", "--detach", inner);
+      git("worktree", "lock", inner);
+      const age = (dir: string) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isDirectory()) age(path.join(dir, entry.name));
+          else fs.utimesSync(path.join(dir, entry.name), new Date(0), new Date(0));
+        }
+        fs.utimesSync(dir, new Date(0), new Date(0));
+      };
+      age(outer);
+      assert.deepEqual(await clear(() => 1 * GIB), []);
+      assert.equal(fs.existsSync(path.join(inner, ".git")), true);
+    });
+  });
+
+  it("sees a process in a checkout that git knows by a symlinked path", { skip: !fs.existsSync("/proc") }, async () => {
+    const { spawn } = await import("node:child_process");
+    await withCargoWorktrees(async ({ projectDir, addWorktree, clear, git }) => {
+      const outside = path.join(path.dirname(projectDir), "cache");
+      fs.mkdirSync(path.join(outside, "real"), { recursive: true });
+      const target = addWorktree("linked", 90, { dir: path.join(outside, "real", "linked") });
+      const link = path.join(outside, "link");
+      fs.symlinkSync(path.join(outside, "real"), link);
+      const gitDir = path.join(projectDir, ".git", "worktrees", "linked", "gitdir");
+      fs.writeFileSync(gitDir, `${path.join(link, "linked", ".git")}\n`);
+      assert.match(git("worktree", "list", "--porcelain"), /cache\/link\/linked/);
+
+      const agent = spawn("sleep", ["60"], { cwd: path.dirname(target), stdio: "ignore" });
+      try {
+        await new Promise((resolve) => agent.once("spawn", resolve));
+        assert.deepEqual(await clear(() => 1 * GIB), []);
       } finally {
         agent.kill();
       }
@@ -14005,6 +14271,89 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     ]);
     assert.match(rendered, /Keep the old flag name/);
     assert.doesNotMatch(rendered, /Agent Review|superseded|delete the tests/);
+  });
+});
+
+describe("t3 workflows low disk cleanup", () => {
+  const gh = (): FakeGhState => ({ nextIssueNumber: 1, issues: {}, relations: {}, comments: [], calls: [] });
+  const cleanupRun = (over: Partial<T3WorkflowTypes.RunSummary>): T3WorkflowTypes.RunSummary => ({
+    id: "earlier-cleanup",
+    workflow: "cleanup",
+    key: "hourly",
+    title: "Clean up finished worktrees",
+    status: "completed",
+    detail: null,
+    tags: [],
+    subject: null,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    ...over,
+  });
+
+  /** The keys of the cleanups one dispatcher poll starts. */
+  const pollOnce = async (
+    freeBytes: number | null,
+    existingRuns: T3WorkflowTypes.RunSummary[] = [],
+    state: FakeGhState = gh(),
+  ) => {
+    let keys: string[] = [];
+    await withFakeWorkflowHarness(state, { existingRuns }, async ({ runWorkflow, startedRuns }) => {
+      const dispatcher = registerDispatcherWorkflow({ cleanup: registerCleanupWorkflow() });
+      await withFreeDisk(freeBytes, () =>
+        withOnlyRepoEnabled("openbudget", () => runWorkflow(dispatcher, { scheduledAt: new Date().toISOString() })),
+      );
+      keys = startedRuns.filter((run) => run.workflow === "cleanup").map((run) => run.key);
+    });
+    return keys;
+  };
+
+  it("starts a cleanup from the dispatcher only while the disk is low", async () => {
+    assert.equal((await pollOnce(59 * GIB)).length, 1);
+    assert.deepEqual(await pollOnce(60 * GIB), []);
+    assert.deepEqual(await pollOnce(null), []);
+  });
+
+  it("starts no second cleanup while one is queued or running, or for the same few minutes", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-24T03:25:00Z") });
+    for (const status of ["running", "waiting", "paused"] as const) {
+      assert.deepEqual(await pollOnce(1 * GIB, [cleanupRun({ status })]), [], status);
+    }
+    const [key] = await pollOnce(1 * GIB, [cleanupRun({})]);
+    assert.ok(key);
+    assert.deepEqual(await pollOnce(1 * GIB, [cleanupRun({ key })]), []);
+    // Still low minutes later: worktrees that were busy then may be idle by now.
+    t.mock.timers.setTime(Date.parse("2026-12-24T03:31:00Z"));
+    assert.equal((await pollOnce(1 * GIB, [cleanupRun({ key })])).length, 1);
+  });
+
+  it("clears stray build output across repos while low, and adds nothing to steps already journaled", async () => {
+    await withFakeWorkflowHarness(gh(), {}, async ({ runWorkflow }) => {
+      const { projectPath } = MANAGED_REPOS[0]!;
+      const stray = path.join(path.dirname(projectPath), "stray");
+      execFileSync("git", ["-C", projectPath, "worktree", "add", "-b", "stray", stray], { stdio: "ignore" });
+      const target = path.join(fs.realpathSync.native(stray), "target");
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, "CACHEDIR.TAG"), "created by cargo\n");
+      const idleSince = new Date(Date.now() - LOW_DISK_MIN_IDLE_MS - 60_000);
+      const headLog = path.join(projectPath, ".git", "worktrees", "stray", "logs", "HEAD");
+      for (const file of [headLog, path.join(target, "CACHEDIR.TAG"), target]) {
+        fs.utimesSync(file, idleSince, idleSince);
+      }
+
+      const cleanup = registerCleanupWorkflow();
+      const run = (journal: Map<string, unknown>) =>
+        runWorkflow(cleanup, { scheduledAt: new Date().toISOString() }, "run-cleanup", { journal });
+      const roomy = await withFreeDisk(200 * GIB, () => run(new Map()));
+      assert.deepEqual(roomy, { outcome: "completed", value: { removed: [], failed: [] } });
+
+      // As an hourly run left it halfway through, before the step for low space existed.
+      const journal = new Map<string, unknown>([
+        [`step.try:cleanup-${MANAGED_REPOS[0]!.id}`, { outcome: "done", value: ["/earlier/target"] }],
+      ]);
+      const low = await withFreeDisk(10 * GIB, () => run(journal));
+      assert.deepEqual(low, { outcome: "completed", value: { removed: ["/earlier/target", target], failed: [] } });
+      assert.equal(fs.existsSync(path.join(stray, ".git")), true);
+    });
   });
 });
 
