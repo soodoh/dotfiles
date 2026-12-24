@@ -114,11 +114,11 @@ function createHolderFinder(policy: RepoPolicy) {
         if (shared === null || shared.length > 0) holders.push({ kind, number, files: shared });
       };
       for (const { pr, files } of openPrs) {
-        if (!prLinksIssue(pr, issue.number)) addIfOverlapping("PR", pr.number, files);
+        if (!prLinksIssue(policy, pr, issue.number)) addIfOverlapping("PR", pr.number, files);
       }
       // A PR's real files replace its ticket's estimate. A fork's PR may name a ticket it has no part in.
       const ticketsWithPr = new Set(
-        openPrs.flatMap(({ pr }) => (pr.isCrossRepository ? [] : extractWorkflowPrIssueNumbers(pr))),
+        openPrs.flatMap(({ pr }) => (pr.isCrossRepository ? [] : extractWorkflowPrIssueNumbers(policy, pr))),
       );
       for (const [ticket, files] of plannedByTicket) {
         if (ticket !== issue.number && !ticketsWithPr.has(ticket)) addIfOverlapping("ticket", ticket, files);

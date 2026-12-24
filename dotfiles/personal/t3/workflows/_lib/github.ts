@@ -157,16 +157,8 @@ export function scanConflictMarkers(unifiedDiff: string): boolean {
 
 const CLOSING_KEYWORD = "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)";
 
-export function extractClosingIssueNumbers(text: string): ReadonlyArray<number> {
-  const found = new Set<number>();
-  const pattern = new RegExp(`\\b${CLOSING_KEYWORD}\\s+#(\\d+)\\b`, "gi");
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    const num = Number(match[1]);
-    if (Number.isInteger(num) && num > 0) found.add(num);
-  }
-  return [...found];
-}
+/** The names a repo's own issue references can use. */
+type RepoNames = Pick<RepoPolicy, "repo" | "formerRepos">;
 
 /** Markdown without what GitHub's rendering reads no references in. */
 function withoutCodeAndComments(markdown: string): string {
@@ -178,12 +170,16 @@ function withoutCodeAndComments(markdown: string): string {
     .replace(/(`+)[^\n]*?\1/g, " ");
 }
 
-/** Every `owner/repo#N` a closing keyword in `text` names, in any form GitHub accepts. */
+/**
+ * Every `owner/repo#N` a closing keyword in `text` names, in any form GitHub accepts. `urlKinds`
+ * says which GitHub URLs count.
+ */
 function closingReferences(
   text: string,
-  { repo, formerRepos = [] }: Pick<RepoPolicy, "repo" | "formerRepos">,
+  { repo, formerRepos = [] }: RepoNames,
+  urlKinds: "issues" | "issues|pull" = "issues|pull",
 ): ReadonlyArray<string> {
-  const url = String.raw`<?https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/`;
+  const url = String.raw`<?https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/(?:${urlKinds})/`;
   const pattern = new RegExp(
     String.raw`\b${CLOSING_KEYWORD}(?:\s*:\s*|\s+)(?:${url}|([\w.-]+/[\w.-]+)#|#|GH-)(\d+)\b`,
     "gi",
@@ -197,12 +193,21 @@ function closingReferences(
   return [...found];
 }
 
+/** This repo's issues that `text` closes. A pull request's URL names no issue. */
+export function extractClosingIssueNumbers(policy: RepoNames, text: string): ReadonlyArray<number> {
+  const own = `${policy.repo.toLowerCase()}#`;
+  return closingReferences(text, policy, "issues")
+    .filter((reference) => reference.startsWith(own))
+    .map((reference) => Number(reference.slice(own.length)))
+    .filter((num) => Number.isInteger(num) && num > 0);
+}
+
 /**
  * Whether two PR bodies close the same issues, however each is read: rendered on the PR page, as the
  * raw squash commit message (where code hides nothing), and by the workflow itself.
  */
 export function closesSameIssues(
-  policy: Pick<RepoPolicy, "repo" | "formerRepos">,
+  policy: RepoNames,
   before: string,
   after: string,
 ): boolean {
@@ -211,7 +216,7 @@ export function closesSameIssues(
       [
         closingReferences(withoutCodeAndComments(body), policy),
         closingReferences(body, policy),
-        extractClosingIssueNumbers(body),
+        extractClosingIssueNumbers(policy, body),
       ].map((found) => [...found].sort()),
     );
   return readings(before) === readings(after);
@@ -261,11 +266,11 @@ export interface ClosedPrSummary {
  * Issues a PR may claim: closing keywords in its body, `issue-N` anywhere in its branch, or a
  * trailing `/N` branch. Deliberately loose, for checks that only hold an issue back.
  */
-export function extractLinkedIssueNumbers(pr: {
-  readonly body: string;
-  readonly headRefName: string;
-}): ReadonlyArray<number> {
-  const numbers = new Set(extractWorkflowPrIssueNumbers(pr));
+export function extractLinkedIssueNumbers(
+  policy: RepoNames,
+  pr: { readonly body: string; readonly headRefName: string },
+): ReadonlyArray<number> {
+  const numbers = new Set(extractWorkflowPrIssueNumbers(policy, pr));
   for (const match of pr.headRefName.matchAll(/issue-(\d+)/g)) numbers.add(Number(match[1]));
   return [...numbers];
 }
@@ -275,11 +280,11 @@ export function extractLinkedIssueNumbers(pr: {
  * an implement branch, or a trailing `/N` branch. Strict enough to change those issues' labels: the
  * rest of an implement branch is the issue's title, which can mention other issues.
  */
-export function extractWorkflowPrIssueNumbers(pr: {
-  readonly body: string;
-  readonly headRefName: string;
-}): ReadonlyArray<number> {
-  const numbers = new Set(extractClosingIssueNumbers(pr.body));
+export function extractWorkflowPrIssueNumbers(
+  policy: RepoNames,
+  pr: { readonly body: string; readonly headRefName: string },
+): ReadonlyArray<number> {
+  const numbers = new Set(extractClosingIssueNumbers(policy, pr.body));
   const implemented = /^t3\/issue-(\d+)(?!\d)/.exec(pr.headRefName);
   if (implemented) numbers.add(Number(implemented[1]));
   const trailing = /\/(\d+)$/.exec(pr.headRefName);
@@ -293,10 +298,11 @@ export function extractWorkflowPrIssueNumbers(pr: {
  * `findSupersedingMergedPr` read closing keywords in the body only.
  */
 export function prLinksIssue(
+  policy: RepoNames,
   pr: { readonly body: string; readonly headRefName: string },
   issueNumber: number,
 ): boolean {
-  return extractLinkedIssueNumbers(pr).includes(issueNumber);
+  return extractLinkedIssueNumbers(policy, pr).includes(issueNumber);
 }
 
 /** Whether `timestamp` is a valid ISO time within `windowMs` before `nowMs`. */
@@ -310,6 +316,7 @@ function isWithinWindow(timestamp: string, nowMs: number, windowMs: number): boo
  * Used to attribute an empty-diff PR to the PR that already delivered its work.
  */
 export function findSupersedingMergedPr(
+  policy: RepoNames,
   candidates: ReadonlyArray<MergedPrSummary>,
   issueNumbers: ReadonlyArray<number>,
   selfNumber: number,
@@ -319,7 +326,7 @@ export function findSupersedingMergedPr(
   let best: MergedPrSummary | null = null;
   for (const candidate of candidates) {
     if (candidate.number === selfNumber) continue;
-    if (!extractClosingIssueNumbers(candidate.body).some((n) => wanted.has(n))) continue;
+    if (!extractClosingIssueNumbers(policy, candidate.body).some((n) => wanted.has(n))) continue;
     if (best === null || candidate.mergedAt > best.mergedAt) best = candidate;
   }
   return best;
@@ -337,6 +344,7 @@ export const RECENT_PR_END_WINDOW_MS = 15 * 60_000;
  * avoid re-implementing work that was just merged.
  */
 export function findRecentMergeClosingIssue(
+  policy: RepoNames,
   candidates: ReadonlyArray<MergedPrSummary>,
   issueNumber: number,
   nowMs: number,
@@ -345,7 +353,7 @@ export function findRecentMergeClosingIssue(
   let best: MergedPrSummary | null = null;
   for (const candidate of candidates) {
     if (!isWithinWindow(candidate.mergedAt, nowMs, windowMs)) continue;
-    if (!prLinksIssue(candidate, issueNumber)) continue;
+    if (!prLinksIssue(policy, candidate, issueNumber)) continue;
     if (best === null || candidate.mergedAt > best.mergedAt) best = candidate;
   }
   return best;
@@ -1815,12 +1823,12 @@ export function listPrComments(
 }
 
 export function findOpenPrForIssue(
-  repo: string,
+  policy: RepoNames,
   issueNumber: number,
 ): T3WorkflowTypes.Effect<GhPrSummary | null> {
   return Effect.gen(function* () {
-    const prs = yield* listOpenPrs(repo, 50);
-    const match = prs.find((pr) => prLinksIssue(pr, issueNumber));
+    const prs = yield* listOpenPrs(policy.repo, 50);
+    const match = prs.find((pr) => prLinksIssue(policy, pr, issueNumber));
     return match ?? null;
   });
 }

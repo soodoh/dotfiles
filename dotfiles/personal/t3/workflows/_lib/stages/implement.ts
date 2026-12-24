@@ -1,4 +1,10 @@
-import { getRepoPolicy, isTrustedIssueAuthor, tierOfLabels, WORKFLOW_LABELS } from "../config.ts";
+import {
+  getRepoPolicy,
+  isTrustedIssueAuthor,
+  type RepoPolicy,
+  tierOfLabels,
+  WORKFLOW_LABELS,
+} from "../config.ts";
 import { FollowUpsSchema, NewIssuesSchema, saveFollowUps } from "../follow-ups.ts";
 import {
   addSubIssueAndBlockers,
@@ -47,14 +53,14 @@ import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
  * or work that landed elsewhere). Only GitHub's word ends the run silently: the issue is closed,
  * or a merged PR claims it. An agent saying "already on main" still goes to a human.
  */
-export function findNoOutputDelivery(input: {
+export function findNoOutputDelivery(policy: RepoPolicy, input: {
   readonly issueNumber: number;
   readonly issueState: string;
   readonly mergedPrs: ReadonlyArray<MergedPrSummary>;
 }): string | null {
   if (input.issueState !== "OPEN") return `issue #${input.issueNumber} is ${input.issueState}`;
   const merged = input.mergedPrs.find((pr) =>
-    extractWorkflowPrIssueNumbers(pr).includes(input.issueNumber),
+    extractWorkflowPrIssueNumbers(policy, pr).includes(input.issueNumber),
   );
   return merged ? `merged PR #${merged.number} already delivers #${input.issueNumber}` : null;
 }
@@ -78,12 +84,12 @@ function whyNotAgentWork(ticket: {
 }
 
 /** The PR body, which a squash merge can also use as the commit message. */
-export function buildImplementPrBody(input: {
+export function buildImplementPrBody(policy: RepoPolicy, input: {
   readonly issueNumber: number;
   readonly summary: string;
   readonly runNotes: string;
 }): string {
-  const closing = extractClosingIssueNumbers(input.summary).includes(input.issueNumber)
+  const closing = extractClosingIssueNumbers(policy, input.summary).includes(input.issueNumber)
     ? ""
     : `\n\nCloses #${input.issueNumber}`;
   const notes = input.runNotes ? `\n\n### Run notes\n${input.runNotes}` : "";
@@ -214,7 +220,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
             `${check}-existing-pr`,
             { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
             Effect.gen(function* () {
-              const found = yield* findOpenPrForIssue(policy.repo, ticket.number);
+              const found = yield* findOpenPrForIssue(policy, ticket.number);
               return found ? { number: found.number, url: found.url } : null;
             }),
           );
@@ -229,7 +235,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
             { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
             Effect.gen(function* () {
               const merged = yield* listRecentMergedPrs(policy.repo, 50);
-              const found = findRecentMergeClosingIssue(merged, ticket.number, Date.now());
+              const found = findRecentMergeClosingIssue(policy, merged, ticket.number, Date.now());
               return found ? { number: found.number, url: found.url } : null;
             }),
           );
@@ -437,9 +443,9 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           Effect.gen(function* () {
             const live = yield* viewIssue(policy.repo, issue.number);
             if (live.state !== "OPEN") {
-              return findNoOutputDelivery({ issueNumber: issue.number, issueState: live.state, mergedPrs: [] });
+              return findNoOutputDelivery(policy, { issueNumber: issue.number, issueState: live.state, mergedPrs: [] });
             }
-            return findNoOutputDelivery({
+            return findNoOutputDelivery(policy, {
               issueNumber: issue.number,
               issueState: live.state,
               mergedPrs: yield* listRecentMergedPrs(policy.repo, 50),
@@ -562,7 +568,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
       }
       const prTitle = titleCheck.value.title;
 
-      const prBody = buildImplementPrBody({
+      const prBody = buildImplementPrBody(policy, {
         issueNumber: issue.number,
         summary: result.summary,
         runNotes: result.runNotes,

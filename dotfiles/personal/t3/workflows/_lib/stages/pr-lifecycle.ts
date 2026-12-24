@@ -799,7 +799,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         }),
       ]);
 
-      let linkedNumbers = extractClosingIssueNumbers(pr.body);
+      let linkedNumbers = extractClosingIssueNumbers(policy, pr.body);
       // Accept legacy string journals from runs started before arch-review added `labels`.
       const linkedIssuesInfo = yield* step(
         "load-linked-issues",
@@ -899,7 +899,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         Effect.gen(function* () {
           if (!trustedAuthor && !renovateAuthor) return;
           // An issue this PR closes covers nothing: it closes at merge, taking the defect with it.
-          const ownIssues = extractWorkflowPrIssueNumbers(pr);
+          const ownIssues = extractWorkflowPrIssueNumbers(policy, pr);
           const coveredNewIssues = found.coveredNewIssues?.filter((c) => !ownIssues.includes(c.issueNumber));
           const { followUps, newIssues, revisedNewIssues } = found;
           if (![followUps, newIssues, coveredNewIssues, revisedNewIssues].some((list) => list?.length)) return;
@@ -1508,7 +1508,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           if (pr.state !== "OPEN") {
             return yield* stop(`PR #${pr.number} is now ${pr.state}`);
           }
-          linkedNumbers = extractClosingIssueNumbers(pr.body);
+          linkedNumbers = extractClosingIssueNumbers(policy, pr.body);
           const refreshedIssues = yield* step(
             `reload-linked-issues-${round}`,
             { returns: LinkedIssuesInfoSchema },
@@ -1536,7 +1536,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               Effect.gen(function* () {
                 if (linkedNumbers.length === 0) return { number: 0, url: "" };
                 const merged = yield* listRecentMergedPrs(policy.repo);
-                const found = findSupersedingMergedPr(merged, linkedNumbers, pr.number);
+                const found = findSupersedingMergedPr(policy, merged, linkedNumbers, pr.number);
                 return found ? { number: found.number, url: found.url } : { number: 0, url: "" };
               }),
             );
@@ -3015,7 +3015,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   (yield* tryGetIssueRelations(policy.repo, candidate.number));
                 if (!relations) continue;
                 if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
-                if (openPrs.some((open) => prLinksIssue(open, candidate.number))) continue;
+                if (openPrs.some((open) => prLinksIssue(policy, open, candidate.number))) continue;
 
                 const isSpec = candidate.labels.includes(WORKFLOW_LABELS.spec);
                 const nextWorkflow = isSpec ? registry.toTickets : registry.implement;

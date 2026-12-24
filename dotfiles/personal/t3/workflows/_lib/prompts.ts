@@ -1057,7 +1057,7 @@ export function canCorrectPrDescription(
   return (
     !isRenovateBot(pr.author) &&
     isTrustedPrAuthor(pr, policy) &&
-    extractClosingIssueNumbers(pr.body).length > 0
+    extractClosingIssueNumbers(policy, pr.body).length > 0
   );
 }
 

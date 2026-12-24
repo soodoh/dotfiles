@@ -157,7 +157,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (executingPrNumbers.has(closedPr.number)) {
                 // The listing already carries the body and branch, so this hold survives a failed
                 // `tryViewPr` below.
-                for (const issueNumber of extractLinkedIssueNumbers(closedPr)) {
+                for (const issueNumber of extractLinkedIssueNumbers(policy, closedPr)) {
                   heldIssues.add(issueNumber);
                 }
                 continue;
@@ -185,7 +185,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 continue;
               }
               if (executingPr.state === "OPEN") continue;
-              for (const issueNumber of extractLinkedIssueNumbers(executingPr)) {
+              for (const issueNumber of extractLinkedIssueNumbers(policy, executingPr)) {
                 heldIssues.add(issueNumber);
               }
             }
@@ -297,10 +297,10 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
               // The implement run looks for an open PR again before it does any work.
               if (!openPrsForIssues) openPrsForIssues = yield* listOpenPrs(policy.repo, 50);
-              if (openPrsForIssues.some((pr) => prLinksIssue(pr, issue.number))) continue;
+              if (openPrsForIssues.some((pr) => prLinksIssue(policy, pr, issue.number))) continue;
               // Between a merge and the linked issue closing, no open PR claims the issue.
               if (!recentMergedPrs) recentMergedPrs = yield* listRecentMergedPrs(policy.repo, 50);
-              if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
+              if (findRecentMergeClosingIssue(policy, recentMergedPrs, issue.number, Date.now())) continue;
               // A PR can merge after `deliverPendingFollowUps` saw it open.
               if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
               if (target === registry.implement && (yield* isHeldByOverlap(issue))) continue;

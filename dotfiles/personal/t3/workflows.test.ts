@@ -808,18 +808,21 @@ describe("t3 workflows config & guardrails", () => {
       merged(440, "Fixes #426", "2026-05-03T10:00:00Z"),
       merged(433, "Closes #426", "2026-05-04T10:00:00Z"),
     ];
+    const o = { repo: "o/r" };
 
     // Most recently merged PR that closes a linked issue wins; the PR being closed never supersedes itself.
-    assert.equal(findSupersedingMergedPr(candidates, [426], 433)?.number, 440);
-    assert.equal(findSupersedingMergedPr(candidates, [426, 999], 433)?.number, 440);
-    assert.equal(findSupersedingMergedPr(candidates.slice(0, 2), [426], 433)?.number, 435);
+    assert.equal(findSupersedingMergedPr(o, candidates, [426], 433)?.number, 440);
+    assert.equal(findSupersedingMergedPr(o, candidates, [426, 999], 433)?.number, 440);
+    assert.equal(findSupersedingMergedPr(o, candidates.slice(0, 2), [426], 433)?.number, 435);
 
     // No linked issue overlap (or no linked issues at all) means nothing can be attributed.
-    assert.equal(findSupersedingMergedPr(candidates, [12], 433), null);
-    assert.equal(findSupersedingMergedPr(candidates, [], 433), null);
+    assert.equal(findSupersedingMergedPr(o, candidates, [12], 433), null);
+    assert.equal(findSupersedingMergedPr(o, candidates, [], 433), null);
+    const byUrl = merged(442, "Closes: https://github.com/o/r/issues/426", "2026-05-06T00:00:00Z");
+    assert.equal(findSupersedingMergedPr(o, [byUrl], [426], 433)?.number, 442);
     // Issue numbers that merely appear in prose do not count without a closing keyword.
     assert.equal(
-      findSupersedingMergedPr([merged(441, "Related to #426", "2026-05-05T00:00:00Z")], [426], 433),
+      findSupersedingMergedPr(o, [merged(441, "Related to #426", "2026-05-05T00:00:00Z")], [426], 433),
       null,
     );
   });
@@ -828,7 +831,7 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(scanConflictMarkers("+normal line\n+<<<<<<< HEAD\n+foo"), true);
     assert.equal(scanConflictMarkers("-<<<<<<< HEAD\n+clean line"), false);
     assert.deepEqual(
-      extractClosingIssueNumbers("Implements feature.\nCloses #12 and fixes #45; resolves #12."),
+      extractClosingIssueNumbers({ repo: "o/r" }, "Implements feature.\nCloses #12 and fixes #45; resolves #12."),
       [12, 45],
     );
 
@@ -2380,7 +2383,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
 
 describe("implement PR body", () => {
   const body = (summary: string, runNotes = "") =>
-    buildImplementPrBody({ issueNumber: 12, summary, runNotes });
+    buildImplementPrBody(getRepoPolicy("openbudget")!, { issueNumber: 12, summary, runNotes });
 
   it("adds the Closes line to a summary that has none", () => {
     assert.equal(body("Adds rates."), "Adds rates.\n\nCloses #12");
@@ -8946,6 +8949,7 @@ describe("t3 workflows merge races and ended PRs", () => {
   });
 
   it("treats an issue as delivered only while a PR closing it was merged moments ago", () => {
+    const o = { repo: "o/r" };
     const now = Date.parse("2026-12-14T12:00:00Z");
     const merged = [
       { number: 10, url: "u10", body: "Closes #5", headRefName: "t3/a", mergedAt: "2026-12-14T11:59:30Z" },
@@ -8954,23 +8958,23 @@ describe("t3 workflows merge races and ended PRs", () => {
       // Linked to #8 by branch name alone, the way findOpenPrForIssue links it while the PR is open.
       { number: 13, url: "u13", body: "", headRefName: "t3/issue-8-work", mergedAt: "2026-12-14T11:59:00Z" },
     ];
-    assert.equal(findRecentMergeClosingIssue(merged, 5, now)?.number, 10);
-    assert.equal(findRecentMergeClosingIssue(merged, 8, now)?.number, 13);
+    assert.equal(findRecentMergeClosingIssue(o, merged, 5, now)?.number, 10);
+    assert.equal(findRecentMergeClosingIssue(o, merged, 8, now)?.number, 13);
     // Issue numbers match whole branch segments, not prefixes: #61's branch does not deliver #6 or #1.
     const prefixed = [{ number: 15, url: "u15", body: "", headRefName: "t3/issue-61-work", mergedAt: "2026-12-14T11:59:00Z" }];
-    assert.equal(findRecentMergeClosingIssue(prefixed, 6, now), null);
-    assert.equal(findRecentMergeClosingIssue(prefixed, 1, now), null);
-    assert.equal(findRecentMergeClosingIssue(prefixed, 61, now)?.number, 15);
+    assert.equal(findRecentMergeClosingIssue(o, prefixed, 6, now), null);
+    assert.equal(findRecentMergeClosingIssue(o, prefixed, 1, now), null);
+    assert.equal(findRecentMergeClosingIssue(o, prefixed, 61, now)?.number, 15);
     // The newest merge wins whatever order the list arrives in.
     const twice = [
       { ...merged[3]!, number: 14, mergedAt: "2026-12-14T11:58:00Z" },
       merged[3]!,
     ];
-    assert.equal(findRecentMergeClosingIssue(twice, 8, now)?.number, 13);
+    assert.equal(findRecentMergeClosingIssue(o, twice, 8, now)?.number, 13);
     // A reopened issue whose PR merged hours ago is ready for new work.
-    assert.equal(findRecentMergeClosingIssue(merged, 6, now), null);
+    assert.equal(findRecentMergeClosingIssue(o, merged, 6, now), null);
     // Mentioning an issue without a closing keyword does not deliver it.
-    assert.equal(findRecentMergeClosingIssue(merged, 7, now), null);
+    assert.equal(findRecentMergeClosingIssue(o, merged, 7, now), null);
   });
 
   it("lets workflow fix pushes replace rewritten history only while the PR head is unchanged", async () => {
@@ -9059,16 +9063,42 @@ describe("t3 workflows merge races and ended PRs", () => {
     });
   });
 
+  it("reads every form of closing reference GitHub accepts for this repo's issues", () => {
+    const policy = { repo: "soodoh/stead", formerRepos: ["soodoh/hame"] };
+    const closed = (body: string) => extractClosingIssueNumbers(policy, body);
+    for (const body of [
+      "Closes: #5",
+      "Closes:#5",
+      "FIXED GH-5",
+      "Closes soodoh/stead#5",
+      "Resolves Soodoh/Hame#5",
+      "Closes https://github.com/soodoh/stead/issues/5",
+      "Closes: <https://www.github.com/soodoh/hame/issues/5>",
+    ]) {
+      assert.deepEqual(closed(body), [5], body);
+    }
+    for (const body of [
+      "Closes soodoh/openbudget#5",
+      "Closes https://github.com/soodoh/openbudget/issues/5",
+      // GitHub closes no pull request this way.
+      "Fixes https://github.com/soodoh/stead/pull/5",
+      "See: #5",
+    ]) {
+      assert.deepEqual(closed(body), [], body);
+    }
+  });
+
   it("reads every issue a PR links, including a trailing branch number after an issue-N", () => {
+    const o = { repo: "o/r" };
     const followup = { body: "", headRefName: "t3/issue-5-followup/7" };
-    assert.deepEqual([...extractLinkedIssueNumbers(followup)].sort(), [5, 7]);
+    assert.deepEqual([...extractLinkedIssueNumbers(o, followup)].sort(), [5, 7]);
     // `issue-1` must not match `issue-12`.
-    assert.equal(prLinksIssue({ body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
+    assert.equal(prLinksIssue(o, { body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
     // An implement branch carries its issue's title, which may name another issue. That other issue
     // still holds back dispatch, but the workflow only changes labels on the issue it implemented.
     const titled = { body: "", headRefName: "t3/issue-482-revisit-issue-461-a1b2c3" };
-    assert.equal(prLinksIssue(titled, 461), true);
-    assert.deepEqual(extractWorkflowPrIssueNumbers(titled), [482]);
+    assert.equal(prLinksIssue(o, titled, 461), true);
+    assert.deepEqual(extractWorkflowPrIssueNumbers(o, titled), [482]);
   });
 
   it("settles a workflow PR's issues when it ends outside its run and never redoes just-merged work", async () => {
@@ -14012,8 +14042,16 @@ describe("t3 workflows PR review convergence and budgets", () => {
       let fixed = false;
       let reviews = 0;
       let fixBrief = "";
+      let reviewBrief = "";
       let result:
-        | { outcome: string; body: string; merged: boolean; kept: string[]; fixNotes: Array<Record<string, unknown>> }
+        | {
+            outcome: string;
+            body: string;
+            merged: boolean;
+            kept: string[];
+            fixNotes: Array<Record<string, unknown>>;
+            closedIssue: boolean;
+          }
         | undefined;
       await withFakeWorkflowHarness(
         emptyGh({}),
@@ -14035,6 +14073,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             if (name.startsWith("review-")) {
               reviews++;
               const first = reviews === 1;
+              reviewBrief ||= String(agentOpts.brief);
               if (first && input.duringReview) {
                 const state = readGh();
                 input.duringReview(state.prs!["650"]!);
@@ -14111,10 +14150,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
             .map(([, value]) => value as Record<string, unknown>)
             .filter((note) => note.stage === "fix")
             .map(({ outcome, targetRef, notes, fixRounds }) => ({ outcome, targetRef, notes, fixRounds }));
-          result = { outcome: run.outcome, body: pr.body, merged: pr.state === "MERGED", kept, fixNotes };
+          const closedIssue = readGh().calls.some(({ args }) => args.slice(0, 3).join(" ") === "issue close 31");
+          result = { outcome: run.outcome, body: pr.body, merged: pr.state === "MERGED", kept, fixNotes, closedIssue };
         },
       );
-      return { ...result!, fixBrief };
+      return { ...result!, fixBrief, reviewBrief };
     };
 
     for (const trigger of ["review", "ci", "conflict", "owner"] as const) {
@@ -14136,6 +14176,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
         ]);
       });
     }
+
+    it("reviews against and closes an issue linked by `Closes:` and its URL", async () => {
+      const body = "Adds totals.\n\nCloses: https://github.com/soodoh/openbudget/issues/31";
+      const run = await runFixRound({ trigger: "review", body });
+      assert.match(run.reviewBrief, /Totals keep their sign\./);
+      assert.doesNotMatch(run.reviewBrief, /^#### #31:.*referenced \(not closed by this PR\)/m);
+      assert.equal(run.merged, true);
+      assert.equal(run.closedIssue, true);
+    });
 
     it("leaves the description alone without a linked issue and on Renovate PRs", async () => {
       for (const scenario of [{ body: "Adds totals." }, { author: "app/renovate" }]) {
@@ -14202,6 +14251,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       const same = (next: string) => closesSameIssues(policy, body, next);
       assert.equal(same("Reworded.\n\nCloses #31\nfixes soodoh/hame#31"), true);
       assert.equal(same("Mentions #9 and `code`.\n\nCloses #31"), true);
+      assert.equal(same("Summary.\n\nCloses: #31"), true);
       for (const added of [
         "Closes: #9",
         "FIXED GH-9",
@@ -14220,8 +14270,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
         "Summary.\n\n```\nCloses #31\n```",
         // Nor after a fence left open, which runs to the end of the description.
         "Summary.\n\n```\nlog\n\nCloses #31",
-        // The workflow reads only `keyword #N`, so this would unlink the issue from the run.
-        "Summary.\n\nCloses: #31",
+        // The workflow reads no issue from a pull request URL, so this would unlink it from the run.
+        "Summary.\n\nCloses https://github.com/soodoh/stead/pull/31",
       ]) {
         assert.equal(same(dropped), false, dropped);
       }

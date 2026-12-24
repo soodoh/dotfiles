@@ -85,7 +85,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               const relations = yield* tryGetIssueRelations(policy.repo, issue.number);
               if (!relations) continue;
               if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
-              const existingPr = yield* findOpenPrForIssue(policy.repo, issue.number);
+              const existingPr = yield* findOpenPrForIssue(policy, issue.number);
               if (existingPr) continue;
               if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
 
