@@ -455,7 +455,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const askBeforeStopping = version >= 9;
   const briefConflictFixes = version >= 10;
   const yieldWithoutRunner = version >= 11;
-  const rerunStuckJobs = version >= 12;
+  const mayRerunStuckJobs = version >= 12;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -1124,7 +1124,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        */
       const rerunStuckChecks = (label: string, checks: ReadonlyArray<ReviewCiCheck>) =>
         Effect.gen(function* () {
-          if (!rerunStuckJobs || !checks.some(isPendingCheck)) return false;
+          if (!mayRerunStuckJobs || !checks.some(isPendingCheck)) return false;
           return yield* step(
             `rerun-stuck-${label}`,
             { returns: Schema.Boolean },
@@ -1151,7 +1151,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        * (`awaitRegistration`) waits for checks to register; by the merge gate none means no CI. `label` keeps
        * step names distinct per call site and poll, so a replayed run reads its own journal. When checks
        * never finish it asks the owner, or returns `pending` if the run holds the merge turn. It also
-       * returns `pending` when the run should give up that turn over a job without a runner.
+       * returns `pending` when the run should give up that turn over a job without a runner. A job stuck
+       * after its conclusion is re-run on the way, which starts the wait over.
        */
       const settleChecks = (
         label: string,
@@ -1172,8 +1173,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           let waitedMinutes = 0;
           for (let poll = 0; ; poll++) {
             const mayGiveUp = canGiveUpTurn(holdsMergeTurn);
-            const inParts = mayGiveUp || rerunStuckJobs;
-            const waitMinutes = !inParts
+            const waitInParts = mayGiveUp || mayRerunStuckJobs;
+            const waitMinutes = !waitInParts
               ? CHECKS_WAIT_MINUTES
               : waitedMinutes === 0
                 ? FIRST_WAIT_MINUTES
@@ -1183,7 +1184,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             /** A re-run job gets the whole wait again, as an abandoned one does after its re-run. */
             const restartWait = () => {
               waitedMinutes = 0;
-              maxPolls = poll + CHECKS_SETTLE_POLLS;
+              maxPolls = Math.max(maxPolls, poll + CHECKS_SETTLE_POLLS);
             };
             const waited = yield* pullRequests.wait(
               poll === 0 ? `wait-checks-${label}` : `wait-checks-${label}-${poll}`,
@@ -1192,13 +1193,20 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             );
             if (Option.isNone(waited)) {
               waitedMinutes += waitMinutes;
-              if (inParts && waitedMinutes < CHECKS_WAIT_MINUTES) {
+              const ranOut = waitedMinutes >= CHECKS_WAIT_MINUTES;
+              // The last part looks too, or a job that stuck late would be left to the ask.
+              if (waitInParts && (!ranOut || mayRerunStuckJobs)) {
                 const unfinished = yield* readHeadChecks(`read-settle-checks-${label}-${poll}`);
-                if (!(mayGiveUp && (yield* tryGiveUpTurn(`${label}-${poll}`, unfinished)))) {
-                  if (yield* rerunStuckChecks(`${label}-${poll}`, unfinished)) restartWait();
-                  // The time limit bounds these waits, not the poll limit.
-                  else maxPolls++;
-                  continue;
+                if (!(mayGiveUp && !ranOut && (yield* tryGiveUpTurn(`${label}-${poll}`, unfinished)))) {
+                  if (yield* rerunStuckChecks(`${label}-${poll}`, unfinished)) {
+                    restartWait();
+                    continue;
+                  }
+                  if (!ranOut) {
+                    // The time limit bounds these waits, not the poll limit.
+                    maxPolls++;
+                    continue;
+                  }
                 }
               }
               if (releaseTurn) {
@@ -1208,7 +1216,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 };
               }
               yield* askAboutChecks(poll, `timed out waiting for CI checks on PR #${pr.number}`);
-              restartWait();
+              waitedMinutes = 0;
+              maxPolls = poll + CHECKS_SETTLE_POLLS;
               continue;
             }
             waitedMinutes = 0;

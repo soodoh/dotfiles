@@ -10340,6 +10340,13 @@ describe("t3 workflows PR review convergence and budgets", () => {
         });
       }
 
+      it("re-runs a job that stuck too late in the wait to be seen before it ran out", async () => {
+        const run = await drive({ required: true, jobMinutes: 85 });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.asks, []);
+        assert.deepEqual(run.rerunJobs, ["88"]);
+      });
+
       it("re-runs it when the checks read as failing with no failed check", async () => {
         const run = await drive({ readsFailing: true });
         assert.equal(run.outcome, "completed");
