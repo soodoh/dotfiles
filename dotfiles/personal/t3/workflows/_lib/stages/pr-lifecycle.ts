@@ -1143,7 +1143,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         step(
           stepName,
           { returns: Schema.Array(ReviewCiCheckSchema) },
-          getHeadChecks(policy.repo, pr.number),
+          getHeadChecks(policy, pr.number),
         );
 
       // Counted per PR: a new run on a pushed head must not start over.
@@ -1391,7 +1391,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   refused: Schema.Number,
                 }),
               },
-              rerunAbandonedChecks(policy.repo, pr.number),
+              rerunAbandonedChecks(policy, pr.number),
             );
             if (stalled.rerunRunIds.length > 0) {
               attempts++;
@@ -1751,7 +1751,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const ciDetails = yield* step(
             `read-failed-checks-${round}`,
             { returns: Schema.String },
-            getFailedChecksSummary(policy.repo, pr.number),
+            getFailedChecksSummary(policy, pr.number),
           );
 
           if (!canAutoFix || ciFixesUsed >= maxCiFixes) {
@@ -2561,7 +2561,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               stepName,
               { ...mergeOptions, returns: Schema.NullOr(MergeBlockerSchema) },
               Effect.gen(function* () {
-                const checks = yield* getHeadChecks(policy.repo, pr.number);
+                const checks = yield* getHeadChecks(policy, pr.number);
                 let blocker = findMergeBlocker(checks, overridden);
                 if (!blocker && guardBase) {
                   const untested = yield* findUntestedBaseFiles(policy, pr, headSha);
@@ -2785,7 +2785,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                       rerunRunIds: Schema.Array(Schema.String),
                     }),
                   },
-                  rerunAbandonedChecks(policy.repo, pr.number),
+                  rerunAbandonedChecks(policy, pr.number),
                 );
                 if (stalled.pending === 0 && stalled.rerunRunIds.length === 0) break;
                 if (stalled.rerunRunIds.length > 0) {
