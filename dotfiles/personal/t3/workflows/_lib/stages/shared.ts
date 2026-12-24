@@ -1,11 +1,24 @@
 import {
   parseIssueNumberFromRunKey,
   REPO_WORK_LIMIT,
+  type RepoPolicy,
   TOTAL_WORK_LIMIT,
   WORKFLOW_LABELS,
 } from "../config.ts";
-import { clearWorkingLabel, editIssueLabels } from "../github.ts";
-import { withPartialWorkNotice, withStaleBunNotice } from "../prompts.ts";
+import {
+  clearWorkingLabel,
+  editIssueLabels,
+  extractIssueCommentLinks,
+  type GhIssueSummary,
+  tryViewIssueComment,
+} from "../github.ts";
+import {
+  formatLinkedComments,
+  type LinkedComment,
+  MAX_LINKED_COMMENTS,
+  withPartialWorkNotice,
+  withStaleBunNotice,
+} from "../prompts.ts";
 import {
   checkRouteForStage,
   formatSleepDuration,
@@ -55,6 +68,34 @@ export function nextIssueRunKey(
     (run) => run.status === "skipped" && WAITING_SKIP.test(run.detail ?? ""),
   );
   return onlyWaited ? `${issueKey}/retry-${attempts.length}` : null;
+}
+
+/**
+ * The brief section for the comments the tickets' bodies link, or "". `context` is the issue text the
+ * brief already holds. Links inside the fetched comments are not followed.
+ */
+export function loadLinkedComments(
+  policy: RepoPolicy,
+  tickets: ReadonlyArray<Pick<GhIssueSummary, "number" | "body">>,
+  context: string,
+): T3WorkflowTypes.Effect<string> {
+  return Effect.gen(function* () {
+    const linked = new Map<string, LinkedComment>();
+    for (const ticket of tickets) {
+      for (const link of extractIssueCommentLinks(ticket.body, [policy.repo, ...(policy.formerRepos ?? [])])) {
+        if (!linked.has(link.commentId)) linked.set(link.commentId, { ticketNumber: ticket.number, link });
+      }
+    }
+    const found: LinkedComment[] = [];
+    for (const each of linked.values()) {
+      found.push(
+        found.length < MAX_LINKED_COMMENTS
+          ? { ...each, comment: yield* tryViewIssueComment(policy.repo, each.link.commentId) }
+          : each,
+      );
+    }
+    return formatLinkedComments(policy, found, context);
+  });
 }
 
 function workingClaimKey(repo: string, issueNumber: number): string {

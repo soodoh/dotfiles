@@ -38,6 +38,7 @@ import {
   clearWorkingLabelOnEnd,
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
+  loadLinkedComments,
   releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
@@ -290,7 +291,10 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
         { returns: Schema.String, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
         Effect.gen(function* () {
           const withComments = yield* viewIssueWithComments(policy.repo, issue.number);
-          return formatLinkedIssueContext(policy, withComments);
+          const context = formatLinkedIssueContext(policy, withComments);
+          // Read in this step: a new one would break the replay of in-flight runs.
+          const linked = yield* loadLinkedComments(policy, [withComments], context);
+          return [context, linked].filter(Boolean).join("\n\n");
         }),
       );
 

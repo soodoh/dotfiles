@@ -90,6 +90,7 @@ import {
   publishPrBodyCorrection,
   rerunActionsJob,
   type GhIssueSummary,
+  type GhIssueWithComments,
 } from "../github.ts";
 import {
   buildFixBrief,
@@ -135,6 +136,7 @@ import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
   nextIssueRunKey,
+  loadLinkedComments,
   type PrTargetPayload,
   PrTargetPayloadSchema,
   runAgentWithFallback,
@@ -288,8 +290,9 @@ const MAX_ISSUES_PER_KIND = 3;
 const MAX_REFERENCE_LOOKUPS = 10;
 
 /**
- * Linked Issue Context for a review: the issues the PR closes, then, given `pr`, the issues its body
- * only refers to and the referenced PRs still open. `labels` are the closed issues' alone.
+ * Linked Issue Context for a review: the issues the PR closes and the comments their bodies link,
+ * then, given `pr`, the issues its body only refers to and the referenced PRs still open. `labels` are
+ * the closed issues' alone.
  *
  * A mention is enough to be referenced, and the context reaches full-access fix agents, so an
  * untrusted author's referenced issue or PR contributes no text, only its number.
@@ -301,9 +304,11 @@ export function loadLinkedIssuesForReview(
 ): T3WorkflowTypes.Effect<{ readonly context: string; readonly labels: ReadonlyArray<string> }> {
   return Effect.gen(function* () {
     const chunks: string[] = [];
+    const closed: GhIssueWithComments[] = [];
     const labelSet = new Set<string>();
     for (const num of linkedNumbers.slice(0, MAX_ISSUES_PER_KIND)) {
       const issue = yield* viewIssueWithComments(policy.repo, num);
+      closed.push(issue);
       chunks.push(formatLinkedIssueContext(policy, issue));
       for (const label of issue.labels) {
         labelSet.add(label);
@@ -352,7 +357,11 @@ export function loadLinkedIssuesForReview(
     if (untrusted.length > 0) {
       chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
-    return { context: [...chunks, ...referencedChunks].join("\n\n"), labels: [...labelSet] };
+    // Read within the calling step: a new one would break the replay of in-flight runs.
+    const linkedComments = yield* loadLinkedComments(policy, closed, [...chunks, ...referencedChunks].join("\n\n"));
+    // After the short lists and before the background: they are spec, and a cut names the ones it drops.
+    const context = [...chunks, linkedComments, ...referencedChunks].filter(Boolean).join("\n\n");
+    return { context, labels: [...labelSet] };
   });
 }
 

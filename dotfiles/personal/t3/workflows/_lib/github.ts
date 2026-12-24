@@ -244,6 +244,33 @@ export function extractReferencedNumbers(
   return [...found];
 }
 
+/** A link to one comment of an issue, as a ticket body writes it. */
+export interface IssueCommentLink {
+  readonly url: string;
+  readonly issueNumber: number;
+  readonly commentId: string;
+}
+
+/**
+ * Links to issue comments under any of `repos`, one per comment, in order of first mention. Like
+ * `extractReferencedNumbers`, ignores code and comments.
+ */
+export function extractIssueCommentLinks(
+  text: string,
+  repos: ReadonlyArray<string>,
+): ReadonlyArray<IssueCommentLink> {
+  const names = repos.map((repo) => repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const commentUrl = new RegExp(
+    `https?://(?:www\\.)?github\\.com/(?:${names})/issues/(\\d+)#issuecomment-(\\d+)(?![\\w-])`,
+    "gi",
+  );
+  const found = new Map<string, IssueCommentLink>();
+  for (const [url, issueNumber, commentId] of withoutCodeAndComments(text).matchAll(commentUrl)) {
+    if (!found.has(commentId!)) found.set(commentId!, { url, issueNumber: Number(issueNumber), commentId: commentId! });
+  }
+  return [...found.values()];
+}
+
 export interface MergedPrSummary {
   readonly number: number;
   readonly url: string;
@@ -1610,6 +1637,31 @@ export function tryViewIssueWithComments(
     ISSUE_WITH_COMMENTS_JSON_FIELDS,
     normalizeIssueWithComments,
   );
+}
+
+interface RawRestComment {
+  readonly node_id?: string;
+  readonly user?: { readonly login?: string } | null;
+  readonly body: string;
+  readonly created_at: string;
+  readonly html_url: string;
+  /** Set when the comment is hidden on GitHub. */
+  readonly minimized?: unknown;
+}
+
+/** One issue comment by the id in its URL, or null when the lookup fails. */
+export function tryViewIssueComment(repo: string, commentId: string): T3WorkflowTypes.Effect<GhComment | null> {
+  return tryGhJson<RawRestComment, GhComment>(["api", `repos/${repo}/issues/comments/${commentId}`], (raw) => {
+    if (typeof raw.body !== "string") throw new Error("not a comment");
+    return {
+      id: raw.node_id ?? commentId,
+      author: raw.user?.login ?? "",
+      body: raw.body,
+      createdAt: raw.created_at,
+      url: raw.html_url,
+      isMinimized: Boolean(raw.minimized),
+    };
+  });
 }
 
 export function tryViewIssue(
