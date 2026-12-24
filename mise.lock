@@ -1748,11 +1748,11 @@ backend = "npm:graphql-language-service-cli"
 trust_policy_excludes = '["fastq@1.20.2"]'
 
 [[tools."npm:oxfmt"]]
-version = "0.83.0"
+version = "0.84.0"
 backend = "npm:oxfmt"
 
 [[tools."npm:oxlint"]]
-version = "1.98.0"
+version = "1.99.0"
 backend = "npm:oxlint"
 
 [[tools."npm:prettier"]]
