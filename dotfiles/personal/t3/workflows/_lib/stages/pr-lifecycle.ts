@@ -1077,15 +1077,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             }),
           )
         : 0;
-      /** Re-runs of abandoned jobs that a given-up turn left unused, for the next round's checks. */
-      let unusedTurnReruns = 0;
+      /** More re-runs of abandoned jobs for the next round, in place of those a kept turn would have had. */
+      let extraReruns = 0;
       const canGiveUpTurn = (holdsMergeTurn: boolean) =>
         yieldWithoutRunner && holdsMergeTurn && turnGiveUps < MAX_TURN_GIVE_UPS;
       /**
-       * Whether the run should give up the merge turn it holds because one of `checks` gets no runner,
-       * so that other PRs can merge meanwhile. A yes is counted against the PR's limit.
+       * Counts one give-up against the PR's limit when one of `checks` gets no runner. On true the
+       * caller must give up the merge turn, so that other PRs can merge meanwhile.
        */
-      const shouldGiveUpTurn = (label: string, checks: ReadonlyArray<ReviewCiCheck>) =>
+      const tryGiveUpTurn = (label: string, checks: ReadonlyArray<ReviewCiCheck>) =>
         Effect.gen(function* () {
           const used = turnGiveUps + 1;
           const giveUp = yield* step(
@@ -1099,7 +1099,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           );
           if (giveUp) {
             turnGiveUps = used;
-            unusedTurnReruns = MAX_STALLED_CHECK_RETRIES;
+            extraReruns = MAX_STALLED_CHECK_RETRIES;
           }
           return giveUp;
         });
@@ -1146,7 +1146,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               turnWaitMinutes += waitMinutes;
               if (mayGiveUp && turnWaitMinutes < CHECKS_WAIT_MINUTES) {
                 const unfinished = yield* readHeadChecks(`read-settle-checks-${label}-${poll}`);
-                if (!(yield* shouldGiveUpTurn(`${label}-${poll}`, unfinished))) {
+                if (!(yield* tryGiveUpTurn(`${label}-${poll}`, unfinished))) {
                   // The time limit bounds these waits, not the poll limit.
                   maxPolls++;
                   continue;
@@ -1182,7 +1182,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               overridden,
             );
             if (assessment === "settled" || assessment === "failing") return { standing, assessment };
-            if (mayGiveUp && (yield* shouldGiveUpTurn(`${label}-${poll}`, headChecks))) {
+            if (mayGiveUp && (yield* tryGiveUpTurn(`${label}-${poll}`, headChecks))) {
               return { standing, assessment: "pending" as HeadChecksAssessment };
             }
 
@@ -1272,7 +1272,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               if (stalled.pending === 0) attempts++;
               if (canGiveUpTurn(holdsMergeTurn)) {
                 const checks = yield* readHeadChecks(`read-refused-checks-${label}-${poll}`);
-                if (yield* shouldGiveUpTurn(`refused-${label}-${poll}`, checks)) break;
+                if (yield* tryGiveUpTurn(`refused-${label}-${poll}`, checks)) break;
               }
               yield* sleep(`rerun-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
             }
@@ -1332,8 +1332,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         : 0;
 
       /**
-       * What the owner approved, or overrode, at a head a base update then replaced. It holds for the
-       * updated head alone, and only while the patch is unchanged.
+       * What was reviewed, and what the owner approved or overrode, at a head a base update then
+       * replaced. It holds for the updated head alone, and only for the patch recorded here.
        */
       let heldApproval:
         | {
@@ -1482,8 +1482,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
         let headChecks = yield* settleChecks(`${round}`, true);
         if (settleGates) {
-          const maxReruns = MAX_STALLED_CHECK_RETRIES + unusedTurnReruns;
-          unusedTurnReruns = 0;
+          const maxReruns = MAX_STALLED_CHECK_RETRIES + extraReruns;
+          extraReruns = 0;
           headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks, [], false, maxReruns);
         }
         const { standing, assessment: checksAssessment, mismatch } = confirmFailures
@@ -2333,6 +2333,19 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               continue;
             }
           }
+          /** Carries this round's review and approval to the next round, for an updated head. */
+          const holdApproval = (headSha: string, patchId: string) => {
+            heldApproval = {
+              headSha,
+              patchId,
+              verdict,
+              summary: reviewSummary,
+              findings,
+              risk,
+              operatorApprovedMerge,
+              reasons,
+            };
+          };
           /** Takes the base into the PR's branch, for the next round to check the result. */
           const updateStaleBranch = (
             stepName: string,
@@ -2378,16 +2391,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 } satisfies MergeResult;
               }
               if (requiresHumanApproval || operatorApprovedMerge) {
-                heldApproval = {
-                  headSha: updated.value,
-                  patchId: inspection.patchId,
-                  verdict,
-                  summary: reviewSummary,
-                  findings,
-                  risk,
-                  operatorApprovedMerge,
-                  reasons,
-                };
+                holdApproval(updated.value, inspection.patchId);
               }
               maxTotalLoops++;
               return { outcome: "next_round", updatedBranch: true } satisfies MergeResult;
@@ -2413,27 +2417,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               }),
             );
           /**
-           * Checks and merges the head a base update just made, while the run still holds the repo's
-           * merge turn. Returns false for anything but the change this round reviewed with passing
-           * checks: the next round then takes the head through every gate, without the turn.
+           * The head a base update just made, or undefined when it carries anything but the change this
+           * round reviewed.
            */
-          const mergeUpdatedHead = (stepName: string) =>
+          const inspectUpdatedHead = (stepName: string) =>
             Effect.gen(function* () {
-              const settled = yield* recoverAbandonedChecks(
-                `turn-${stepName}`,
-                yield* settleChecks(`turn-${stepName}`, true, [], true),
-                [],
-                true,
-              );
-              const { standing } = settled;
-              if (
-                standing.state !== "open" ||
-                standing.mergeability === "conflicting" ||
-                settled.assessment === "pending" ||
-                isCiFailing(settled)
-              ) {
-                return false;
-              }
               const updated = yield* step(
                 `inspect-diff-turn-${stepName}`,
                 { returns: DiffInspectionSchema },
@@ -2446,7 +2434,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 JSON.stringify([updated.protectedFiles, updated.hardFloorReasons]) ===
                 JSON.stringify([inspection.protectedFiles, inspection.hardFloorReasons]);
               // An empty patch id means no diff, or one that could not be read.
-              if (inspection.patchId === "" || updated.patchId === "" || !sameGates) return false;
+              if (inspection.patchId === "" || updated.patchId === "" || !sameGates) return undefined;
               if (updated.patchId !== inspection.patchId) {
                 // The patch id covers the lines around each change, so the base can alter it too.
                 const clean =
@@ -2456,8 +2444,41 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                     { returns: Schema.Boolean },
                     isCleanBaseMerge(policy, pr, inspection.headSha, updated.headSha),
                   ));
-                if (!clean) return false;
+                if (!clean) return undefined;
               }
+              return updated;
+            });
+          /**
+           * Checks and merges the head a base update just made, while the run still holds the repo's
+           * merge turn. Returns false for anything but the change this round reviewed with passing
+           * checks: the next round then takes the head through every gate, without the turn.
+           */
+          const mergeUpdatedHead = (stepName: string) =>
+            Effect.gen(function* () {
+              const giveUpsBefore = turnGiveUps;
+              const settled = yield* recoverAbandonedChecks(
+                `turn-${stepName}`,
+                yield* settleChecks(`turn-${stepName}`, true, [], true),
+                [],
+                true,
+              );
+              if (turnGiveUps > giveUpsBefore) {
+                // The next round must not repeat a review or an ask that a kept turn would have skipped.
+                const updated = yield* inspectUpdatedHead(stepName);
+                if (updated) holdApproval(updated.headSha, updated.patchId);
+                return false;
+              }
+              const { standing } = settled;
+              if (
+                standing.state !== "open" ||
+                standing.mergeability === "conflicting" ||
+                settled.assessment === "pending" ||
+                isCiFailing(settled)
+              ) {
+                return false;
+              }
+              const updated = yield* inspectUpdatedHead(stepName);
+              if (!updated) return false;
               const merged = yield* guardedMerge(`${stepName}-updated`, updated.headSha, []);
               if (merged.outcome === "done") return merged.value === null;
               // The merge can land and still report an error.

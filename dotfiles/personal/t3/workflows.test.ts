@@ -11884,12 +11884,24 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.ok(slow.sleeps <= 60 / 3 + 10, `${slow.sleeps} re-checks`);
     });
 
-    describe("when a job of the updated branch gets no runner", () => {
-      const minutesOf = (duration: string) => {
-        const [amount, unit] = duration.split(" ");
-        return unit!.startsWith("second") ? Number(amount) / 60 : Number(amount);
-      };
+    const minutesOf = (duration: string) => {
+      const [amount, unit] = duration.split(" ");
+      return unit!.startsWith("second") ? Number(amount) / 60 : Number(amount);
+    };
 
+    const macosJob = (state: string, bucket: string, id = 88) => ({
+      name: `Test (macos-latest ${id})`,
+      state,
+      bucket,
+      link: `https://github.com/soodoh/openbudget/actions/runs/77/job/${id}`,
+    });
+    const queuedFor = (minutes: number) => ({
+      status: "queued",
+      runner_name: null,
+      created_at: new Date(Date.now() - minutes * 60_000).toISOString(),
+    });
+
+    describe("when a job of the updated branch gets no runner", () => {
       /**
        * Merges PR #650 while its macOS job needs `jobMinutes` on every updated head. `turnMinutes` is
        * how long the run held each merge turn, up to the last wait or sleep in it.
@@ -11917,7 +11929,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
           if (holdsTurn) turnMinutes[turnMinutes.length - 1]! += minutes;
         };
         const state = shortage.state ?? "QUEUED";
-        const link = "https://github.com/soodoh/openbudget/actions/runs/77/job/88";
         const run = await drive({
           version: shortage.version,
           duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
@@ -11938,15 +11949,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
           },
           checksAfterUpdate: () => [
             pass("Lint"),
-            left() > 0 ? { name: "Test (macos-latest)", state, bucket: "pending", link } : pass("Test (macos-latest)"),
+            left() > 0 ? macosJob(state, "pending") : macosJob("SUCCESS", "pass"),
           ],
           jobsAfterUpdate: () => ({
             "88": shortage.lookupFails
               ? null
               : {
+                  ...queuedFor(now - headSince),
                   status: state.toLowerCase(),
                   runner_name: shortage.runner ?? null,
-                  created_at: new Date(Date.now() - (now - headSince) * 60_000).toISOString(),
                 },
           }),
         });
@@ -11987,18 +11998,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
             assert.ok(run.turnMinutes[0]! >= 20);
           }
         }
-      });
-
-      const macosJob = (state: string, bucket: string, id = 88) => ({
-        name: `Test (macos-latest ${id})`,
-        state,
-        bucket,
-        link: `https://github.com/soodoh/openbudget/actions/runs/77/job/${id}`,
-      });
-      const queuedFor = (minutes: number) => ({
-        status: "queued",
-        runner_name: null,
-        created_at: new Date(Date.now() - minutes * 60_000).toISOString(),
       });
 
       it("re-runs the job as often as a kept turn did, with no fix agent or ask", async () => {
@@ -12106,6 +12105,51 @@ describe("t3 workflows PR review convergence and budgets", () => {
         // A run journaled on version 7 replays the review it gave the turn up for.
         const before = await drive({ ...nearby, version: 7 });
         assert.deepEqual(before.agents, ["review-1", "review-2"]);
+      });
+
+      /** Gives up the turn over a job without a runner, which then runs outside the turn. */
+      const driveGivenUpTurn = async (scenario: Partial<Parameters<typeof drive>[0]>) => {
+        let turns = 0;
+        let freeMinutes = 0;
+        const run = await drive({
+          ...nearby,
+          ...scenario,
+          onMergeTurn: (repo, turn) => {
+            turns = turn;
+            nearby.onMergeTurn(repo, turn);
+          },
+          onSleep: (duration, holdsTurn) => {
+            if (!holdsTurn) freeMinutes += minutesOf(duration);
+          },
+          checksAfterUpdate: () => [freeMinutes > 0 ? macosJob("SUCCESS", "pass") : macosJob("QUEUED", "pending")],
+          jobsAfterUpdate: () => ({ "88": queuedFor(20) }),
+        });
+        assert.equal(run.outcome, "completed");
+        assert.equal(turns, 2);
+        return run;
+      };
+
+      it("keeps the review and the owner's approval when it gives the turn up over a job without a runner", async () => {
+        const reviewed = await driveGivenUpTurn({});
+        assert.deepEqual(reviewed.agents, ["review-1"]);
+        assert.deepEqual(reviewed.mergedHeads, [reviewed.heads[1]]);
+
+        const approved = await driveGivenUpTurn({ verdict: "human", answer: () => "merge" });
+        assert.deepEqual(approved.agents, ["review-1"]);
+        assert.deepEqual(approved.askNames, ["approve-merge-1"]);
+        assert.deepEqual(approved.mergedHeads, [approved.heads[1]]);
+      });
+
+      it("reviews and asks about a commit pushed before it gave the turn up", async () => {
+        const run = await driveGivenUpTurn({
+          verdict: "human",
+          answer: () => "merge",
+          onChecks: (repo, head) => {
+            if (head === 2) repo.pushToPr("src/unreviewed.ts");
+          },
+        });
+        assert.deepEqual(run.agents, ["review-1", "review-2"]);
+        assert.deepEqual(run.askNames, ["approve-merge-1", "approve-merge-2"]);
       });
 
       for (const [change, amend] of [["a commit on top of the update", false], ["an edit inside the merge commit", true]] as const) {
