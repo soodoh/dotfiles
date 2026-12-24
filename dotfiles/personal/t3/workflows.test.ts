@@ -12225,7 +12225,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    const strangersPr = (number: number, extra: Partial<FakeGhPrState> = {}): FakeGhPrState => ({
+    const forkPr = (number: number, extra: Partial<FakeGhPrState> = {}): FakeGhPrState => ({
       ...openPr(number, 70, ["src/a.ts"]),
       author: "outsider",
       isCrossRepository: true,
@@ -12233,15 +12233,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
     });
 
     const ignoredPrs: Record<string, FakeGhPrState> = {
-      "a stranger's fork": strangersPr(600),
-      "a stranger's branch in this repo": strangersPr(600, { isCrossRepository: false }),
-      "a stranger's fork on a Renovate branch": strangersPr(600, { headRefName: "renovate/all-minor-patch" }),
-      "a fork by Renovate": strangersPr(600, { author: "app/renovate", headRefName: "renovate/all-minor-patch" }),
-      "a fork claiming the retired App's workflow branch": strangersPr(600, {
+      "a stranger's fork": forkPr(600),
+      "a stranger's branch in this repo": forkPr(600, { isCrossRepository: false }),
+      "a stranger's fork on a Renovate branch": forkPr(600, { headRefName: "renovate/all-minor-patch" }),
+      "a fork by Renovate": forkPr(600, { author: "app/renovate", headRefName: "renovate/all-minor-patch" }),
+      "a fork claiming the retired App's workflow branch": forkPr(600, {
         author: "app/",
         headRefName: "agent/70-work",
       }),
-      "a stranger's fork whose files cannot be read": strangersPr(600, { files: "unreadable" }),
+      "a stranger's fork whose files cannot be read": forkPr(600, { files: "unreadable" }),
     };
     for (const [name, pr] of Object.entries(ignoredPrs)) {
       it(`is not held by ${name}, and does not read its files`, async () => {
@@ -12260,8 +12260,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
     }
 
     const countedPrs: Record<string, FakeGhPrState> = {
-      "a trusted author's fork": strangersPr(600, { author: "soodoh" }),
-      "Renovate's PR from this repo": strangersPr(600, {
+      "a trusted author's fork": forkPr(600, { author: "soodoh" }),
+      "Renovate's PR from this repo": forkPr(600, {
         author: "app/renovate",
         isCrossRepository: false,
         headRefName: "renovate/all-minor-patch",
@@ -12283,7 +12283,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       await withFakeWorkflowHarness(
         gh(
           [ticket(70, ["src/a.ts"], { labels: ["ready-for-agent", "agent-working"] }), ticket(80, ["src/a.ts"])],
-          [strangersPr(600, { isCrossRepository: false, files: ["src/other.ts"] })],
+          [forkPr(600, { isCrossRepository: false, files: ["src/other.ts"] })],
         ),
         { existingRuns: [implementRun(70)] },
         async (ctx) => {
