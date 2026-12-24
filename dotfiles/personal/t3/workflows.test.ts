@@ -2455,14 +2455,18 @@ describe("to-tickets milestone gating", () => {
     assert.equal(openPreviousMilestoneGate("M5 Switch-off", index), 101);
     assert.equal(openPreviousMilestoneGate(undefined, index), null);
 
-    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton" }, index), false);
-    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver" }, index), true);
-    assert.equal(isHeldByMilestoneGate({}, index), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton", labels: [] }, index), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver", labels: [] }, index), true);
+    assert.equal(
+      isHeldByMilestoneGate({ milestone: "M3 Remote daily driver", labels: ["start-early"] }, index),
+      false,
+    );
+    assert.equal(isHeldByMilestoneGate({ labels: [] }, index), false);
     // A repo without milestone gates never holds anything.
-    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver" }, undefined), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver", labels: [] }, undefined), false);
     // When GitHub can't be read, every ticket with a milestone waits rather than skip a gate.
-    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton" }, "unknown"), true);
-    assert.equal(isHeldByMilestoneGate({}, "unknown"), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton", labels: [] }, "unknown"), true);
+    assert.equal(isHeldByMilestoneGate({ labels: [] }, "unknown"), false);
   });
 
   it("refuses a breakdown that would skip or deadlock on the gates", () => {
@@ -5995,6 +5999,8 @@ interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
   prs?: Record<string, FakeGhPrState>;
+  /** Milestone titles returned by `api repos/<repo>/milestones`. */
+  milestones?: string[];
   /** `gh issue list` returns the newest issue first, as real `gh` does. */
   listNewestFirst?: boolean;
   staleListLabels?: Record<string, string[]>;
@@ -6184,6 +6190,7 @@ if (args[0] === "issue" && args[1] === "view") {
 if (args[0] === "issue" && args[1] === "list") {
   const repo = getFlagValues("-R")[0] || "";
   const labelFilter = getFlagValues("--label")[0] || null;
+  const searchFilter = getFlagValues("--search")[0] || null;
   const stateFilter = (getFlagValues("--state")[0] || "open").toUpperCase();
   const list = Object.values(state.issues)
     .filter((iss) => !repo || iss.url.includes("/" + repo + "/"))
@@ -6198,6 +6205,7 @@ if (args[0] === "issue" && args[1] === "list") {
     })
     .filter((iss) => stateFilter === "ALL" || iss.state === stateFilter)
     .filter((iss) => !labelFilter || iss.labels.includes(labelFilter))
+    .filter((iss) => !searchFilter || iss.title.toLowerCase().includes(searchFilter.replace(/ in:title$/i, "").toLowerCase()))
     .sort((a, b) => (state.listNewestFirst ? b.number - a.number : 0))
     .map(toRawIssue);
   save();
@@ -6501,6 +6509,11 @@ if (args[0] === "api" && args[1] === "graphql") {
     data: {
       repository: {
         issue: {
+          blocking: {
+            nodes: Object.entries(state.relations)
+              .filter(([n, r]) => state.issues[n] && r.openBlockers.includes(Number(num)))
+              .map(([n]) => ({ number: Number(n), title: state.issues[n].title, state: state.issues[n].state })),
+          },
           blockedBy: {
             nodes: rel.openBlockers.map((n) => ({ number: n, state: "OPEN" })),
           },
@@ -6561,6 +6574,11 @@ if (oneComment) {
 
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
+  if (/^repos\\/[^/]+\\/[^/]+\\/milestones(?:\\?|$)/.test(endpoint)) {
+    save();
+    process.stdout.write(JSON.stringify(state.milestones || []));
+    process.exit(0);
+  }
   // The REST issue list reads the issues themselves, so it never lags like \`issue list --label\`.
   const listMatch = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(endpoint);
   if (listMatch) {
@@ -13123,6 +13141,180 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    describe("reservations by a held ticket that others wait for", () => {
+      /** #85 waits for #80, which PR #600 holds. #70 is older than #80 and shares only src/b.ts with it. */
+      const reserved = (extra: FakeGhIssueState[] = []) => {
+        const state = gh(
+          [
+            ticket(70, ["src/b.ts"], { labels: [] }),
+            ticket(80, ["src/a.ts", "src/b.ts"]),
+            ticket(85, ["src/z.ts"]),
+            ...extra,
+          ],
+          [openPr(600, 60, ["src/a.ts"])],
+        );
+        state.relations["85"] = { openBlockers: [80], subIssueCount: 0 };
+        return state;
+      };
+      const change = (ctx: Harness, edit: (state: FakeGhState) => void) => {
+        const state = ctx.readGh();
+        edit(state);
+        ctx.writeGh(state);
+      };
+      const makeReady = (ctx: Harness, issueNumber: number) =>
+        change(ctx, (state) => state.issues[String(issueNumber)]!.labels.push("ready-for-agent"));
+
+      it("holds an older ticket that nothing waits for, until the held ticket is out of the way", async () => {
+        await withFakeWorkflowHarness(
+          reserved(),
+          { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+          async (ctx) => {
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+            makeReady(ctx, 70);
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+            assert.match(holdComments(ctx.readGh(), 70)[0]!.body, /#80, which goes first .* `src\/b\.ts`/);
+            const own = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 70 });
+            assert.ok(own.outcome === "skipped");
+            assert.match(own.reason, /held by file overlap with ticket #80/);
+
+            // The held ticket itself does not wait for the one it holds.
+            change(ctx, (state) => (state.prs!["600"]!.state = "CLOSED"));
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [80]);
+          },
+        );
+      });
+
+      const released: Record<string, (state: FakeGhState) => void> = {
+        "the owner lets the other ticket start anyway": (state) =>
+          state.issues["70"]!.labels.push("start-anyway"),
+        "something waits for the other ticket too": (state) =>
+          (state.relations["86"] = { openBlockers: [70], subIssueCount: 0 }),
+        "nothing waits for the held ticket any more": (state) => (state.issues["85"]!.state = "CLOSED"),
+        "only a milestone gate waits for the held ticket": (state) =>
+          (state.issues["85"]!.title = "M2 accepted: local daily driver"),
+        "the held ticket is paused": (state) => (state.issues["80"]!.labels = ["ready-for-human"]),
+        "the held ticket is closed": (state) => (state.issues["80"]!.state = "CLOSED"),
+        "the held ticket got a blocker": (state) =>
+          (state.relations["80"] = { openBlockers: [60], subIssueCount: 0 }),
+        "the held ticket has sub-issues": (state) =>
+          (state.relations["80"] = { openBlockers: [], subIssueCount: 1 }),
+        "the held ticket is a spec": (state) => state.issues["80"]!.labels.push("spec"),
+        "the held ticket is split": (state) => state.issues["80"]!.labels.push("spec:split"),
+        "the held ticket's author is untrusted": (state) => (state.issues["80"]!.author = "outsider"),
+        "the held ticket has a stale agent-working label": (state) =>
+          state.issues["80"]!.labels.push("agent-working"),
+        "the held ticket has a stale agent-waiting label": (state) =>
+          state.issues["80"]!.labels.push("agent-waiting"),
+        "a trusted fork PR links the held ticket on other files": (state) =>
+          (state.prs!["601"] = forkPr(601, {
+            author: "soodoh",
+            body: "Closes #80",
+            headRefName: "fork/fix-80",
+            files: ["src/other.ts"],
+          })),
+      };
+      for (const [name, edit] of Object.entries(released)) {
+        it(`does not hold the other ticket when ${name}`, async () => {
+          await withFakeWorkflowHarness(reserved([ticket(86, ["src/y.ts"], { labels: [] })]), {}, async (ctx) => {
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+            makeReady(ctx, 70);
+            change(ctx, edit);
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx).filter((n) => n === 70), [70]);
+          });
+        });
+      }
+
+      it("does not hold the other ticket when the held ticket's last run failed before the overlap check", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        await withFakeWorkflowHarness(
+          state,
+          { existingRuns: [implementRun(80, { status: "failed", detail: "HTTP 502" })] },
+          async (ctx) => {
+            ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [70]);
+          },
+        );
+      });
+
+      it("keeps holding the other ticket when the held ticket's last run only waited on overlap", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        await withFakeWorkflowHarness(
+          state,
+          {
+            existingRuns: [
+              implementRun(80, {
+                status: "skipped",
+                detail: "issue #80 is held by file overlap with PR #600",
+              }),
+            ],
+          },
+          async (ctx) => {
+            ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+          },
+        );
+      });
+
+      it("does not hold the other ticket when the held ticket is behind an open milestone gate, unless it has start-early", async () => {
+        const steadRepo = "soodoh/stead";
+        const steadTicket = (
+          number: number,
+          files: string[],
+          extra: Partial<FakeGhIssueState> = {},
+        ): FakeGhIssueState => ({
+          ...ticket(number, files, extra),
+          url: `https://github.com/${steadRepo}/issues/${number}`,
+        });
+        const makeState = (extraLabels: string[] = []): FakeGhState => {
+          const state = gh(
+            [
+              steadTicket(70, ["src/b.ts"], { milestone: "M1 Walking skeleton" }),
+              steadTicket(80, ["src/a.ts", "src/b.ts"], {
+                milestone: "M2 Local daily driver",
+                labels: ["ready-for-agent", ...extraLabels],
+              }),
+              steadTicket(85, ["src/z.ts"], { labels: [] }),
+              steadTicket(90, [], { title: "M1 accepted: walking skeleton", labels: [] }),
+            ],
+            [
+              {
+                ...openPr(600, 60, ["src/a.ts"]),
+                url: `https://github.com/${steadRepo}/pull/600`,
+              },
+            ],
+          );
+          state.milestones = ["M1 Walking skeleton", "M2 Local daily driver"];
+          state.relations["85"] = { openBlockers: [80], subIssueCount: 0 };
+          return state;
+        };
+        const pollStead = ({ runWorkflow }: Pick<Harness, "runWorkflow">) =>
+          withOnlyRepoEnabled("stead", () =>
+            runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+          );
+
+        await withFakeWorkflowHarness(makeState(), {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${steadRepo}#80`, { commentId: 1, body: "held" });
+          await pollStead(ctx);
+          assert.deepEqual(takeStarted(ctx), [70]);
+        });
+
+        await withFakeWorkflowHarness(makeState(["start-early"]), {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${steadRepo}#80`, { commentId: 1, body: "held" });
+          await pollStead(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+        });
+      });
+    });
+
     describe("tickets with no planned files", () => {
       /** Answers the estimate with `estimate`; `implement` fails, so a run that reaches it stops. */
       const agents = (estimate: (brief: string) => unknown) => {
@@ -13210,6 +13402,27 @@ describe("t3 workflows PR review convergence and budgets", () => {
           );
         });
       }
+
+      it("starts a ticket the owner lets start early, although its milestone gate is open", async () => {
+        const gate = ticket(10, [], {
+          title: "M1 accepted: walking skeleton",
+          url: "https://github.com/soodoh/stead/issues/10",
+          labels: ["ready-for-human"],
+        });
+        const early = ticket(81, ["src/a.ts"], {
+          milestone: "M2 Reports",
+          labels: ["ready-for-agent", "start-early"],
+        });
+        await withFakeWorkflowHarness(
+          gh([gate, early]),
+          { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+          async ({ runWorkflow }) => {
+            const ran = await runWorkflow(implement(), { repo: "soodoh/stead", issueNumber: 81 });
+            assert.ok(ran.outcome === "stopped");
+            assert.match(ran.reason, /reached the agent/);
+          },
+        );
+      });
 
       it("does not estimate a ticket that is blocked or held by a milestone gate", async () => {
         const fake = agents(() => estimated("src/a.ts"));
