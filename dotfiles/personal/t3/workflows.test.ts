@@ -2070,6 +2070,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
     for (const brief of [
       buildReviewBrief(openbudget, samplePr, ["a.ts"], oversized, false),
       buildFixBrief(openbudget, samplePr, "review", "R1-1: fix the total", { linkedIssueContext: oversized }),
+      buildFixBrief(openbudget, samplePr, "conflict", "Merge `origin/main`.", { linkedIssueContext: oversized }),
     ]) {
       // T3's limit is 120,000, and it adds its own instructions.
       assert.ok(brief.length <= 110_000, `${brief.length} characters`);
@@ -2081,6 +2082,31 @@ process.stdout.write(JSON.stringify(payloads[num]));
       buildReviewBrief(openbudget, samplePr, ["a.ts"], formatLinkedIssueContext(openbudget, issue(1, 900)), false),
       /cut to fit this brief/,
     );
+  });
+
+  it("tells only a conflict fix to follow the rules the merge brings in", () => {
+    const pr = {
+      number: 407,
+      title: "feat: add a reader",
+      body: "Closes #31",
+      url: "https://github.com/soodoh/openbudget/pull/407",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      headRefName: "t3/reader",
+      headRefOid: "a".repeat(40),
+      baseRefName: "main",
+      mergeable: "CONFLICTING",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const briefFor = (trigger: "conflict" | "ci" | "review" | "owner") =>
+      buildFixBrief(getRepoPolicy("openbudget")!, pr, trigger, "details");
+    const rule = /brings in that applies to code this PR adds[\s\S]*follow it in this round[\s\S]*`needs_info`/;
+    assert.match(briefFor("conflict"), rule);
+    for (const trigger of ["ci", "review", "owner"] as const) {
+      assert.doesNotMatch(briefFor(trigger), /brings in that applies/, trigger);
+    }
   });
 
   it("exposes one-click grant_round on trusted PR escalations and omits it for untrusted PRs", () => {
@@ -4143,8 +4169,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 18);
-      assert.equal(mod.default.length, 18);
+      assert.equal(registered.length, 19);
+      assert.equal(mod.default.length, 19);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4152,6 +4178,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4170,8 +4197,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 18);
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 19);
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -5897,7 +5924,13 @@ if (args[0] === "pr" && args[1] === "view") {
     process.stderr.write("no pull requests found\\n");
     process.exit(1);
   }
-  process.stdout.write(args.includes("--jq") ? pr.state + "\\n" : JSON.stringify(toRawPr(pr)));
+  const raw = toRawPr(pr);
+  if ((getFlagValues("--json")[0] || "").split(",").includes("comments")) {
+    raw.comments = state.comments
+      .filter((c) => c.issueNumber === pr.number)
+      .map((c, i) => ({ id: "c" + i, author: { login: c.author || "soodoh" }, body: c.body, url: pr.url + "#c" + i }));
+  }
+  process.stdout.write(args.includes("--jq") ? pr.state + "\\n" : JSON.stringify(raw));
   process.exit(0);
 }
 
@@ -10658,74 +10691,81 @@ describe("t3 workflows PR review convergence and budgets", () => {
     });
   });
 
-  describe("asking where a run would leave its PR open", () => {
-    /** Runs PR #650 while it conflicts with main. `onFix` is what each conflict-fix agent does. */
-    const drive = async (scenario: {
-      readonly version?: 8;
-      readonly conflictFixesUsed?: number;
-      readonly onFix: (name: string, state: FakeGhState) => unknown;
-      readonly answer?: (name: string, state: FakeGhState) => { choice: string; reason?: string } | undefined;
-    }) => {
-      const asks: Array<{ name: string; title: string; choices: string[] }> = [];
-      const fixes: Array<{ name: string; brief: string }> = [];
-      let outcome = "";
-      const edit = <A>(readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, change: (state: FakeGhState) => A) => {
-        const state = readGh();
-        const result = change(state);
-        writeGh(state);
-        return result;
-      };
-      await withFakeWorkflowHarness(
-        { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] } },
-        {
-          onPrWait: (readGh) => ({
-            state: "open",
-            checks: "passing",
-            mergeability: readGh().prs!["650"]!.mergeable === "CONFLICTING" ? "conflicting" : "mergeable",
-          }),
-          onAgentTry: (name, opts, readGh, writeGh) => {
-            if (name.startsWith("review")) {
-              return {
-                outcome: "done",
-                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
-                thread: { threadId: `t-${name}` },
-              };
-            }
-            fixes.push({ name, brief: String((opts as { brief: string }).brief) });
-            return edit(readGh, writeGh, (state) => scenario.onFix(name, state));
-          },
-          onAsk: (name, readGh, writeGh, askOpts) => {
-            const { title, choices } = askOpts as { title: string; choices: Array<{ value: string }> };
-            asks.push({ name, title, choices: choices.map((c) => c.value) });
-            assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
-            const value = edit(readGh, writeGh, (state) => scenario.answer?.(name, state));
-            return value ? { _tag: "Some", value } : { _tag: "None" };
-          },
-        },
-        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
-          prRepo(readGh, writeGh).publishPrHead();
-          edit(readGh, writeGh, (state) => {
-            state.prs!["650"]!.mergeable = "CONFLICTING";
-          });
-          storeMap.set("pr-fix-budget/openbudget/650", {
-            ciFixesUsed: 0,
-            reviewFixesUsed: 0,
-            conflictFixesUsed: scenario.conflictFixesUsed ?? 0,
-            ciGranted: 0,
-            reviewGranted: 0,
-            conflictGranted: 0,
-          });
-          const result = await runWorkflow(
-            registerPrLifecycleWorkflow({}, scenario.version),
-            { repo: "soodoh/openbudget", prNumber: 650 },
-            "run-1",
-          );
-          outcome = result.outcome === "completed" ? "completed" : result.reason;
-        },
-      );
-      return { asks, fixes, outcome };
+  /** Runs PR #650 while it conflicts with main. `onFix` is what each conflict-fix agent does. */
+  const driveConflictingPr = async (scenario: {
+    readonly version?: 8 | 9;
+    readonly journal?: Map<string, unknown>;
+    /** Adds to the seeded state before the run starts. */
+    readonly arrange?: (state: FakeGhState, storeMap: Map<string, unknown>) => void;
+    readonly conflictFixesUsed?: number;
+    readonly onFix: (name: string, state: FakeGhState) => unknown;
+    readonly answer?: (name: string, state: FakeGhState) => { choice: string; reason?: string } | undefined;
+  }) => {
+    const asks: Array<{ name: string; title: string; choices: string[] }> = [];
+    const fixes: Array<{ name: string; brief: string }> = [];
+    let outcome = "";
+    const edit = <A>(readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, change: (state: FakeGhState) => A) => {
+      const state = readGh();
+      const result = change(state);
+      writeGh(state);
+      return result;
     };
-    const gaveUp = () => ({ outcome: "failed", reason: "the disk is full" });
+    await withFakeWorkflowHarness(
+      { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] } },
+      {
+        onPrWait: (readGh) => ({
+          state: "open",
+          checks: "passing",
+          mergeability: readGh().prs!["650"]!.mergeable === "CONFLICTING" ? "conflicting" : "mergeable",
+        }),
+        onAgentTry: (name, opts, readGh, writeGh) => {
+          if (name.startsWith("review")) {
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          }
+          fixes.push({ name, brief: String((opts as { brief: string }).brief) });
+          return edit(readGh, writeGh, (state) => scenario.onFix(name, state));
+        },
+        onAsk: (name, readGh, writeGh, askOpts) => {
+          const { title, choices } = askOpts as { title: string; choices: Array<{ value: string }> };
+          asks.push({ name, title, choices: choices.map((c) => c.value) });
+          assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
+          const value = edit(readGh, writeGh, (state) => scenario.answer?.(name, state));
+          return value ? { _tag: "Some", value } : { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        prRepo(readGh, writeGh).publishPrHead();
+        edit(readGh, writeGh, (state) => {
+          state.prs!["650"]!.mergeable = "CONFLICTING";
+          scenario.arrange?.(state, storeMap);
+        });
+        storeMap.set("pr-fix-budget/openbudget/650", {
+          ciFixesUsed: 0,
+          reviewFixesUsed: 0,
+          conflictFixesUsed: scenario.conflictFixesUsed ?? 0,
+          ciGranted: 0,
+          reviewGranted: 0,
+          conflictGranted: 0,
+        });
+        const result = await runWorkflow(
+          registerPrLifecycleWorkflow({}, scenario.version),
+          { repo: "soodoh/openbudget", prNumber: 650 },
+          "run-1",
+          { journal: scenario.journal },
+        );
+        outcome = result.outcome === "completed" ? "completed" : result.reason;
+      },
+    );
+    return { asks, fixes, outcome };
+  };
+  const gaveUp = () => ({ outcome: "failed", reason: "the disk is full" });
+
+  describe("asking where a run would leave its PR open", () => {
+    const drive = driveConflictingPr;
 
     it("fixes a third conflict without asking, which a version 8 run still asks about", async () => {
       const run = await drive({ conflictFixesUsed: 2, onFix: gaveUp });
@@ -10807,6 +10847,90 @@ describe("t3 workflows PR review convergence and budgets", () => {
       });
       assert.deepEqual(run.asks.map((a) => a.name), ["escalate-guard-conflict-1"]);
       assert.match(run.outcome, /^pre-publish guard failed/);
+    });
+  });
+
+  describe("what a conflict fix is told", () => {
+    const finding = (id: string, severity: "blocking" | "advisory", status: "open" | "resolved" | "not_reported") => ({
+      id,
+      severity,
+      scenario: `scenario of ${id}`,
+      fix: `fix of ${id}`,
+      status,
+      firstReview: 1,
+      fixAttempts: 0,
+    });
+    const seedLedger = (storeMap: Map<string, unknown>, findings: ReadonlyArray<ReturnType<typeof finding>>) =>
+      storeMap.set("pr-review-ledger/openbudget/650", { reviews: 1, reviewedSha: "a".repeat(40), findings });
+    const linkIssue = (state: FakeGhState) => {
+      state.prs!["650"]!.body = "Adds a reader.\n\nCloses #31";
+      state.issues["31"] = {
+        number: 31,
+        title: "Copilot reader",
+        body: "Read Copilot sessions.",
+        url: "https://github.com/soodoh/openbudget/issues/31",
+        state: "OPEN",
+        author: "soodoh",
+        labels: [],
+        updatedAt: "2026-12-13T12:00:00Z",
+      };
+      state.comments.push(
+        { issueNumber: 31, body: "### Handoff from PR #508\n\nRegister the reader in `READERS`." },
+        { issueNumber: 650, body: "Keep the old reader for now." },
+      );
+    };
+    const briefOf = async (scenario: Partial<Parameters<typeof driveConflictingPr>[0]>) => {
+      const run = await driveConflictingPr({ onFix: gaveUp, ...scenario });
+      return run.fixes[0]!.brief;
+    };
+
+    it("gives the linked issue, its handoff notes and the owner's PR comments", async () => {
+      const brief = await briefOf({ arrange: linkIssue });
+      assert.match(brief, /#### Linked Issue Context\n#### #31: Copilot reader[\s\S]*Register the reader in `READERS`\./);
+      assert.match(brief, /#### Owner PR Comments\n[\s\S]*Keep the old reader for now\./);
+    });
+
+    it("lists the advisory findings still open as optional", async () => {
+      const brief = await briefOf({
+        arrange: (_state, storeMap) =>
+          seedLedger(storeMap, [
+            finding("R1-1", "advisory", "open"),
+            finding("R1-2", "advisory", "not_reported"),
+            finding("R1-3", "blocking", "open"),
+            finding("R1-4", "advisory", "resolved"),
+          ]),
+      });
+      assert.match(
+        brief,
+        /#### Advisory findings \(optional\)\n.*fix one only when it is trivial and in scope\..*\n- \[R1-1\] scenario of R1-1 Fix: fix of R1-1\n/,
+      );
+      assert.doesNotMatch(brief, /R1-[234]/);
+    });
+
+    it("has no advisory section without open advisory findings or without a ledger", async () => {
+      assert.doesNotMatch(await briefOf({}), /Advisory findings/);
+      const brief = await briefOf({
+        arrange: (_state, storeMap) => seedLedger(storeMap, [finding("R1-1", "advisory", "not_reported")]),
+      });
+      assert.doesNotMatch(brief, /Advisory findings/);
+    });
+
+    it("loads none of it in a run journaled on version 9", async () => {
+      const journal = new Map<string, unknown>();
+      const brief = await briefOf({
+        version: 9,
+        journal,
+        arrange: (state, storeMap) => {
+          linkIssue(state);
+          seedLedger(storeMap, [finding("R1-1", "advisory", "open")]);
+        },
+      });
+      assert.doesNotMatch(brief, /Linked Issue Context|Owner PR Comments|Advisory findings/);
+      assert.ok(journal.has("step:load-recorded-new-issues-conflict-1"), [...journal.keys()].join(", "));
+      assert.deepEqual(
+        [...journal.keys()].filter((key) => /owner-pr-comments|ledger/.test(key)),
+        [],
+      );
     });
   });
 
