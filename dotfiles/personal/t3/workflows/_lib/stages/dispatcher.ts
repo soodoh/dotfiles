@@ -24,6 +24,7 @@ import {
   tryViewPr,
 } from "../github.ts";
 import { createStartCheck, oldestFirst } from "../start-check.ts";
+import { startCleanupIfDiskLow } from "./cleanup.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -76,6 +77,10 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
           let prStarted = 0;
           let supersededCancelled = 0;
           let stalePrCancelled = 0;
+
+          // First, so a GitHub error can't hold it up. In this step: a new one would break the replay
+          // of in-flight runs.
+          if (registry.cleanup) yield* startCleanupIfDiskLow(registry.cleanup);
 
           for (const policy of enabledRepos) {
             // Wide enough to reach every ready ticket: a spec split can add a few hundred at once.

@@ -1,14 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { ENOUGH_FREE_DISK_BYTES, LOW_FREE_DISK_BYTES } from "./config.ts";
 import { runCommandAsync } from "./exec.ts";
 import { removeWritableWorktreeAsync, resolveT3WorktreesRootDir } from "./worktree.ts";
 
 /**
- * Grace after the last commit or checkout, so a run that is still wrapping up keeps its files. An open
- * PR's Cargo build output goes after the same time.
+ * Grace after the last commit or checkout, so a run that is still wrapping up keeps its files. Cargo's
+ * build output goes after the same time, whatever became of the PR.
  */
 export const ENDED_WORKTREE_MIN_IDLE_MS = 60 * 60_000;
+
+/** The grace for build output while the disk is low. */
+export const LOW_DISK_MIN_IDLE_MS = 10 * 60_000;
+
+/** Build output written to this recently belongs to a build that may still be running. */
+const RECENT_WRITE_MS = 10 * 60_000;
 
 /**
  * Worktrees without a PR (review and planning agents, abandoned runs) have no end event, so age decides.
@@ -26,8 +33,14 @@ export interface WorktreePr {
 interface ListedWorktree {
   readonly worktreePath: string;
   readonly headSha: string;
-  readonly branch: string;
+  /** `null` on a detached head. */
+  readonly branch: string | null;
 }
+
+type IdleWorktree = ListedWorktree & {
+  /** Time since the last commit or checkout. */
+  readonly idleMs: number;
+};
 
 /**
  * How long a worktree must be idle before it can go, or `null` while a PR it belongs to is open. A branch
@@ -43,7 +56,7 @@ export function requiredIdleMs(branch: string, prs: ReadonlyArray<WorktreePr>): 
   return ended ? ENDED_WORKTREE_MIN_IDLE_MS : null;
 }
 
-/** Branch worktrees only: skips the main checkout, detached heads and locked worktrees. */
+/** Skips the main checkout, which git lists first, and locked worktrees. */
 function parseWorktreeList(porcelain: string): ReadonlyArray<ListedWorktree> {
   return porcelain
     .split("\n\n")
@@ -54,9 +67,9 @@ function parseWorktreeList(porcelain: string): ReadonlyArray<ListedWorktree> {
         lines.find((line) => line.startsWith(`${name} `))?.slice(name.length + 1);
       const worktreePath = field("worktree");
       const headSha = field("HEAD");
-      const branch = field("branch")?.replace(/^refs\/heads\//, "");
+      const branch = field("branch")?.replace(/^refs\/heads\//, "") ?? null;
       const locked = lines.some((line) => line === "locked" || line.startsWith("locked "));
-      return worktreePath && headSha && branch && !locked ? [{ worktreePath, headSha, branch }] : [];
+      return worktreePath && headSha && !locked ? [{ worktreePath, headSha, branch }] : [];
     });
 }
 
@@ -88,20 +101,15 @@ interface CleanupInput {
   readonly env?: Record<string, string | undefined>;
 }
 
-/** T3's own worktrees of the project, with the time since each one's last commit or checkout. */
-async function listT3Worktrees(
-  input: Omit<CleanupInput, "prs">,
-): Promise<ReadonlyArray<ListedWorktree & { readonly idleMs: number }>> {
-  const rawRoot = resolveT3WorktreesRootDir(input.env);
-  if (!fs.existsSync(rawRoot) || !fs.existsSync(input.projectPath)) return [];
-  const root = fs.realpathSync.native(rawRoot);
+/** The project's registered worktrees, wherever they are, except its main checkout and locked ones. */
+async function listWorktrees(input: Omit<CleanupInput, "prs">): Promise<ReadonlyArray<IdleWorktree>> {
+  if (!fs.existsSync(input.projectPath)) return [];
   const listed = await runGit(input, input.projectPath, ["worktree", "list", "--porcelain"]);
   if (listed.exitCode !== 0) return [];
 
-  const worktrees: Array<ListedWorktree & { readonly idleMs: number }> = [];
+  const worktrees: IdleWorktree[] = [];
   for (const worktree of parseWorktreeList(listed.stdout)) {
     const { worktreePath } = worktree;
-    if (!isInside(worktreePath, root) || !path.basename(worktreePath).startsWith("t3-")) continue;
     if (!fs.existsSync(worktreePath)) continue;
     const headLog = await runGit(input, worktreePath, ["rev-parse", "--git-path", "logs/HEAD"]);
     if (headLog.exitCode !== 0) continue;
@@ -110,6 +118,21 @@ async function listT3Worktrees(
     worktrees.push({ ...worktree, idleMs: input.nowMs - fs.statSync(headLogPath).mtimeMs });
   }
   return worktrees;
+}
+
+/** The worktrees T3 made for a branch of the project: the only ones that may be removed whole. */
+async function listT3Worktrees(
+  input: Omit<CleanupInput, "prs">,
+): Promise<ReadonlyArray<IdleWorktree & { readonly branch: string }>> {
+  const rawRoot = resolveT3WorktreesRootDir(input.env);
+  if (!fs.existsSync(rawRoot)) return [];
+  const root = fs.realpathSync.native(rawRoot);
+  return (await listWorktrees(input)).filter(
+    (worktree): worktree is IdleWorktree & { readonly branch: string } =>
+      worktree.branch !== null &&
+      isInside(worktree.worktreePath, root) &&
+      path.basename(worktree.worktreePath).startsWith("t3-"),
+  );
 }
 
 function runGit(input: Pick<CleanupInput, "env">, cwd: string, args: ReadonlyArray<string>) {
@@ -157,25 +180,86 @@ export async function cleanupFinishedWorktreesAsync(input: CleanupInput): Promis
   return removed;
 }
 
+export function isDiskLow(freeBytes: number | null): boolean {
+  return freeBytes !== null && freeBytes < LOW_FREE_DISK_BYTES;
+}
+
 /**
- * Deletes Cargo's build output from T3 worktrees that no agent is using, and returns the deleted paths. A
- * PR can wait hours for its turn to merge with 8 to 20 GB of it; a later fix round builds it again. Only a
- * directory Cargo itself tagged as a cache goes, never a source directory that is also named `target`.
+ * Deletes Cargo's build output from worktrees that no agent is using, and returns the deleted paths and
+ * those it could not delete. A PR can wait hours for its turn to merge with 8 to 20 GB of it; a later fix
+ * round builds it again. Covers every registered worktree of the projects, also those an agent made
+ * outside T3's folder. Only a directory Cargo itself tagged as a cache goes, never a source directory
+ * that is also named `target`, and never one that is being written to.
+ *
+ * While the disk is low, output goes after `LOW_DISK_MIN_IDLE_MS`, longest idle first, until
+ * `ENOUGH_FREE_DISK_BYTES` is free.
  */
-export async function clearIdleCargoTargetsAsync(
-  input: Omit<CleanupInput, "prs">,
-): Promise<ReadonlyArray<string>> {
-  const cleared: string[] = [];
-  for (const { worktreePath, idleMs } of await listT3Worktrees(input)) {
-    const target = path.join(worktreePath, "target");
-    if (idleMs < ENDED_WORKTREE_MIN_IDLE_MS || !isCargoCache(target) || hasProcessInside(worktreePath)) {
-      continue;
-    }
-    // Not the synchronous call: this many files would block the T3 server that runs the workflows.
-    await fs.promises.rm(target, { recursive: true, force: true });
-    cleared.push(target);
+export async function clearIdleCargoTargetsAsync(input: {
+  readonly projectPaths: ReadonlyArray<string>;
+  readonly nowMs: number;
+  readonly readFreeBytes: () => number | null;
+  readonly env?: Record<string, string | undefined>;
+}): Promise<{ readonly cleared: ReadonlyArray<string>; readonly failed: ReadonlyArray<string> }> {
+  const worktrees: IdleWorktree[] = [];
+  for (const projectPath of input.projectPaths) {
+    worktrees.push(...(await listWorktrees({ projectPath, nowMs: input.nowMs, env: input.env })));
   }
-  return cleared;
+  worktrees.sort((a, b) => b.idleMs - a.idleMs);
+
+  const low = isDiskLow(input.readFreeBytes());
+  const cleared: string[] = [];
+  const failed: string[] = [];
+  for (const { worktreePath, idleMs } of worktrees) {
+    const freeBytes = low ? input.readFreeBytes() : null;
+    if (freeBytes !== null && freeBytes >= ENOUGH_FREE_DISK_BYTES) break;
+    if (idleMs < (freeBytes === null ? ENDED_WORKTREE_MIN_IDLE_MS : LOW_DISK_MIN_IDLE_MS)) break;
+
+    if (!fs.existsSync(worktreePath)) continue;
+    // `/proc` shows real paths, while git keeps the path a checkout was made with.
+    const checkout = fs.realpathSync.native(worktreePath);
+    const target = path.join(checkout, "target");
+    if (!isCargoCache(target) || (await hasWriteSince(target, input.nowMs - RECENT_WRITE_MS))) continue;
+    if (await holdsCheckout(target, { cwd: checkout, env: input.env })) continue;
+    // Last, since the walk above can take a while.
+    if (hasProcessInside(checkout)) continue;
+    try {
+      // Not the synchronous call: this many files would block the T3 server that runs the workflows.
+      await fs.promises.rm(target, { recursive: true, force: true });
+      cleared.push(target);
+    } catch {
+      failed.push(target);
+    }
+  }
+  return { cleared, failed };
+}
+
+/** Whether a checkout sits inside `dir`: agents also make worktrees in ignored folders like `target`. */
+async function holdsCheckout(
+  dir: string,
+  { cwd, env }: { readonly cwd: string; readonly env?: Record<string, string | undefined> },
+): Promise<boolean> {
+  const listed = await runGit({ env }, cwd, ["worktree", "list", "--porcelain"]);
+  if (listed.exitCode !== 0) return true;
+  return [...listed.stdout.matchAll(/^worktree (.+)$/gm)].some(
+    ([, checkout]) => fs.existsSync(checkout!) && isInside(fs.realpathSync.native(checkout!), dir),
+  );
+}
+
+/** Whether anything in `dir` was written to since then, or can't be checked, as when a build changes it. */
+async function hasWriteSince(dir: string, sinceMs: number): Promise<boolean> {
+  try {
+    if ((await fs.promises.lstat(dir)).mtimeMs >= sinceMs) return true;
+    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
+      const entryPath = path.join(dir, entry.name);
+      const written = entry.isDirectory()
+        ? await hasWriteSince(entryPath, sinceMs)
+        : (await fs.promises.lstat(entryPath)).mtimeMs >= sinceMs;
+      if (written) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function isCargoCache(dir: string): boolean {

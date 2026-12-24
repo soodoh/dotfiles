@@ -266,6 +266,7 @@ export interface WorkflowRegistry {
   retro?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
   archReview?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
   dispatcher?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
+  cleanup?: T3WorkflowTypes.WorkflowDefinition<T3WorkflowTypes.TickPayload, unknown>;
   smoke?: T3WorkflowTypes.WorkflowDefinition<
     { readonly provider?: ProviderRouteId; readonly repo?: string },
     unknown
@@ -335,7 +336,7 @@ function waitForAvailableRoute(input: {
 
       cooledDown = true;
       yield* sleep(
-        `${input.stepPrefix}-quota-wait-${attempt}`,
+        `${input.stepPrefix}-${check.waitFor ?? "quota"}-wait-${attempt}`,
         formatSleepDuration(check.waitMs ?? QUOTA_UNKNOWN_RESET_WAIT_MS),
       );
     }

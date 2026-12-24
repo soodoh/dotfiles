@@ -57,6 +57,8 @@ export interface RouteCheckResult {
   readonly waitMs?: number;
   readonly resetAt?: string | null;
   readonly waitReason?: string;
+  /** What the wait is for when it isn't AI quota. Absent in checks journaled before it existed. */
+  readonly waitFor?: "disk";
 }
 
 const FULL_USAGE_PERCENT = 100;
@@ -861,7 +863,7 @@ async function readAllUsageAsync(nowMs: number): Promise<ProviderUsageReading[]>
 }
 
 /** Free bytes on the worktrees' disk, or `null` when it can't be read. */
-function readFreeWorktreeDiskBytes(): number | null {
+export function readFreeWorktreeDiskBytes(): number | null {
   try {
     const stats = fs.statfsSync(resolveT3WorktreesRootDir());
     return stats.bavail * stats.bsize;
@@ -883,6 +885,7 @@ export function holdRouteOnLowDisk(
     readings: check.readings,
     waitMs: LOW_DISK_WAIT_MS,
     waitReason: `Only ${freeGb} GB free on the worktrees' disk; waiting for ${MIN_FREE_DISK_BYTES / 1024 ** 3} GB`,
+    waitFor: "disk",
   };
 }
 
@@ -976,4 +979,5 @@ export const RouteCheckSchema = () =>
     waitMs: Schema.optional(Schema.Number),
     resetAt: Schema.optional(Schema.NullOr(Schema.String)),
     waitReason: Schema.optional(Schema.String),
+    waitFor: Schema.optional(Schema.Literals(["disk"])),
   });
