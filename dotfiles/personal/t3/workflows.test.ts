@@ -8,16 +8,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
-  computeFileOverlapBlockers,
   evaluateArchReviewDue,
-  extractFilesFromIssueBody,
-  formatArchReviewFilesMetadata,
   hasHighFileOverlap,
   isArchDismissedActive,
   isProductSourceFile,
   normalizeGitNumstatPath,
   parseProductGitDiff,
 } from "./workflows/_lib/arch-review-state.ts";
+import { extractPlannedFiles, findFileOverlap, formatPlannedFiles } from "./workflows/_lib/planned-files.ts";
 import {
   agentFixBudgets,
   canAutoFixRenovatePr,
@@ -4030,25 +4028,40 @@ describe("t3 workflows arch-review change signals & serialization", () => {
     );
   });
 
-  it("serializes overlapping module refactors and round-trips arch-review file metadata", () => {
-    const blockers = computeFileOverlapBlockers([
-      { draftId: "A1", files: ["src/orders/intake.ts"], blockedBy: [] },
-      { draftId: "A2", files: ["src/billing/invoice.ts"], blockedBy: [] },
-      { draftId: "A3", files: ["src/orders/pricing.ts"], blockedBy: ["A3", "A99"] },
-    ]);
-    // A2 is in a disjoint module directory -> runs in parallel with A1.
-    // A3 shares `src/orders` with A1 -> serialized behind A1 (self/unknown deps ignored).
-    assert.deepEqual(blockers, [[], [], ["A1"]]);
-
-    const body = `## Problem\nShallow module.\n\n${formatArchReviewFilesMetadata(["src/orders/intake.ts", "./src/orders/pricing.ts"])}`;
-    const extracted = extractFilesFromIssueBody(body);
-    assert.deepEqual(extracted, ["src/orders/intake.ts", "src/orders/pricing.ts"]);
-    assert.equal(hasHighFileOverlap(["src/orders/intake.ts"], extracted), true);
-    assert.equal(hasHighFileOverlap(["src/billing/invoice.ts"], extracted), false);
+  it("measures how alike two proposals are and expires dismissals", () => {
+    assert.equal(hasHighFileOverlap(["src/orders/intake.ts"], ["src/orders/intake.ts", "src/orders/pricing.ts"]), true);
+    assert.equal(hasHighFileOverlap(["src/billing/invoice.ts"], ["src/orders/intake.ts"]), false);
 
     const now = Date.parse("2026-12-13T09:11:00Z");
     assert.equal(isArchDismissedActive("2026-11-01T00:00:00Z", now), true);
     assert.equal(isArchDismissedActive("2026-09-01T00:00:00Z", now), false);
+  });
+});
+
+describe("t3 workflows planned files", () => {
+  const stead = getRepoPolicy("stead")!;
+  const openbudget = getRepoPolicy("openbudget")!;
+
+  it("reads a ticket's planned files back from its body, in the shared and the older arch-review format", () => {
+    const files = ["./src/b.ts", "app/[id]/page.tsx", "src/b.ts"];
+    const body = `Details.\n\nParent spec: #5\n\n${formatPlannedFiles(files)}`;
+    assert.deepEqual(extractPlannedFiles(body), ["app/[id]/page.tsx", "src/b.ts"]);
+    assert.deepEqual(
+      extractPlannedFiles('Details.\n<!-- arch-review-files: ["src/orders/intake.ts"] -->'),
+      ["src/orders/intake.ts"],
+    );
+    assert.deepEqual(extractPlannedFiles("Details."), []);
+    assert.deepEqual(extractPlannedFiles("<!-- planned-files: [oops] -->"), []);
+  });
+
+  it("finds the files two lists share, but not neighbours in a folder or a repo's trivial files", () => {
+    assert.deepEqual(findFileOverlap(["src/a.ts", "./src/b.ts"], ["src/b.ts", "src/c.ts"], openbudget), ["src/b.ts"]);
+    assert.deepEqual(findFileOverlap(["src/orders/a.ts"], ["src/orders/b.ts"], openbudget), []);
+    assert.deepEqual(findFileOverlap(["bun.lock"], ["bun.lock"], openbudget), []);
+
+    const lib = "crates/stead-harness/src/lib.rs";
+    assert.deepEqual(findFileOverlap([lib, "Cargo.lock"], [lib, "Cargo.lock"], stead), []);
+    assert.deepEqual(findFileOverlap([lib], [lib], openbudget), [lib]);
   });
 });
 
@@ -4145,7 +4158,7 @@ describe("test-slot.sh", () => {
 });
 
 describe("t3 workflow loader contract", () => {
-  it("loads agent-workflows.ts under Node type-stripping and registers every workflow, keeping earlier pr-lifecycle versions for old runs", async () => {
+  it("loads agent-workflows.ts under Node type-stripping and registers every workflow, keeping earlier versions for old runs", async () => {
     const registered: Array<{
       readonly name: string;
       readonly version: number;
@@ -4215,14 +4228,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 19);
-      assert.equal(mod.default.length, 19);
+      assert.equal(registered.length, 20);
+      assert.equal(mod.default.length, 20);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "cleanup",
         "dispatcher",
+        "implement",
         "implement",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4243,7 +4257,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 19);
+      assert.equal(keys.size, 20);
+      assert.ok([1, 2].every((v) => keys.has(`implement@${v}`)));
       assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
@@ -5646,6 +5661,8 @@ interface FakeGhPrState {
   isCrossRepository?: boolean;
   mergedAt?: string;
   closedAt?: string;
+  /** The files the PR changes; "unreadable" fails the lookup, as on a GitHub outage. */
+  files?: string[] | "unreadable";
 }
 
 interface FakeGhState {
@@ -5811,13 +5828,14 @@ if (args[0] === "issue" && args[1] === "view") {
     process.exit(1);
   }
   const comments = state.comments
+    .map((c, i) => ({ ...c, id: i + 1 }))
     .filter((c) => c.issueNumber === iss.number)
-    .map((c, i) => ({
-      id: "c" + i,
+    .map((c) => ({
+      id: "c" + c.id,
       author: { login: c.author || "soodoh" },
       body: c.body,
       createdAt: c.createdAt || iss.updatedAt,
-      url: iss.url + "#c" + i,
+      url: iss.url + "#issuecomment-" + c.id,
     }));
   process.stdout.write(JSON.stringify({ ...toRawIssue(iss), comments }));
   process.exit(0);
@@ -6122,6 +6140,29 @@ if (args[0] === "api" && args[1] === "graphql") {
       },
     },
   }));
+  process.exit(0);
+}
+
+if (args[0] === "api" && args.includes("--method") && /\\/comments(\\/\\d+)?$/.test(args[3])) {
+  const body = getFlagValues("-f")[0].replace(/^body=/, "");
+  const [, issueNumber] = /\\/issues\\/(\\d+)\\/comments$/.exec(args[3]) || [];
+  const [, commentId] = /\\/issues\\/comments\\/(\\d+)$/.exec(args[3]) || [];
+  if (issueNumber) state.comments.push({ issueNumber: Number(issueNumber), body, createdAt: new Date().toISOString() });
+  else if (state.comments[commentId - 1]) state.comments[commentId - 1].body = body;
+  save();
+  process.stdout.write(JSON.stringify({ id: issueNumber ? state.comments.length : Number(commentId) }));
+  process.exit(0);
+}
+
+const prFilesMatch = args[0] === "api" && /\\/pulls\\/(\\d+)\\/files/.exec(args.find((a) => a.startsWith("repos/")) || "");
+if (prFilesMatch) {
+  const files = ((state.prs || {})[prFilesMatch[1]] || {}).files || [];
+  save();
+  if (files === "unreadable") {
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  process.stdout.write(files.map((f) => f + "\\n").join(""));
   process.exit(0);
 }
 
@@ -11586,6 +11627,309 @@ describe("t3 workflows PR review convergence and budgets", () => {
     });
   });
 
+  describe("holding tickets whose planned files overlap with work in progress", () => {
+    const repo = "soodoh/openbudget";
+    const at = "2026-12-20T12:00:00Z";
+    const ticket = (number: number, files: string[] = [], extra: Partial<FakeGhIssueState> = {}): FakeGhIssueState => ({
+      number,
+      title: `Ticket ${number}`,
+      body: `Details.${files.length > 0 ? `\n\n${formatPlannedFiles(files)}` : ""}`,
+      url: `https://github.com/${repo}/issues/${number}`,
+      state: "OPEN",
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: at,
+      createdAt: at,
+      ...extra,
+    });
+    const openPr = (number: number, closes: number, files: FakeGhPrState["files"]): FakeGhPrState => ({
+      number,
+      title: `PR ${number}`,
+      body: `Closes #${closes}`,
+      url: `https://github.com/${repo}/pull/${number}`,
+      state: "OPEN",
+      headRefName: `t3/issue-${closes}-work`,
+      headRefOid: `sha-${number}`,
+      baseRefName: "main",
+      author: "soodoh",
+      files,
+    });
+    const gh = (issues: FakeGhIssueState[], prs: FakeGhPrState[] = []): FakeGhState => ({
+      ...emptyGh(Object.fromEntries(prs.map((p) => [String(p.number), p]))),
+      issues: Object.fromEntries(issues.map((i) => [String(i.number), i])),
+    });
+    const implementRun = (
+      issueNumber: number,
+      extra: Partial<T3WorkflowTypes.RunSummary> = {},
+    ): T3WorkflowTypes.RunSummary => ({
+      id: `run-implement-${issueNumber}`,
+      workflow: "implement",
+      key: `implement/${repo}#${issueNumber}/${at}`,
+      title: `Implement openbudget#${issueNumber}`,
+      status: "running",
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: at,
+      endedAt: null,
+      ...extra,
+    });
+    const registry: WorkflowRegistry = { implement: { name: "implement", version: 2 } };
+    const holdComments = (state: FakeGhState, issueNumber: number) =>
+      state.comments.filter(
+        (c) => c.issueNumber === issueNumber && c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.startHeld),
+      );
+    type Harness = Parameters<Parameters<typeof withFakeWorkflowHarness>[2]>[0];
+    const poll = ({ runWorkflow }: Pick<Harness, "runWorkflow">) =>
+      withOnlyRepoEnabled("openbudget", () =>
+        runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+      );
+    const takeStarted = ({ startedRuns }: Pick<Harness, "startedRuns">) =>
+      startedRuns
+        .splice(0)
+        .filter((r) => r.workflow === "implement")
+        .map((r) => (r.payload as { issueNumber: number }).issueNumber);
+
+    /** Each path gets #80, which overlaps with PR #600, and #81, which does not. */
+    const pathsOverIssues: Record<string, (ctx: Harness) => Promise<unknown>> = {
+      dispatcher: poll,
+      sweep: ({ runWorkflow }) =>
+        withOnlyRepoEnabled("openbudget", () =>
+          runWorkflow(registerSweepWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+        ),
+      "pr-lifecycle's post-merge step": async ({ runWorkflow, readGh, writeGh }) => {
+        prRepo(readGh, writeGh).publishPrHead();
+        await runWorkflow(registerPrLifecycleWorkflow(registry), { repo, prNumber: 650 });
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
+      },
+      triage: async ({ runWorkflow, readGh, writeGh }) => {
+        const state = readGh();
+        for (const number of ["80", "81"]) state.issues[number]!.labels = ["needs-triage"];
+        writeGh(state);
+        for (const issueNumber of [80, 81]) {
+          await runWorkflow(registerTriageWorkflow(registry), { repo, issueNumber }, `run-triage-${issueNumber}`);
+        }
+      },
+    };
+    for (const [name, start] of Object.entries(pathsOverIssues)) {
+      it(`starts only the ticket without an overlap from ${name}, and the other once the PR is closed`, async () => {
+        await withFakeWorkflowHarness(
+          gh(
+            [ticket(80, ["src/a.ts", "src/b.ts"]), ticket(81, ["src/c.ts"])],
+            [openPr(600, 70, ["src/b.ts", "src/z.ts"])],
+          ),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAgentTry: (agent) => ({
+              outcome: "done",
+              thread: { threadId: `t-${agent}` },
+              value: agent.startsWith("triage")
+                ? {
+                    nextRole: "ready-for-agent",
+                    likelyDuplicateOf: [],
+                    isSpec: false,
+                    needsStrongModel: false,
+                    blockerIssueNumbers: [],
+                    summary: "Clear.",
+                    runNotes: "",
+                  }
+                : { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            }),
+          },
+          async (ctx) => {
+            await start(ctx);
+            assert.deepEqual(takeStarted(ctx), [81]);
+            assert.match(holdComments(ctx.readGh(), 80)[0]!.body, /PR #600, which changes `src\/b\.ts`\n/);
+
+            const state = ctx.readGh();
+            state.prs!["600"]!.state = "CLOSED";
+            ctx.writeGh(state);
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [80]);
+          },
+        );
+      });
+    }
+
+    it("records planned files on to-tickets' new tickets and starts only one of two that overlap", async () => {
+      const draft = (draftId: string, plannedFiles?: string[]) => ({
+        draftId,
+        title: `Slice ${draftId}`,
+        body: "Build it.",
+        blockedBy: [],
+        strongTier: false,
+        ...(plannedFiles ? { plannedFiles } : {}),
+      });
+      await withFakeWorkflowHarness(
+        gh([ticket(50, [], { labels: ["spec", "ready-for-agent"] })], [openPr(600, 70, ["src/busy.ts"])]),
+        {
+          onAgentTry: () => ({
+            outcome: "done",
+            thread: { threadId: "t-plan" },
+            value: {
+              summary: "Slices",
+              runNotes: "",
+              tickets: [
+                draft("T1", ["src/lib.ts", "src/one.ts"]),
+                draft("T2", ["src/lib.ts", "src/two.ts"]),
+                draft("T3", ["src/busy.ts"]),
+                draft("T4"),
+              ],
+            },
+          }),
+        },
+        async (ctx) => {
+          const res = await ctx.runWorkflow(registerToTicketsWorkflow(registry), { repo, issueNumber: 50 });
+          assert.equal(res.outcome, "completed");
+          const state = ctx.readGh();
+          assert.deepEqual(extractPlannedFiles(state.issues["100"]!.body), ["src/lib.ts", "src/one.ts"]);
+          assert.equal(extractParentSpecNumber(state.issues["100"]!.body), 50);
+          assert.deepEqual(state.relations["101"]!.openBlockers, [], "an overlap is no dependency");
+          assert.deepEqual(takeStarted(ctx), [100, 103]);
+          assert.match(holdComments(state, 101)[0]!.body, /#100, which is running and plans to change `src\/lib\.ts`/);
+          assert.match(holdComments(state, 102)[0]!.body, /PR #600/);
+        },
+      );
+    });
+
+    it("starts only one of two overlapping tickets that become ready in the same pass", async () => {
+      await withFakeWorkflowHarness(
+        gh([ticket(80, ["src/a.ts"]), ticket(81, ["src/a.ts"]), ticket(82)]),
+        {},
+        async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [80, 82]);
+        },
+      );
+    });
+
+    it("lets exactly the first of two overlapping runs that started together go ahead, and starts the other later", async () => {
+      const first = implementRun(81, { startedAt: "2026-12-20T12:00:00.001Z" });
+      const second = implementRun(80, { startedAt: "2026-12-20T12:00:00.002Z" });
+      const existingRuns = [second, first];
+      await withFakeWorkflowHarness(
+        gh([ticket(80, ["src/a.ts"]), ticket(81, ["src/a.ts"])]),
+        { existingRuns, onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+        async (ctx) => {
+          const implement = registerImplementWorkflow(registry);
+          const held = await ctx.runWorkflow(implement, { repo, issueNumber: 80 }, second.id);
+          assert.ok(held.outcome === "skipped");
+          assert.match(held.reason, /#81/);
+          assert.equal(ctx.readGh().issues["80"]!.labels.includes("agent-working"), false);
+          const ran = await ctx.runWorkflow(implement, { repo, issueNumber: 81 }, first.id);
+          assert.ok(ran.outcome === "stopped");
+          assert.match(ran.reason, /reached the agent/);
+
+          // The skipped run used the key of the ticket's current state. Undo what the hold comment
+          // would do to `updatedAt` on GitHub, so that only the skip reason can free the key.
+          existingRuns.splice(0, 2, { ...second, status: "skipped", detail: held.reason, endedAt: at });
+          ctx.forgetStartedRuns();
+          assert.equal(ctx.readGh().issues["80"]!.updatedAt, at);
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [80]);
+        },
+      );
+    });
+
+    it("does not hold a version 1 run, which may already have an agent at work", async () => {
+      await withFakeWorkflowHarness(
+        gh([ticket(80, ["src/a.ts"])], [openPr(600, 70, ["src/a.ts"])]),
+        { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+        async ({ runWorkflow }) => {
+          const run = (version: 1 | 2) =>
+            runWorkflow(registerImplementWorkflow(registry, version), { repo, issueNumber: 80 });
+          assert.equal((await run(2)).outcome, "skipped");
+          assert.equal((await run(1)).outcome, "stopped");
+        },
+      );
+    });
+
+    it("counts a run that waits on the owner, and replaces a ticket's plan with its open PR's files", async () => {
+      const running = [implementRun(70, { status: "waiting" }), implementRun(71)];
+      await withFakeWorkflowHarness(
+        gh(
+          [
+            ticket(70, ["src/a.ts"], { labels: ["ready-for-agent", "agent-waiting"] }),
+            ticket(71, ["src/b.ts"], { labels: ["ready-for-agent", "agent-working"] }),
+            ticket(80, ["src/a.ts"]),
+            ticket(81, ["src/b.ts"]),
+          ],
+          // #71 was expected to change src/b.ts, but its PR does not.
+          [openPr(600, 71, ["src/other.ts"])],
+        ),
+        { existingRuns: running },
+        async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [81]);
+        },
+      );
+    });
+
+    it("starts a ticket that shares only the repo's trivial files", async () => {
+      await withFakeWorkflowHarness(
+        gh([ticket(80, ["bun.lock", "src/a.ts"])], [openPr(600, 70, ["bun.lock", "src/b.ts"])]),
+        {},
+        async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [80]);
+        },
+      );
+    });
+
+    it("says what a ticket waits for in one comment, touched only when that changes, and starts it on the owner's label", async () => {
+      await withFakeWorkflowHarness(
+        gh([ticket(80, ["src/a.ts", "src/b.ts"])], [openPr(600, 70, ["src/a.ts"])]),
+        { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+        async (ctx) => {
+          const writes = () =>
+            ctx.readGh().calls.filter(({ args }) => args.includes("--method") || args[1] === "comment").length;
+          await poll(ctx);
+          const [first] = holdComments(ctx.readGh(), 80);
+          assert.match(first!.body, /PR #600/);
+          assert.match(first!.body, /`start-anyway`/);
+          assert.equal(writes(), 1);
+          await poll(ctx);
+          assert.equal(writes(), 1, "a poll that finds nothing new writes nothing");
+
+          let state = ctx.readGh();
+          state.prs!["600"]!.state = "CLOSED";
+          state.prs!["601"] = openPr(601, 71, ["src/b.ts"]);
+          ctx.writeGh(state);
+          // As when the first comment's ID was never saved.
+          ctx.storeMap.delete(`start-hold/${repo}#80`);
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+          const comments = holdComments(ctx.readGh(), 80);
+          assert.equal(comments.length, 1);
+          assert.match(comments[0]!.body, /PR #601/);
+          assert.doesNotMatch(comments[0]!.body, /PR #600/);
+
+          state = ctx.readGh();
+          state.issues["80"]!.labels.push("start-anyway");
+          ctx.writeGh(state);
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [80]);
+          const res = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+          assert.equal(res.outcome, "stopped", "implement honours the label too");
+          assert.equal(holdComments(ctx.readGh(), 80).length, 1);
+          assert.doesNotMatch(holdComments(ctx.readGh(), 80)[0]!.body, /PR #601/);
+        },
+      );
+    });
+
+    it("holds a ticket without a comment while an open PR's files cannot be read", async () => {
+      await withFakeWorkflowHarness(
+        gh([ticket(80, ["src/a.ts"]), ticket(81)], [openPr(600, 70, "unreadable")]),
+        {},
+        async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [81]);
+          assert.deepEqual(holdComments(ctx.readGh(), 80), []);
+        },
+      );
+    });
+  });
+
   describe("merging onto a base the checks never ran against", () => {
     const fail = (name: string) => ({ name, state: "FAILURE", bucket: "fail" });
     type Repo = ReturnType<typeof prRepo>;
@@ -12783,6 +13127,8 @@ describe("t3 workflows arch-review issue filing", () => {
     suppressedIssues: [],
   };
   const candidateTitles = ["Deepen order intake", "Deepen pricing", "Consolidate intake checks"];
+  // Every candidate touches README.md. Only a real dependency on an earlier candidate blocks one.
+  const dependencies = [[], ["A1"], ["A2", "A3", "A99"]];
   // The third spec lands on the first one's title, and still needs its own issue.
   const specs = [
     { title: "Deepen order intake", route: "implement" },
@@ -12816,7 +13162,7 @@ describe("t3 workflows arch-review issue filing", () => {
               files: ["README.md"],
               problem: "Shallow.",
               proposedDeepening: "Deepen.",
-              blockedBy: [],
+              blockedBy: dependencies[i],
             })),
           },
     };
@@ -12878,7 +13224,8 @@ describe("t3 workflows arch-review issue filing", () => {
         );
         assert.deepEqual(after.relations["700"]?.openBlockers, []);
         assert.deepEqual(after.relations["701"]?.openBlockers, [700]);
-        assert.deepEqual(after.relations["702"]?.openBlockers, [700, 701]);
+        assert.deepEqual(after.relations["702"]?.openBlockers, [701]);
+        assert.deepEqual(extractPlannedFiles(after.issues["702"]!.body), ["README.md"]);
         for (const number of ["700", "701"]) {
           assert.equal(after.issues[number]?.labels.includes("ready-for-agent"), true);
         }
@@ -12887,4 +13234,33 @@ describe("t3 workflows arch-review issue filing", () => {
       });
     });
   }
+
+  it("starts no new ticket whose files an open PR changes", async () => {
+    const pr = {
+      number: 600,
+      title: "PR 600",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/600",
+      state: "OPEN" as const,
+      headRefName: "t3/readme",
+      headRefOid: "sha-600",
+      baseRefName: "main",
+      author: "soodoh",
+      files: ["README.md"],
+    };
+    const startedWith = (prs: Record<string, FakeGhPrState>) =>
+      withFakeWorkflowHarness(
+        { nextIssueNumber: 700, issues: {}, prs, relations: {}, comments: [], calls: [] },
+        { onAgentTry },
+        async ({ runWorkflow, startedRuns }) => {
+          const archReview = registerArchReviewWorkflow({ implement: { name: "implement", version: 2 } });
+          await runWorkflow(archReview, { scheduledAt: "2026-12-22T09:11:00Z" }, "run-arch", {
+            journal: new Map<string, unknown>([["step:check-due-openbudget", dueSnapshot]]),
+          });
+          return startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber);
+        },
+      );
+    assert.deepEqual(await startedWith({}), [700]);
+    assert.deepEqual(await startedWith({ "600": pr }), []);
+  });
 });

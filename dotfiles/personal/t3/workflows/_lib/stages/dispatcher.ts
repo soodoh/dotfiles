@@ -23,6 +23,7 @@ import {
   tryLoadLiveTriageState,
   tryViewPr,
 } from "../github.ts";
+import { createStartCheck } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -277,6 +278,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               candidates.length > 1
                 ? yield* loadIssueRelationsBatch(policy.repo, candidates.map(({ issue }) => issue.number))
                 : undefined;
+            const isHeldByOverlap = createStartCheck(policy);
             let openPrsForIssues = registry.prLifecycle ? openPrs : undefined;
             for (const { issue, target, key } of candidates) {
               const known = batchRelations?.get(issue.number);
@@ -296,6 +298,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
               // A PR can merge after `deliverPendingFollowUps` saw it open.
               if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
+              if (target === registry.implement && (yield* isHeldByOverlap(issue))) continue;
 
               yield* start(
                 target,

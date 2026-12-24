@@ -1,9 +1,6 @@
 import {
-  computeFileOverlapBlockers,
   evaluateArchReviewDue,
-  extractFilesFromIssueBody,
   filterExistingRepoFiles,
-  formatArchReviewFilesMetadata,
   hasActiveRepoWork,
   hasHighFileOverlap,
   isArchDismissedActive,
@@ -23,8 +20,10 @@ import {
   listRecentClosedIssues,
   readGitLogNumstatAndAdded,
 } from "../github.ts";
+import { extractPlannedFiles, formatPlannedFiles } from "../planned-files.ts";
 import { buildArchScanBrief, buildArchSpecBrief } from "../prompts.ts";
 import { findingFingerprint } from "../run-notes.ts";
+import { createStartCheck } from "../start-check.ts";
 import { runAgentWithFallback, WORKFLOW_RESUME_AFTER, type WorkflowRegistry } from "./shared.ts";
 
 export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
@@ -215,7 +214,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
               ...closedArchIssues.filter((i) => isArchDismissedActive(i.updatedAt, nowMs)),
             ].map((i) => ({
               title: i.title,
-              files: extractFilesFromIssueBody(i.body),
+              files: extractPlannedFiles(i.body),
             }));
 
             return {
@@ -383,14 +382,12 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
           continue;
         }
 
-        // Deterministically serialize overlapping refactors across files/module directories.
-        const effectiveBlockersByIndex = computeFileOverlapBlockers(specced);
-
         const idMap = new Map<string, number>();
         const created: Array<{
           readonly draftId: string;
           readonly number: number;
           readonly url: string;
+          readonly files: ReadonlyArray<string>;
           readonly route: "implement" | "spec" | "human";
           readonly unblocked: boolean;
         }> = [];
@@ -426,7 +423,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
                 item.route === "human"
                   ? "Escalated to `ready-for-human` due to an ADR conflict, one-way door, or genuine design ambiguity. Swap to `ready-for-agent` once resolved, or close as not planned (60-day suppression; add an ADR in `docs/adr/` for permanent decisions)."
                   : "Autonomously researched and specced by `arch-review`. Closing as not planned suppresses re-suggestion for 60 days (add an ADR in `docs/adr/` for permanent decisions).",
-                formatArchReviewFilesMetadata(item.files),
+                formatPlannedFiles(item.files),
               ].join("\n");
 
               return yield* createIssue(policy.repo, {
@@ -438,11 +435,11 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
           );
           idMap.set(item.draftId, createdIssue.number);
 
-          const blockerNumbers = (effectiveBlockersByIndex[i] ?? [])
-            .map((dep) => idMap.get(dep))
-            .filter(
-              (n): n is number => typeof n === "number" && n > 0 && n !== createdIssue.number,
-            );
+          // Only issues filed before this one are in `idMap`, so no cycle can form. Overlapping files
+          // need no blocker: the start check holds the later ticket.
+          const blockerNumbers = [...new Set(item.blockedBy.map((dep) => idMap.get(dep)))].filter(
+            (n): n is number => typeof n === "number" && n > 0 && n !== createdIssue.number,
+          );
 
           yield* step(
             `wire-arch-issue-${policy.id}-${i}`,
@@ -465,6 +462,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
             draftId: item.draftId,
             number: createdIssue.number,
             url: createdIssue.url,
+            files: item.files,
             route: item.route,
             unblocked: blockerNumbers.length === 0,
           });
@@ -475,6 +473,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
           `queue-arch-issues-${policy.id}`,
           { returns: Schema.Void },
           Effect.gen(function* () {
+            const isHeldByOverlap = createStartCheck(policy);
             for (const ticket of created) {
               if (!ticket.unblocked) continue;
               if (ticket.route === "implement" && registry.implement) {
@@ -491,6 +490,8 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
                 ) {
                   continue;
                 }
+                const candidate = { number: ticket.number, body: formatPlannedFiles(ticket.files), labels: [] };
+                if (yield* isHeldByOverlap(candidate)) continue;
                 yield* start(
                   registry.implement,
                   { repo: policy.repo, issueNumber: ticket.number, reason: "arch-review" },

@@ -21,6 +21,7 @@ import {
 import { isAwaitingFollowUps } from "../follow-ups.ts";
 import { buildTriageBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
+import { createStartCheck } from "../start-check.ts";
 import {
   claimWorkingLabel,
   clearWorkingLabelIfOwned,
@@ -536,6 +537,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
               Effect.gen(function* () {
                 // The dispatcher starts it once the comment is there.
                 if (yield* isAwaitingFollowUps(policy, issue.number)) return;
+                if (!result.isSpec && (yield* createStartCheck(policy)(issue))) return;
                 yield* start(
                   nextWorkflow,
                   { repo: policy.repo, issueNumber: issue.number, reason: "triage" },

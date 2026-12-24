@@ -121,6 +121,7 @@ import {
   type ProviderRouteId,
 } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
+import { createStartCheck } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -2742,6 +2743,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 unblockCandidates.map((candidate) => candidate.number),
               );
               const openPrs = unblockCandidates.length > 0 ? yield* listOpenPrs(policy.repo, 50) : [];
+              const isHeldByOverlap = createStartCheck(policy);
               for (const candidate of unblockCandidates) {
                 const relations =
                   batchRelations.get(candidate.number) ??
@@ -2763,6 +2765,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 if (!key) continue;
                 // Any merged PR's notes, not only this one's.
                 if (yield* isAwaitingFollowUps(policy, candidate.number)) continue;
+                if (!isSpec && (yield* isHeldByOverlap(candidate))) continue;
                 yield* start(
                   nextWorkflow,
                   {

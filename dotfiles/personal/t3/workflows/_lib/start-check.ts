@@ -1,0 +1,221 @@
+/**
+ * Holds a ticket while its planned files overlap with work in progress: the planned files of a ticket
+ * whose `implement` run is active, or the files an open PR has changed.
+ *
+ * Every path that starts `implement` asks `createStartCheck` first, so a held ticket costs no run.
+ * `implement` asks again with `holdOverlappingRun`, which settles two paths starting overlapping
+ * tickets at the same moment.
+ */
+import { isTrustedOperator, parseIssueNumberFromRunKey, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
+import {
+  createLabelIfMissing,
+  extractWorkflowPrIssueNumbers,
+  type GhPrSummary,
+  listOpenPrs,
+  prLinksIssue,
+  tryCreateIssueComment,
+  tryEditIssueComment,
+  tryListIssueComments,
+  tryListPrFiles,
+  tryViewIssue,
+} from "./github.ts";
+import { extractPlannedFiles, findFileOverlap } from "./planned-files.ts";
+import { WORKFLOW_COMMENT_PREFIXES } from "./prompts.ts";
+import { isActiveStatus } from "./stages/shared.ts";
+
+export interface StartCandidate {
+  readonly number: number;
+  readonly body: string;
+  readonly labels: ReadonlyArray<string>;
+}
+
+/** Work in progress that holds a ticket. `files` is null when its files could not be read. */
+interface Holder {
+  readonly kind: "PR" | "ticket";
+  readonly number: number;
+  readonly files: ReadonlyArray<string> | null;
+}
+
+/** T3's maximum. Waiting and paused runs can be older than many finished ones. */
+const RUN_LOOKUP_LIMIT = 500;
+const MAX_FILES_SHOWN = 5;
+
+const startedBefore = (a: T3WorkflowTypes.RunSummary, b: T3WorkflowTypes.RunSummary) =>
+  a.startedAt === b.startedAt ? a.id < b.id : a.startedAt < b.startedAt;
+
+/**
+ * Finds what holds a ticket. One finder serves one pass over a repo's tickets: it reads each open PR
+ * and running ticket once, and re-reads which runs are active for every ticket, so a ticket started
+ * earlier in the pass counts.
+ */
+function createHolderFinder(policy: RepoPolicy) {
+  const plannedByTicket = new Map<number, ReadonlyArray<string> | null>();
+  let openPrs: ReadonlyArray<{
+    readonly pr: GhPrSummary;
+    readonly files: ReadonlyArray<string> | null;
+  }> | null = null;
+
+  /** With `runId`, only runs that started before that one count, so of two runs exactly one yields. */
+  return (issue: StartCandidate, runId?: string): T3WorkflowTypes.Effect<ReadonlyArray<Holder>> =>
+    Effect.gen(function* () {
+      const planned = extractPlannedFiles(issue.body);
+      if (planned.length === 0 || issue.labels.includes(WORKFLOW_LABELS.startAnyway)) return [];
+
+      // Runs before PRs: a run that ends in between has its PR open by then.
+      const runs = yield* T3.runs({
+        workflow: "implement",
+        keyPrefix: `implement/${policy.repo}#`,
+        limit: RUN_LOOKUP_LIMIT,
+      });
+      const self = runs.find((run) => run.id === runId);
+      for (const run of runs) {
+        if (!isActiveStatus(run.status)) continue;
+        if (self && !startedBefore(run, self)) continue;
+        const ticket = parseIssueNumberFromRunKey(run.key, "implement", policy.repo);
+        if (ticket === null || ticket === issue.number || plannedByTicket.has(ticket)) continue;
+        const running = yield* tryViewIssue(policy.repo, ticket);
+        plannedByTicket.set(ticket, running && extractPlannedFiles(running.body));
+      }
+      if (!openPrs) {
+        const loaded = [];
+        for (const pr of yield* listOpenPrs(policy.repo, 100)) {
+          loaded.push({ pr, files: yield* tryListPrFiles(policy.repo, pr.number) });
+        }
+        openPrs = loaded;
+      }
+
+      const holders: Holder[] = [];
+      const addIfOverlapping = (kind: Holder["kind"], number: number, files: Holder["files"]) => {
+        const shared = files && findFileOverlap(planned, files, policy);
+        if (shared === null || shared.length > 0) holders.push({ kind, number, files: shared });
+      };
+      for (const { pr, files } of openPrs) {
+        if (!prLinksIssue(pr, issue.number)) addIfOverlapping("PR", pr.number, files);
+      }
+      // A PR's real files replace its ticket's estimate. A fork's PR may name a ticket it has no part in.
+      const ticketsWithPr = new Set(
+        openPrs.flatMap(({ pr }) => (pr.isCrossRepository ? [] : extractWorkflowPrIssueNumbers(pr))),
+      );
+      for (const [ticket, files] of plannedByTicket) {
+        if (ticket !== issue.number && !ticketsWithPr.has(ticket)) addIfOverlapping("ticket", ticket, files);
+      }
+      return holders;
+    });
+}
+
+/**
+ * Whether to hold back each ticket of one pass, for the paths that start `implement`. Call it last,
+ * right before the start, on a ticket that is otherwise ready: a held ticket gets a comment that says
+ * what it waits for. Must be called inside a `step`.
+ */
+export function createStartCheck(
+  policy: RepoPolicy,
+): (issue: StartCandidate) => T3WorkflowTypes.Effect<boolean> {
+  const findHolders = createHolderFinder(policy);
+  return (issue) =>
+    Effect.gen(function* () {
+      const holders = yield* findHolders(issue);
+      yield* showHolders(policy, issue.number, holders);
+      return holders.length > 0;
+    });
+}
+
+/**
+ * Why this `implement` run must not go ahead, or null when it may. The dispatcher starts the ticket
+ * again once nothing holds it (see `nextIssueRunKey`). Must be called inside a `step`.
+ */
+export function holdOverlappingRun(
+  policy: RepoPolicy,
+  issue: StartCandidate,
+  runId: string,
+): T3WorkflowTypes.Effect<string | null> {
+  return Effect.gen(function* () {
+    const holders = yield* createHolderFinder(policy)(issue, runId);
+    if (holders.length === 0) {
+      yield* markStarted(policy, issue.number);
+      return null;
+    }
+    yield* showHolders(policy, issue.number, holders);
+    const names = holders.map((h) => `${h.kind} #${h.number}${h.files ? "" : " (files could not be read)"}`);
+    return `issue #${issue.number} is held by file overlap with ${names.join(", ")}`;
+  });
+}
+
+// A ticket has at most one hold comment. It is edited when what holds the ticket changes, and the
+// store remembers its text, so a poll that finds no change asks GitHub nothing.
+
+function holdComment(policy: RepoPolicy, issueNumber: number) {
+  return T3.store.entry(
+    `start-hold/${policy.repo}#${issueNumber}`,
+    Schema.Struct({ commentId: Schema.Number, body: Schema.String }),
+  );
+}
+
+function formatHolders(holders: ReadonlyArray<Holder & { readonly files: ReadonlyArray<string> }>): string {
+  const lines = holders.map(({ kind, number, files }) => {
+    const shown = files.slice(0, MAX_FILES_SHOWN).map((file) => `\`${file}\``).join(", ");
+    const more = files.length > MAX_FILES_SHOWN ? ` and ${files.length - MAX_FILES_SHOWN} more` : "";
+    return `- ${kind === "PR" ? `PR #${number}, which changes` : `#${number}, which is running and plans to change`} ${shown}${more}`;
+  });
+  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket plans to change files that other work in progress touches. It waits for:
+
+${lines.join("\n")}
+
+It starts on its own once nothing overlaps. To start it anyway, add the \`${WORKFLOW_LABELS.startAnyway}\` label.`;
+}
+
+/** Best-effort: a comment that cannot be written is tried again on the next poll. */
+function showHolders(
+  policy: RepoPolicy,
+  issueNumber: number,
+  holders: ReadonlyArray<Holder>,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    // Files that could not be read are usually readable on the next poll, so they are not announced.
+    const known = holders.flatMap(({ files, ...holder }) => (files ? [{ ...holder, files }] : []));
+    if (known.length === 0) return;
+    const body = formatHolders(known);
+    const entry = holdComment(policy, issueNumber);
+    const saved = yield* entry.get;
+    if (Option.isSome(saved) && saved.value.body === body) return;
+
+    let commentId: number | null = Option.isSome(saved) ? saved.value.commentId : null;
+    if (commentId === null) {
+      const comments = yield* tryListIssueComments(policy.repo, issueNumber);
+      if (!comments) return;
+      const existing = comments.find(
+        (c) =>
+          isTrustedOperator(c.author, policy) && c.body.startsWith(WORKFLOW_COMMENT_PREFIXES.startHeld),
+      );
+      commentId = Number(/#issuecomment-(\d+)$/.exec(existing?.url ?? "")?.[1] ?? 0) || null;
+    }
+    if (commentId === null) {
+      // The owner can only pick a label that exists.
+      yield* createLabelIfMissing(
+        policy.repo,
+        WORKFLOW_LABELS.startAnyway,
+        "Start this ticket although its files overlap with work in progress",
+      );
+      commentId = yield* tryCreateIssueComment(policy.repo, issueNumber, body);
+    } else if (!(yield* tryEditIssueComment(policy.repo, commentId, body))) {
+      // It may have been deleted. Look for it again next time.
+      yield* entry.delete;
+      return;
+    }
+    if (commentId !== null) yield* entry.set({ commentId, body });
+  });
+}
+
+function markStarted(policy: RepoPolicy, issueNumber: number): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    const entry = holdComment(policy, issueNumber);
+    const saved = yield* entry.get;
+    if (Option.isNone(saved)) return;
+    yield* tryEditIssueComment(
+      policy.repo,
+      saved.value.commentId,
+      `${WORKFLOW_COMMENT_PREFIXES.startHeld} no longer. This ticket has started.`,
+    );
+    yield* entry.delete;
+  });
+}

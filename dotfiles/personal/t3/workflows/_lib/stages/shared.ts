@@ -33,14 +33,14 @@ export function isActiveStatus(status: T3WorkflowTypes.RunSummary["status"]): bo
 }
 
 /** Skips by `implement` and `to-tickets` that end without the issue itself changing. */
-const WAITING_SKIP = /is blocked by #|is held by its milestone gate/;
+const WAITING_SKIP = /is blocked by #|is held by its milestone gate|is held by file overlap/;
 
 /**
  * The key for starting an issue's next run, or null when this state of the issue already had its run.
  *
  * Keys name the issue's `updatedAt`, which a closing blocker doesn't change. A run that was skipped
- * only because the issue had to wait must not use up the key, or the issue would never start. Call
- * this once the blockers are known to be closed.
+ * only because the issue had to wait must not use up the key, or the issue would never start. Start
+ * the run only once the blockers are known to be closed.
  */
 export function nextIssueRunKey(
   issueKey: string,
