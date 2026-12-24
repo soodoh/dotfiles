@@ -295,7 +295,7 @@ export function extractWorkflowPrIssueNumbers(
 
 /**
  * Whether a PR claims `issueNumber` by closing keyword in its body or by its branch name. Anyone's PR
- * can claim any issue: ask `prHoldsIssue` about one that has not merged. Post-merge cleanup and
+ * can claim any issue, so ask `canHoldTickets` too before an unmerged one holds it back. Post-merge cleanup and
  * `findSupersedingMergedPr` read closing keywords in the body only.
  */
 export function prLinksIssue(
