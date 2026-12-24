@@ -9,9 +9,8 @@
  * estimates them (`stages/estimate-files.ts`) before it asks again.
  */
 import {
-  isRenovateBot,
+  canHoldTickets,
   isTrustedOperator,
-  isTrustedPrAuthor,
   parseIssueNumberFromRunKey,
   type RepoPolicy,
   WORKFLOW_LABELS,
@@ -51,11 +50,6 @@ const MAX_FILES_SHOWN = 5;
 
 const startedBefore = (a: T3WorkflowTypes.RunSummary, b: T3WorkflowTypes.RunSummary) =>
   a.startedAt === b.startedAt ? a.id < b.id : a.startedAt < b.startedAt;
-
-/** Anyone can open a PR on a public repo, so a stranger's must not be able to delay a ticket. */
-function canHoldTickets(pr: GhPrSummary, policy: RepoPolicy): boolean {
-  return isTrustedPrAuthor(pr, policy) || (isRenovateBot(pr.author) && !pr.isCrossRepository);
-}
 
 /**
  * Finds what holds a ticket. One finder serves one pass over a repo's tickets: it reads each PR that

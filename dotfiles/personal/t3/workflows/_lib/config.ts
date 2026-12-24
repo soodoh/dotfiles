@@ -780,6 +780,17 @@ export function canAutoFixRenovatePr(pr: {
   );
 }
 
+/**
+ * Whether a PR that has not merged may keep a ticket from starting: a trusted author's, or a same-repo
+ * Renovate PR. Anyone can open a PR on a public repo, so a stranger's must not be able to delay one.
+ */
+export function canHoldTickets(
+  pr: { readonly author: string; readonly isCrossRepository?: boolean; readonly headRefName: string },
+  policy: RepoPolicy,
+): boolean {
+  return isTrustedPrAuthor(pr, policy) || (isRenovateBot(pr.author) && pr.isCrossRepository === false);
+}
+
 export type AgentFixBudgets = Pick<AttemptBudgets, "ciFixAttempts" | "reviewRounds" | "conflictAttempts">;
 
 /**

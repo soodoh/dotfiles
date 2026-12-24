@@ -86,7 +86,7 @@ import {
   waitForNewPrHead,
   listOpenPrs,
   loadIssueRelationsBatch,
-  prLinksIssue,
+  prHoldsIssue,
   publishPrBodyCorrection,
   rerunActionsJob,
   type GhIssueSummary,
@@ -3015,7 +3015,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   (yield* tryGetIssueRelations(policy.repo, candidate.number));
                 if (!relations) continue;
                 if (relations.subIssueCount > 0 || relations.openBlockers.length > 0) continue;
-                if (openPrs.some((open) => prLinksIssue(policy, open, candidate.number))) continue;
+                if (openPrs.some((open) => prHoldsIssue(policy, open, candidate.number))) continue;
 
                 const isSpec = candidate.labels.includes(WORKFLOW_LABELS.spec);
                 const nextWorkflow = isSpec ? registry.toTickets : registry.implement;

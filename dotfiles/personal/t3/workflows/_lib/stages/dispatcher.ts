@@ -1,4 +1,5 @@
 import {
+  canHoldTickets,
   getEnabledRepos,
   isTrustedIssueAuthor,
   isTriageDispatchable,
@@ -18,7 +19,7 @@ import {
   listRecentMergedPrs,
   loadIssueRelationsBatch,
   type MergedPrSummary,
-  prLinksIssue,
+  prHoldsIssue,
   tryGetIssueRelations,
   tryLoadLiveTriageState,
   tryViewPr,
@@ -157,8 +158,10 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (executingPrNumbers.has(closedPr.number)) {
                 // The listing already carries the body and branch, so this hold survives a failed
                 // `tryViewPr` below.
-                for (const issueNumber of extractLinkedIssueNumbers(policy, closedPr)) {
-                  heldIssues.add(issueNumber);
+                if (canHoldTickets(closedPr, policy)) {
+                  for (const issueNumber of extractLinkedIssueNumbers(policy, closedPr)) {
+                    heldIssues.add(issueNumber);
+                  }
                 }
                 continue;
               }
@@ -185,6 +188,8 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 continue;
               }
               if (executingPr.state === "OPEN") continue;
+              // A merge delivered the work whoever wrote it.
+              if (executingPr.state !== "MERGED" && !canHoldTickets(executingPr, policy)) continue;
               for (const issueNumber of extractLinkedIssueNumbers(policy, executingPr)) {
                 heldIssues.add(issueNumber);
               }
@@ -297,7 +302,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
 
               // The implement run looks for an open PR again before it does any work.
               if (!openPrsForIssues) openPrsForIssues = yield* listOpenPrs(policy.repo, 50);
-              if (openPrsForIssues.some((pr) => prLinksIssue(policy, pr, issue.number))) continue;
+              if (openPrsForIssues.some((pr) => prHoldsIssue(policy, pr, issue.number))) continue;
               // Between a merge and the linked issue closing, no open PR claims the issue.
               if (!recentMergedPrs) recentMergedPrs = yield* listRecentMergedPrs(policy.repo, 50);
               if (findRecentMergeClosingIssue(policy, recentMergedPrs, issue.number, Date.now())) continue;
