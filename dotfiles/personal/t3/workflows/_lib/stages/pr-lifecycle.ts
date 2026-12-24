@@ -65,6 +65,7 @@ import {
   listPrComments,
   listRecentMergedPrs,
   mergePrAtHead,
+  onlyMergedBaseSince,
   parentSpecDirFor,
   prepareReviewWorktree,
   pushAndCreatePr,
@@ -441,11 +442,12 @@ function writeParentSpecsForReview(
  * finish, or too many rounds. Version 10 gives a conflict fix the linked issue, the owner's PR
  * comments, and the open advisory findings, and has it follow rules the merge brings in. Version 11
  * gives up its merge turn, at most twice per PR, when a job gets no runner. Version 12 re-runs a job,
- * at most twice per head, that GitHub leaves unfinished after it has a conclusion. Earlier versions stay
- * registered until their runs finish: T3 replays a run from the top, so a check read its journal never
- * recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
+ * at most twice per head, that GitHub leaves unfinished after it has a conclusion. Version 13 keeps a
+ * passing review when the PR only took in its base since, with no conflict outside Cargo.lock. Earlier
+ * versions stay registered until their runs finish: T3 replays a run from the top, so a check read its
+ * journal never recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 = 12) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 = 13) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
@@ -457,6 +459,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const briefConflictFixes = version >= 10;
   const yieldWithoutRunner = version >= 11;
   const mayRerunStuckJobs = version >= 12;
+  const carryBaseMerges = version >= 13;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -644,6 +647,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     patchId: Schema.String,
     passedAt: Schema.String,
     risk: Schema.optional(ReviewRiskSchema),
+    /** The branch the PR was reviewed against; absent in passes saved before this field. */
+    baseRefName: Schema.optional(Schema.String),
     /** An operator merged over a `changes` review: no review passed this patch, so it never carries. */
     overridden: Schema.optional(Schema.Boolean),
   });
@@ -1798,7 +1803,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           inspectPrDiff(policy, pr),
         );
 
-        const carriedPass = yield* step(
+        const samePatchPassed = yield* step(
           `check-carry-review-${round}`,
           { returns: Schema.Boolean },
           Effect.gen(function* () {
@@ -1811,8 +1816,35 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }),
         );
 
+        let baseMergesCarry = false;
+        if (carryBaseMerges && !samePatchPassed) {
+          // A check that fails leaves the PR to a review.
+          const checked = yield* step.try(
+            `check-base-merges-${round}`,
+            { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+            Effect.gen(function* () {
+              const prev = yield* store.entry(passStoreKey, LastPassSchema).get;
+              if (Option.isNone(prev) || prev.value.overridden) return false;
+              // Against another base the same head is another change.
+              if (prev.value.baseRefName !== pr.baseRefName) return false;
+              const reviews = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
+              const reviewedSha = Option.isSome(reviews) ? reviews.value.reviewedSha : undefined;
+              return yield* onlyMergedBaseSince(
+                policy,
+                pr,
+                { headSha: prev.value.headSha, reviewedSha },
+                inspection.headSha,
+              );
+            }),
+          );
+          baseMergesCarry = checked.outcome === "done" && checked.value;
+        }
+        const carriedPass = samePatchPassed || baseMergesCarry;
+
         let verdict: ReviewVerdict = "pass";
-        let reviewSummary = "Carried over prior passing review (verbatim patch-id match after base update).";
+        let reviewSummary = baseMergesCarry
+          ? "Carried over prior passing review (only base merges since, with no conflict outside Cargo.lock)."
+          : "Carried over prior passing review (verbatim patch-id match after base update).";
         let findings: ReadonlyArray<ReviewFinding> = [];
         // Reviews journaled before severities keep their old path (verdict as reported, no ladder).
         let legacyReview = false;
@@ -2211,6 +2243,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               headSha: inspection.headSha,
               patchId: inspection.patchId,
               passedAt: new Date().toISOString(),
+              baseRefName: pr.baseRefName,
               risk,
               overridden: operatorApprovedMerge ? true : undefined,
             }),
