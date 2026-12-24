@@ -471,7 +471,7 @@ export function registerArchReviewWorkflow(registry: WorkflowRegistry) {
         // Immediately kick off newly created unblocked autonomous tickets/specs.
         yield* step(
           `queue-arch-issues-${policy.id}`,
-          { returns: Schema.Void },
+          { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
           Effect.gen(function* () {
             const isHeldByOverlap = createStartCheck(policy);
             for (const ticket of created) {

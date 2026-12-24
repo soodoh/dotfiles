@@ -533,7 +533,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           if (!held && postRelations.openBlockers.length === 0 && postRelations.subIssueCount === 0) {
             yield* step(
               "chain-next-stage",
-              { returns: Schema.Void },
+              { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
               Effect.gen(function* () {
                 // The dispatcher starts it once the comment is there.
                 if (yield* isAwaitingFollowUps(policy, issue.number)) return;

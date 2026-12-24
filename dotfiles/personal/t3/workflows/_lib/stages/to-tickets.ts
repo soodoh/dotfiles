@@ -20,7 +20,7 @@ import {
   viewIssue,
   viewIssueWithComments,
 } from "../github.ts";
-import { formatPlannedFiles } from "../planned-files.ts";
+import { extractPlannedFiles, formatPlannedFiles } from "../planned-files.ts";
 import { buildToTicketsPlanBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import { createStartCheck } from "../start-check.ts";
@@ -675,7 +675,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
             }
             const tierLabel = tierLabelFor({ strong: t.strongTier, small: t.smallTier });
-            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${tierLabel ? ` \`[${tierLabel}]\`` : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}`;
+            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${tierLabel ? ` \`[${tierLabel}]\`` : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}${t.plannedFiles?.length ? "" : " (no planned files: not held for overlapping work)"}`;
           })
           .join("\n");
 
@@ -944,6 +944,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         }),
       );
 
+      // The start check has nothing to compare for these, so they can run next to overlapping work.
+      const unlisted = created.filter((c) => extractPlannedFiles(c.body).length === 0);
+      const unlistedNote =
+        unlisted.length > 0
+          ? `\nTickets with no planned files, so not held for overlapping work: ${unlisted.map((c) => `#${c.number}`).join(", ")}`
+          : "";
       yield* step(
         "record-to-tickets-note",
         { returns: Schema.Void },
@@ -953,7 +959,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           stage: "to-tickets",
           targetRef: `#${issue.number}`,
           outcome: `created:${created.length}${duplicateLines.length > 0 ? `,skipped-duplicate:${duplicateLines.length}` : ""}`,
-          notes: plan.runNotes || plan.summary.slice(0, 400),
+          notes: `${plan.runNotes || plan.summary.slice(0, 400)}${unlistedNote}`,
           fixRounds: 0,
         }),
       );
@@ -963,7 +969,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         const implWorkflow = registry.implement;
         yield* step(
           "queue-unblocked-sub-issues",
-          { returns: Schema.Void },
+          { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
           Effect.gen(function* () {
             const isHeldByOverlap = createStartCheck(policy);
             for (const ticket of created) {

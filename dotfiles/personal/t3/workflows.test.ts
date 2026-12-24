@@ -11807,6 +11807,47 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    it("tells the owner and the Run Note which drafted tickets have no planned files", async () => {
+      const draft = (draftId: string, plannedFiles?: string[]) => ({
+        draftId,
+        title: `Slice ${draftId}`,
+        body: "Build it.",
+        blockedBy: [],
+        strongTier: false,
+        ...(plannedFiles ? { plannedFiles } : {}),
+      });
+      let preview = "";
+      await withFakeWorkflowHarness(
+        gh([ticket(50, [], { labels: ["spec", "spec:confirm", "ready-for-agent"] })]),
+        {
+          onAsk: (_name, _readGh, _writeGh, askOpts) => {
+            preview = (askOpts.data as { preview: string }).preview;
+            return { _tag: "Some", value: { choice: "create" } };
+          },
+          onAgentTry: () => ({
+            outcome: "done",
+            thread: { threadId: "t-plan" },
+            value: {
+              summary: "Slices",
+              runNotes: "Planned.",
+              tickets: [draft("T1", ["src/a.ts"]), draft("T2"), draft("T3", [])],
+            },
+          }),
+        },
+        async ({ runWorkflow, storeMap }) => {
+          await runWorkflow(registerToTicketsWorkflow(registry), { repo, issueNumber: 50 });
+          const [t1, t2, t3] = preview.split("\n");
+          assert.doesNotMatch(t1!, /no planned files/);
+          assert.match(t2!, /no planned files/);
+          assert.match(t3!, /no planned files/);
+          const note = [...storeMap.values()].find(
+            (v) => (v as { stage?: string }).stage === "to-tickets",
+          ) as { notes: string };
+          assert.match(note.notes, /^Planned\.\n.*no planned files.*: #101, #102$/s);
+        },
+      );
+    });
+
     it("starts only one of two overlapping tickets that become ready in the same pass", async () => {
       await withFakeWorkflowHarness(
         gh([ticket(80, ["src/a.ts"]), ticket(81, ["src/a.ts"]), ticket(82)]),
