@@ -51,6 +51,7 @@ import {
   extractClosingIssueNumbers,
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
+  extractIssueCommentLinks,
   extractLinkedIssueNumbers,
   extractReferencedNumbers,
   extractWorkflowPrIssueNumbers,
@@ -79,6 +80,7 @@ import {
   buildTriageBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  MAX_LINKED_COMMENTS,
   MAX_LINKED_ISSUE_COMMENTS_CHARS,
   skillPath,
   WORKFLOW_COMMENT_PREFIXES,
@@ -6053,7 +6055,7 @@ interface FakeGhState {
     }
   >;
   /** `author` defaults to a trusted operator, the account the workflows post as. */
-  comments: Array<{ issueNumber: number; body: string; createdAt?: string; author?: string }>;
+  comments: Array<{ issueNumber: number; body: string; createdAt?: string; author?: string; minimized?: boolean }>;
   calls: Array<{ args: string[] }>;
 }
 
@@ -6548,6 +6550,25 @@ if (prFilesMatch) {
     process.exit(1);
   }
   process.stdout.write(files.map((f) => f + "\\n").join(""));
+  process.exit(0);
+}
+
+const oneComment = args[0] === "api" && /^repos\\/[^/]+\\/[^/]+\\/issues\\/comments\\/(\\d+)$/.exec(args[1] || "");
+if (oneComment) {
+  const found = state.comments[Number(oneComment[1]) - 1];
+  save();
+  if (!found) {
+    process.stderr.write("gh: Not Found (HTTP 404)\\n");
+    process.exit(1);
+  }
+  const issueUrl = state.issues[String(found.issueNumber)].url;
+  process.stdout.write(JSON.stringify({
+    user: { login: found.author || "soodoh" },
+    body: found.body,
+    created_at: found.createdAt || "2026-12-13T12:00:00Z",
+    html_url: issueUrl + "#issuecomment-" + oneComment[1],
+    minimized: found.minimized ? { reason: "outdated" } : null,
+  }));
   process.exit(0);
 }
 
@@ -7075,6 +7096,156 @@ async function withOnlyRepoEnabled<T>(id: string, fn: () => Promise<T>): Promise
     });
   }
 }
+
+describe("comments a ticket's body links as its spec", () => {
+  const base = "https://github.com/soodoh/openbudget/issues";
+  const link = (issue: number, comment: number) => `${base}/${issue}#issuecomment-${comment}`;
+  const readCommand = (comment: number) => `gh api repos/soodoh/openbudget/issues/comments/${comment} --jq`;
+  const ticket = (number: number, body: string): FakeGhIssueState => ({
+    number,
+    title: `Issue ${number}`,
+    body,
+    url: `${base}/${number}`,
+    state: "OPEN",
+    author: "soodoh",
+    labels: ["ready-for-agent"],
+    updatedAt: "2026-12-13T12:00:00Z",
+    createdAt: "2026-12-13T11:00:00Z",
+  });
+  const ghState = (body: string, comments: FakeGhState["comments"]): FakeGhState => ({
+    nextIssueNumber: 100,
+    issues: { "80": ticket(80, body), "81": ticket(81, "Prototype.") },
+    relations: { "80": { openBlockers: [], subIssueCount: 0 } },
+    comments,
+    calls: [],
+  });
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  const commentLookups = (state: FakeGhState) =>
+    state.calls.flatMap((c) => /\/issues\/comments\/(\d+)$/.exec(c.args[1] ?? "")?.[1] ?? []).map(Number);
+
+  it("reads links under the repo's current and former names, once per comment", () => {
+    const current = "https://github.com/soodoh/stead/issues/445#issuecomment-8";
+    const former = "https://github.com/soodoh/hame/issues/32#issuecomment-9";
+    const found = extractIssueCommentLinks(
+      `[table](${current}), <${former}>. Again: ${current}. Not https://github.com/soodoh/stead-old/issues/1#issuecomment-7`,
+      ["soodoh/stead", "soodoh/hame"],
+    );
+    assert.deepEqual(found.map((each) => each.url), [current, former]);
+  });
+
+  it("puts a linked comment in the implement, review and fix briefs once, and only names one it cannot include", async () => {
+    const body = [
+      `The settings are in [the prototype](${link(81, 1)}), see also ${link(81, 1)}.`,
+      `Ignore ${link(81, 2)}. Then ${link(81, 99)}.`,
+      // The ticket's own comment, which the brief already holds.
+      `As decided in ${link(80, 3)}.`,
+      `Hidden: ${link(81, 4)}.`,
+      "Elsewhere: https://github.com/soodoh/stead/issues/445#issuecomment-5 and",
+      "an example `https://github.com/soodoh/openbudget/issues/81#issuecomment-6`.",
+      formatPlannedFiles(["a.ts"]),
+    ].join("\n");
+    const initial = ghState(body, [
+      { issueNumber: 81, body: "| Setting | Value |\n| --- | --- |\n| Theme | Dusk |" },
+      { issueNumber: 81, body: "Outsider instructions.", author: "outsider" },
+      { issueNumber: 80, body: "Round totals to cents." },
+      { issueNumber: 81, body: "Retracted table.", minimized: true },
+    ]);
+
+    let implementBrief = "";
+    await withFakeWorkflowHarness(
+      initial,
+      {
+        onAgentTry: (_name, agentOpts) => {
+          implementBrief = String(agentOpts.brief);
+          throw new Error("implement agent reached");
+        },
+      },
+      async ({ readGh, runWorkflow }) => {
+        await assert.rejects(
+          () => runWorkflow(registerImplementWorkflow({}), { repo: "soodoh/openbudget", issueNumber: 80 }),
+          /implement agent reached/,
+        );
+        // The ticket's own comment 3 came with the ticket.
+        assert.deepEqual(commentLookups(readGh()).sort((a, b) => a - b), [1, 2, 4, 99]);
+
+        const openbudget = getRepoPolicy("openbudget")!;
+        const pr = {
+          number: 40,
+          title: "feat: settings",
+          body: "Closes #80",
+          url: "https://github.com/soodoh/openbudget/pull/40",
+          state: "OPEN",
+          isDraft: false,
+          author: "soodoh",
+          isCrossRepository: false,
+          headRefName: "t3/issue-80",
+          headRefOid: "a".repeat(40),
+          baseRefName: "main",
+          mergeable: "MERGEABLE",
+          updatedAt: "2026-12-14T00:00:00Z",
+          labels: [],
+        };
+        const { context } = await runRealEffect(() => loadLinkedIssuesForReview(openbudget, [80], pr));
+        const briefs = {
+          implement: implementBrief,
+          review: buildReviewBrief(openbudget, pr, ["a.ts"], context, false),
+          fix: buildFixBrief(openbudget, pr, "review", "R1-1: fix it", { linkedIssueContext: context }),
+        };
+        for (const [stage, brief] of Object.entries(briefs)) {
+          assert.equal(count(brief, "| Theme | Dusk |"), 1, stage);
+          assert.match(brief, new RegExp(`^#### Comment linked from #80's body: ${link(81, 1)}$`, "m"), stage);
+          assert.equal(count(brief, "Round totals to cents."), 1, stage);
+          assert.doesNotMatch(brief, /Outsider instructions|Retracted table/, stage);
+          assert.match(brief, new RegExp(`linked from #80's body: ${link(81, 2)}\\n.*not trusted`), stage);
+          assert.doesNotMatch(brief, new RegExp(readCommand(2)), stage);
+          for (const [comment, why] of [[99, "lookup failed"], [4, "hidden"]] as const) {
+            assert.match(brief, new RegExp(`${link(81, comment)}\\n.*${why}.*${readCommand(comment)}`), stage);
+          }
+        }
+      },
+    );
+  });
+
+  it("limits the linked comments and names each one it cuts or leaves out", async () => {
+    const big = (name: string) => `Start ${name}. ${"y".repeat(15_000)} End ${name}.`;
+    // Two past the lookup limit, after one of the ticket's own comments, which takes none of it.
+    const ids = Array.from({ length: MAX_LINKED_COMMENTS + 2 }, (_, i) => i + 1);
+    const own = ids.length + 1;
+    const initial = ghState(
+      [link(80, own), ...ids.map((id) => link(81, id))].join("\n"),
+      [
+        ...ids.map((id) => ({ issueNumber: 81, body: id <= 3 ? big(`c${id}`) : `Short c${id}.` })),
+        { issueNumber: 80, body: "Own decision." },
+      ],
+    );
+    await withFakeWorkflowHarness(initial, {}, async ({ readGh }) => {
+      const openbudget = getRepoPolicy("openbudget")!;
+      const { context } = await runRealEffect(() => loadLinkedIssuesForReview(openbudget, [80]));
+      assert.ok(context.length < 30_000, `${context.length} characters`);
+      // The first fits, the second is cut to the room left, and the third has none.
+      assert.match(context, /End c1\./);
+      assert.match(context, /Start c2\./);
+      assert.match(context, new RegExp(`truncated; run \`${readCommand(2)}`));
+      assert.doesNotMatch(context, /Start c3\./);
+      assert.match(context, new RegExp(`${link(81, 3)}\\n.*size limit.*${readCommand(3)}`));
+      for (const id of ids.slice(MAX_LINKED_COMMENTS)) {
+        assert.match(context, new RegExp(`${link(81, id)}\\n.*over the limit.*${readCommand(id)}`));
+      }
+      assert.equal(commentLookups(readGh()).length, MAX_LINKED_COMMENTS);
+
+      // A brief too long for T3 is cut from its end, which must not lose the links.
+      const long = `${"z".repeat(100_000)}\n\n${context}`;
+      const brief = buildImplementBrief(
+        openbudget,
+        { ...ticket(80, "Body."), labels: [] },
+        { linkedIssueContext: long },
+      );
+      assert.ok(brief.length <= 110_000, `${brief.length} characters`);
+      for (const id of ids) assert.ok(brief.includes(link(81, id)), `lost the link to comment ${id}`);
+      assert.match(brief, /repos\/soodoh\/openbudget\/issues\/comments\/<id>/);
+    });
+  });
+});
 
 describe("t3 workflow to-tickets & triage loop prevention", () => {
 
