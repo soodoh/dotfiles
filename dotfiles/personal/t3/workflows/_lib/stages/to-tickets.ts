@@ -398,12 +398,15 @@ export function loadDispatchGates(policy: {
   });
 }
 
-/** Whether an open `M<n-1> accepted` gate holds this issue back from implementation. */
+/**
+ * Whether an open `M<n-1> accepted` gate holds this issue back from implementation. The owner's
+ * `start-early` label lifts only this hold: a `blocked_by` link, also one to a gate issue, still counts.
+ */
 export function isHeldByMilestoneGate(
-  issue: { readonly milestone?: string },
+  issue: { readonly milestone?: string; readonly labels: ReadonlyArray<string> },
   gates: DispatchGates,
 ): boolean {
-  if (gates === undefined) return false;
+  if (gates === undefined || issue.labels.includes(WORKFLOW_LABELS.startEarly)) return false;
   if (gates === "unknown") return parseMilestoneOrdinal(issue.milestone) !== null;
   return openPreviousMilestoneGate(issue.milestone, gates) !== null;
 }

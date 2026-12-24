@@ -1035,6 +1035,62 @@ export function tryGetIssueRelations(
   });
 }
 
+/**
+ * Open issues that wait for this one through a `blocked_by` link, without milestone gates, which wait
+ * for every ticket of their milestone. Null when GitHub could not be read.
+ */
+export function tryListOpenDependents(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<number> | null> {
+  return Effect.gen(function* () {
+    const [owner, name] = repo.split("/");
+    if (!owner || !name) return null;
+    const res = yield* runGh(
+      [
+        "api",
+        "graphql",
+        "-H",
+        "GraphQL-Features: issue_dependencies, sub_issues",
+        "-f",
+        "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { blocking(first: 50) { nodes { number title state } } } } }",
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${number}`,
+      ],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0) return null;
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        readonly data?: {
+          readonly repository?: {
+            readonly issue?: {
+              readonly blocking?: {
+                readonly nodes?: ReadonlyArray<{
+                  readonly number: number;
+                  readonly title: string;
+                  readonly state: string;
+                }>;
+              } | null;
+            } | null;
+          } | null;
+        };
+      };
+      const nodes = parsed.data?.repository?.issue?.blocking?.nodes;
+      if (!nodes) return null;
+      return nodes
+        .filter((n) => n.state === "OPEN" && !/^M\d+ accepted\b/i.test(n.title))
+        .map((n) => n.number);
+    } catch {
+      return null;
+    }
+  });
+}
+
 const RELATIONS_BATCH_SIZE = 50;
 
 /**

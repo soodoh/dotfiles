@@ -159,6 +159,8 @@ export const WORKFLOW_LABELS = {
   triageFailed: "triage-failed",
   /** The owner lets a ticket start although its planned files overlap with work in progress. */
   startAnyway: "start-anyway",
+  /** The owner lets a ticket start although the previous milestone's gate is still open. */
+  startEarly: "start-early",
   /** PR auto-merged after the reviewer risk-assessed changes to Elevated-Review Paths. */
   autoMergedElevated: "auto-merged:elevated",
 } as const;
