@@ -2538,8 +2538,8 @@ describe("t3 workflow prompt skill references", () => {
       for (const trigger of ["ci", "review", "conflict", "owner"] as const) {
         cases.push([buildFixBrief(policy, linked, trigger, "details"), /`prBody`/]);
         // Without a linked issue, or on a Renovate PR, the fix agent cannot edit the description.
-        for (const locked of [pr, { ...linked, author: "app/renovate" }]) {
-          const brief = buildFixBrief(policy, locked, trigger, "details");
+        for (const uneditable of [pr, { ...linked, author: "app/renovate" }]) {
+          const brief = buildFixBrief(policy, uneditable, trigger, "details");
           assert.doesNotMatch(brief, /prBody/, policy.id);
           cases.push([brief, /`runNotes`/]);
         }
