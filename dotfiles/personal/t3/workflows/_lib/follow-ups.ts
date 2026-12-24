@@ -192,7 +192,7 @@ export function isAwaitingFollowUps(
       // A PR that cannot be read may have merged.
       if (!pr) return true;
       // A PR never comments on the tickets it closes itself.
-      if (pr.state === "MERGED" && !extractWorkflowPrIssueNumbers(pr).includes(issueNumber)) return true;
+      if (pr.state === "MERGED" && !extractWorkflowPrIssueNumbers(policy, pr).includes(issueNumber)) return true;
     }
     return false;
   });
@@ -397,7 +397,7 @@ export function deliverFollowUps(
     const saved = yield* entry.get;
     if (Option.isNone(saved)) return [];
     const pending = saved.value;
-    const ownIssues = extractWorkflowPrIssueNumbers(pr);
+    const ownIssues = extractWorkflowPrIssueNumbers(policy, pr);
     const tickets = ticketsOf(pending.notes).filter((issueNumber) => !ownIssues.includes(issueNumber));
 
     const undelivered: PendingFollowUps["notes"][number][] = [];

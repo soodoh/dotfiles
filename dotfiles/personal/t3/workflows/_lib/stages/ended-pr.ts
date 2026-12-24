@@ -46,7 +46,7 @@ export function releaseLinkedIssuesOfEndedPr(
     // Only PRs the workflow opened, from this repo: anyone can open and close a fork PR named t3/*.
     if (!isWorkflowOwnedBranch(pr.headRefName)) return held;
     if (pr.isCrossRepository || !isTrustedPrAuthor(pr, policy)) return held;
-    for (const issueNumber of extractWorkflowPrIssueNumbers(pr).slice(0, MAX_LINKED_ISSUES_PER_PR)) {
+    for (const issueNumber of extractWorkflowPrIssueNumbers(policy, pr).slice(0, MAX_LINKED_ISSUES_PER_PR)) {
       const issue = yield* tryViewIssue(repo, issueNumber);
       // A failed lookup says nothing about the issue: it may still be labeled ready-for-agent, so
       // hold it rather than let the dispatcher implement it again before the next poll retries.
