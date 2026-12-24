@@ -413,6 +413,25 @@ describe("t3 workflows config & guardrails", () => {
         "apps/openfit/vitest.visual.config.ts",
       ],
     );
+    assert.deepEqual(
+      findElevatedPaths(
+        [
+          "apps/web/visual/components/__screenshots__/button.visual.tsx/button-dark-390.png",
+          "apps/web/e2e/visual/__screenshots__/chromium-desktop-1280/home.spec.ts/home-dark.png",
+          "apps/web/scripts/Dockerfile.visual",
+          "apps/web/scripts/visual-test.sh",
+          "apps/web/playwright.visual.config.ts",
+          "apps/web/vitest.visual.config.ts",
+        ],
+        getRepoPolicy("openbudget")!,
+      ),
+      [
+        "apps/web/scripts/Dockerfile.visual",
+        "apps/web/scripts/visual-test.sh",
+        "apps/web/playwright.visual.config.ts",
+        "apps/web/vitest.visual.config.ts",
+      ],
+    );
 
     // Everything that steers the reviewer needs a risk assessment in every repo: its skill, the
     // standards docs it grades against (nested ones too), and the diff helper it runs.
