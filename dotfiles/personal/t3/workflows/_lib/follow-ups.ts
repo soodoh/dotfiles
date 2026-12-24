@@ -119,6 +119,10 @@ function PendingFollowUpsSchema() {
   });
 }
 
+/** The new issues waiting in a PR's saved entry, if it has one. */
+const recordedIn = (saved: T3WorkflowTypes.Option<PendingFollowUps>): ReadonlyArray<PendingNewIssue> =>
+  Option.isSome(saved) ? (saved.value.newIssues ?? []) : [];
+
 const pendingPrefix = (policy: RepoPolicy) => `pr-follow-ups/${policy.id}/`;
 const pendingEntry = (policy: RepoPolicy, prNumber: number) =>
   T3.store.entry(`${pendingPrefix(policy)}${prNumber}`, PendingFollowUpsSchema());
@@ -263,7 +267,7 @@ export function saveFollowUps(
       if (notes.some((n) => n.issueNumber === issueNumber && n.note === note)) continue;
       notes.push({ issueNumber, note, stage });
     }
-    const recorded = Option.isSome(saved) ? (saved.value.newIssues ?? []) : [];
+    const recorded = recordedIn(saved);
     const covered = yield* findCoveredNewIssues(policy, recorded, found.coveredNewIssues ?? []);
     const { kept: newIssues, fixed } = reviseNewIssues(
       recorded.filter((i) => !covered.includes(i)),
@@ -296,8 +300,7 @@ export function listRecordedNewIssues(
   prNumber: number,
 ): T3WorkflowTypes.Effect<ReadonlyArray<string>> {
   return Effect.gen(function* () {
-    const saved = yield* pendingEntry(policy, prNumber).get;
-    return Option.isSome(saved) ? (saved.value.newIssues ?? []).map((i) => i.title) : [];
+    return recordedIn(yield* pendingEntry(policy, prNumber).get).map((i) => i.title);
   });
 }
 
@@ -310,8 +313,7 @@ export function formatRecordedNewIssues(
   prNumber: number,
 ): T3WorkflowTypes.Effect<string | null> {
   return Effect.gen(function* () {
-    const saved = yield* pendingEntry(policy, prNumber).get;
-    const recorded = Option.isSome(saved) ? (saved.value.newIssues ?? []) : [];
+    const recorded = recordedIn(yield* pendingEntry(policy, prNumber).get);
     if (recorded.length === 0) return null;
     const sections = recorded.map(
       ({ title, body }) => `## ${title}\n\n${truncate(body, MAX_NEW_ISSUE_BODY_CHARS)}`,

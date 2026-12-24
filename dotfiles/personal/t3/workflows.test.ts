@@ -12201,11 +12201,17 @@ describe("t3 workflows PR review convergence and budgets", () => {
       });
     });
 
-    it("changes nothing for a revision of a title that was never recorded", async () => {
+    it("changes nothing for a revision of a title that was never recorded, or with a blank body", async () => {
       await mergeWithReview(
         [],
         twoDefects,
-        { revisedNewIssues: [{ title: "A defect nobody recorded" }, { title: "Another one", body: "New steps." }] },
+        {
+          revisedNewIssues: [
+            { title: "A defect nobody recorded" },
+            { title: "Another one", body: "New steps." },
+            { title: twoDefects[0]!, body: "  " },
+          ],
+        },
         async (state, rerun) => {
           assert.deepEqual(filedDefects(state), twoDefects.map(asRecorded));
           assert.deepEqual(filedDefects(await rerun()), twoDefects.map(asRecorded));
