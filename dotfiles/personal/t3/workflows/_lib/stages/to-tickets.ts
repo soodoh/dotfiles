@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   getRepoPolicy,
   isTrustedIssueAuthor,
@@ -16,6 +19,7 @@ import {
   listOpenIssues,
   loadMilestoneGateIndex,
   type MilestoneGateIndex,
+  planSpecFileFor,
   tryLoadMilestoneGateIndex,
   viewIssue,
   viewIssueWithComments,
@@ -520,7 +524,15 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       asks: {
         tickets: "Approve ticket breakdown",
       },
-      onEnd: clearWorkingLabelOnEnd,
+      onEnd: (payload, end) =>
+        Effect.gen(function* () {
+          const policy = getRepoPolicy(payload.repo);
+          if (policy) {
+            const specFile = planSpecFileFor(policy.projectPath, payload.issueNumber, end.id);
+            yield* Effect.sync(() => fs.rmSync(specFile, { force: true }));
+          }
+          yield* clearWorkingLabelOnEnd(payload, end);
+        }),
     },
     Effect.fn(function* (payload: IssueTargetPayload, run) {
       const policy = getRepoPolicy(payload.repo);
@@ -584,6 +596,16 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         }),
       );
 
+      // Written outside a step, so a replay restores the file if it is gone.
+      const specFile = planSpecFileFor(policy.projectPath, issue.number, run.id);
+      const planBrief = yield* Effect.sync(() =>
+        buildToTicketsPlanBrief(policy, issue, existingChildren, (document) => {
+          fs.mkdirSync(path.dirname(specFile), { recursive: true });
+          fs.writeFileSync(specFile, document);
+          return specFile;
+        }),
+      );
+
       // Pass 1: Draft vertical-slice tickets read-only (strong model).
       const draftAttempt = yield* within(
         "agent-pool:to-tickets",
@@ -595,7 +617,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: issue.url },
-          brief: buildToTicketsPlanBrief(policy, issue, existingChildren),
+          brief: planBrief,
           returns: TicketPlanSchema,
           workspace: {
             type: "worktree",
