@@ -958,6 +958,31 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           );
         });
 
+      /**
+       * Keeps a finished fix's Run Notes for `retro`. Callers record them before the pre-publish guard, so
+       * a fix the guard refuses keeps them too. A run journaled without this step runs it on replay, which
+       * only writes the note.
+       */
+      const noteFixRunNotes = (
+        kind: "ci" | "review" | "conflict" | "owner",
+        round: number,
+        attempt: number,
+        fix: { readonly runNotes: string; readonly summary: string },
+      ) =>
+        step(
+          `note-${kind}-fix-${round}`,
+          { returns: Schema.Void },
+          recordRunNote(policy.id, {
+            runId: run.id,
+            repo: policy.repo,
+            stage: "fix",
+            targetRef: `PR #${pr.number}`,
+            outcome: `${kind}-fix-${attempt}`,
+            notes: fix.runNotes || fix.summary.slice(0, 400),
+            fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
+          }),
+        );
+
       const loadReviewLedger = (name: string) =>
         step(
           name,
@@ -1660,6 +1685,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           if (!conflictFix) continue;
           activeThread = conflictFix.thread;
           activeThreadProvider = conflictFix.provider ?? activeThreadProvider;
+          yield* noteFixRunNotes("conflict", round, conflictFixesUsed, conflictFix.value);
 
           const guard = yield* step(
             `guard-conflict-${round}`,
@@ -1772,6 +1798,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           if (!ciFix) continue;
           activeThread = ciFix.thread;
           activeThreadProvider = ciFix.provider ?? activeThreadProvider;
+          yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value);
 
           const guard = yield* step(
             `guard-ci-${round}`,
@@ -1805,20 +1832,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           );
           yield* correctPrDescription(`ci-${round}`, fixPr, ciFix.value.prBody);
           yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
-
-          yield* step(
-            `note-ci-fix-${round}`,
-            { returns: Schema.Void },
-            recordRunNote(policy.id, {
-              runId: run.id,
-              repo: policy.repo,
-              stage: "fix",
-              targetRef: `PR #${pr.number}`,
-              outcome: `ci-fix-${ciFixesUsed}`,
-              notes: ciFix.value.runNotes || ciFix.value.summary,
-              fixRounds: ciFixesUsed + reviewFixesUsed,
-            }),
-          );
           continue;
         }
 
@@ -2218,6 +2231,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             if (!reviewFix) continue;
             activeThread = reviewFix.thread;
             activeThreadProvider = reviewFix.provider ?? activeThreadProvider;
+            yield* noteFixRunNotes("review", round, reviewFixesUsed, reviewFix.value);
 
             if (ledger) {
               const afterFix = recordFixRound(ledger, reviewFix.value.dispositions);
@@ -2375,6 +2389,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             if (!ownerFix) continue;
             activeThread = ownerFix.thread;
             activeThreadProvider = ownerFix.provider ?? activeThreadProvider;
+            // Owner fixes spend no budget, so the loop round tells them apart.
+            yield* noteFixRunNotes("owner", round, round, ownerFix.value);
 
             // This guard step is newer than `push-owner-fix-N`: a run replaying a journaled push
             // reaches it live, possibly after the fix branch was garbage-collected. A fix commit
