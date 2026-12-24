@@ -808,21 +808,21 @@ describe("t3 workflows config & guardrails", () => {
       merged(440, "Fixes #426", "2026-05-03T10:00:00Z"),
       merged(433, "Closes #426", "2026-05-04T10:00:00Z"),
     ];
-    const o = { repo: "o/r" };
+    const policy = { repo: "o/r" };
 
     // Most recently merged PR that closes a linked issue wins; the PR being closed never supersedes itself.
-    assert.equal(findSupersedingMergedPr(o, candidates, [426], 433)?.number, 440);
-    assert.equal(findSupersedingMergedPr(o, candidates, [426, 999], 433)?.number, 440);
-    assert.equal(findSupersedingMergedPr(o, candidates.slice(0, 2), [426], 433)?.number, 435);
+    assert.equal(findSupersedingMergedPr(policy, candidates, [426], 433)?.number, 440);
+    assert.equal(findSupersedingMergedPr(policy, candidates, [426, 999], 433)?.number, 440);
+    assert.equal(findSupersedingMergedPr(policy, candidates.slice(0, 2), [426], 433)?.number, 435);
 
     // No linked issue overlap (or no linked issues at all) means nothing can be attributed.
-    assert.equal(findSupersedingMergedPr(o, candidates, [12], 433), null);
-    assert.equal(findSupersedingMergedPr(o, candidates, [], 433), null);
+    assert.equal(findSupersedingMergedPr(policy, candidates, [12], 433), null);
+    assert.equal(findSupersedingMergedPr(policy, candidates, [], 433), null);
     const byUrl = merged(442, "Closes: https://github.com/o/r/issues/426", "2026-05-06T00:00:00Z");
-    assert.equal(findSupersedingMergedPr(o, [byUrl], [426], 433)?.number, 442);
+    assert.equal(findSupersedingMergedPr(policy, [byUrl], [426], 433)?.number, 442);
     // Issue numbers that merely appear in prose do not count without a closing keyword.
     assert.equal(
-      findSupersedingMergedPr(o, [merged(441, "Related to #426", "2026-05-05T00:00:00Z")], [426], 433),
+      findSupersedingMergedPr(policy, [merged(441, "Related to #426", "2026-05-05T00:00:00Z")], [426], 433),
       null,
     );
   });
@@ -8949,7 +8949,7 @@ describe("t3 workflows merge races and ended PRs", () => {
   });
 
   it("treats an issue as delivered only while a PR closing it was merged moments ago", () => {
-    const o = { repo: "o/r" };
+    const policy = { repo: "o/r" };
     const now = Date.parse("2026-12-14T12:00:00Z");
     const merged = [
       { number: 10, url: "u10", body: "Closes #5", headRefName: "t3/a", mergedAt: "2026-12-14T11:59:30Z" },
@@ -8958,23 +8958,23 @@ describe("t3 workflows merge races and ended PRs", () => {
       // Linked to #8 by branch name alone, the way findOpenPrForIssue links it while the PR is open.
       { number: 13, url: "u13", body: "", headRefName: "t3/issue-8-work", mergedAt: "2026-12-14T11:59:00Z" },
     ];
-    assert.equal(findRecentMergeClosingIssue(o, merged, 5, now)?.number, 10);
-    assert.equal(findRecentMergeClosingIssue(o, merged, 8, now)?.number, 13);
+    assert.equal(findRecentMergeClosingIssue(policy, merged, 5, now)?.number, 10);
+    assert.equal(findRecentMergeClosingIssue(policy, merged, 8, now)?.number, 13);
     // Issue numbers match whole branch segments, not prefixes: #61's branch does not deliver #6 or #1.
     const prefixed = [{ number: 15, url: "u15", body: "", headRefName: "t3/issue-61-work", mergedAt: "2026-12-14T11:59:00Z" }];
-    assert.equal(findRecentMergeClosingIssue(o, prefixed, 6, now), null);
-    assert.equal(findRecentMergeClosingIssue(o, prefixed, 1, now), null);
-    assert.equal(findRecentMergeClosingIssue(o, prefixed, 61, now)?.number, 15);
+    assert.equal(findRecentMergeClosingIssue(policy, prefixed, 6, now), null);
+    assert.equal(findRecentMergeClosingIssue(policy, prefixed, 1, now), null);
+    assert.equal(findRecentMergeClosingIssue(policy, prefixed, 61, now)?.number, 15);
     // The newest merge wins whatever order the list arrives in.
     const twice = [
       { ...merged[3]!, number: 14, mergedAt: "2026-12-14T11:58:00Z" },
       merged[3]!,
     ];
-    assert.equal(findRecentMergeClosingIssue(o, twice, 8, now)?.number, 13);
+    assert.equal(findRecentMergeClosingIssue(policy, twice, 8, now)?.number, 13);
     // A reopened issue whose PR merged hours ago is ready for new work.
-    assert.equal(findRecentMergeClosingIssue(o, merged, 6, now), null);
+    assert.equal(findRecentMergeClosingIssue(policy, merged, 6, now), null);
     // Mentioning an issue without a closing keyword does not deliver it.
-    assert.equal(findRecentMergeClosingIssue(o, merged, 7, now), null);
+    assert.equal(findRecentMergeClosingIssue(policy, merged, 7, now), null);
   });
 
   it("lets workflow fix pushes replace rewritten history only while the PR head is unchanged", async () => {
@@ -9089,16 +9089,16 @@ describe("t3 workflows merge races and ended PRs", () => {
   });
 
   it("reads every issue a PR links, including a trailing branch number after an issue-N", () => {
-    const o = { repo: "o/r" };
+    const policy = { repo: "o/r" };
     const followup = { body: "", headRefName: "t3/issue-5-followup/7" };
-    assert.deepEqual([...extractLinkedIssueNumbers(o, followup)].sort(), [5, 7]);
+    assert.deepEqual([...extractLinkedIssueNumbers(policy, followup)].sort(), [5, 7]);
     // `issue-1` must not match `issue-12`.
-    assert.equal(prLinksIssue(o, { body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
+    assert.equal(prLinksIssue(policy, { body: "Closes #3", headRefName: "t3/issue-12-work" }, 1), false);
     // An implement branch carries its issue's title, which may name another issue. That other issue
     // still holds back dispatch, but the workflow only changes labels on the issue it implemented.
     const titled = { body: "", headRefName: "t3/issue-482-revisit-issue-461-a1b2c3" };
-    assert.equal(prLinksIssue(o, titled, 461), true);
-    assert.deepEqual(extractWorkflowPrIssueNumbers(o, titled), [482]);
+    assert.equal(prLinksIssue(policy, titled, 461), true);
+    assert.deepEqual(extractWorkflowPrIssueNumbers(policy, titled), [482]);
   });
 
   it("settles a workflow PR's issues when it ends outside its run and never redoes just-merged work", async () => {
