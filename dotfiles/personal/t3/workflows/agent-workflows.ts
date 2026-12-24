@@ -36,6 +36,7 @@ const prLifecycleV7 = registerPrLifecycleWorkflow(registry, 7);
 const prLifecycleV8 = registerPrLifecycleWorkflow(registry, 8);
 const prLifecycleV9 = registerPrLifecycleWorkflow(registry, 9);
 const prLifecycleV10 = registerPrLifecycleWorkflow(registry, 10);
+const prLifecycleV11 = registerPrLifecycleWorkflow(registry, 11);
 registry.sweep = registerSweepWorkflow(registry);
 registry.retro = registerRetroWorkflow(registry);
 registry.archReview = registerArchReviewWorkflow(registry);
@@ -59,6 +60,7 @@ export default [
   prLifecycleV8,
   prLifecycleV9,
   prLifecycleV10,
+  prLifecycleV11,
   registry.sweep,
   registry.retro,
   registry.archReview,

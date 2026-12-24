@@ -2015,6 +2015,50 @@ export function hasJobWithoutRunner(
   });
 }
 
+/** How long past its completion time a job may stay unfinished before it counts as stuck. */
+const STUCK_JOB_LIMIT_MS = 5 * 60_000;
+
+/**
+ * The Actions jobs behind `checks` that GitHub has left unfinished for about 5 minutes after they got a
+ * conclusion and a completion time, each with the head it ran on. Best effort: a failed lookup finds none.
+ */
+export function findStuckJobs(
+  repo: string,
+  checks: ReadonlyArray<ReviewCiCheck>,
+): T3WorkflowTypes.Effect<ReadonlyArray<{ readonly jobId: string; readonly headSha: string }>> {
+  return Effect.gen(function* () {
+    const stuck: Array<{ jobId: string; headSha: string }> = [];
+    for (const check of checks) {
+      const jobId = extractGitHubActionsJobId(check.link);
+      if (!jobId || !isPendingCheck(check)) continue;
+      // An Actions job and its check run share one id.
+      const run = yield* tryGhJson(
+        ["api", `repos/${repo}/check-runs/${jobId}`],
+        (raw: {
+          readonly status?: string;
+          readonly conclusion?: string | null;
+          readonly completed_at?: string | null;
+          readonly head_sha?: string;
+        }) => raw,
+      );
+      if (!run?.head_sha || run.status === "completed" || !run.conclusion) continue;
+      // A missing completion time parses as NaN, which is never past the limit.
+      if (Date.now() - Date.parse(run.completed_at ?? "") >= STUCK_JOB_LIMIT_MS) {
+        stuck.push({ jobId, headSha: run.head_sha });
+      }
+    }
+    return stuck;
+  });
+}
+
+/** Re-runs one Actions job. False when GitHub refuses, as it does while the job's run is still going. */
+export function rerunActionsJob(repo: string, jobId: string): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(["run", "rerun", "--job", jobId, "-R", repo], { allowFailure: true });
+    return res.exitCode === 0;
+  });
+}
+
 /** Whether a check ended in a state that blocks merging: it failed or was cancelled. */
 export function isFailedCheck(check: ReviewCiCheck): boolean {
   return check.bucket === "fail" || check.bucket === "cancel";
