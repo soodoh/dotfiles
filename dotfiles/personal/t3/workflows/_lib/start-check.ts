@@ -1,13 +1,21 @@
 /**
  * Holds a ticket while its planned files overlap with work in progress: the planned files of a ticket
- * whose `implement` run is active, or the files an open PR has changed.
+ * whose `implement` run is active, or the files changed by an open PR from a trusted author or from
+ * Renovate.
  *
  * Every path that starts `implement` asks `createStartCheck` first, so a held ticket costs no run.
  * `implement` asks again with `holdOverlappingRun`, which settles two paths starting overlapping
  * tickets at the same moment. A ticket with no planned files passes the first check; `implement`
  * estimates them (`stages/estimate-files.ts`) before it asks again.
  */
-import { isTrustedOperator, parseIssueNumberFromRunKey, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
+import {
+  isRenovateBot,
+  isTrustedOperator,
+  isTrustedPrAuthor,
+  parseIssueNumberFromRunKey,
+  type RepoPolicy,
+  WORKFLOW_LABELS,
+} from "./config.ts";
 import {
   createLabelIfMissing,
   extractWorkflowPrIssueNumbers,
@@ -44,10 +52,15 @@ const MAX_FILES_SHOWN = 5;
 const startedBefore = (a: T3WorkflowTypes.RunSummary, b: T3WorkflowTypes.RunSummary) =>
   a.startedAt === b.startedAt ? a.id < b.id : a.startedAt < b.startedAt;
 
+/** Anyone can open a PR on a public repo, so a stranger's must not be able to delay a ticket. */
+function canHoldTickets(pr: GhPrSummary, policy: RepoPolicy): boolean {
+  return isTrustedPrAuthor(pr, policy) || (isRenovateBot(pr.author) && !pr.isCrossRepository);
+}
+
 /**
- * Finds what holds a ticket. One finder serves one pass over a repo's tickets: it reads each open PR
- * and running ticket once, and re-reads which runs are active for every ticket, so a ticket started
- * earlier in the pass counts.
+ * Finds what holds a ticket. One finder serves one pass over a repo's tickets: it reads each PR that
+ * can hold and each running ticket once, and re-reads which runs are active for every ticket, so a
+ * ticket started earlier in the pass counts.
  */
 function createHolderFinder(policy: RepoPolicy) {
   const plannedByTicket = new Map<number, ReadonlyArray<string> | null>();
@@ -89,6 +102,7 @@ function createHolderFinder(policy: RepoPolicy) {
       if (!openPrs) {
         const loaded = [];
         for (const pr of yield* listOpenPrs(policy.repo, 100)) {
+          if (!canHoldTickets(pr, policy)) continue;
           loaded.push({ pr, files: yield* tryListPrFiles(policy.repo, pr.number) });
         }
         openPrs = loaded;
