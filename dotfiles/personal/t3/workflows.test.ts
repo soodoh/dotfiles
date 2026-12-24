@@ -61,7 +61,7 @@ import {
   getFailedChecksSummary,
   inspectPrDiff,
   isCoreDumpPath,
-  mergedCargoLockAddsNothing,
+  cargoLockComesFromParents,
   parseGitLsTreeSizes,
   prepareReviewWorktree,
   prLinksIssue,
@@ -9820,8 +9820,9 @@ describe("t3 workflows PR review convergence and budgets", () => {
       git("checkout", "-q", "-B", "t3/issue-1-work", "origin/t3/issue-1-work");
       try {
         git("merge", "-q", "--no-ff", "--no-commit", source);
-      } catch {
-        // A conflict, which `files` resolves.
+      } catch (error) {
+        // `files` resolves a conflict; any other failure left nothing to resolve.
+        if (git("ls-files", "--unmerged") === "") throw error;
       }
       for (const [file, content] of Object.entries(files)) {
         if (content === null) fs.rmSync(path.join(projectDir, file));
@@ -13634,7 +13635,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
     const withMerged = (...specs: string[]) => (repo: Repo) => void repo.mergeIntoPr({ "Cargo.lock": lock(...specs) });
     const editedMerge = { "Cargo.lock": resolved, "feature.txt": "edited in the merge\n" };
-    const reviewed: Record<string, Pick<Parameters<typeof drive>[0], "change" | "before" | "prFile">> = {
+    const needsReview: Record<string, Pick<Parameters<typeof drive>[0], "change" | "before" | "prFile">> = {
       "a package neither parent had": {
         change: withMerged("anyhow 1.0.0", "extra 1.0.0", "main-dep 1.0.0", "pr-dep 1.0.0", "zerocopy 1.0.0"),
       },
@@ -13700,7 +13701,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         },
       },
     };
-    for (const [name, scenario] of Object.entries(reviewed)) {
+    for (const [name, scenario] of Object.entries(needsReview)) {
       it(`reviews a merge again that has ${name}`, async () => {
         const run = await drive(scenario);
         assert.deepEqual(run.agents, ["review-1"]);
@@ -13764,15 +13765,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
     it("accepts packages without a source, and an update of a package by main", () => {
       const app = entry("app", 'dependencies = [\n "a",\n "b",\n]\n');
-      assert.equal(mergedCargoLockAddsNothing(file(entry("a"), app), file(entry("a")), file(app)), true);
-      assert.equal(mergedCargoLockAddsNothing("", "", ""), true);
+      assert.equal(cargoLockComesFromParents(file(entry("a"), app), file(entry("a")), file(app)), true);
+      assert.equal(cargoLockComesFromParents("", "", ""), true);
     });
 
     it("does not count an added or dropped checksum as the same package", () => {
       const checked = entry("a", 'source = "registry+x"\nchecksum = "abc"\n');
       const unchecked = entry("a", 'source = "registry+x"\n');
-      assert.equal(mergedCargoLockAddsNothing(file(unchecked), file(checked), file()), false);
-      assert.equal(mergedCargoLockAddsNothing(file(checked), file(unchecked), file()), false);
+      assert.equal(cargoLockComesFromParents(file(unchecked), file(checked), file()), false);
+      assert.equal(cargoLockComesFromParents(file(checked), file(unchecked), file()), false);
     });
 
     it("rejects a lockfile that holds anything but packages, whichever side has it", () => {
@@ -13785,9 +13786,9 @@ describe("t3 workflows PR review convergence and budgets", () => {
         file(entry("a")).replaceAll("\n", "\r\n"),
       ];
       for (const text of unreadable) {
-        assert.equal(mergedCargoLockAddsNothing(text, fine, fine), false, text);
-        assert.equal(mergedCargoLockAddsNothing(fine, text, fine), false, text);
-        assert.equal(mergedCargoLockAddsNothing(fine, fine, text), false, text);
+        assert.equal(cargoLockComesFromParents(text, fine, fine), false, text);
+        assert.equal(cargoLockComesFromParents(fine, text, fine), false, text);
+        assert.equal(cargoLockComesFromParents(fine, fine, text), false, text);
       }
     });
   });

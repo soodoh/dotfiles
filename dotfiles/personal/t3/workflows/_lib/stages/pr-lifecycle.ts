@@ -443,9 +443,10 @@ function writeParentSpecsForReview(
  * comments, and the open advisory findings, and has it follow rules the merge brings in. Version 11
  * gives up its merge turn, at most twice per PR, when a job gets no runner. Version 12 re-runs a job,
  * at most twice per head, that GitHub leaves unfinished after it has a conclusion. Version 13 keeps a
- * passing review when the PR only took in its base since, with no conflict outside Cargo.lock. Earlier
- * versions stay registered until their runs finish: T3 replays a run from the top, so a check read its
- * journal never recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
+ * passing review when the PR only took in its base since, with no conflict outside Cargo.lock and no
+ * package there that neither side had. Earlier versions stay registered until their runs finish: T3
+ * replays a run from the top, so a check read its journal never recorded would run live, and could start
+ * a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 = 13) {
   const settleGates = version >= 2;
@@ -647,7 +648,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     patchId: Schema.String,
     passedAt: Schema.String,
     risk: Schema.optional(ReviewRiskSchema),
-    /** The branch the PR was reviewed against; absent in passes saved before this field. */
+    /** The base this patch passed against; absent in passes saved before this field. */
     baseRefName: Schema.optional(Schema.String),
     /** An operator merged over a `changes` review: no review passed this patch, so it never carries. */
     overridden: Schema.optional(Schema.Boolean),
@@ -1817,7 +1818,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         );
 
         let baseMergesCarry = false;
-        if (carryBaseMerges && !samePatchPassed) {
+        if (carryBaseMerges && !samePatchPassed && inspection.patchId) {
           // A check that fails leaves the PR to a review.
           const checked = yield* step.try(
             `check-base-merges-${round}`,
@@ -1828,11 +1829,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               // Against another base the same head is another change.
               if (prev.value.baseRefName !== pr.baseRefName) return false;
               const reviews = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
-              const reviewedSha = Option.isSome(reviews) ? reviews.value.reviewedSha : undefined;
+              const latestReviewSha = Option.isSome(reviews) ? reviews.value.reviewedSha : undefined;
               return yield* onlyMergedBaseSince(
                 policy,
                 pr,
-                { headSha: prev.value.headSha, reviewedSha },
+                { headSha: prev.value.headSha, latestReviewSha },
                 inspection.headSha,
               );
             }),

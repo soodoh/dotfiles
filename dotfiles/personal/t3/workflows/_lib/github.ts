@@ -2641,7 +2641,7 @@ function parseCargoLockPackages(lockfile: string): ReadonlySet<string> | undefin
  * base's. Takes the text of each lockfile, empty for a parent without one. A lockfile it cannot read
  * counts as no.
  */
-export function mergedCargoLockAddsNothing(merged: string, branch: string, base: string): boolean {
+export function cargoLockComesFromParents(merged: string, branch: string, base: string): boolean {
   const mergedPackages = parseCargoLockPackages(merged);
   const branchPackages = parseCargoLockPackages(branch);
   const basePackages = parseCargoLockPackages(base);
@@ -2678,14 +2678,14 @@ function autoMergedTree(merge: ExecResult): string | undefined {
 
 /**
  * Whether the PR only took in its base since `passed.headSha`: every commit on the first-parent chain
- * from there to `headSha` merges a base commit, just as git merges the two on its own. Only Cargo.lock
- * may differ from that, as `mergedCargoLockAddsNothing` allows. False when a merge had a review of its
- * own (`reviewedSha`): that review stands, not the earlier pass.
+ * from there to `headSha` merges a base commit, just as git merges the two on its own, except that
+ * Cargo.lock may differ. `cargoLockComesFromParents` must hold for every merge, a clean one too. False
+ * when one of the merges had a review of its own (`latestReviewSha`): that review stands, not the pass.
  */
 export function onlyMergedBaseSince(
   policy: RepoPolicy,
   pr: Pick<GhPrSummary, "number" | "baseRefName" | "headRefOid">,
-  passed: { readonly headSha: string; readonly reviewedSha?: string },
+  passed: { readonly headSha: string; readonly latestReviewSha?: string },
   headSha: string,
 ): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
@@ -2707,16 +2707,26 @@ export function onlyMergedBaseSince(
     for (const line of commits) {
       const [commit, branch, base, ...others] = line.split(" ");
       if (commit !== expected || !branch || !base || others.length > 0) return false;
-      if (commit === passed.reviewedSha) return false;
+      if (commit === passed.latestReviewSha) return false;
       if ((yield* tryGit("merge-base", "--is-ancestor", base, baseRef)).exitCode !== 0) return false;
       const tree = autoMergedTree(yield* tryGit("merge-tree", "--write-tree", "-z", "--name-only", branch, base));
       if (!tree) return false;
-      const edited = yield* git("diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, commit);
+      // The checkout's `.gitmodules` can otherwise hide a changed submodule.
+      const edited = yield* git(
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        tree,
+        commit,
+      );
       if (edited.stdout.split("\0").some((file) => file !== "" && file !== CARGO_LOCK)) return false;
       const lockfiles = [];
       for (const side of [commit, branch, base]) lockfiles.push(yield* readCargoLock(side));
       const [merged = "", ofBranch = "", ofBase = ""] = lockfiles;
-      if (!mergedCargoLockAddsNothing(merged, ofBranch, ofBase)) return false;
+      if (!cargoLockComesFromParents(merged, ofBranch, ofBase)) return false;
       expected = branch;
     }
     return expected === passed.headSha;
