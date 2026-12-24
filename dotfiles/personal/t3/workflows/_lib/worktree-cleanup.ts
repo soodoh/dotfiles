@@ -14,6 +14,8 @@ export const ENDED_WORKTREE_MIN_IDLE_MS = 60 * 60_000;
 /** The grace for build output while the disk is low. */
 export const LOW_DISK_MIN_IDLE_MS = 10 * 60_000;
 
+const CARGO_TAG = "CACHEDIR.TAG";
+
 /** Build output written to this recently belongs to a build that may still be running. */
 const RECENT_WRITE_MS = 10 * 60_000;
 
@@ -38,6 +40,8 @@ interface ListedWorktree {
 }
 
 type IdleWorktree = ListedWorktree & {
+  /** Git writes to it on every commit and checkout. */
+  readonly headLogPath: string;
   /** Time since the last commit or checkout. */
   readonly idleMs: number;
 };
@@ -115,7 +119,7 @@ async function listWorktrees(input: Omit<CleanupInput, "prs">): Promise<Readonly
     if (headLog.exitCode !== 0) continue;
     const headLogPath = path.resolve(worktreePath, headLog.stdout.trim());
     if (!fs.existsSync(headLogPath)) continue;
-    worktrees.push({ ...worktree, idleMs: input.nowMs - fs.statSync(headLogPath).mtimeMs });
+    worktrees.push({ ...worktree, headLogPath, idleMs: input.nowMs - fs.statSync(headLogPath).mtimeMs });
   }
   return worktrees;
 }
@@ -209,10 +213,11 @@ export async function clearIdleCargoTargetsAsync(input: {
   const low = isDiskLow(input.readFreeBytes());
   const cleared: string[] = [];
   const failed: string[] = [];
-  for (const { worktreePath, idleMs } of worktrees) {
+  for (const { worktreePath, headLogPath, idleMs } of worktrees) {
     const freeBytes = low ? input.readFreeBytes() : null;
     if (freeBytes !== null && freeBytes >= ENOUGH_FREE_DISK_BYTES) break;
-    if (idleMs < (freeBytes === null ? ENDED_WORKTREE_MIN_IDLE_MS : LOW_DISK_MIN_IDLE_MS)) break;
+    const minIdleMs = freeBytes === null ? ENDED_WORKTREE_MIN_IDLE_MS : LOW_DISK_MIN_IDLE_MS;
+    if (idleMs < minIdleMs) break;
 
     if (!fs.existsSync(worktreePath)) continue;
     // `/proc` shows real paths, while git keeps the path a checkout was made with.
@@ -220,11 +225,11 @@ export async function clearIdleCargoTargetsAsync(input: {
     const target = path.join(checkout, "target");
     if (!isCargoCache(target) || (await hasWriteSince(target, input.nowMs - RECENT_WRITE_MS))) continue;
     if (await holdsCheckout(target, { cwd: checkout, env: input.env })) continue;
-    // Last, since the walk above can take a while.
-    if (hasProcessInside(checkout)) continue;
+    // Last, since the walk above and the deletes before it can take a while: an agent may be back.
+    const headLog = fs.statSync(headLogPath, { throwIfNoEntry: false });
+    if (!headLog || input.nowMs - headLog.mtimeMs < minIdleMs || hasProcessInside(checkout)) continue;
     try {
-      // Not the synchronous call: this many files would block the T3 server that runs the workflows.
-      await fs.promises.rm(target, { recursive: true, force: true });
+      await deleteCargoCache(target);
       cleared.push(target);
     } catch {
       failed.push(target);
@@ -262,10 +267,19 @@ async function hasWriteSince(dir: string, sinceMs: number): Promise<boolean> {
   }
 }
 
+/** Deletes Cargo's tag last, so a later cleanup still recognizes what an interrupted delete left. */
+async function deleteCargoCache(dir: string): Promise<void> {
+  // Not the synchronous call: this many files would block the T3 server that runs the workflows.
+  for (const entry of await fs.promises.readdir(dir)) {
+    if (entry !== CARGO_TAG) await fs.promises.rm(path.join(dir, entry), { recursive: true, force: true });
+  }
+  await fs.promises.rm(dir, { recursive: true, force: true });
+}
+
 function isCargoCache(dir: string): boolean {
   try {
     if (!fs.lstatSync(dir).isDirectory()) return false;
-    return /created by cargo/i.test(fs.readFileSync(path.join(dir, "CACHEDIR.TAG"), "utf8"));
+    return /created by cargo/i.test(fs.readFileSync(path.join(dir, CARGO_TAG), "utf8"));
   } catch {
     return false;
   }

@@ -3621,13 +3621,12 @@ describe("t3 workflows routing & usage caps", () => {
       ]);
 
       // A wait for disk space has its own name; a check journaled before it did keeps the old one.
-      const gib = 1024 ** 3;
       const model = { instanceId: "claudeAgent", model: "claude-opus-5-6" };
       const available = { primary: model, fallback: null, readings: [] };
-      const { waitFor, ...journaledBefore } = holdRouteOnLowDisk(available, 2 * gib);
+      const { waitFor, ...journaledBefore } = holdRouteOnLowDisk(available, 2 * GIB);
       assert.ok(waitFor);
       for (const [held, waitStep] of [
-        [holdRouteOnLowDisk(available, 2 * gib), "sleep:implement-agent-disk-wait-1:10 minutes"],
+        [holdRouteOnLowDisk(available, 2 * GIB), "sleep:implement-agent-disk-wait-1:10 minutes"],
         [journaledBefore, "sleep:implement-agent-quota-wait-1:10 minutes"],
       ] as const) {
         events.length = 0;
@@ -4893,6 +4892,53 @@ describe("t3 workflows writable worktree provisioning", () => {
       assert.equal(git("for-each-ref", "refs/heads"), before);
       assert.equal(fs.existsSync(locked), true);
       assert.equal(fs.existsSync(main), true);
+    });
+  });
+
+  it("keeps the output of a worktree that got a commit while others were being cleared", async () => {
+    await withCargoWorktrees(async ({ addWorktree, clear }) => {
+      const first = addWorktree("first", 300);
+      const resumed = addWorktree("resumed", 200);
+      const cleared = await clear(() => {
+        if (!fs.existsSync(first)) {
+          execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x"], {
+            cwd: path.dirname(resumed),
+            stdio: "ignore",
+          });
+        }
+        return 1 * GIB;
+      });
+      assert.deepEqual(cleared, [first]);
+      assert.equal(fs.existsSync(resumed), true);
+    });
+  });
+
+  it("clears what an interrupted delete left behind", { skip: process.getuid?.() === 0 }, async () => {
+    await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, tmpRoot, runQuiet }) => {
+      runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+      const checkout = path.join(fs.realpathSync.native(tmpRoot), "stray");
+      runQuiet("git", ["-C", projectDir, "worktree", "add", "-b", "stray", checkout]);
+      const target = path.join(checkout, "target");
+      const stuck = path.join(target, "debug");
+      fs.mkdirSync(stuck, { recursive: true });
+      fs.writeFileSync(path.join(stuck, "app"), "output\n");
+      fs.writeFileSync(path.join(target, "CACHEDIR.TAG"), "created by cargo\n");
+      const clear = () =>
+        clearIdleCargoTargetsAsync({
+          projectPaths: [projectDir],
+          nowMs: Date.now() + 2 * ENDED_WORKTREE_MIN_IDLE_MS,
+          readFreeBytes: () => null,
+        });
+
+      fs.chmodSync(stuck, 0o555);
+      try {
+        assert.deepEqual(await clear(), { cleared: [], failed: [target] });
+      } finally {
+        fs.chmodSync(stuck, 0o755);
+      }
+      assert.deepEqual(await clear(), { cleared: [target], failed: [] });
     });
   });
 
