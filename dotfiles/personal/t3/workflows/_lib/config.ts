@@ -549,6 +549,9 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "mise.lock",
       "skills-lock.json",
       "crates/stead-harness/src/lib.rs",
+      // Many PRs add a line or two: the `os_paths` list, and notes on each harness.
+      ".github/workflows/ci.yml",
+      "docs/agents/harness-quirks.md",
     ],
     milestoneGates: true,
     reviewRubricPaths: [
