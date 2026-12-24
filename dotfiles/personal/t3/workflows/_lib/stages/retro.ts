@@ -235,7 +235,7 @@ export function registerRetroWorkflow(registry: WorkflowRegistry) {
           // `dotfiles_improvement`: file a `needs-triage` retro issue on soodoh/dotfiles and start
           // triage, never implement directly. Triage checks the finding's premise (every file or
           // runtime artifact it relies on must exist in dotfiles) and its size before any PR work;
-          // dotfiles has no auto-triage, so this run starts it. A resulting PR touches
+          // this run starts it without waiting for the dispatcher. A resulting PR touches
           // Elevated-Review Paths (`extraElevatedPaths` in config.ts) that the reviewer must
           // risk-assess, and the deterministic hard floor (CODEOWNERS, privileged CI) always asks a human.
           const createdDotfilesIssue = yield* step(

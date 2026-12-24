@@ -571,7 +571,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     projectPath: resolveDotfilesProjectPath(),
     defaultBranch: "main",
     enabled: true,
-    autoTriage: false,
+    autoTriage: true,
     retroEnabled: false,
     archReviewEnabled: false,
     mergePolicy: "auto",

@@ -267,8 +267,7 @@ async function runAsyncEffect<A>(effect: T3WorkflowTypes.Effect<A>): Promise<A> 
 }
 
 describe("t3 workflows config & guardrails", () => {
-  it("leaves dotfiles out of auto-triage and out of retros, which file their findings there", () => {
-    assert.equal(getDotfilesRepoPolicy().autoTriage, false);
+  it("leaves dotfiles out of retros, which file their findings there", () => {
     assert.equal(getRetroRepos().some((repo) => repo.id === "dotfiles"), false);
   });
 
@@ -14894,7 +14893,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     );
   });
 
-  it("files retro findings for dotfiles as needs-triage and triages them even though dotfiles has no auto-triage", async () => {
+  it("files retro findings for dotfiles as needs-triage and triages them like its other new issues", async () => {
     const dotfiles = "soodoh/dotfiles";
     await withFakeWorkflowHarness(
       ghState([
@@ -14954,7 +14953,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
           [["triage", `triage/${dotfiles}#${filed.number}/retro`]],
         );
 
-        // The dispatcher picks up retro findings in dotfiles, but leaves its other issues to the owner.
+        // The dispatcher triages every eligible dotfiles issue, whoever filed it.
         startedRuns.length = 0;
         const dispatcher = registerDispatcherWorkflow(registry);
         await withOnlyRepoEnabled("dotfiles", () =>
@@ -14964,8 +14963,8 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
           .filter((r) => r.workflow === "triage")
           .map((r) => (r.payload as { issueNumber: number }).issueNumber);
         assert.equal(triaged.includes(70), true);
-        assert.equal(triaged.includes(71), false);
-        assert.equal(triaged.includes(72), false);
+        assert.equal(triaged.includes(71), true);
+        assert.equal(triaged.includes(72), true);
       },
     );
   });
