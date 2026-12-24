@@ -1151,7 +1151,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        * or a PR that is no longer open ends the wait early for the caller to route. Only a new head
        * (`awaitRegistration`) waits for checks to register; by the merge gate none means no CI. `label` keeps
        * step names distinct per call site and poll, so a replayed run reads its own journal. When checks
-       * never finish it asks the owner, or returns `pending` if the run holds the merge turn. It also
+       * never finish it asks the owner, or returns `pending` if the run holds the merge turn or the
+       * caller asks for that with `returnOnTimeout`. It also
        * returns `pending` when the run should give up that turn over a job without a runner. A job stuck
        * after its conclusion is re-run on the way, which starts the wait over.
        */
@@ -1160,10 +1161,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         awaitRegistration: boolean,
         overridden: ReadonlyArray<string> = [],
         holdsMergeTurn = false,
+        returnOnTimeout = false,
       ) =>
         Effect.gen(function* () {
           let maxPolls = CHECKS_SETTLE_POLLS + (holdsMergeTurn ? MERGE_TURN_FAST_POLLS : 0);
-          const releaseTurn = askBeforeStopping && holdsMergeTurn;
+          const returnsPending = returnOnTimeout || (askBeforeStopping && holdsMergeTurn);
           const askAboutChecks = (poll: number, problem: string, detail?: string) =>
             askInsteadOfStopping(`escalate-checks-${label}-${poll}`, problem, {
               detail,
@@ -1210,7 +1212,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   }
                 }
               }
-              if (releaseTurn) {
+              if (returnsPending) {
                 return {
                   standing: { state: "open", checks: "pending", mergeability: "unknown", url: pr.url } as const,
                   assessment: "pending" as HeadChecksAssessment,
@@ -1254,7 +1256,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             }
 
             if (poll >= maxPolls) {
-              if (releaseTurn) return { standing, assessment };
+              if (returnsPending) return { standing, assessment };
               yield* askAboutChecks(
                 poll,
                 `CI checks on PR #${pr.number} were still ${assessment} after waiting`,
@@ -2703,11 +2705,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                     waitForChecksRegistration(),
                   );
                 }
-                const settled = yield* pullRequests.wait(`wait-stalled-checks-${round}-${auto}`, prRef, {
-                  until: "checks",
-                  timeout: "90 minutes",
-                });
-                if (Option.isNone(settled)) break;
+                // T3's wait alone never looks for a stuck job, so from version 12 this settles the checks.
+                // A timeout still leads to the refused-merge ask below.
+                if (mayRerunStuckJobs) {
+                  const settled = yield* settleChecks(`stalled-${round}-${auto}`, false, overriddenChecks, false, true);
+                  if (settled.assessment === "pending") break;
+                } else {
+                  const settled = yield* pullRequests.wait(`wait-stalled-checks-${round}-${auto}`, prRef, {
+                    until: "checks",
+                    timeout: "90 minutes",
+                  });
+                  if (Option.isNone(settled)) break;
+                }
                 const beforeAuto = yield* recheckForAutoMerge(
                   `verify-before-merge-auto-${round}-${auto}`,
                   "while checks were re-run",

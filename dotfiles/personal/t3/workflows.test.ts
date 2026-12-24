@@ -10264,6 +10264,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
         /** T3 reads the checks as failing while the job is unfinished. */
         readonly readsFailing?: boolean;
         readonly answer?: string;
+        /** The job shows up only as GitHub refuses the merge, which it does until the job passes. */
+        readonly startsAtMerge?: boolean;
       }) => {
         const asks: string[] = [];
         const waits: string[] = [];
@@ -10289,6 +10291,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           const state = readGh();
           const head = state.prs!["650"]!.headRefOid;
           if (scenario.onUpdatedHead && head === firstHead) return;
+          if (scenario.startsAtMerge && !state.calls.some((c) => c.args[1] === "merge")) return;
           if ((state.rerunJobs?.length ?? 0) > reruns) {
             rerunAfterMinutes.push(now - attemptSince - jobMinutes);
             reruns = state.rerunJobs!.length;
@@ -10313,6 +10316,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
               head_sha: head,
             },
           };
+          if (passes()) delete state.mergeRefusals;
           writeGh(state);
         };
         const spend = (duration: string) => {
@@ -10322,7 +10326,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
         };
 
         await withFakeWorkflowHarness(
-          { ...emptyGh({}), prChecks: { "650": [pass("Lint")] }, refuseJobReruns: scenario.refuseJobReruns },
+          {
+            ...emptyGh({}),
+            prChecks: { "650": [pass("Lint")] },
+            refuseJobReruns: scenario.refuseJobReruns,
+            ...(scenario.startsAtMerge && {
+              mergeRefusals: { "650": "Required status check is expected." },
+              checksOnRefusedMerge: { "650": [pass("Lint"), job("Vendored Skills", 88, "IN_PROGRESS", "pending")] },
+            }),
+          },
           {
             onPrWait: (readGh, writeGh, timeout) => {
               waits.push(timeout);
@@ -10357,7 +10369,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
           async ({ readGh, writeGh, runWorkflow }) => {
             repo = prRepo(readGh, writeGh);
             firstHead = repo.publishPrHead();
-            firstHead = readGh().prs!["650"]!.headRefOid;
             const result = await runWorkflow(
               registerPrLifecycleWorkflow({}, scenario.version),
               { repo: "soodoh/openbudget", prNumber: 650 },
@@ -10411,6 +10422,23 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(run.asks.length, 1);
       });
 
+      it("re-runs a job that starts as the merge is refused, then merges", async () => {
+        const run = await drive({ required: true, startsAtMerge: true });
+        assert.equal(run.outcome, "completed");
+        assert.equal(run.merged, true);
+        assert.deepEqual(run.asks, []);
+        assert.deepEqual(run.rerunJobs, ["88"]);
+        const [stuckFor] = run.rerunAfterMinutes;
+        assert.ok(stuckFor! >= 5 && stuckFor! <= 8, `re-run after ${stuckFor} minutes`);
+      });
+
+      it("asks about the refused merge as before when that job stays stuck", async () => {
+        const run = await drive({ required: true, startsAtMerge: true, stuckAttempts: 99 });
+        assert.deepEqual(run.rerunJobs, ["88", "89"]);
+        assert.deepEqual(run.asks, ["escalate-merge-1-1"]);
+        assert.equal(run.merged, false);
+      });
+
       it("re-runs it on the updated branch too, inside the merge turn", async () => {
         const run = await drive({ required: true, onUpdatedHead: true });
         assert.equal(run.outcome, "completed");
@@ -10457,6 +10485,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
       });
 
       it("leaves a run journaled on version 11 waiting and asking", async () => {
+        const refused = await drive({ version: 11, required: true, startsAtMerge: true });
+        assert.equal(refused.checkRunLookups, 0);
+        assert.deepEqual(refused.asks, ["escalate-merge-1-1"]);
+        assert.ok(refused.waits.every((timeout) => timeout === "90 minutes"), refused.waits.join());
+
         for (const required of [false, true]) {
           const run = await drive({ version: 11, required });
           assert.equal(run.checkRunLookups, 0);
