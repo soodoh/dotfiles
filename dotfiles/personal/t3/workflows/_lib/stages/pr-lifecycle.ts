@@ -93,12 +93,12 @@ import {
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
-  advisoryFindings,
   blockingFindings,
   cachedReviewFor,
   decideReviewBudget,
   deriveReviewVerdict,
   EMPTY_FIX_BUDGET,
+  formatAdvisorySection,
   formatFinding,
   formatLedger,
   formatReviewComment,
@@ -415,11 +415,12 @@ function writeParentSpecsForReview(
  * also merges in that turn when the base changed lines next to the PR's own, instead of reviewing the
  * PR again. Version 9 allows more branch updates and conflict fixes before it asks the owner, and asks
  * where earlier versions stopped with the PR still open: a failed fix, a blocked push, checks that never
- * finish, or too many rounds. Earlier versions stay registered until their runs finish: T3 replays a
+ * finish, or too many rounds. Version 10 gives a conflict fix the linked issue, the owner's PR
+ * comments, and the open advisory findings, and has it follow rules the merge brings in. Earlier versions stay registered until their runs finish: T3 replays a
  * run from the top, so a check read its journal never recorded would run live, and could start a fix
  * agent ahead of the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 = 9) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 = 10) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
@@ -428,6 +429,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const retryInterrupted = version >= 7;
   const acceptCleanMerges = version >= 8;
   const askBeforeStopping = version >= 9;
+  const briefConflictFixes = version >= 10;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -891,6 +893,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             }),
           );
         });
+
+      const loadReviewLedger = (name: string) =>
+        step(
+          name,
+          { returns: Schema.NullOr(ReviewLedgerSchema) },
+          Effect.gen(function* () {
+            const saved = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
+            return Option.isSome(saved) ? saved.value : null;
+          }),
+        );
 
       const loadRecordedNewIssues = (source: string) =>
         step(
@@ -1425,8 +1437,20 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
           conflictFixesUsed++;
           yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
+          // Advisory findings stay open in the ledger until the next review leaves them out, so this
+          // fix returns no dispositions for them.
+          let advisorySection = "";
+          let conflictOwnerComments = "";
+          if (briefConflictFixes) {
+            const saved = yield* loadReviewLedger(`load-review-ledger-conflict-${round}`);
+            advisorySection = formatAdvisorySection(
+              saved?.findings.filter((f) => f.status === "open") ?? [],
+              "Still open from earlier reviews. They are not blocking: fix one only when it is trivial and in scope.",
+            );
+            conflictOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-conflict-${round}`);
+          }
           const conflictDetails =
-            `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
+            `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}${advisorySection ? `\n\n${advisorySection}` : ""}`;
           const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
           const fixPr = yield* loadFixPr(`conflict-${round}`);
           const conflictFix = yield* runFixOrAsk(
@@ -1436,7 +1460,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
               branchSlug: `pr-${pr.number}-conflict-${round}`,
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
-              brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, { recordedNewIssues }),
+              brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, {
+                ...(briefConflictFixes
+                  ? { linkedIssueContext, ownerPrComments: conflictOwnerComments, followMergedRules: true }
+                  : {}),
+                recordedNewIssues,
+              }),
             },
             `conflict resolution failed on round ${round}`,
           );
@@ -1672,14 +1701,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         }
 
         if (!carriedPass && !approval) {
-          const loadedLedger = yield* step(
-            `load-review-ledger-${round}`,
-            { returns: Schema.NullOr(ReviewLedgerSchema) },
-            Effect.gen(function* () {
-              const saved = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
-              return Option.isSome(saved) ? saved.value : null;
-            }),
-          );
+          const loadedLedger = yield* loadReviewLedger(`load-review-ledger-${round}`);
           const ledgerBefore: ReviewLedger | undefined = loadedLedger ?? undefined;
           // A retry answer (or a new run) on a head that already has a completed review reuses it,
           // unless the linked issues changed since (an owner's decision or clarification there).
@@ -1945,12 +1967,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             // implementer's thread has already failed to satisfy this review once.
             const freshStrongFix = !legacyReview && reviewFixesUsed >= 2;
             const blocking = blockingFindings(findings);
-            const advisory = advisoryFindings(findings);
             const findingsText = [
               blocking.length > 0 ? `#### Blocking findings\n${blocking.map((f) => `- ${formatFinding(f)}`).join("\n")}` : "",
-              advisory.length > 0
-                ? `#### Advisory findings (optional)\n${advisory.map((f) => `- ${formatFinding(f)}`).join("\n")}`
-                : "",
+              formatAdvisorySection(findings),
               freshStrongFix && ledger ? `#### Findings ledger (all review rounds)\n${formatLedger(ledger)}` : "",
             ]
               .filter(Boolean)

@@ -989,6 +989,16 @@ const REVIEW_FIX_SECTION = `
 - Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
 
 /**
+ * A conflict fix brings in code its PR was not written against. The next review blocks on a new rule
+ * the PR's code ignores, so the merge is the round to follow it.
+ */
+const CONFLICT_FIX_SECTION = `
+
+### Rules the Merge Brings In
+- Read what the merge brings in that applies to code this PR adds, such as a contract, a registry, or a check. Change the PR's code to follow it in this round. A passing check or a resolved conflict does not show that it does.
+- If following a rule needs a decision, return \`needs_info\` with the question.`;
+
+/**
  * Whether fix rounds may correct a PR's description. With a linked issue the issue is the spec;
  * otherwise the description is, and Renovate and external authors own theirs.
  */
@@ -1078,6 +1088,8 @@ interface FixBriefContext {
   readonly ownerPrComments?: string;
   /** `listRecordedNewIssues` output. */
   readonly recordedNewIssues?: ReadonlyArray<string>;
+  /** Conflict fixes: ask for the PR's code to follow rules the merge brings in. */
+  readonly followMergedRules?: boolean;
 }
 
 export function buildFixBrief(
@@ -1120,7 +1132,7 @@ ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you re
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 
