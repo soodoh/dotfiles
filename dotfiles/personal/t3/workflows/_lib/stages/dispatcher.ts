@@ -23,6 +23,7 @@ import {
   tryLoadLiveTriageState,
   tryViewPr,
 } from "../github.ts";
+import { createStartCheck, oldestFirst } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -243,7 +244,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               readonly target: NonNullable<typeof registry.implement>;
               readonly key: string;
             }> = [];
-            for (const issue of readyIssues) {
+            for (const issue of oldestFirst(readyIssues)) {
               if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
               // Before any per-issue GitHub call: most tickets wait on a milestone gate. Specs go to
               // `to-tickets`, which isn't gated (see triage), so only implementable tickets are held.
@@ -277,6 +278,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               candidates.length > 1
                 ? yield* loadIssueRelationsBatch(policy.repo, candidates.map(({ issue }) => issue.number))
                 : undefined;
+            const isHeldByOverlap = createStartCheck(policy);
             let openPrsForIssues = registry.prLifecycle ? openPrs : undefined;
             for (const { issue, target, key } of candidates) {
               const known = batchRelations?.get(issue.number);
@@ -296,6 +298,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
               if (findRecentMergeClosingIssue(recentMergedPrs, issue.number, Date.now())) continue;
               // A PR can merge after `deliverPendingFollowUps` saw it open.
               if (yield* isAwaitingFollowUps(policy, issue.number)) continue;
+              if (target === registry.implement && (yield* isHeldByOverlap(issue))) continue;
 
               yield* start(
                 target,

@@ -32,6 +32,11 @@ export interface RepoPolicy {
    */
   readonly extraElevatedPaths: ReadonlyArray<string>;
   /**
+   * Files that two tickets may edit at once, because their conflicts are small or resolved by a
+   * command: lockfiles, and files most tickets add a line to (same forms). See `findFileOverlap`.
+   */
+  readonly trivialFiles: ReadonlyArray<string>;
+  /**
    * Opt-in milestone gating for `to-tickets`. Each drafted ticket names its `M<n>` milestone; on
    * approval the ticket gets the GitHub milestone whose title starts with `M<n>`. While the
    * `M<n-1> accepted` gate issue is open, the dispatcher (and `to-tickets`' own queueing) holds
@@ -140,6 +145,8 @@ export const WORKFLOW_LABELS = {
   tierSmall: "tier:small",
   /** Triage's agent run failed; the dispatcher retries with backoff before a human is asked. */
   triageFailed: "triage-failed",
+  /** The owner lets a ticket start although its planned files overlap with work in progress. */
+  startAnyway: "start-anyway",
   /** PR auto-merged after the reviewer risk-assessed changes to Elevated-Review Paths. */
   autoMergedElevated: "auto-merged:elevated",
 } as const;
@@ -453,6 +460,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "apps/openfit/playwright.visual.config.ts",
       "apps/openfit/vitest.visual.config.ts",
     ],
+    trivialFiles: ["bun.lock", "skills-lock.json"],
   },
   {
     id: "openbudget",
@@ -485,6 +493,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       ],
     },
     extraElevatedPaths: [],
+    trivialFiles: ["bun.lock", "skills-lock.json"],
     reviewRubricPaths: [
       "apps/web/TESTING.md",
       "apps/web/src/lib/migration/README.md",
@@ -505,6 +514,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test", "bun run build"],
     extraElevatedPaths: [],
+    trivialFiles: ["bun.lock", "skills-lock.json"],
   },
   {
     id: "stead",
@@ -521,6 +531,13 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["mise run check"],
     extraElevatedPaths: ["fixtures/protocol/", "crates/stead-harness/fixtures/"],
+    trivialFiles: [
+      "Cargo.lock",
+      "bun.lock",
+      "mise.lock",
+      "skills-lock.json",
+      "crates/stead-harness/src/lib.rs",
+    ],
     milestoneGates: true,
     reviewRubricPaths: [
       "docs/agents/",
@@ -567,6 +584,17 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "dotfiles/personal/antigravity/",
       "dotfiles/work/antigravity/",
       "docker/",
+    ],
+    trivialFiles: [
+      "bun.lock",
+      "ai-usage/bun.lock",
+      "pi-extensions/bun.lock",
+      "mise.lock",
+      "mise.personal.lock",
+      "mise.work.lock",
+      "dotfiles/common/nvim/lazy-lock.json",
+      "dotfiles/personal/agents/.skill-lock.json",
+      "dotfiles/work/agents/.skill-lock.json",
     ],
     skillsDir: "dotfiles/personal/agents/skills",
   },

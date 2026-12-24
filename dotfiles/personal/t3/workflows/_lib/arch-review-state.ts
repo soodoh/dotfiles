@@ -7,6 +7,7 @@ import {
   listOpenIssues,
   readGitLogNumstatAndAdded,
 } from "./github.ts";
+import { findFileOverlap, normalizeRepoPath, normalizeRepoPaths } from "./planned-files.ts";
 import type { WorkflowRegistry } from "./stages/shared.ts";
 
 export interface CompletedSpecRecord {
@@ -100,15 +101,6 @@ export function ArchReviewWatermarkSchema() {
 
 export function archReviewWatermarkKey(repoId: string): string {
   return `arch-review/watermark/${repoId}`;
-}
-
-export function normalizeRepoPath(filePath: string): string {
-  return filePath
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\.\/+/, "")
-    .replace(/^\/+/, "")
-    .replace(/\/+/g, "/");
 }
 
 export function normalizeGitNumstatPath(rawPath: string): string {
@@ -338,112 +330,22 @@ export function isArchDismissedActive(dismissedAt: string, nowMs: number): boole
   return ageDays < ARCH_REVIEW_THRESHOLDS.dismissCooldownDays;
 }
 
+/**
+ * Whether two architecture proposals are about the same code, so that one is not filed again. Trivial
+ * files count here: this asks how alike the proposals are, not whether their work would conflict.
+ */
 export function hasHighFileOverlap(
   candidateFiles: ReadonlyArray<string>,
   existingFiles: ReadonlyArray<string>,
   threshold = 0.5,
 ): boolean {
-  const a = new Set(candidateFiles.map(normalizeRepoPath).filter(Boolean));
-  const b = new Set(existingFiles.map(normalizeRepoPath).filter(Boolean));
-  if (a.size === 0 || b.size === 0) return false;
-
-  let shared = 0;
-  for (const file of a) {
-    if (b.has(file)) shared++;
-  }
-  return shared / Math.min(a.size, b.size) >= threshold;
-}
-
-const FILES_METADATA_PATTERN = /<!--\s*arch-review-files:\s*(\[[\s\S]*?\])\s*-->/;
-
-export function formatArchReviewFilesMetadata(files: ReadonlyArray<string>): string {
-  const unique = [...new Set(files.map(normalizeRepoPath).filter(Boolean))].sort();
-  return `<!-- arch-review-files: ${JSON.stringify(unique)} -->`;
-}
-
-export function extractFilesFromIssueBody(body: string): ReadonlyArray<string> {
-  const match = FILES_METADATA_PATTERN.exec(body);
-  if (!match?.[1]) return [];
-  try {
-    const parsed = JSON.parse(match[1]) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is string => typeof item === "string")
-      .map(normalizeRepoPath)
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-function immediateModuleDir(filePath: string): string | null {
-  const normalized = normalizeRepoPath(filePath);
-  const parts = normalized.split("/");
-  if (parts.length < 3) return null; // avoid over-serializing shallow root or top-level src/* files
-  return parts.slice(0, -1).join("/");
-}
-
-/**
- * Deterministically serializes candidates that touch overlapping files or module
- * directories (depth >= 2) while preserving valid earlier explicit `blockedBy` edges
- * without introducing cycles.
- */
-export function computeFileOverlapBlockers<
-  T extends {
-    readonly draftId: string;
-    readonly files: ReadonlyArray<string>;
-    readonly blockedBy: ReadonlyArray<string>;
-  },
->(candidates: ReadonlyArray<T>): ReadonlyArray<ReadonlyArray<string>> {
-  const priorByIndex = candidates.map((c) => {
-    const files = new Set(c.files.map(normalizeRepoPath).filter(Boolean));
-    const dirs = new Set(
-      [...files].map(immediateModuleDir).filter((d): d is string => d !== null),
-    );
-    return { draftId: c.draftId, files, dirs };
-  });
-
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < candidates.length; i++) {
-    indexById.set(candidates[i].draftId, i);
-  }
-
-  return candidates.map((candidate, idx) => {
-    const blockers = new Set<string>();
-
-    // Preserve explicit dependencies that point strictly earlier (guarantees acyclic DAG).
-    for (const dep of candidate.blockedBy) {
-      const depIdx = indexById.get(dep);
-      if (depIdx !== undefined && depIdx < idx) {
-        blockers.add(dep);
-      }
-    }
-
-    const current = priorByIndex[idx];
-    for (let j = 0; j < idx; j++) {
-      const prev = priorByIndex[j];
-      let overlaps = false;
-      for (const file of current.files) {
-        if (prev.files.has(file)) {
-          overlaps = true;
-          break;
-        }
-      }
-      if (!overlaps) {
-        for (const dir of current.dirs) {
-          if (prev.dirs.has(dir)) {
-            overlaps = true;
-            break;
-          }
-        }
-      }
-      if (overlaps) {
-        blockers.add(prev.draftId);
-      }
-    }
-
-    return [...blockers];
-  });
+  const smaller = Math.min(
+    normalizeRepoPaths(candidateFiles).length,
+    normalizeRepoPaths(existingFiles).length,
+  );
+  if (smaller === 0) return false;
+  const shared = findFileOverlap(candidateFiles, existingFiles, { trivialFiles: [] });
+  return shared.length / smaller >= threshold;
 }
 
 export function filterExistingRepoFiles(

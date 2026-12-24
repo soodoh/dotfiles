@@ -773,6 +773,47 @@ export function commentOnIssue(
   });
 }
 
+/** Yields the new comment's ID, or null when it could not be created. */
+export function tryCreateIssueComment(
+  repo: string,
+  number: number,
+  body: string,
+): T3WorkflowTypes.Effect<number | null> {
+  return tryGhJson<{ readonly id: number }, number>(
+    ["api", "--method", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`],
+    (raw) => raw.id,
+  );
+}
+
+/** Replaces a comment's text and yields whether that worked. Unlike a new comment, it notifies nobody. */
+export function tryEditIssueComment(
+  repo: string,
+  commentId: number,
+  body: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      ["api", "--method", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${body}`],
+      { allowFailure: true },
+    );
+    return res.exitCode === 0;
+  });
+}
+
+/** Best-effort, and leaves a label that exists as it is. */
+export function createLabelIfMissing(
+  repo: string,
+  label: string,
+  description: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* runGh(
+      ["label", "create", label, "-R", repo, "--color", "5319E7", "--description", description],
+      { allowFailure: true },
+    );
+  });
+}
+
 export function closeIssue(
   repo: string,
   number: number,
@@ -1473,6 +1514,29 @@ export function listOpenPrs(
       PR_JSON_FIELDS,
     ]);
     return raw.map(normalizePr);
+  });
+}
+
+/**
+ * Every file a PR changes, with a renamed file's old path too, or null when they could not be read.
+ * From REST, because `gh pr view --json files` stops at 100 files and leaves out old paths.
+ */
+export function tryListPrFiles(
+  repo: string,
+  number: number,
+): T3WorkflowTypes.Effect<ReadonlyArray<string> | null> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      [
+        "api",
+        "--paginate",
+        `repos/${repo}/pulls/${number}/files?per_page=100`,
+        "--jq",
+        ".[] | .filename, (.previous_filename // empty)",
+      ],
+      { allowFailure: true },
+    );
+    return res.exitCode === 0 ? res.stdout.split("\n").filter(Boolean) : null;
   });
 }
 

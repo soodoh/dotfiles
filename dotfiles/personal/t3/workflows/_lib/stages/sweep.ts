@@ -12,6 +12,7 @@ import {
   listOpenPrs,
   tryGetIssueRelations,
 } from "../github.ts";
+import { createStartCheck, oldestFirst } from "../start-check.ts";
 import {
   findInFlightToTicketsParents,
   isActiveStatus,
@@ -67,7 +68,8 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               1000,
             );
             const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
-            for (const issue of readyIssues) {
+            const isHeldByOverlap = createStartCheck(policy);
+            for (const issue of oldestFirst(readyIssues)) {
               if (issue.state !== "OPEN") continue;
               // Specs go to `to-tickets`, which isn't milestone-gated.
               if (!issue.labels.includes(WORKFLOW_LABELS.spec) && isHeldByMilestoneGate(issue, gates)) {
@@ -94,6 +96,7 @@ export function registerSweepWorkflow(registry: WorkflowRegistry) {
               const existing = yield* runs({ workflow: target, keyPrefix: prefix, limit: 50 });
               const key = nextIssueRunKey(`${prefix}${issue.updatedAt}`, existing);
               if (!key) continue;
+              if (!isSpec && (yield* isHeldByOverlap(issue))) continue;
               yield* start(
                 target,
                 { repo: policy.repo, issueNumber: issue.number, reason: "daily-sweep" },

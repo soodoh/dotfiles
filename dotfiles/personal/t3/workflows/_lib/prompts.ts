@@ -211,7 +211,8 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 
 - Read the codebase and \`AGENTS.md\` / \`GLOSSARY.md\` as needed, but do NOT edit files or create GitHub issues yet.
 - Number draft tickets \`T1\`, \`T2\`, etc. so they never collide with real GitHub issue numbers.
-- Identify logical dependencies and shared-file/one-way-decision chains; express dependencies between this spec's tickets using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles.
+- Identify real dependencies, where one ticket needs another's work or a one-way decision it makes; express dependencies between this spec's tickets using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles. Do not add a dependency only because two tickets edit the same files: the workflow never runs those two at once.
+- List in \`plannedFiles\` every file you expect the ticket's PR to edit, create, rename, or delete, tests included, as exact repo-relative paths (no folders or globs). The workflow records the list on the ticket and holds the ticket while other work in progress touches one of those files, so check the paths against the codebase and leave out files you only expect to read. A ticket without a list can run at the same time as work on the same files.
 - To make a ticket wait on an issue that already exists in \`${policy.repo}\` (for example a ticket created from an upstream spec that was already split), put its number in \`blockedBy\` as \`"#N"\` next to the draft IDs (e.g. \`blockedBy: ["T1", "#173"]\`). Only name issues you have verified are OPEN, never this spec (#${issue.number}), and do not list such cross-spec dependencies only in \`summary\`: the workflow wires a \`#N\` entry as a real blocker and ignores one that is closed or not an issue. Verify with \`gh issue view N -R ${policy.repo}\`.
 - Mark complex architectural tickets with \`strongTier: true\`.
 - Mark a ticket with \`smallTier: true\` only if ${SMALL_TIER_CRITERIA}.
@@ -379,6 +380,7 @@ export const WORKFLOW_COMMENT_PREFIXES = {
   subIssuesCreatedHeading: "### Sub-issues Created",
   supersededPrClosed: "Superseded PR closed:",
   workflowPrClosedUnmerged: "Workflow PR closed without merging:",
+  startHeld: "Start held by file overlap:",
 } as const;
 
 function isWorkflowStatusComment(body: string): boolean {
@@ -1281,7 +1283,7 @@ ${suppressed}
 ### Output Rules
 - Number candidates \`A1\`, \`A2\`, \`A3\` (at most 3).
 - Cite exact, existing repo-relative file paths in \`files\`.
-- Only include \`blockedBy\` (referencing earlier draft IDs like \`"A1"\`) when two candidates must be sequenced because they touch the same subsystem.`;
+- Only include \`blockedBy\` (referencing earlier draft IDs like \`"A1"\`) when one candidate needs another's work in place first. Do not add it only because two candidates touch the same files or subsystem: the workflow never runs tickets with overlapping files at once.`;
 }
 
 export function buildArchSpecBrief(
@@ -1319,6 +1321,9 @@ You are turning a vetted architectural deepening candidate into an **implementat
   - \`hasAdrConflict: true\`: contradicts an existing ADR in \`docs/adr/\`
   - \`touchesOneWayDoor: true\`: alters a database schema/migration, public/external HTTP or SDK contract, cross-service wire protocol, auth/security boundary, or adds a major new third-party dependency
   - \`isAmbiguous: true\`: two designs have materially different product or domain-model tradeoffs that cannot be resolved from the codebase and \`GLOSSARY.md\`
+
+### Planned Files (\`affectedFiles\`)
+List every existing file the work will edit, rename, or delete, tests included, as exact repo-relative paths (no folders or globs). The workflow holds this ticket while other work in progress touches one of them.
 
 ### Required Ticket Body Structure (\`body\`)
 Write crisp, actionable Markdown in \`codebase-design\` + \`GLOSSARY.md\` vocabulary containing:
