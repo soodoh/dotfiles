@@ -84,7 +84,9 @@ Malformed lines are ignored on read, which keeps a partially written record from
 - Search text is indexed once per picker; extending a query filters the previous
   matches instead of repeatedly lowercasing/rescanning every prompt. History is
   append-only: there is no automatic destructive retention/pruning policy.
-- Locks retry for at most five short waits; storage/lock failures remain best-effort.
+- An append waits about 12 seconds or more for the lock, past the 10 seconds after
+  which a dead process's lock is reclaimed. Prompt submission does not wait for
+  it, but orderly shutdown does. Storage/lock failures remain best-effort.
 
 ## Development
 
