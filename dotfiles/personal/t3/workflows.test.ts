@@ -4228,8 +4228,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 20);
-      assert.equal(mod.default.length, 20);
+      assert.equal(registered.length, 21);
+      assert.equal(mod.default.length, 21);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4238,6 +4238,7 @@ describe("t3 workflow loader contract", () => {
         "dispatcher",
         "implement",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4257,9 +4258,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 20);
+      assert.equal(keys.size, 21);
       assert.ok([1, 2].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -5687,6 +5688,8 @@ interface FakeGhState {
   prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
   /** Actions job ids GitHub abandoned without a runner. */
   abandonedJobs?: string[];
+  /** Unfinished Actions jobs by id, as GitHub's REST API returns them; a null one's lookup fails. */
+  actionsJobs?: Record<string, { status: string; runner_name: string | null; created_at: string } | null>;
   /** Workflow runs `gh run rerun` was called on. */
   rerunRuns?: string[];
   /** Changes a PR picks up as GitHub refuses its merge, like a push landing mid-merge. */
@@ -5727,7 +5730,7 @@ async function withFakeWorkflowHarness<T>(
     initialUsagePercent?: number;
     existingRuns?: Array<T3WorkflowTypes.RunSummary>;
     /** What `pullRequests.wait` yields: the PR's standing, or null for a timeout. */
-    onPrWait?: (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
+    onPrWait?: (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, timeout: string) => unknown;
   },
   fn: (ctx: {
     readGh: () => FakeGhState;
@@ -6069,6 +6072,15 @@ if (args[0] === "run" && args[1] === "rerun") {
 if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
   const jobId = args[1].split("/").pop();
   save();
+  const unfinished = (state.actionsJobs || {})[jobId];
+  if (unfinished === null) {
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  if (unfinished) {
+    process.stdout.write(JSON.stringify({ ...unfinished, conclusion: null, steps: [] }));
+    process.exit(0);
+  }
   process.stdout.write(
     JSON.stringify(
       (state.abandonedJobs || []).includes(jobId)
@@ -6573,9 +6585,9 @@ process.stdout.write("{}\\n");
     webhook: (name: string) => ({ kind: "webhook", name }),
     issues: {},
     pullRequests: {
-      wait: () =>
+      wait: (_name: string, _ref: unknown, waitOpts: { timeout: string }) =>
         wrapAsync(async () => {
-          const standing = options.onPrWait?.(readGh, writeGh);
+          const standing = options.onPrWait?.(readGh, writeGh, waitOpts.timeout);
           return standing ? { _tag: "Some", value: standing } : { _tag: "None" };
         }),
       // PR comments land in `comments` under the PR number, like `gh pr comment` would.
@@ -11973,7 +11985,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
      * anything else) while the review runs, as the run gets its turn to merge, or while an ask is open.
      */
     const drive = async (scenario: {
-      readonly version?: 4 | 5 | 7 | 8;
+      readonly version?: 4 | 5 | 7 | 8 | 10;
       /** What the PR makes of `feature.txt`. */
       readonly prContent?: string;
       readonly verdict?: "pass" | "human";
@@ -11985,8 +11997,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly answer?: (ask: string, repo: Repo, setState: (change: Partial<FakeGhState>) => void) => string | undefined;
       /** What the checks turn into while the review runs. */
       readonly checks?: NonNullable<FakeGhState["prChecks"]>[string];
-      readonly checksAfterUpdate?: () => NonNullable<FakeGhState["prChecks"]>[string];
+      readonly checksAfterUpdate?: (state: FakeGhState) => NonNullable<FakeGhState["prChecks"]>[string];
       readonly onSleep?: (duration: string, holdsTurn: boolean) => void;
+      /** Runs as a checks wait starts; false makes it time out. */
+      readonly onWait?: (repo: Repo, head: number, holdsTurn: boolean, timeout: string) => boolean;
+      /** The unfinished Actions jobs behind `checksAfterUpdate`; job 88 is abandoned when it is not one. */
+      readonly jobsAfterUpdate?: () => FakeGhState["actionsJobs"];
       readonly mergeRefusals?: FakeGhState["mergeRefusals"];
       /** Restarts the run as if the server died after the branch update but before its step was journaled. */
       readonly interruptUpdate?: boolean;
@@ -12003,14 +12019,19 @@ describe("t3 workflows PR review convergence and budgets", () => {
       await withFakeWorkflowHarness(
         { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] }, mergeRefusals: scenario.mergeRefusals },
         {
-          onPrWait: (readGh, writeGh) => {
+          onPrWait: (readGh, writeGh, timeout) => {
             const head = readGh().prs!["650"]!.headRefOid;
             if (!heads.includes(head)) {
               heads.push(head);
               scenario.onChecks?.(repo, heads.length, holdsTurn);
             }
             if (interrupting && heads.length > 1) throw new Error("server restarted");
-            if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate());
+            const ended = scenario.onWait?.(repo, heads.length, holdsTurn, timeout) ?? true;
+            if (heads.length > 1 && scenario.checksAfterUpdate) setChecks(readGh, writeGh, scenario.checksAfterUpdate(readGh()));
+            if (scenario.jobsAfterUpdate) {
+              writeGh({ ...readGh(), abandonedJobs: ["88"], actionsJobs: scenario.jobsAfterUpdate() });
+            }
+            if (!ended) return null;
             return { state: "open", checks: "passing", mergeability: "mergeable" };
           },
           onSleep: (_name, _readGh, _writeGh, _setUsage, _store, duration) => scenario.onSleep?.(duration, holdsTurn),
@@ -12241,6 +12262,183 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.ok(slow.sleeps <= 60 / 3 + 10, `${slow.sleeps} re-checks`);
     });
 
+    const minutesOf = (duration: string) => {
+      const [amount, unit] = duration.split(" ");
+      return unit!.startsWith("second") ? Number(amount) / 60 : Number(amount);
+    };
+
+    const macosJob = (state: string, bucket: string, id = 88) => ({
+      name: `Test (macos-latest ${id})`,
+      state,
+      bucket,
+      link: `https://github.com/soodoh/openbudget/actions/runs/77/job/${id}`,
+    });
+    const queuedFor = (minutes: number) => ({
+      status: "queued",
+      runner_name: null,
+      created_at: new Date(Date.now() - minutes * 60_000).toISOString(),
+    });
+
+    describe("when a job of the updated branch gets no runner", () => {
+      /**
+       * Merges PR #650 while its macOS job needs `jobMinutes` on every updated head. `turnMinutes` is
+       * how long the run held each merge turn, up to the last wait or sleep in it.
+       */
+      const driveShortage = async (shortage: {
+        readonly version?: 10;
+        readonly jobMinutes?: number;
+        /** T3's wait ends early when the job is not a required check; otherwise it lasts until the job ends. */
+        readonly waitLastsUntilDone?: boolean;
+        readonly state?: "QUEUED" | "IN_PROGRESS";
+        readonly runner?: string;
+        readonly lookupFails?: boolean;
+        /** Other PRs that merge, one each time this run waits for an updated head without the turn. */
+        readonly otherPrs?: number;
+      }) => {
+        const jobMinutes = shortage.jobMinutes ?? 12;
+        const turnMinutes: number[] = [];
+        let now = 0;
+        let head = 1;
+        let headSince = 0;
+        let othersMerged = 0;
+        const left = () => headSince + jobMinutes - now;
+        const spend = (minutes: number, holdsTurn: boolean) => {
+          now += minutes;
+          if (holdsTurn) turnMinutes[turnMinutes.length - 1]! += minutes;
+        };
+        const state = shortage.state ?? "QUEUED";
+        const run = await drive({
+          version: shortage.version,
+          duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+          onMergeTurn: () => void turnMinutes.push(0),
+          onSleep: (duration, holdsTurn) => spend(minutesOf(duration), holdsTurn),
+          onWait: (repo, current, holdsTurn, timeout) => {
+            if (current !== head) {
+              head = current;
+              headSince = now;
+            }
+            if (current > 1 && !holdsTurn && othersMerged < Math.min(shortage.otherPrs ?? 0, turnMinutes.length)) {
+              repo.advanceMain(`src/other-${++othersMerged}.ts`);
+            }
+            if (current === 1 || !shortage.waitLastsUntilDone || left() <= 0) return true;
+            const ended = left() <= minutesOf(timeout);
+            spend(Math.min(left(), minutesOf(timeout)), holdsTurn);
+            return ended;
+          },
+          checksAfterUpdate: () => [
+            pass("Lint"),
+            left() > 0 ? macosJob(state, "pending") : macosJob("SUCCESS", "pass"),
+          ],
+          jobsAfterUpdate: () => ({
+            "88": shortage.lookupFails
+              ? null
+              : {
+                  ...queuedFor(now - headSince),
+                  status: state.toLowerCase(),
+                  runner_name: shortage.runner ?? null,
+                },
+          }),
+        });
+        assert.equal(run.outcome, "completed");
+        assert.equal(run.merged, true);
+        assert.deepEqual(run.askNames, []);
+        assert.deepEqual(run.agents, ["review-1"]);
+        assert.deepEqual(run.mergedHeads, [run.heads.at(-1)]);
+        return { turnMinutes, othersMerged, heads: run.heads.length };
+      };
+
+      for (const waitLastsUntilDone of [false, true]) {
+        it(`gives its merge turn to another PR after about 5 minutes, and merges later (${waitLastsUntilDone ? "required" : "optional"} job)`, async () => {
+          const run = await driveShortage({ waitLastsUntilDone, otherPrs: 1, jobMinutes: 12 });
+          assert.equal(run.othersMerged, 1);
+          assert.ok(run.turnMinutes[0]! >= 5 && run.turnMinutes[0]! <= 7, `held for ${run.turnMinutes[0]} minutes`);
+        });
+      }
+
+      it("keeps its turn after giving it up twice, however long the job then waits", async () => {
+        for (const waitLastsUntilDone of [false, true]) {
+          const run = await driveShortage({ waitLastsUntilDone, otherPrs: 99 });
+          assert.equal(run.turnMinutes.length, 3);
+          assert.equal(run.othersMerged, 2);
+          assert.ok(run.turnMinutes[2]! >= 12, `held for ${run.turnMinutes[2]} minutes`);
+        }
+      });
+
+      it("keeps its turn for a slow job that has a runner, and when the runner lookup fails", async () => {
+        for (const waitLastsUntilDone of [false, true]) {
+          for (const job of [
+            { state: "IN_PROGRESS", runner: "GitHub Actions 7" },
+            { state: "QUEUED", runner: "GitHub Actions 7" },
+            { lookupFails: true },
+          ] as const) {
+            const run = await driveShortage({ ...job, waitLastsUntilDone, jobMinutes: 20, otherPrs: 99 });
+            assert.equal(run.turnMinutes.length, 1, JSON.stringify(job));
+            assert.ok(run.turnMinutes[0]! >= 20);
+          }
+        }
+      });
+
+      it("re-runs the job as often as a kept turn did, with no fix agent or ask", async () => {
+        const heldTurns: number[] = [];
+        for (const version of [10, undefined] as const) {
+          let now = 0;
+          let turns = 0;
+          let queuedSince = 0;
+          let reruns = 0;
+          const run = await drive({
+            version,
+            duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+            onMergeTurn: () => void turns++,
+            onSleep: (duration) => void (now += minutesOf(duration)),
+            // GitHub cancels each attempt after 15 minutes until the fifth gets a runner.
+            checksAfterUpdate: (state) => {
+              if ((state.rerunRuns ?? []).length > reruns) {
+                reruns = state.rerunRuns!.length;
+                queuedSince = now;
+              }
+              if (reruns === 4) return [macosJob("SUCCESS", "pass")];
+              return [now - queuedSince >= 15 ? macosJob("CANCELLED", "cancel") : macosJob("QUEUED", "pending")];
+            },
+            jobsAfterUpdate: () => (now - queuedSince >= 15 ? {} : { "88": queuedFor(now - queuedSince) }),
+          });
+          assert.equal(run.outcome, "completed");
+          assert.deepEqual(run.askNames, []);
+          assert.deepEqual(run.agents, ["review-1"]);
+          assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+          heldTurns.push(turns);
+        }
+        assert.deepEqual(heldTurns, [2, 2]);
+      });
+
+      it("gives up its turn while a second job without a runner keeps GitHub from re-running the first", async () => {
+        let heldMinutes = 0;
+        let freeMinutes = 0;
+        const run = await drive({
+          duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+          onSleep: (duration, holdsTurn) => {
+            if (holdsTurn) heldMinutes += minutesOf(duration);
+            else freeMinutes += minutesOf(duration);
+          },
+          checksAfterUpdate: () =>
+            freeMinutes >= 10
+              ? [macosJob("SUCCESS", "pass")]
+              : [macosJob("CANCELLED", "cancel"), macosJob("QUEUED", "pending", 89)],
+          jobsAfterUpdate: () => ({ "89": queuedFor(20) }),
+        });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.askNames, []);
+        assert.ok(heldMinutes <= 7, `held for ${heldMinutes} minutes`);
+        assert.deepEqual(run.mergedHeads, [run.heads[1]]);
+      });
+
+      it("leaves a run journaled on version 10 holding its turn", async () => {
+        for (const waitLastsUntilDone of [false, true]) {
+          const run = await driveShortage({ version: 10, waitLastsUntilDone, otherPrs: 99 });
+          assert.equal(run.turnMinutes.length, 1);
+        }
+      });
+    });
+
     it("reviews a commit pushed while the run holds its merge turn before merging it", async () => {
       let pushed = "";
       const run = await drive({
@@ -12285,6 +12483,51 @@ describe("t3 workflows PR review convergence and budgets", () => {
         // A run journaled on version 7 replays the review it gave the turn up for.
         const before = await drive({ ...nearby, version: 7 });
         assert.deepEqual(before.agents, ["review-1", "review-2"]);
+      });
+
+      /** Gives up the turn over a job without a runner, which then runs outside the turn. */
+      const driveGivenUpTurn = async (scenario: Partial<Parameters<typeof drive>[0]>) => {
+        let turns = 0;
+        let freeMinutes = 0;
+        const run = await drive({
+          ...nearby,
+          ...scenario,
+          onMergeTurn: (repo, turn) => {
+            turns = turn;
+            nearby.onMergeTurn(repo, turn);
+          },
+          onSleep: (duration, holdsTurn) => {
+            if (!holdsTurn) freeMinutes += minutesOf(duration);
+          },
+          checksAfterUpdate: () => [freeMinutes > 0 ? macosJob("SUCCESS", "pass") : macosJob("QUEUED", "pending")],
+          jobsAfterUpdate: () => ({ "88": queuedFor(20) }),
+        });
+        assert.equal(run.outcome, "completed");
+        assert.equal(turns, 2);
+        return run;
+      };
+
+      it("keeps the review and the owner's approval when it gives the turn up over a job without a runner", async () => {
+        const reviewed = await driveGivenUpTurn({});
+        assert.deepEqual(reviewed.agents, ["review-1"]);
+        assert.deepEqual(reviewed.mergedHeads, [reviewed.heads[1]]);
+
+        const approved = await driveGivenUpTurn({ verdict: "human", answer: () => "merge" });
+        assert.deepEqual(approved.agents, ["review-1"]);
+        assert.deepEqual(approved.askNames, ["approve-merge-1"]);
+        assert.deepEqual(approved.mergedHeads, [approved.heads[1]]);
+      });
+
+      it("reviews and asks about a commit pushed before it gave the turn up", async () => {
+        const run = await driveGivenUpTurn({
+          verdict: "human",
+          answer: () => "merge",
+          onChecks: (repo, head) => {
+            if (head === 2) repo.pushToPr("src/unreviewed.ts");
+          },
+        });
+        assert.deepEqual(run.agents, ["review-1", "review-2"]);
+        assert.deepEqual(run.askNames, ["approve-merge-1", "approve-merge-2"]);
       });
 
       for (const [change, amend] of [["a commit on top of the update", false], ["an edit inside the merge commit", true]] as const) {
