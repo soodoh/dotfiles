@@ -9,7 +9,7 @@ import {
   clearWorkingLabel,
   editIssueLabels,
   extractIssueCommentLinks,
-  type GhIssueSummary,
+  type GhIssueWithComments,
   tryViewIssueComment,
 } from "../github.ts";
 import {
@@ -76,7 +76,7 @@ export function nextIssueRunKey(
  */
 export function loadLinkedComments(
   policy: RepoPolicy,
-  tickets: ReadonlyArray<Pick<GhIssueSummary, "number" | "body">>,
+  tickets: ReadonlyArray<Pick<GhIssueWithComments, "number" | "body" | "comments">>,
   context: string,
 ): T3WorkflowTypes.Effect<string> {
   return Effect.gen(function* () {
@@ -87,12 +87,18 @@ export function loadLinkedComments(
       }
     }
     const found: LinkedComment[] = [];
+    let lookups = 0;
     for (const each of linked.values()) {
-      found.push(
-        found.length < MAX_LINKED_COMMENTS
-          ? { ...each, comment: yield* tryViewIssueComment(policy.repo, each.link.commentId) }
-          : each,
-      );
+      const anchor = `#issuecomment-${each.link.commentId}`;
+      const loaded = tickets.flatMap((ticket) => ticket.comments).find((comment) => comment.url.endsWith(anchor));
+      if (loaded) {
+        found.push({ ...each, comment: loaded });
+      } else if (lookups < MAX_LINKED_COMMENTS) {
+        lookups++;
+        found.push({ ...each, comment: yield* tryViewIssueComment(policy.repo, each.link.commentId) });
+      } else {
+        found.push(each);
+      }
     }
     return formatLinkedComments(policy, found, context);
   });

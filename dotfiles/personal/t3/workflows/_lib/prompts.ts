@@ -403,14 +403,12 @@ export function issueViewCommand(policy: RepoPolicy, issueNumber: number | "<N>"
   return `gh issue view ${issueNumber} -R ${policy.repo} --json title,body,comments`;
 }
 
-/** Comments linked by ticket bodies that one brief looks up. */
+/** Comments linked by ticket bodies that one brief looks up, besides those already loaded. */
 export const MAX_LINKED_COMMENTS = 8;
 /** Their text in one brief, apart from the ticket's own comments. */
 export const MAX_LINKED_COMMENTS_CHARS = 20_000;
 /** A comment with less room than this is left out rather than cut. */
 const MIN_CUT_COMMENT_CHARS = 1_000;
-/** Links named one by one; a body can hold hundreds. */
-const MAX_LISTED_COMMENT_LINKS = 20;
 const LINKED_COMMENT_HEADING = /^#### Comment linked from #\d+'s body: (\S+#issuecomment-(\d+))$/gm;
 
 const linkedCommentEnd = (commentId: string) => `_(End of linked comment ${commentId}.)_`;
@@ -436,10 +434,9 @@ export function formatLinkedComments(
   linked: ReadonlyArray<LinkedComment>,
   context: string,
 ): string {
-  let held = `\n${context}\n\n`;
-  let room = MAX_LINKED_COMMENTS_CHARS;
+  let alreadyInBrief = `\n${context}\n\n`;
+  let remainingChars = MAX_LINKED_COMMENTS_CHARS;
   const blocks: string[] = [];
-  let unlisted = 0;
   for (const { ticketNumber, link, comment } of linked) {
     const command = issueCommentCommand(policy, link.commentId);
     const leftOut = (why: string) => `_(Not included: ${why}. \`${command}\` reads it.)_`;
@@ -456,30 +453,25 @@ export function formatLinkedComments(
       const body = comment.body.trim();
       // The ticket's own comments can be cut to their headers, which still counts as held: the cut
       // names the command that reads them. Another issue's partial copy does not.
-      const heldOnTicket = link.issueNumber === ticketNumber && held.includes(formatCommentHeader(comment));
-      if (heldOnTicket || held.includes(`\n${body}\n\n`)) continue;
+      const heldOnTicket = link.issueNumber === ticketNumber && alreadyInBrief.includes(formatCommentHeader(comment));
+      if (heldOnTicket || alreadyInBrief.includes(`\n${body}\n\n`)) continue;
       const entry = `${formatCommentHeader(comment)}\n${body}`;
-      if (entry.length <= room) {
+      if (entry.length <= remainingChars) {
         content = entry;
-        room -= entry.length;
-        held += `${entry}\n\n`;
-      } else if (room >= MIN_CUT_COMMENT_CHARS) {
+        remainingChars -= entry.length;
+        alreadyInBrief += `${entry}\n\n`;
+      } else if (remainingChars >= MIN_CUT_COMMENT_CHARS) {
         // The review cache is keyed on this text, so an edit inside the cut part must still change it.
-        content = `_(Full-text version: ${reviewContextKey(entry)})_\n${truncateMiddleWithNotice(entry, room, command)}`;
-        room = 0;
+        content = `_(Full-text version: ${reviewContextKey(entry)})_\n${truncateMiddleWithNotice(entry, remainingChars, command)}`;
+        remainingChars = 0;
       } else {
         content = leftOut("over the size limit for linked comments");
       }
-    }
-    if (blocks.length >= MAX_LISTED_COMMENT_LINKS) {
-      unlisted++;
-      continue;
     }
     blocks.push(
       `#### Comment linked from #${ticketNumber}'s body: ${link.url}\n${content}\n${linkedCommentEnd(link.commentId)}`,
     );
   }
-  if (unlisted > 0) blocks.push(`_(${unlisted} more comment link(s) in the ticket bodies are not listed.)_`);
   return blocks.join("\n\n");
 }
 

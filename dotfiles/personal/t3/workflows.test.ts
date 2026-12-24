@@ -51,6 +51,7 @@ import {
   extractClosingIssueNumbers,
   extractFailedJobLogExcerpt,
   extractGitHubActionsJobId,
+  extractIssueCommentLinks,
   extractLinkedIssueNumbers,
   extractReferencedNumbers,
   extractWorkflowPrIssueNumbers,
@@ -79,6 +80,7 @@ import {
   buildTriageBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  MAX_LINKED_COMMENTS,
   MAX_LINKED_ISSUE_COMMENTS_CHARS,
   skillPath,
   WORKFLOW_COMMENT_PREFIXES,
@@ -7103,6 +7105,16 @@ describe("comments a ticket's body links as its spec", () => {
   const commentLookups = (state: FakeGhState) =>
     state.calls.flatMap((c) => /\/issues\/comments\/(\d+)$/.exec(c.args[1] ?? "")?.[1] ?? []).map(Number);
 
+  it("reads links under the repo's current and former names, once per comment", () => {
+    const current = "https://github.com/soodoh/stead/issues/445#issuecomment-8";
+    const former = "https://github.com/soodoh/hame/issues/32#issuecomment-9";
+    const found = extractIssueCommentLinks(
+      `[table](${current}), <${former}>. Again: ${current}. Not https://github.com/soodoh/stead-old/issues/1#issuecomment-7`,
+      ["soodoh/stead", "soodoh/hame"],
+    );
+    assert.deepEqual(found.map((each) => each.url), [current, former]);
+  });
+
   it("puts a linked comment in the implement, review and fix briefs once, and only names one it cannot include", async () => {
     const body = [
       `The settings are in [the prototype](${link(81, 1)}), see also ${link(81, 1)}.`,
@@ -7135,7 +7147,8 @@ describe("comments a ticket's body links as its spec", () => {
           () => runWorkflow(registerImplementWorkflow({}), { repo: "soodoh/openbudget", issueNumber: 80 }),
           /implement agent reached/,
         );
-        assert.deepEqual(commentLookups(readGh()).sort((a, b) => a - b), [1, 2, 3, 4, 99]);
+        // The ticket's own comment 3 came with the ticket.
+        assert.deepEqual(commentLookups(readGh()).sort((a, b) => a - b), [1, 2, 4, 99]);
 
         const openbudget = getRepoPolicy("openbudget")!;
         const pr = {
@@ -7177,10 +7190,15 @@ describe("comments a ticket's body links as its spec", () => {
 
   it("limits the linked comments and names each one it cuts or leaves out", async () => {
     const big = (name: string) => `Start ${name}. ${"y".repeat(15_000)} End ${name}.`;
-    const ids = Array.from({ length: 10 }, (_, i) => i + 1);
+    // Two past the lookup limit, after one of the ticket's own comments, which takes none of it.
+    const ids = Array.from({ length: MAX_LINKED_COMMENTS + 2 }, (_, i) => i + 1);
+    const own = ids.length + 1;
     const initial = ghState(
-      ids.map((id) => link(81, id)).join("\n"),
-      ids.map((id) => ({ issueNumber: 81, body: id <= 3 ? big(`c${id}`) : `Short c${id}.` })),
+      [link(80, own), ...ids.map((id) => link(81, id))].join("\n"),
+      [
+        ...ids.map((id) => ({ issueNumber: 81, body: id <= 3 ? big(`c${id}`) : `Short c${id}.` })),
+        { issueNumber: 80, body: "Own decision." },
+      ],
     );
     await withFakeWorkflowHarness(initial, {}, async ({ readGh }) => {
       const openbudget = getRepoPolicy("openbudget")!;
@@ -7192,8 +7210,10 @@ describe("comments a ticket's body links as its spec", () => {
       assert.match(context, new RegExp(`truncated; run \`${readCommand(2)}`));
       assert.doesNotMatch(context, /Start c3\./);
       assert.match(context, new RegExp(`${link(81, 3)}\\n.*size limit.*${readCommand(3)}`));
-      assert.match(context, new RegExp(`${link(81, 10)}\\n.*limit of 8.*${readCommand(10)}`));
-      assert.equal(commentLookups(readGh()).length, 8);
+      for (const id of ids.slice(MAX_LINKED_COMMENTS)) {
+        assert.match(context, new RegExp(`${link(81, id)}\\n.*over the limit.*${readCommand(id)}`));
+      }
+      assert.equal(commentLookups(readGh()).length, MAX_LINKED_COMMENTS);
 
       // A brief too long for T3 is cut from its end, which must not lose the links.
       const long = `${"z".repeat(100_000)}\n\n${context}`;
