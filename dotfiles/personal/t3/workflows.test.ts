@@ -11572,6 +11572,25 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(run.asks, []);
     });
 
+    it("keeps the Run Note of a fix the pre-publish guard refuses, falling back to its summary", async () => {
+      let saved = new Map<string, unknown>();
+      await drive({
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: () => ({
+          outcome: "done",
+          value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "" },
+          thread: { threadId: "t-fix" },
+        }),
+      });
+      const notes = [...saved]
+        .filter(([key]) => key.startsWith("run-notes/"))
+        .map(([, value]) => value as { stage: string; outcome: string; notes: string })
+        .filter((note) => note.stage === "fix");
+      assert.deepEqual(notes.map((n) => [n.outcome, n.notes]), [["conflict-fix-1", "Merged."]]);
+    });
+
     it("asks when the pre-publish guard refuses a fix", async () => {
       const run = await drive({
         onFix: () => ({
@@ -13969,7 +13988,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     });
   });
 
-  describe("PR description corrections from fix rounds", () => {
+  describe("PR description corrections and Run Notes from fix rounds", () => {
     const description = [
       "Adds totals.",
       "Known limit: none.",
@@ -13985,6 +14004,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly trigger: "review" | "ci" | "conflict" | "owner";
       readonly body?: string;
       readonly prBody?: string;
+      readonly runNotes?: string;
       readonly author?: string;
       readonly failEdit?: boolean;
       readonly duringReview?: (pr: FakeGhPrState) => void;
@@ -13994,7 +14014,9 @@ describe("t3 workflows PR review convergence and budgets", () => {
       let fixed = false;
       let reviews = 0;
       let fixBrief = "";
-      let result: { outcome: string; body: string; merged: boolean; kept: string[] } | undefined;
+      let result:
+        | { outcome: string; body: string; merged: boolean; kept: string[]; fixNotes: Array<Record<string, unknown>> }
+        | undefined;
       await withFakeWorkflowHarness(
         emptyGh({}),
         {
@@ -14054,7 +14076,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
             state.prChecks = {};
             input.duringFix?.(state.prs!["650"]!);
             writeGh(state);
-            const value = { outcome: "fixed", branch, headSha, summary: "s", runNotes: "", prBody: input.prBody };
+            const runNotes = input.runNotes ?? "";
+            const value = { outcome: "fixed", branch, headSha, summary: "s", runNotes, prBody: input.prBody };
             return { outcome: "done", value, thread };
           },
         },
@@ -14084,7 +14107,13 @@ describe("t3 workflows PR review convergence and budgets", () => {
             .map((value) => value as { outcome?: string; notes?: string })
             .filter((note) => note.outcome === "pr-body-kept")
             .map((note) => note.notes ?? "");
-          result = { outcome: run.outcome, body: pr.body, merged: pr.state === "MERGED", kept };
+          // What the next retro reads about the fix rounds.
+          const fixNotes = [...storeMap.entries()]
+            .filter(([key]) => key.startsWith("run-notes/openbudget/"))
+            .map(([, value]) => value as Record<string, unknown>)
+            .filter((note) => note.stage === "fix")
+            .map(({ outcome, targetRef, notes, fixRounds }) => ({ outcome, targetRef, notes, fixRounds }));
+          result = { outcome: run.outcome, body: pr.body, merged: pr.state === "MERGED", kept, fixNotes };
         },
       );
       return { ...result!, fixBrief };
@@ -14098,6 +14127,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(run.body, published);
         assert.equal(run.merged, true);
         assert.deepEqual(run.kept, []);
+      });
+    }
+
+    for (const [trigger, fixRounds] of [["review", 1], ["ci", 1], ["conflict", 1], ["owner", 0]] as const) {
+      it(`records a ${trigger} fix's run notes for retro`, async () => {
+        const run = await runFixRound({ trigger, runNotes: "exec.test.ts timed out once." });
+        assert.deepEqual(run.fixNotes, [
+          { outcome: `${trigger}-fix-1`, targetRef: "PR #650", notes: "exec.test.ts timed out once.", fixRounds },
+        ]);
       });
     }
 
