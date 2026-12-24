@@ -3,6 +3,11 @@
  * whose `implement` run is active, or the files changed by an open PR from a trusted author or from
  * Renovate.
  *
+ * A held ticket that other tickets wait for also reserves its planned files: a ticket that nothing waits
+ * for may not start on them first. Otherwise a stream of small fixes to the same files can hold it for
+ * good. A reservation never holds a ticket that others wait for, so two held tickets can't wait for each
+ * other.
+ *
  * Every path that starts `implement` asks `createStartCheck` first, so a held ticket costs no run.
  * `implement` asks again with `holdOverlappingRun`, which settles two paths starting overlapping
  * tickets at the same moment. A ticket with no planned files passes the first check; `implement`
@@ -23,13 +28,21 @@ import {
   prLinksIssue,
   tryCreateIssueComment,
   tryEditIssueComment,
+  tryGetIssueRelations,
   tryListIssueComments,
+  tryListOpenDependents,
   tryListPrFiles,
   tryViewIssue,
 } from "./github.ts";
 import { extractPlannedFiles, findFileOverlap } from "./planned-files.ts";
 import { WORKFLOW_COMMENT_PREFIXES } from "./prompts.ts";
-import { isActiveStatus } from "./stages/shared.ts";
+import {
+  canStartIssue,
+  type DispatchGates,
+  isActiveStatus,
+  loadDispatchGates,
+  nextIssueRunKey,
+} from "./stages/shared.ts";
 
 export interface StartCandidate {
   readonly number: number;
@@ -37,9 +50,12 @@ export interface StartCandidate {
   readonly labels: ReadonlyArray<string>;
 }
 
-/** Work in progress that holds a ticket. `files` is null when its files could not be read. */
+/**
+ * What holds a ticket: work in progress, or a held ticket's reservation. `files` is null when its files
+ * could not be read.
+ */
 interface Holder {
-  readonly kind: "PR" | "ticket";
+  readonly kind: "PR" | "ticket" | "reservation";
   readonly number: number;
   readonly files: ReadonlyArray<string> | null;
 }
@@ -53,8 +69,8 @@ const startedBefore = (a: T3WorkflowTypes.RunSummary, b: T3WorkflowTypes.RunSumm
 
 /**
  * Finds what holds a ticket. One finder serves one pass over a repo's tickets: it reads each PR that
- * can hold and each running ticket once, and re-reads which runs are active for every ticket, so a
- * ticket started earlier in the pass counts.
+ * can hold, each running ticket and the reservations once, and re-reads which runs are active for every
+ * ticket, so a ticket started earlier in the pass counts.
  */
 function createHolderFinder(policy: RepoPolicy) {
   const plannedByTicket = new Map<number, ReadonlyArray<string> | null>();
@@ -62,6 +78,7 @@ function createHolderFinder(policy: RepoPolicy) {
     readonly pr: GhPrSummary;
     readonly files: ReadonlyArray<string> | null;
   }> | null = null;
+  let reservations: ReadonlyMap<number, ReadonlyArray<string>> | null = null;
 
   /**
    * With `runId`, a run that started after that one counts only if it already went ahead, so of two
@@ -117,8 +134,72 @@ function createHolderFinder(policy: RepoPolicy) {
       for (const [ticket, files] of plannedByTicket) {
         if (ticket !== issue.number && !ticketsWithPr.has(ticket)) addIfOverlapping("ticket", ticket, files);
       }
+
+      const overlapping: Holder[] = [];
+      for (const [ticket, files] of (reservations ??= yield* loadReservations(policy, openPrs))) {
+        if (ticket === issue.number || plannedByTicket.has(ticket) || ticketsWithPr.has(ticket)) continue;
+        const shared = findFileOverlap(planned, files, policy);
+        if (shared.length > 0) overlapping.push({ kind: "reservation", number: ticket, files: shared });
+      }
+      // Only priority is at stake here, so a ticket whose dependents can't be read is not held.
+      if (overlapping.length > 0) {
+        const dependents = yield* tryListOpenDependents(policy.repo, issue.number);
+        if (dependents?.length === 0) holders.push(...overlapping);
+      }
       return holders;
     });
+}
+
+/**
+ * The planned files of each ticket that a start check held, that could start if its file overlap
+ * were gone, and that other tickets wait for.
+ */
+function loadReservations(
+  policy: RepoPolicy,
+  openPrs: ReadonlyArray<{ readonly pr: GhPrSummary }>,
+): T3WorkflowTypes.Effect<ReadonlyMap<number, ReadonlyArray<string>>> {
+  return Effect.gen(function* () {
+    const reservations = new Map<number, ReadonlyArray<string>>();
+    const prefix = holdPrefix(policy);
+    let gates: DispatchGates = undefined;
+    let gatesLoaded = false;
+    for (const { key } of yield* T3.store.entries(prefix, HoldSchema())) {
+      const number = Number(key.slice(prefix.length));
+      if (openPrs.some(({ pr }) => prLinksIssue(policy, pr, number))) continue;
+      const ticket = yield* tryViewIssue(policy.repo, number);
+      if (!ticket || !canStartIssue(ticket, policy, undefined, { implementOnly: true, hasActiveRun: true })) {
+        continue;
+      }
+      const files = extractPlannedFiles(ticket.body);
+      if (files.length === 0) continue;
+      const runPrefix = `implement/${policy.repo}#${number}/`;
+      const existing = yield* T3.runs({
+        workflow: "implement",
+        keyPrefix: runPrefix,
+        limit: 50,
+      });
+      const hasActiveRun = existing.some((run) => isActiveStatus(run.status));
+      if (!hasActiveRun && !nextIssueRunKey(`${runPrefix}${ticket.updatedAt}`, existing)) continue;
+      if (!canStartIssue(ticket, policy, undefined, { implementOnly: true, hasActiveRun })) continue;
+      const dependents = yield* tryListOpenDependents(policy.repo, number);
+      if (!dependents?.length) continue;
+      const relations = yield* tryGetIssueRelations(policy.repo, number);
+      if (relations?.subIssueCount !== 0 || relations.openBlockers.length !== 0) continue;
+      if (
+        !gatesLoaded &&
+        policy.milestoneGates &&
+        ticket.milestone &&
+        !ticket.labels.includes(WORKFLOW_LABELS.startEarly)
+      ) {
+        gates = yield* loadDispatchGates(policy);
+        gatesLoaded = true;
+      }
+      if (canStartIssue(ticket, policy, gates, { implementOnly: true, hasActiveRun })) {
+        reservations.set(number, files);
+      }
+    }
+    return reservations;
+  });
 }
 
 /**
@@ -165,7 +246,10 @@ export function holdOverlappingRun(
       return null;
     }
     yield* showHolders(policy, issue.number, holders);
-    const names = holders.map((h) => `${h.kind} #${h.number}${h.files ? "" : " (files could not be read)"}`);
+    const names = holders.map(
+      (h) =>
+        `${h.kind === "PR" ? "PR" : "ticket"} #${h.number}${h.files ? "" : " (files could not be read)"}`,
+    );
     return `issue #${issue.number} is held by file overlap with ${names.join(", ")}`;
   });
 }
@@ -178,11 +262,14 @@ function lastPassedRun(policy: RepoPolicy, issueNumber: number) {
 // A ticket has at most one hold comment. It is edited when what holds the ticket changes, and the
 // store remembers its text, so a poll that finds no change neither reads nor writes comments.
 
+const holdPrefix = (policy: RepoPolicy) => `start-hold/${policy.repo}#`;
+
+// A function, because `Schema` is not there yet when T3 loads this file.
+const HoldSchema = () => Schema.Struct({ commentId: Schema.Number, body: Schema.String });
+
+/** Exists while a ticket is held, so `loadReservations` also finds held tickets by it. */
 function holdComment(policy: RepoPolicy, issueNumber: number) {
-  return T3.store.entry(
-    `start-hold/${policy.repo}#${issueNumber}`,
-    Schema.Struct({ commentId: Schema.Number, body: Schema.String }),
-  );
+  return T3.store.entry(`${holdPrefix(policy)}${issueNumber}`, HoldSchema());
 }
 
 function formatHolders(holders: ReadonlyArray<Holder>): string {
@@ -191,13 +278,18 @@ function formatHolders(holders: ReadonlyArray<Holder>): string {
     if (!files) return `- ${name}, whose files could not be read`;
     const shown = files.slice(0, MAX_FILES_SHOWN).map((file) => `\`${file}\``).join(", ");
     const more = files.length > MAX_FILES_SHOWN ? ` and ${files.length - MAX_FILES_SHOWN} more` : "";
-    return `- ${name}, which ${kind === "PR" ? "changes" : "is running and plans to change"} ${shown}${more}`;
+    const does = {
+      PR: "changes",
+      ticket: "is running and plans to change",
+      reservation: "goes first because other tickets wait for it, and plans to change",
+    }[kind];
+    return `- ${name}, which ${does} ${shown}${more}`;
   });
-  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket must not run next to work in progress on the same files. It waits for:
+  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket must not start on these files yet. It waits for:
 
 ${lines.join("\n")}
 
-It starts on its own once nothing overlaps. To start it anyway, add the \`${WORKFLOW_LABELS.startAnyway}\` label.`;
+It starts on its own once nothing holds it. To start it anyway, add the \`${WORKFLOW_LABELS.startAnyway}\` label.`;
 }
 
 /** Best-effort: a comment that cannot be written is tried again on the next poll. */
@@ -228,7 +320,7 @@ function showHolders(
       yield* createLabelIfMissing(
         policy.repo,
         WORKFLOW_LABELS.startAnyway,
-        "Start this ticket although its files overlap with work in progress",
+        "Start this ticket despite overlapping work or a ticket that goes first",
       );
       commentId = yield* tryCreateIssueComment(policy.repo, issueNumber, body);
     } else if (!(yield* tryEditIssueComment(policy.repo, commentId, body))) {

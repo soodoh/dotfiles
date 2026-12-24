@@ -45,8 +45,9 @@ export interface RepoPolicy {
    * Opt-in milestone gating for `to-tickets`. Each drafted ticket names its `M<n>` milestone; on
    * approval the ticket gets the GitHub milestone whose title starts with `M<n>`. While the
    * `M<n-1> accepted` gate issue is open, the dispatcher (and `to-tickets`' own queueing) holds
-   * every `M<n>` ticket, which keeps later-milestone work out of the frontier until the owner closes
-   * the gate. Gates are not `blocked_by` edges: GitHub caps an issue at 100 blocking relations.
+   * every `M<n>` ticket unless the owner adds `start-early`, which keeps later-milestone work out
+   * of the frontier until the owner closes the gate. Gates are not `blocked_by` edges: GitHub caps
+   * an issue at 100 blocking relations.
    */
   readonly milestoneGates?: boolean;
   /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */
@@ -162,8 +163,10 @@ export const WORKFLOW_LABELS = {
   tierSmall: "tier:small",
   /** Triage's agent run failed; the dispatcher retries with backoff before a human is asked. */
   triageFailed: "triage-failed",
-  /** The owner lets a ticket start although its planned files overlap with work in progress. */
+  /** The owner lets a ticket start despite overlapping work or a ticket that goes first. */
   startAnyway: "start-anyway",
+  /** The owner lets a ticket start although the previous milestone's gate is still open. */
+  startEarly: "start-early",
   /** PR auto-merged after the reviewer risk-assessed changes to Elevated-Review Paths. */
   autoMergedElevated: "auto-merged:elevated",
 } as const;
