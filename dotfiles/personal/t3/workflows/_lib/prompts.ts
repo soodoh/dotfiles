@@ -25,6 +25,7 @@ import {
   type GhIssueSummary,
   type GhIssueWithComments,
   type GhPrSummary,
+  type IssueCommentLink,
   type ReviewCiCheck,
   type ReviewParentSpecs,
 } from "./github.ts";
@@ -340,7 +341,7 @@ export function buildImplementBrief(
       : "- Run the repository's documented lint/test checks.";
   const visualGuidance = buildVisualTestingGuidance(policy, "implement");
 
-  return `${UNATTENDED_PREAMBLE}
+  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) => `${UNATTENDED_PREAMBLE}
 
 ## Stage: Implement (${policy.repo}#${issue.number})
 ${readSkill(policy, "implement")}, plus the \`tdd\` skill, to implement this issue on your isolated worktree branch.
@@ -368,13 +369,13 @@ URL: ${issue.url}
 Labels: ${issue.labels.join(", ") || "(none)"}${context.reason ? `\nRun started by: ${context.reason}` : ""}
 
 ${
-  context.linkedIssueContext
+  linkedIssueContext
     ? `### Linked Issue Context
 The reviewer grades this PR against the same context: a **Triage Agent Brief** below is the authoritative contract (the issue body is background), worked examples in it are binding, and owner decisions in the comments are settled.
 
-${context.linkedIssueContext}`
+${linkedIssueContext}`
     : issue.body || "(empty body)"
-}`;
+}`);
 }
 
 /** Sent back to the implement thread when the workflow cannot find a title commitlint accepts. */
@@ -402,6 +403,78 @@ export function issueViewCommand(policy: RepoPolicy, issueNumber: number | "<N>"
   return `gh issue view ${issueNumber} -R ${policy.repo} --json title,body,comments`;
 }
 
+/** Comments linked by ticket bodies that one brief looks up, besides those already loaded. */
+export const MAX_LINKED_COMMENTS = 8;
+/** Their text in one brief, apart from the ticket's own comments. */
+export const MAX_LINKED_COMMENTS_CHARS = 20_000;
+/** A comment with less room than this is left out rather than cut. */
+const MIN_CUT_COMMENT_CHARS = 1_000;
+const LINKED_COMMENT_HEADING = /^#### Comment linked from #\d+'s body: (\S+#issuecomment-(\d+))$/gm;
+
+const linkedCommentEnd = (commentId: string) => `_(End of linked comment ${commentId}.)_`;
+
+/** Prints a comment's author, then its body. */
+function issueCommentCommand(policy: RepoPolicy, commentId: string): string {
+  return `gh api repos/${policy.repo}/issues/comments/${commentId} --jq '.user.login, .body'`;
+}
+
+export interface LinkedComment {
+  readonly ticketNumber: number;
+  readonly link: IssueCommentLink;
+  /** Null when the lookup failed; absent past `MAX_LINKED_COMMENTS`, where none is made. */
+  readonly comment?: GhComment | null;
+}
+
+/**
+ * The comments that ticket bodies link as their spec. Only a trusted author's text is included; every
+ * other link is named with the reason. One already in `context`, the brief's issue text, is skipped.
+ */
+export function formatLinkedComments(
+  policy: RepoPolicy,
+  linked: ReadonlyArray<LinkedComment>,
+  context: string,
+): string {
+  let alreadyInBrief = `\n${context}\n\n`;
+  let remainingChars = MAX_LINKED_COMMENTS_CHARS;
+  const blocks: string[] = [];
+  for (const { ticketNumber, link, comment } of linked) {
+    const command = issueCommentCommand(policy, link.commentId);
+    const leftOut = (why: string) => `_(Not included: ${why}. \`${command}\` reads it.)_`;
+    let content: string;
+    if (comment === undefined) {
+      content = leftOut(`over the limit of ${MAX_LINKED_COMMENTS} linked comments`);
+    } else if (comment === null) {
+      content = leftOut("the lookup failed");
+    } else if (!isTrustedOperator(comment.author, policy)) {
+      content = "_(Not included: its author is not trusted, so it is not spec.)_";
+    } else if (comment.isMinimized) {
+      content = leftOut("the comment is hidden on GitHub");
+    } else {
+      const body = comment.body.trim();
+      // The ticket's own comments can be cut to their headers, which still counts as held: the cut
+      // names the command that reads them. Another issue's partial copy does not.
+      const heldOnTicket = link.issueNumber === ticketNumber && alreadyInBrief.includes(formatCommentHeader(comment));
+      if (heldOnTicket || alreadyInBrief.includes(`\n${body}\n\n`)) continue;
+      const entry = `${formatCommentHeader(comment)}\n${body}`;
+      if (entry.length <= remainingChars) {
+        content = entry;
+        remainingChars -= entry.length;
+        alreadyInBrief += `${entry}\n\n`;
+      } else if (remainingChars >= MIN_CUT_COMMENT_CHARS) {
+        // The review cache is keyed on this text, so an edit inside the cut part must still change it.
+        content = `_(Full-text version: ${reviewContextKey(entry)})_\n${truncateMiddleWithNotice(entry, remainingChars, command)}`;
+        remainingChars = 0;
+      } else {
+        content = leftOut("over the size limit for linked comments");
+      }
+    }
+    blocks.push(
+      `#### Comment linked from #${ticketNumber}'s body: ${link.url}\n${content}\n${linkedCommentEnd(link.commentId)}`,
+    );
+  }
+  return blocks.join("\n\n");
+}
+
 /**
  * Builds a brief around the linked issues' text, cut from its end when the brief would be too long for
  * T3 to accept. The issues the PR closes come first in that text, so background goes before the contract.
@@ -414,8 +487,16 @@ function fitIssueContext(
   const brief = build(issueContext);
   const excess = brief.length - MAX_BRIEF_CHARS;
   if (excess <= 0 || issueContext === "") return brief;
-  const notice = `\n\n...[cut to fit this brief; run \`${issueViewCommand(policy, "<N>")}\` for the full text of a linked issue]`;
-  return build(`${issueContext.slice(0, Math.max(0, issueContext.length - excess - notice.length))}${notice}`);
+  const linked = [...issueContext.matchAll(LINKED_COMMENT_HEADING)].map(([, url, id]) => ({ url: url!, id: id! }));
+  const noticeFor = (lost: typeof linked) =>
+    `\n\n...[cut to fit this brief; run \`${issueViewCommand(policy, "<N>")}\` for the full text of a linked issue]${
+      lost.length > 0
+        ? `\nLinked comments cut here (\`${issueCommentCommand(policy, "<id>")}\` reads one):\n${lost.map((each) => `- ${each.url}`).join("\n")}`
+        : ""
+    }`;
+  // Room to name every linked comment, since which ones are cut depends on where the cut lands.
+  const kept = issueContext.slice(0, Math.max(0, issueContext.length - excess - noticeFor(linked).length));
+  return build(`${kept}${noticeFor(linked.filter((each) => !kept.includes(linkedCommentEnd(each.id))))}`);
 }
 
 export const WORKFLOW_COMMENT_PREFIXES = {
