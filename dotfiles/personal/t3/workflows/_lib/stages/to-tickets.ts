@@ -20,8 +20,10 @@ import {
   viewIssue,
   viewIssueWithComments,
 } from "../github.ts";
+import { extractPlannedFiles, formatPlannedFiles } from "../planned-files.ts";
 import { buildToTicketsPlanBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
+import { createStartCheck } from "../start-check.ts";
 import {
   claimWorkingLabel,
   clearWorkingLabelOnEnd,
@@ -115,7 +117,16 @@ export function findDuplicateDrafts(
   return duplicates;
 }
 
-export function formatChildTicketBody(body: string, parentIssueNumber: number): string {
+export function formatChildTicketBody(
+  body: string,
+  parentIssueNumber: number,
+  plannedFiles: ReadonlyArray<string> = [],
+): string {
+  const withParent = withParentSpecLine(body, parentIssueNumber);
+  return plannedFiles.length > 0 ? `${withParent}\n\n${formatPlannedFiles(plannedFiles)}` : withParent;
+}
+
+function withParentSpecLine(body: string, parentIssueNumber: number): string {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   while (lines.length > 0) {
     const last = lines[lines.length - 1]?.trim() ?? "";
@@ -406,6 +417,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
     smallTier: Schema.optional(Schema.Boolean),
     estimatedAddedLines: Schema.optional(Schema.Number),
     schemaMigration: Schema.optional(Schema.Boolean),
+    plannedFiles: Schema.optional(Schema.Array(Schema.String)),
     /** `M<n>`, required when the repo policy enables `milestoneGates`. */
     milestone: Schema.optional(Schema.String),
   });
@@ -663,7 +675,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
             return `- **${t.draftId}**: ${t.title} (skipped: duplicate of existing #${dup.number})`;
             }
             const tierLabel = tierLabelFor({ strong: t.strongTier, small: t.smallTier });
-            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${tierLabel ? ` \`[${tierLabel}]\`` : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}`;
+            return `- **${t.draftId}**${t.milestone ? ` \`${t.milestone}\`` : ""}: ${t.title}${tierLabel ? ` \`[${tierLabel}]\`` : ""}${t.schemaMigration ? " `[migration]`" : ""}${t.estimatedAddedLines !== undefined ? ` (~${t.estimatedAddedLines} lines)` : ""}${t.blockedBy.length > 0 ? ` (blocked by ${formatBlockedByPreview(t.blockedBy, draftExternalOpen)})` : ""}${t.plannedFiles?.length ? "" : " (no planned files: not held for overlapping work)"}`;
           })
           .join("\n");
 
@@ -823,6 +835,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         readonly draftId: string;
         readonly number: number;
         readonly url: string;
+        readonly body: string;
+        readonly labels: ReadonlyArray<string>;
         readonly unblocked: boolean;
       }> = [];
 
@@ -836,6 +850,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           continue;
         }
         const labels = buildChildTicketLabels(ticket, parentBeforeCreate.labels);
+        const body = formatChildTicketBody(ticket.body, issue.number, ticket.plannedFiles);
         const gating = gatingByDraft?.get(ticket.draftId);
         const createdIssue = yield* step(
           `create-sub-issue-${idx}`,
@@ -847,7 +862,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           },
           createIssue(policy.repo, {
             title: ticket.title,
-            body: formatChildTicketBody(ticket.body, issue.number),
+            body,
             labels,
             milestone: gating?.milestoneTitle,
           }),
@@ -897,6 +912,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           draftId: ticket.draftId,
           number: createdIssue.number,
           url: createdIssue.url,
+          body,
+          labels,
           // A ticket held by its previous milestone's open gate isn't queued; the dispatcher
           // starts it once the owner closes the gate.
           unblocked: blockerNumbers.length === 0 && (gating?.previousGate ?? null) === null,
@@ -927,6 +944,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         }),
       );
 
+      // The start check has nothing to compare for these, so they can run next to overlapping work.
+      const unlisted = created.filter((c) => extractPlannedFiles(c.body).length === 0);
+      const unlistedNote =
+        unlisted.length > 0
+          ? `\nTickets with no planned files, so not held for overlapping work: ${unlisted.map((c) => `#${c.number}`).join(", ")}`
+          : "";
       yield* step(
         "record-to-tickets-note",
         { returns: Schema.Void },
@@ -936,7 +959,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           stage: "to-tickets",
           targetRef: `#${issue.number}`,
           outcome: `created:${created.length}${duplicateLines.length > 0 ? `,skipped-duplicate:${duplicateLines.length}` : ""}`,
-          notes: plan.runNotes || plan.summary.slice(0, 400),
+          notes: `${plan.runNotes || plan.summary.slice(0, 400)}${unlistedNote}`,
           fixRounds: 0,
         }),
       );
@@ -946,8 +969,9 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         const implWorkflow = registry.implement;
         yield* step(
           "queue-unblocked-sub-issues",
-          { returns: Schema.Void },
+          { returns: Schema.Void, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
           Effect.gen(function* () {
+            const isHeldByOverlap = createStartCheck(policy);
             for (const ticket of created) {
               if (!ticket.unblocked) continue;
               const activeImpl = yield* runs({
@@ -962,6 +986,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
               ) {
                 continue;
               }
+              if (yield* isHeldByOverlap(ticket)) continue;
               yield* start(
                 implWorkflow,
                 { repo: policy.repo, issueNumber: ticket.number, reason: "to-tickets" },

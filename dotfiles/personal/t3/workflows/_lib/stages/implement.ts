@@ -25,6 +25,7 @@ import {
 } from "../prompts.ts";
 import { resolvePrTitle } from "../pr-title.ts";
 import { recordRunNote } from "../run-notes.ts";
+import { holdOverlappingRun } from "../start-check.ts";
 import {
   claimWorkingLabel,
   clearWorkingLabelOnEnd,
@@ -69,7 +70,11 @@ export function buildImplementPrBody(input: {
   return `${input.summary}${closing}${notes}`;
 }
 
-export function registerImplementWorkflow(registry: WorkflowRegistry) {
+/**
+ * Version 2 adds the file-overlap check. A run journaled on version 1 may already have an agent at
+ * work, so it must not be held.
+ */
+export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 = 2) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
@@ -119,7 +124,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
   return workflow(
     "implement",
     {
-      version: 1,
+      version,
       payload: IssueTargetPayloadSchema(),
       resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 32,
@@ -218,6 +223,18 @@ export function registerImplementWorkflow(registry: WorkflowRegistry) {
       );
       if (recentMerge) {
         return yield* skip(`#${issue.number} was just delivered by merged PR #${recentMerge.number}`);
+      }
+
+      if (version >= 2) {
+        const held = yield* step(
+          "check-file-overlap",
+          {
+            returns: Schema.NullOr(Schema.String),
+            retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
+          },
+          holdOverlappingRun(policy, issue, run.id),
+        );
+        if (held) return yield* skip(held);
       }
 
       // The same context the reviewer grades against: triage Agent Brief and owner comments.

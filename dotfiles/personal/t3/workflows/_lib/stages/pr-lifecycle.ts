@@ -123,6 +123,7 @@ import {
   type ProviderRouteId,
 } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
+import { createStartCheck, oldestFirst } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -2827,7 +2828,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               );
               const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
               const unblockCandidates: GhIssueSummary[] = [];
-              for (const candidate of readyIssues) {
+              for (const candidate of oldestFirst(readyIssues)) {
                 if (candidate.state !== "OPEN") continue;
                 // Specs go to `to-tickets`, which isn't milestone-gated.
                 if (
@@ -2851,6 +2852,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 unblockCandidates.map((candidate) => candidate.number),
               );
               const openPrs = unblockCandidates.length > 0 ? yield* listOpenPrs(policy.repo, 50) : [];
+              const isHeldByOverlap = createStartCheck(policy);
               for (const candidate of unblockCandidates) {
                 const relations =
                   batchRelations.get(candidate.number) ??
@@ -2872,6 +2874,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 if (!key) continue;
                 // Any merged PR's notes, not only this one's.
                 if (yield* isAwaitingFollowUps(policy, candidate.number)) continue;
+                if (!isSpec && (yield* isHeldByOverlap(candidate))) continue;
                 yield* start(
                   nextWorkflow,
                   {
