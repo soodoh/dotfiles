@@ -98,8 +98,10 @@ await appendPrompt("recovered", ${JSON.stringify(historyPath)});
 		const appended = appendPrompt("queued", historyPath);
 		// Longer than a burst of writers takes to drain on a slow runner.
 		await Promise.race([appended, setTimeout(500)]);
+		const whileHeld = await readPromptHistory(historyPath);
 		await release();
 
+		expect(whileHeld).toEqual([]);
 		await expect(appended).resolves.toBe(true);
 		expect(await readPromptHistory(historyPath)).toEqual(["queued"]);
 	});
