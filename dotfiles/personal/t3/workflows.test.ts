@@ -532,6 +532,36 @@ describe("t3 workflows config & guardrails", () => {
       );
     });
 
+    it("tells a file path with `secrets.` in it apart from a secrets reference", () => {
+      // stead #576: an `os_paths` entry, already on the base and repeated in the diff.
+      const pathLine = "      - crates/stead-daemon/src/settings/secrets.rs";
+      const withPath = `${secretFreePrWorkflow}\n${pathLine}`;
+      const pathDiff = workflowDiff(".github/workflows/ci.yml", [`-${pathLine}`, `+${pathLine}`]);
+      assert.deepEqual(floor(withPath, pathDiff, false, withPath), []);
+
+      for (const reference of [
+        "TOKEN: ${{ secrets.X }}",
+        "TOKEN: ${{secrets.X}}",
+        "TOKEN: a/${{ secrets.X }}",
+        "TOKEN: ${{ secrets['X'] }}",
+        "secrets: inherit",
+        "secrets:",
+        "ALL: ${{ toJSON(secrets) }}",
+        "TOKEN: ${{ github.token||secrets.X }}",
+        "if: secrets.X != ''",
+        "run: deploy settings/secrets.rs ${{ secrets.X }}",
+      ]) {
+        assert.deepEqual(
+          floor(`${secretFreePrWorkflow}\n        ${reference}`, workflowDiff(".github/workflows/ci.yml", [`+        ${reference}`])),
+          [
+            ".github/workflows/ci.yml: references secrets",
+            ".github/workflows/ci.yml: diff changes a line that references secrets",
+          ],
+          reference,
+        );
+      }
+    });
+
     it("asks a human when a workflow leaves its token permissions to the repository default", () => {
       // openfit #149-class: no permissions key means the (possibly read-write) default token.
       const undeclared = secretFreePrWorkflow
