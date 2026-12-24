@@ -268,6 +268,14 @@ ${compareList}
 const TEST_SLOT_NOTE = `- Start every full test suite and visual test run through \`test-slot.sh\` where this brief shows it, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
 - When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
+/**
+ * For implement and fix briefs: later agents read these documents first and reviewers grade against
+ * them, and the preamble's Elevated-Review Path line alone reads as "leave them alone". `quoteIn` is
+ * where this agent can put a question for the owner.
+ */
+const outdatedDocsRule = (quoteIn: string) =>
+  `- When your change makes a statement in \`GLOSSARY.md\` or an ADR untrue or incomplete, and the ticket or an owner decision already settles the new behaviour, correct that statement in this PR: the ticket requires it, even when the document is an Elevated-Review Path, and the reviewer assesses the risk. Change only that statement. When nothing settles it, leave the document and quote the outdated line in ${quoteIn} as a question for the owner.`;
+
 export function buildImplementBrief(
   policy: RepoPolicy,
   issue: GhIssueSummary,
@@ -298,6 +306,7 @@ ${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - \`prTitle\` is a Conventional Commit whose subject starts with a lowercase verb (\`feat(fx): add Frankfurter rates\`). If the repo has a \`commitlint.config.*\`, check it with \`${PR_TITLE_LINT_COMMAND}\`.
 - For \`outcome: "implemented"\`, \`summary\` becomes the PR body and the squash commit message. Describe the change and its verification as a reader of the merged commit needs them. The workflow adds the \`Closes\` line and handles pushing, so leave both out.
+${outdatedDocsRule("your `summary`")}
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
 - When \`tdd\` asks you to confirm test seams with the user, take them from the ticket's acceptance criteria and the repo's testing docs, list them in \`summary\` with one line each, and proceed.
@@ -671,6 +680,7 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
   - a contract break or regression this diff introduces;
   - a violation of a repo rule the standards state as must or never.
 - \`severity: "advisory"\` for everything else: style, naming, SSOT or refactor suggestions, PR title or description wording, and speculative concerns without a concrete scenario. At most 3 new ones; repeating an open advisory finding from an earlier review does not count toward that limit. They are posted on the PR and never block the merge.
+- When this PR leaves a statement in \`GLOSSARY.md\` or an ADR untrue or incomplete and its description does not mention it, report that as an advisory finding, not a blocking one.
 - This severity rule overrides the \`code-review\` skill's "do not merge or rerank" instruction: rank every finding you report. No blocking findings is the preferred outcome.
 - Before raising a blocking finding about how an external API, library, or tool behaves, check it against a primary source (docs, source, or release notes).
 - When a blocking finding is one case of a set (texts a tool injects, states a record can be in, callers of a changed function), find the rest of the set before you submit: search the source that defines it, and check each member against the code. Report them as one finding that lists every member that fails and names the search you used.
@@ -1005,6 +1015,7 @@ Do not edit the PR title or description: the description is the spec the review 
 ### PR Title and Description
 Do not edit the PR yourself. The linked issue is the spec, and the description below can become the squash commit message, so it has to stay true.
 - When your changes (including a base-branch merge) made a statement in it false, or a finding shows one already is (migration names, known limits, behavior, test results), return \`prBody\`: the whole description with only those statements corrected. Keep the \`### Run notes\` section and every closing reference (\`Closes #N\`), and add no reference. The workflow publishes it after the push.
+- When you have a question for the owner about an outdated \`GLOSSARY.md\` or ADR line that the description does not already ask, return \`prBody\` with that question added.
 - Otherwise omit \`prBody\`.
 
 #### Current description
@@ -1105,6 +1116,7 @@ Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in thi
 - Start from the current PR head before changing anything: \`git fetch origin ${pr.headRefName}\` then \`git merge --ff-only FETCH_HEAD\` (a reused worktree may be behind). If that fails, stop and say so. Also run \`git fetch origin ${pr.baseRefName}\` afterwards so \`origin/${pr.baseRefName}\` is current.
 - Add new commits on top of the PR head. To bring in \`${pr.baseRefName}\` changes, run \`git merge origin/${pr.baseRefName}\`; don't rebase, amend, or squash commits that are already on the PR.
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
+${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you return as `prBody`" : "`runNotes`")}
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}
 ${TEST_SLOT_NOTE}
