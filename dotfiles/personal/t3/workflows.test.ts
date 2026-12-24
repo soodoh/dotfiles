@@ -9117,6 +9117,9 @@ describe("t3 workflows merge races and ended PRs", () => {
         "67": issueFixture(67, ["ready-for-agent"]),
         "68": issueFixture(68, ["ready-for-agent"]),
         "69": issueFixture(69, ["ready-for-agent"]),
+        "73": issueFixture(73, ["ready-for-agent"]),
+        "74": issueFixture(74, ["ready-for-agent"]),
+        "75": issueFixture(75, ["ready-for-agent"]),
       },
       prs: {
         // Closed by the operator while its run waited for merge approval.
@@ -9137,6 +9140,11 @@ describe("t3 workflows merge races and ended PRs", () => {
         "607": prFixture(607, "MERGED", 68, { mergedAt: justNow }),
         // A stranger's fork PR from a t3/* branch, opened and closed to push #69 off the queue.
         "608": prFixture(608, "CLOSED", 69, { author: "outsider", isCrossRepository: true, closedAt: justNow }),
+        // Strangers' fork PRs whose review runs are still executing: two closed, recently and long
+        // ago, and one the operator merged.
+        "609": prFixture(609, "CLOSED", 73, { author: "outsider", isCrossRepository: true, closedAt: justNow }),
+        "612": prFixture(612, "CLOSED", 74, { author: "outsider", isCrossRepository: true, closedAt: hoursAgo }),
+        "613": prFixture(613, "MERGED", 75, { author: "outsider", isCrossRepository: true, mergedAt: hoursAgo }),
       },
       relations: {
         "61": { openBlockers: [], subIssueCount: 0 },
@@ -9148,6 +9156,9 @@ describe("t3 workflows merge races and ended PRs", () => {
         "67": { openBlockers: [], subIssueCount: 0 },
         "68": { openBlockers: [], subIssueCount: 0 },
         "69": { openBlockers: [], subIssueCount: 0 },
+        "73": { openBlockers: [], subIssueCount: 0 },
+        "74": { openBlockers: [], subIssueCount: 0 },
+        "75": { openBlockers: [], subIssueCount: 0 },
       },
       comments: [],
       calls: [],
@@ -9155,7 +9166,13 @@ describe("t3 workflows merge races and ended PRs", () => {
 
     await withFakeWorkflowHarness(
       initial,
-      { existingRuns: [lifecycleRun(600, "waiting"), lifecycleRun(601, "waiting"), lifecycleRun(603, "running")] },
+      {
+        existingRuns: [
+          lifecycleRun(600, "waiting"),
+          lifecycleRun(601, "waiting"),
+          ...[603, 609, 612, 613].map((number) => lifecycleRun(number, "running")),
+        ],
+      },
       async ({ readGh, startedRuns, cancelledRuns, runWorkflow }) => {
         const registry: WorkflowRegistry = {
           implement: { name: "implement", version: 1 },
@@ -9171,9 +9188,9 @@ describe("t3 workflows merge races and ended PRs", () => {
           .filter((r) => r.workflow === "implement")
           .map((r) => (r.payload as { issueNumber: number }).issueNumber);
         // #62, #64 and #67 were just delivered and #61 and #65 were handed to a human; #63 (reopened
-        // long after its merge), #66 (re-added long after its PR closed) and #69 (only a stranger's
-        // fork PR closed) are new work.
-        assert.deepEqual(implemented.sort(), [63, 66, 69]);
+        // long after its merge), #66 (re-added long after its PR closed), and #69, #73 and #74 (only a
+        // stranger's fork PR closed) are new work. #75 was delivered by a merge, whoever wrote it.
+        assert.deepEqual(implemented.sort(), [63, 66, 69, 73, 74]);
         assert.deepEqual(readGh().issues["69"]!.labels, ["ready-for-agent"]);
         assert.deepEqual(readGh().comments.filter((c) => c.issueNumber === 69), []);
 
@@ -12572,6 +12589,58 @@ describe("t3 workflows PR review convergence and budgets", () => {
         );
       });
     }
+
+    /** #80 to #82 are claimed only by strangers' PRs, #83 and #84 by PRs that can hold them. */
+    const claimedTickets = () =>
+      gh(
+        [80, 81, 82, 83, 84].map((number) => ticket(number)),
+        [
+          forkPr(600, { body: "Closes #80", headRefName: "patch-1" }),
+          forkPr(601, { body: "", headRefName: "t3/issue-81-work" }),
+          forkPr(602, { body: "Closes #82", isCrossRepository: false }),
+          openPr(603, 83, []),
+          { ...openPr(604, 84, []), author: "app/renovate", isCrossRepository: false },
+        ],
+      );
+    // Triage looks for no claiming PR itself: it leaves that to the `implement` run.
+    for (const [name, start] of Object.entries(pathsOverIssues).filter(([path]) => path !== "triage")) {
+      it(`starts a ticket that only a stranger's PR claims from ${name}`, async () => {
+        await withFakeWorkflowHarness(
+          claimedTickets(),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAgentTry: () => ({
+              outcome: "done",
+              thread: { threadId: "t-review" },
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            }),
+          },
+          async (ctx) => {
+            await start(ctx);
+            assert.deepEqual(takeStarted(ctx), [80, 81, 82]);
+          },
+        );
+      });
+    }
+
+    it("goes ahead with an implement run for a ticket that only a stranger's PR claims", async () => {
+      await withFakeWorkflowHarness(
+        claimedTickets(),
+        { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+        async ({ runWorkflow }) => {
+          const run = (issueNumber: number) =>
+            runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber }, `run-${issueNumber}`);
+          for (const issueNumber of [80, 81, 82]) {
+            assert.equal((await run(issueNumber)).outcome, "stopped", `#${issueNumber}`);
+          }
+          for (const [issueNumber, prNumber] of [[83, 603], [84, 604]] as const) {
+            const res = await run(issueNumber);
+            assert.ok(res.outcome === "skipped");
+            assert.match(res.reason, new RegExp(`open PR #${prNumber} already exists`));
+          }
+        },
+      );
+    });
 
     it("records planned files on to-tickets' new tickets and starts only one of two that overlap", async () => {
       const draft = (draftId: string, plannedFiles?: string[]) => ({

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
+  canHoldTickets,
   type ChangedWorkflowFile,
   findElevatedPaths,
   findMergeHardFloorReasons,
@@ -293,8 +294,8 @@ export function extractWorkflowPrIssueNumbers(
 }
 
 /**
- * Whether a PR claims `issueNumber` by closing keyword in its body or by its branch name. Shared by
- * the dispatcher's open, recently merged and recently closed PR lookups. Post-merge cleanup and
+ * Whether a PR claims `issueNumber` by closing keyword in its body or by its branch name. Anyone's PR
+ * can claim any issue, so ask `canHoldTickets` too before an unmerged one holds it back. Post-merge cleanup and
  * `findSupersedingMergedPr` read closing keywords in the body only.
  */
 export function prLinksIssue(
@@ -303,6 +304,15 @@ export function prLinksIssue(
   issueNumber: number,
 ): boolean {
   return extractLinkedIssueNumbers(policy, pr).includes(issueNumber);
+}
+
+/** Whether an open PR keeps `issueNumber` from starting: it claims the issue and `canHoldTickets`. */
+export function prHoldsIssue(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "author" | "body" | "headRefName" | "isCrossRepository">,
+  issueNumber: number,
+): boolean {
+  return canHoldTickets(pr, policy) && prLinksIssue(policy, pr, issueNumber);
 }
 
 /** Whether `timestamp` is a valid ISO time within `windowMs` before `nowMs`. */
@@ -1823,12 +1833,12 @@ export function listPrComments(
 }
 
 export function findOpenPrForIssue(
-  policy: RepoNames,
+  policy: RepoPolicy,
   issueNumber: number,
 ): T3WorkflowTypes.Effect<GhPrSummary | null> {
   return Effect.gen(function* () {
     const prs = yield* listOpenPrs(policy.repo, 50);
-    const match = prs.find((pr) => prLinksIssue(policy, pr, issueNumber));
+    const match = prs.find((pr) => prHoldsIssue(policy, pr, issueNumber));
     return match ?? null;
   });
 }
