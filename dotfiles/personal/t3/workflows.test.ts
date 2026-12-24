@@ -2101,7 +2101,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
       labels: [],
     };
     const briefFor = (trigger: "conflict" | "ci" | "review" | "owner") =>
-      buildFixBrief(getRepoPolicy("openbudget")!, pr, trigger, "details");
+      buildFixBrief(getRepoPolicy("openbudget")!, pr, trigger, "details", { followMergedRules: true });
     const rule = /brings in that applies to code this PR adds[\s\S]*follow it in this round[\s\S]*`needs_info`/;
     assert.match(briefFor("conflict"), rule);
     for (const trigger of ["ci", "review", "owner"] as const) {
@@ -10888,6 +10888,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       const brief = await briefOf({ arrange: linkIssue });
       assert.match(brief, /#### Linked Issue Context\n#### #31: Copilot reader[\s\S]*Register the reader in `READERS`\./);
       assert.match(brief, /#### Owner PR Comments\n[\s\S]*Keep the old reader for now\./);
+      assert.match(brief, /### Rules the Merge Brings In/);
     });
 
     it("lists the advisory findings still open as optional", async () => {
@@ -10925,7 +10926,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           seedLedger(storeMap, [finding("R1-1", "advisory", "open")]);
         },
       });
-      assert.doesNotMatch(brief, /Linked Issue Context|Owner PR Comments|Advisory findings/);
+      assert.doesNotMatch(brief, /Linked Issue Context|Owner PR Comments|Advisory findings|Rules the Merge Brings In/);
       assert.ok(journal.has("step:load-recorded-new-issues-conflict-1"), [...journal.keys()].join(", "));
       assert.deepEqual(
         [...journal.keys()].filter((key) => /owner-pr-comments|ledger/.test(key)),

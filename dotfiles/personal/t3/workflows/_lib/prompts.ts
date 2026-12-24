@@ -1077,6 +1077,8 @@ interface FixBriefContext {
   readonly ownerPrComments?: string;
   /** `listRecordedNewIssues` output. */
   readonly recordedNewIssues?: ReadonlyArray<string>;
+  /** Conflict fixes: ask for the PR's code to follow rules the merge brings in. */
+  readonly followMergedRules?: boolean;
 }
 
 export function buildFixBrief(
@@ -1118,7 +1120,7 @@ Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in thi
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "conflict" ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 

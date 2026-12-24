@@ -313,6 +313,14 @@ export function formatFinding(f: ReviewFinding): string {
   return `[${f.id}] ${findingLocation(f)}${f.scenario.trim()}${fix}`;
 }
 
+/** The advisory findings as a fix brief lists them, or "" when there are none. `note` goes above the list. */
+export function formatAdvisorySection(findings: ReadonlyArray<ReviewFinding>, note = ""): string {
+  const advisory = advisoryFindings(findings);
+  if (advisory.length === 0) return "";
+  const list = advisory.map((f) => `- ${formatFinding(f)}`).join("\n");
+  return ["#### Advisory findings (optional)", note, list].filter(Boolean).join("\n");
+}
+
 /** PR comment body for a completed review. */
 export function formatReviewComment(input: {
   readonly verdict: ReviewVerdict;
