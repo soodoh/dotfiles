@@ -39,7 +39,7 @@ export function estimatePlannedFiles(
         stage: "implement",
         targetRef: `#${issue.number}`,
         outcome: "estimate-failed",
-        notes: `Started with no planned files, so not held for overlapping work: ${reason.slice(0, 400)}`,
+        notes: `Planned-file estimate failed; the ticket can start without a list: ${reason.slice(0, 400)}`,
         fixRounds: 0,
       }),
     );

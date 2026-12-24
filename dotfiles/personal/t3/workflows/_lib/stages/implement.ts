@@ -59,6 +59,24 @@ export function findNoOutputDelivery(input: {
   return merged ? `merged PR #${merged.number} already delivers #${input.issueNumber}` : null;
 }
 
+/** Why the ticket's state and labels no longer make it agent work, or null. */
+function whyNotAgentWork(ticket: {
+  readonly number: number;
+  readonly state: string;
+  readonly labels: ReadonlyArray<string>;
+}): string | null {
+  if (ticket.state !== "OPEN") return `issue #${ticket.number} is ${ticket.state}`;
+  if (ticket.labels.includes(WORKFLOW_LABELS.spec) || ticket.labels.includes(WORKFLOW_LABELS.specSplit)) {
+    return `issue #${ticket.number} is labeled spec (must go through to-tickets)`;
+  }
+  // A run can start after the issue was handed to a human (e.g. its PR was closed) or released.
+  // Only `ready-for-agent` makes it agent work; `ready-for-human` next to it is an operator's retry.
+  if (!ticket.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
+    return `issue #${ticket.number} is not labeled ${WORKFLOW_LABELS.readyForAgent}`;
+  }
+  return null;
+}
+
 /** The PR body, which a squash merge can also use as the commit message. */
 export function buildImplementPrBody(input: {
   readonly issueNumber: number;
@@ -151,22 +169,10 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
       );
       yield* subject(issue.url);
 
-      if (issue.state !== "OPEN") {
-        return yield* skip(`issue #${issue.number} is ${issue.state}`);
-      }
-      if (
-        issue.labels.includes(WORKFLOW_LABELS.spec) ||
-        issue.labels.includes(WORKFLOW_LABELS.specSplit)
-      ) {
-        return yield* skip(`issue #${issue.number} is labeled spec (must go through to-tickets)`);
-      }
+      const notAgentWork = whyNotAgentWork(issue);
+      if (notAgentWork) return yield* skip(notAgentWork);
       if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) {
         return yield* skip(`issue #${issue.number} already has agent-working label`);
-      }
-      // A run can start after the issue was handed to a human (e.g. its PR was closed) or released.
-      // Only `ready-for-agent` makes it agent work; `ready-for-human` next to it is an operator's retry.
-      if (!issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
-        return yield* skip(`issue #${issue.number} is not labeled ${WORKFLOW_LABELS.readyForAgent}`);
       }
       if (!isTrustedIssueAuthor(issue, policy)) {
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);
@@ -252,13 +258,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           { returns: IssueSnapshotSchema },
           viewIssue(policy.repo, issue.number),
         );
-        if (candidate.state !== "OPEN") {
-          return yield* skip(`issue #${issue.number} is ${candidate.state}`);
-        }
-        if (!candidate.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
-          return yield* skip(`issue #${issue.number} is not labeled ${WORKFLOW_LABELS.readyForAgent}`);
-        }
-        const changed = yield* whyNotReady(candidate, "recheck");
+        const changed = whyNotAgentWork(candidate) ?? (yield* whyNotReady(candidate, "recheck"));
         if (changed) return yield* skip(changed);
       }
 
@@ -294,7 +294,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
         claimWorkingLabel(policy.repo, issue.number, run.id),
       );
 
-      const tier = tierOfLabels(issue.labels);
+      const tier = tierOfLabels(candidate.labels);
 
       // Cap heavy work per repo and in total; see REPO_WORK_LIMIT.
       const implAttempt = yield* withCodingSlot(
@@ -306,16 +306,16 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: issue.url },
-          brief: buildImplementBrief(policy, issue, { linkedIssueContext, reason: payload.reason }),
+          brief: buildImplementBrief(policy, candidate, { linkedIssueContext, reason: payload.reason }),
           returns: ImplementOutcomeSchema,
           writableWorktree: {
             stage: "implement",
             baseBranch: policy.defaultBranch,
-            branchSlug: `issue-${issue.number}-${issue.title}`,
+            branchSlug: `issue-${issue.number}-${candidate.title}`,
           },
           runtimeMode: "full-access",
           interactionMode: "default",
-          title: `Implement ${policy.id}#${issue.number}: ${issue.title}`,
+          title: `Implement ${policy.id}#${issue.number}: ${candidate.title}`,
           timeout: "60 minutes",
         }),
       );
@@ -521,7 +521,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           resolvePrTitle(policy, { branch: result.branch, proposedTitle }),
         );
 
-      let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || issue.title);
+      let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || candidate.title);
 
       if (titleCheck.outcome === "done" && titleCheck.value.title === null) {
         const retitled = yield* withCodingSlot(

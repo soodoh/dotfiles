@@ -12347,6 +12347,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
               assert.deepEqual(extractPlannedFiles(ctx.readGh().issues["80"]!.body), []);
               const note = runNotes(ctx.storeMap).find((n) => n.outcome === "estimate-failed");
               assert.ok(note, "expected a Run Note about the estimate");
+              // The recheck can still skip the ticket, so the note must not say it started.
+              assert.match(note.notes, /^Planned-file estimate failed; the ticket can start without a list: /);
             },
           );
         });
@@ -12378,6 +12380,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
         "was released": {
           change: (state) => (state.issues["80"]!.labels = ["agent-working"]),
           reason: /not labeled ready-for-agent/,
+        },
+        "became a spec": {
+          change: (state) => state.issues["80"]!.labels.push("spec"),
+          reason: /is labeled spec/,
         },
         "got a blocker": {
           change: (state) => (state.relations["80"] = { openBlockers: [70], subIssueCount: 0 }),
@@ -12411,6 +12417,31 @@ describe("t3 workflows PR review convergence and budgets", () => {
           );
         });
       }
+
+      it("starts the ticket with the title and tier it has after the estimate", async () => {
+        let launch: Record<string, unknown> = {};
+        await withFakeWorkflowHarness(
+          gh([ticket(80)]),
+          {
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (!name.startsWith("estimate-files")) {
+                launch = agentOpts;
+                return { outcome: "failed", reason: "reached the agent" };
+              }
+              const state = readGh();
+              state.issues["80"]!.title = "Ticket 80, rescoped";
+              state.issues["80"]!.labels.push("tier:strong");
+              writeGh(state);
+              return estimated("src/a.ts");
+            },
+          },
+          async ({ runWorkflow }) => {
+            await runWorkflow(implement(), { repo, issueNumber: 80 });
+            assert.match(String(launch.title), /Ticket 80, rescoped/);
+            assert.match((launch.model as { model: string }).model, /opus|neon/);
+          },
+        );
+      });
 
       it("claims the ticket while it is estimated, so no other run takes it, and releases it when held", async () => {
         let labels: string[] = [];
