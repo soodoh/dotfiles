@@ -12614,6 +12614,49 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    it("starts planning a spec too long for T3's first message, with all of it in a file", async () => {
+      const t3Home = fs.mkdtempSync(path.join(os.tmpdir(), "t3-plan-spec-"));
+      const hostT3Home = process.env.T3CODE_HOME;
+      process.env.T3CODE_HOME = t3Home;
+      // GitHub caps a body and a comment at 65,536 characters each.
+      const body = `Spec start\n${"b".repeat(58_000)}\nSpec end`;
+      const continuation = `Part two start\n${"c".repeat(60_000)}\nPart two end`;
+      const state = gh([ticket(50, [], { body, labels: ["spec", "ready-for-agent"] })]);
+      state.comments = [{ issueNumber: 50, body: continuation, createdAt: at }];
+      let brief = "";
+      let specFile = "";
+      let spec = "";
+      try {
+        await withFakeWorkflowHarness(
+          state,
+          {
+            onAgentTry: (_name, agentOpts) => {
+              brief = agentOpts.brief as string;
+              specFile = /`([^`]+\.md)` holds/.exec(brief)?.[1] ?? "";
+              spec = specFile ? fs.readFileSync(specFile, "utf8") : "";
+              return {
+                outcome: "done",
+                thread: { threadId: "t-plan" },
+                value: { summary: "None", runNotes: "", tickets: [] },
+              };
+            },
+          },
+          async ({ runWorkflow }) => {
+            await runWorkflow(registerToTicketsWorkflow(registry), { repo, issueNumber: 50 });
+          },
+        );
+        assert.ok(brief.length <= 120_000, `T3 refuses a ${brief.length}-character first message`);
+        assert.ok(spec.includes(body), "the file holds the whole body");
+        assert.ok(spec.includes(continuation), "the file holds the whole comment");
+        assert.equal(brief.includes("Part two end"), false, "the spec is not also inlined");
+        assert.equal(fs.existsSync(specFile), false, "the file is removed after planning");
+      } finally {
+        if (hostT3Home === undefined) delete process.env.T3CODE_HOME;
+        else process.env.T3CODE_HOME = hostT3Home;
+        fs.rmSync(t3Home, { recursive: true, force: true });
+      }
+    });
+
     it("tells the owner and the Run Note which drafted tickets have no planned files", async () => {
       const draft = (draftId: string, plannedFiles?: string[]) => ({
         draftId,

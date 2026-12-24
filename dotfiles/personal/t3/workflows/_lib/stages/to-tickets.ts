@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   getRepoPolicy,
   isTrustedIssueAuthor,
@@ -16,6 +19,7 @@ import {
   listOpenIssues,
   loadMilestoneGateIndex,
   type MilestoneGateIndex,
+  resolveReviewWorktreesRoot,
   tryLoadMilestoneGateIndex,
   viewIssue,
   viewIssueWithComments,
@@ -584,6 +588,20 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         }),
       );
 
+      // Written outside a step, so a replay restores the file if it is gone.
+      const specFile = path.join(
+        resolveReviewWorktreesRoot(),
+        path.basename(policy.projectPath),
+        `plan-spec-${issue.number}.md`,
+      );
+      const planBrief = yield* Effect.sync(() =>
+        buildToTicketsPlanBrief(policy, issue, existingChildren, (document) => {
+          fs.mkdirSync(path.dirname(specFile), { recursive: true });
+          fs.writeFileSync(specFile, document);
+          return specFile;
+        }),
+      );
+
       // Pass 1: Draft vertical-slice tickets read-only (strong model).
       const draftAttempt = yield* within(
         "agent-pool:to-tickets",
@@ -595,7 +613,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           preferredProvider: payload.preferredProvider,
           project: policy.projectPath,
           issue: { project: policy.projectPath, url: issue.url },
-          brief: buildToTicketsPlanBrief(policy, issue, existingChildren),
+          brief: planBrief,
           returns: TicketPlanSchema,
           workspace: {
             type: "worktree",
@@ -608,6 +626,8 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           timeout: "30 minutes",
         }),
       );
+
+      yield* Effect.sync(() => fs.rmSync(specFile, { force: true }));
 
       if (draftAttempt.outcome === "failed") {
         yield* step(

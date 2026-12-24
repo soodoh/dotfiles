@@ -236,12 +236,20 @@ Work out which files the ticket below will change. Another agent implements it: 
 ${context}`);
 }
 
+/**
+ * The spec is inlined whole. When that makes a brief too long for T3 to accept, the spec goes to
+ * `writeSpec` instead, and the brief names the file whose path it returns.
+ */
 export function buildToTicketsPlanBrief(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
   existingChildren: ReadonlyArray<TicketRef> = [],
+  writeSpec?: (document: string) => string,
 ): string {
-  return `${UNATTENDED_PREAMBLE}
+  const spec = `${issue.body || "(empty body)"}
+
+${formatIssueCommentSections(policy, issue, { mode: "spec" })}`;
+  const build = (specSection: string) => `${UNATTENDED_PREAMBLE}
 
 ## Stage: To-Tickets Planning (${policy.repo}#${issue.number})
 ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implementation tickets.
@@ -270,9 +278,14 @@ ${formatTicketList(existingChildren)}
 ### Spec Issue #${issue.number}: ${issue.title}
 URL: ${issue.url}
 
-${issue.body || "(empty body)"}
+${specSection}`;
 
-${formatIssueCommentSections(policy, issue, { mode: "spec" })}`;
+  const brief = build(spec);
+  if (brief.length <= MAX_BRIEF_CHARS || !writeSpec) return brief;
+  const file = writeSpec(`# Spec #${issue.number}: ${issue.title}\nURL: ${issue.url}\n\n${spec}\n`);
+  return build(
+    `The spec is too long for this message, so \`${file}\` holds its body and trusted comments. Read the whole file before drafting, in parts if one read cannot take it all.`,
+  );
 }
 
 function buildVisualTestingGuidance(
