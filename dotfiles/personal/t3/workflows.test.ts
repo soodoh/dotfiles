@@ -11498,6 +11498,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
     return { asks, fixes, outcome };
   };
   const gaveUp = () => ({ outcome: "failed", reason: "the disk is full" });
+  /** A finished fix on a branch the pre-publish guard refuses. */
+  const refusedByGuard = () => ({
+    outcome: "done",
+    value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "" },
+    thread: { threadId: "t-fix" },
+  });
 
   describe("asking where a run would leave its PR open", () => {
     const drive = driveConflictingPr;
@@ -11578,11 +11584,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
         arrange: (_state, storeMap) => {
           saved = storeMap;
         },
-        onFix: () => ({
-          outcome: "done",
-          value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "" },
-          thread: { threadId: "t-fix" },
-        }),
+        onFix: refusedByGuard,
       });
       const notes = [...saved]
         .filter(([key]) => key.startsWith("run-notes/"))
@@ -11593,11 +11595,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
     it("asks when the pre-publish guard refuses a fix", async () => {
       const run = await drive({
-        onFix: () => ({
-          outcome: "done",
-          value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "" },
-          thread: { threadId: "t-fix" },
-        }),
+        onFix: refusedByGuard,
       });
       assert.deepEqual(run.asks.map((a) => a.name), ["escalate-guard-conflict-1"]);
       assert.match(run.outcome, /^pre-publish guard failed/);
