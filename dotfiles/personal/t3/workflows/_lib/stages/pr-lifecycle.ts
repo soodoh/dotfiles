@@ -51,6 +51,7 @@ import {
   getParentSpecStatus,
   getPrMergeCommitSha,
   getPrState,
+  hasJobWithoutRunner,
   inspectPrDiff,
   isCleanBaseMerge,
   type HeadChecksAssessment,
@@ -66,6 +67,7 @@ import {
   prepareReviewWorktree,
   pushAndCreatePr,
   rerunAbandonedChecks,
+  type ReviewCiCheck,
   type ReviewParentSpecs,
   tryGetIssueRelations,
   tryGetParentSpecStatus,
@@ -148,6 +150,21 @@ const CHECKS_SETTLE_SLEEP = "3 minutes";
  */
 const MERGE_TURN_FAST_SLEEP = "30 seconds";
 const MERGE_TURN_FAST_POLLS = 10;
+/** How long one checks wait lasts before the owner is asked, or the merge turn is given up. */
+const CHECKS_WAIT_MINUTES = 90;
+/**
+ * T3's checks wait lasts as long as a required check is unfinished, so a run that may give up its merge
+ * turn waits in parts and looks for a job without a runner in between. T3 needs 2 minutes to
+ * report a head with no checks, so the first part must be longer than that.
+ */
+const MERGE_TURN_FIRST_WAIT_MINUTES = 5;
+const MERGE_TURN_NEXT_WAIT_MINUTES = 2;
+/**
+ * Times per PR that a run gives up its merge turn over a job without a runner. The base can move
+ * meanwhile, and the next turn then needs another update and another runner, so without a limit the PR
+ * might never merge.
+ */
+const MAX_TURN_GIVE_UPS = 2;
 /** Pause before re-reading a failing standing that no finished check explains. */
 const UNCONFIRMED_FAILURE_SLEEP = "1 minute";
 
@@ -416,11 +433,12 @@ function writeParentSpecsForReview(
  * PR again. Version 9 allows more branch updates and conflict fixes before it asks the owner, and asks
  * where earlier versions stopped with the PR still open: a failed fix, a blocked push, checks that never
  * finish, or too many rounds. Version 10 gives a conflict fix the linked issue, the owner's PR
- * comments, and the open advisory findings, and has it follow rules the merge brings in. Earlier versions stay registered until their runs finish: T3 replays a
- * run from the top, so a check read its journal never recorded would run live, and could start a fix
- * agent ahead of the owner's recorded answer.
+ * comments, and the open advisory findings, and has it follow rules the merge brings in. Version 11
+ * gives up its merge turn, at most twice per PR, when a job gets no runner. Earlier versions stay
+ * registered until their runs finish: T3 replays a run from the top, so a check read its journal never
+ * recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 = 10) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 = 11) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
@@ -430,6 +448,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const acceptCleanMerges = version >= 8;
   const askBeforeStopping = version >= 9;
   const briefConflictFixes = version >= 10;
+  const yieldWithoutRunner = version >= 11;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -917,6 +936,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       const fixBudgetKey = `pr-fix-budget/${policy.id}/${pr.number}`;
       const reviewLedgerKey = `pr-review-ledger/${policy.id}/${pr.number}`;
       const baseUpdatesKey = `pr-base-updates/${policy.id}/${pr.number}`;
+      const turnGiveUpsKey = `pr-turn-give-ups/${policy.id}/${pr.number}`;
 
       yield* step(
         "claim-active-sha-initial",
@@ -1046,13 +1066,52 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           getHeadChecks(policy.repo, pr.number),
         );
 
+      // Counted per PR: a new run on a pushed head must not start over.
+      let turnGiveUps = yieldWithoutRunner
+        ? yield* step(
+            "load-turn-give-ups",
+            { returns: Schema.Number },
+            Effect.gen(function* () {
+              const saved = yield* store.entry(turnGiveUpsKey, Schema.Number).get;
+              return Option.isSome(saved) ? saved.value : 0;
+            }),
+          )
+        : 0;
+      /** Re-runs of abandoned jobs that a given-up turn left unused, for the next round's checks. */
+      let unusedTurnReruns = 0;
+      const canGiveUpTurn = (holdsMergeTurn: boolean) =>
+        yieldWithoutRunner && holdsMergeTurn && turnGiveUps < MAX_TURN_GIVE_UPS;
+      /**
+       * Whether the run should give up the merge turn it holds because one of `checks` gets no runner,
+       * so that other PRs can merge meanwhile. A yes is counted against the PR's limit.
+       */
+      const shouldGiveUpTurn = (label: string, checks: ReadonlyArray<ReviewCiCheck>) =>
+        Effect.gen(function* () {
+          const used = turnGiveUps + 1;
+          const giveUp = yield* step(
+            `find-job-without-runner-${label}`,
+            { returns: Schema.Boolean },
+            Effect.gen(function* () {
+              if (!(yield* hasJobWithoutRunner(policy.repo, checks))) return false;
+              yield* store.entry(turnGiveUpsKey, Schema.Number).set(used);
+              return true;
+            }),
+          );
+          if (giveUp) {
+            turnGiveUps = used;
+            unusedTurnReruns = MAX_STALLED_CHECK_RETRIES;
+          }
+          return giveUp;
+        });
+
       /**
        * Waits until every check on the PR's head has reached a terminal state, so review and merge
        * never rely on CI that is still queued or running. A failing or cancelled check, a conflict,
        * or a PR that is no longer open ends the wait early for the caller to route. Only a new head
        * (`awaitRegistration`) waits for checks to register; by the merge gate none means no CI. `label` keeps
        * step names distinct per call site and poll, so a replayed run reads its own journal. When checks
-       * never finish it asks the owner, or returns `pending` if the run holds the merge turn.
+       * never finish it asks the owner, or returns `pending` if the run holds the merge turn. It also
+       * returns `pending` when the run should give up that turn over a job without a runner.
        */
       const settleChecks = (
         label: string,
@@ -1070,13 +1129,29 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             });
           let registrationPolls = 0;
           let pendingSleeps = 0;
+          let turnWaitMinutes = 0;
           for (let poll = 0; ; poll++) {
+            const mayGiveUp = canGiveUpTurn(holdsMergeTurn);
+            const waitMinutes = !mayGiveUp
+              ? CHECKS_WAIT_MINUTES
+              : turnWaitMinutes === 0
+                ? MERGE_TURN_FIRST_WAIT_MINUTES
+                : MERGE_TURN_NEXT_WAIT_MINUTES;
             const waited = yield* pullRequests.wait(
               poll === 0 ? `wait-checks-${label}` : `wait-checks-${label}-${poll}`,
               prRef,
-              { until: "checks", timeout: "90 minutes" },
+              { until: "checks", timeout: `${waitMinutes} minutes` },
             );
             if (Option.isNone(waited)) {
+              turnWaitMinutes += waitMinutes;
+              if (mayGiveUp && turnWaitMinutes < CHECKS_WAIT_MINUTES) {
+                const unfinished = yield* readHeadChecks(`read-settle-checks-${label}-${poll}`);
+                if (!(yield* shouldGiveUpTurn(`${label}-${poll}`, unfinished))) {
+                  // The time limit bounds these waits, not the poll limit.
+                  maxPolls++;
+                  continue;
+                }
+              }
               if (releaseTurn) {
                 return {
                   standing: { state: "open", checks: "pending", mergeability: "unknown", url: pr.url } as const,
@@ -1087,6 +1162,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               maxPolls = poll + CHECKS_SETTLE_POLLS;
               continue;
             }
+            turnWaitMinutes = 0;
             const standing = waited.value;
             // Version 1 journaled no check reads: it acts on the wait's standing alone.
             if (
@@ -1106,6 +1182,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               overridden,
             );
             if (assessment === "settled" || assessment === "failing") return { standing, assessment };
+            if (mayGiveUp && (yield* shouldGiveUpTurn(`${label}-${poll}`, headChecks))) {
+              return { standing, assessment: "pending" as HeadChecksAssessment };
+            }
 
             if (poll >= maxPolls) {
               if (releaseTurn) return { standing, assessment };
@@ -1154,7 +1233,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
       /**
        * Re-runs Actions jobs GitHub abandoned without a runner, which no CI fix can repair, and
-       * settles again, up to MAX_STALLED_CHECK_RETRIES times. Returns where the checks then stand;
+       * settles again, up to `maxReruns` times. Returns where the checks then stand;
        * checks that are not failing come back untouched.
        */
       const recoverAbandonedChecks = (
@@ -1162,11 +1241,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         initial: SettledChecks,
         overridden: ReadonlyArray<string> = [],
         holdsMergeTurn = false,
+        maxReruns = MAX_STALLED_CHECK_RETRIES,
       ) =>
         Effect.gen(function* () {
           let settled = initial;
           let attempts = 0;
-          for (let poll = 0; attempts < MAX_STALLED_CHECK_RETRIES && poll < CHECKS_SETTLE_POLLS; poll++) {
+          for (let poll = 0; attempts < maxReruns && poll < CHECKS_SETTLE_POLLS; poll++) {
             if (!isCiFailing(settled, overridden)) break;
             const stalled = yield* step(
               `rerun-abandoned-${label}-${poll}`,
@@ -1190,6 +1270,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               if (stalled.refused === 0) break;
               // A refusal while other jobs of the run are still going costs no attempt.
               if (stalled.pending === 0) attempts++;
+              if (canGiveUpTurn(holdsMergeTurn)) {
+                const checks = yield* readHeadChecks(`read-refused-checks-${label}-${poll}`);
+                if (yield* shouldGiveUpTurn(`refused-${label}-${poll}`, checks)) break;
+              }
               yield* sleep(`rerun-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
             }
             settled = yield* settleChecks(
@@ -1397,7 +1481,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
         // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
         let headChecks = yield* settleChecks(`${round}`, true);
-        if (settleGates) headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks);
+        if (settleGates) {
+          const maxReruns = MAX_STALLED_CHECK_RETRIES + unusedTurnReruns;
+          unusedTurnReruns = 0;
+          headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks, [], false, maxReruns);
+        }
         const { standing, assessment: checksAssessment, mismatch } = confirmFailures
           ? yield* confirmFailedCheck(`${round}`, headChecks)
           : { ...headChecks, mismatch: undefined };

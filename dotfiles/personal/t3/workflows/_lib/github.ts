@@ -1918,6 +1918,39 @@ export function isPendingCheck(check: ReviewCiCheck): boolean {
   return PENDING_CHECK_STATES.has(check.state.toUpperCase());
 }
 
+/** How long a queued job may go without a runner; one that is free usually takes it within seconds. */
+const RUNNER_WAIT_LIMIT_MS = 5 * 60_000;
+
+/**
+ * Whether an Actions job behind one of `checks` has been queued without a runner for about 5 minutes.
+ * GitHub dates a re-run job from its re-run. Best effort: a failed lookup counts as no such job.
+ */
+export function hasJobWithoutRunner(
+  repo: string,
+  checks: ReadonlyArray<ReviewCiCheck>,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    for (const check of checks) {
+      const jobId = extractGitHubActionsJobId(check.link);
+      if (!jobId || check.state.toUpperCase() !== "QUEUED") continue;
+      const res = yield* runGh(["api", `repos/${repo}/actions/jobs/${jobId}`], { allowFailure: true });
+      if (res.exitCode !== 0) continue;
+      try {
+        const job = JSON.parse(res.stdout) as {
+          readonly status?: string;
+          readonly runner_name?: string | null;
+          readonly created_at?: string;
+        };
+        const queuedMs = Date.now() - Date.parse(job.created_at ?? "");
+        if (job.status === "queued" && !job.runner_name && queuedMs >= RUNNER_WAIT_LIMIT_MS) return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  });
+}
+
 /** Whether a check ended in a state that blocks merging: it failed or was cancelled. */
 export function isFailedCheck(check: ReviewCiCheck): boolean {
   return check.bucket === "fail" || check.bucket === "cancel";
