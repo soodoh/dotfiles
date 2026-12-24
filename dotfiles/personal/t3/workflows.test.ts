@@ -3902,7 +3902,7 @@ describe("t3 workflows retro cadence & cooldowns", () => {
   });
 });
 
-describe("t3 workflows arch-review change signals & serialization", () => {
+describe("t3 workflows arch-review change signals", () => {
   it("filters product source files and parses git numstat while excluding Renovate and recorded SHAs", () => {
     assert.equal(isProductSourceFile("src/orders/intake.ts"), true);
     assert.equal(isProductSourceFile("apps/web/components/BudgetChart.tsx"), true);
@@ -5669,6 +5669,8 @@ interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
   prs?: Record<string, FakeGhPrState>;
+  /** `gh issue list` returns the newest issue first, as real `gh` does. */
+  listNewestFirst?: boolean;
   staleListLabels?: Record<string, string[]>;
   staleListStates?: Record<string, string>;
   graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string }>;
@@ -5858,6 +5860,7 @@ if (args[0] === "issue" && args[1] === "list") {
     })
     .filter((iss) => stateFilter === "ALL" || iss.state === stateFilter)
     .filter((iss) => !labelFilter || iss.labels.includes(labelFilter))
+    .sort((a, b) => (state.listNewestFirst ? b.number - a.number : 0))
     .map(toRawIssue);
   save();
   process.stdout.write(JSON.stringify(list));
@@ -11917,17 +11920,48 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    it("holds a ticket without a comment while an open PR's files cannot be read", async () => {
+    it("holds a ticket while an open PR's files cannot be read, and says so", async () => {
       await withFakeWorkflowHarness(
         gh([ticket(80, ["src/a.ts"]), ticket(81)], [openPr(600, 70, "unreadable")]),
         {},
         async (ctx) => {
           await poll(ctx);
           assert.deepEqual(takeStarted(ctx), [81]);
-          assert.deepEqual(holdComments(ctx.readGh(), 80), []);
+          assert.match(holdComments(ctx.readGh(), 80)[0]!.body, /PR #600, whose files could not be read/);
         },
       );
     });
+
+    it("is not held by a run whose ticket was closed", async () => {
+      await withFakeWorkflowHarness(
+        gh([ticket(70, ["src/a.ts"], { state: "CLOSED" }), ticket(80, ["src/a.ts"])]),
+        { existingRuns: [implementRun(70, { status: "paused" })] },
+        async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), [80]);
+        },
+      );
+    });
+
+    for (const name of ["dispatcher", "sweep", "pr-lifecycle's post-merge step"]) {
+      it(`starts the older of two overlapping tickets from ${name}, though GitHub lists the newer first`, async () => {
+        await withFakeWorkflowHarness(
+          { ...gh([ticket(80, ["src/a.ts"]), ticket(81, ["src/a.ts"])]), listNewestFirst: true },
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAgentTry: () => ({
+              outcome: "done",
+              thread: { threadId: "t-review" },
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            }),
+          },
+          async (ctx) => {
+            await pathsOverIssues[name]!(ctx);
+            assert.deepEqual(takeStarted(ctx), [80]);
+          },
+        );
+      });
+    }
   });
 
   describe("merging onto a base the checks never ran against", () => {

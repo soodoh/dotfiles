@@ -32,7 +32,7 @@ export function isActiveStatus(status: T3WorkflowTypes.RunSummary["status"]): bo
   return status === "running" || status === "waiting" || status === "paused";
 }
 
-/** Skips by `implement` and `to-tickets` that end without the issue itself changing. */
+/** Skips by `implement` and `to-tickets` that only mean the issue has to wait for other work. */
 const WAITING_SKIP = /is blocked by #|is held by its milestone gate|is held by file overlap/;
 
 /**

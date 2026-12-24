@@ -74,7 +74,9 @@ function createHolderFinder(policy: RepoPolicy) {
         const ticket = parseIssueNumberFromRunKey(run.key, "implement", policy.repo);
         if (ticket === null || ticket === issue.number || plannedByTicket.has(ticket)) continue;
         const running = yield* tryViewIssue(policy.repo, ticket);
-        plannedByTicket.set(ticket, running && extractPlannedFiles(running.body));
+        // Closing a ticket does not end its run, which can stay paused or wait on the owner for days.
+        const files = running?.state === "OPEN" ? extractPlannedFiles(running.body) : [];
+        plannedByTicket.set(ticket, running && files);
       }
       if (!openPrs) {
         const loaded = [];
@@ -101,6 +103,16 @@ function createHolderFinder(policy: RepoPolicy) {
       }
       return holders;
     });
+}
+
+/**
+ * GitHub lists the newest issue first. Going through tickets in this order instead keeps newer ones
+ * from taking the place of an older one that was held, over and over.
+ */
+export function oldestFirst<T extends { readonly number: number }>(
+  issues: ReadonlyArray<T>,
+): ReadonlyArray<T> {
+  return [...issues].sort((a, b) => a.number - b.number);
 }
 
 /**
@@ -142,7 +154,7 @@ export function holdOverlappingRun(
 }
 
 // A ticket has at most one hold comment. It is edited when what holds the ticket changes, and the
-// store remembers its text, so a poll that finds no change asks GitHub nothing.
+// store remembers its text, so a poll that finds no change neither reads nor writes comments.
 
 function holdComment(policy: RepoPolicy, issueNumber: number) {
   return T3.store.entry(
@@ -151,13 +163,15 @@ function holdComment(policy: RepoPolicy, issueNumber: number) {
   );
 }
 
-function formatHolders(holders: ReadonlyArray<Holder & { readonly files: ReadonlyArray<string> }>): string {
+function formatHolders(holders: ReadonlyArray<Holder>): string {
   const lines = holders.map(({ kind, number, files }) => {
+    const name = kind === "PR" ? `PR #${number}` : `#${number}`;
+    if (!files) return `- ${name}, whose files could not be read`;
     const shown = files.slice(0, MAX_FILES_SHOWN).map((file) => `\`${file}\``).join(", ");
     const more = files.length > MAX_FILES_SHOWN ? ` and ${files.length - MAX_FILES_SHOWN} more` : "";
-    return `- ${kind === "PR" ? `PR #${number}, which changes` : `#${number}, which is running and plans to change`} ${shown}${more}`;
+    return `- ${name}, which ${kind === "PR" ? "changes" : "is running and plans to change"} ${shown}${more}`;
   });
-  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket plans to change files that other work in progress touches. It waits for:
+  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket must not run next to work in progress on the same files. It waits for:
 
 ${lines.join("\n")}
 
@@ -171,10 +185,8 @@ function showHolders(
   holders: ReadonlyArray<Holder>,
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
-    // Files that could not be read are usually readable on the next poll, so they are not announced.
-    const known = holders.flatMap(({ files, ...holder }) => (files ? [{ ...holder, files }] : []));
-    if (known.length === 0) return;
-    const body = formatHolders(known);
+    if (holders.length === 0) return;
+    const body = formatHolders(holders);
     const entry = holdComment(policy, issueNumber);
     const saved = yield* entry.get;
     if (Option.isSome(saved) && saved.value.body === body) return;

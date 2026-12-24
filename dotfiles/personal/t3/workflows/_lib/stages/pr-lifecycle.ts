@@ -121,7 +121,7 @@ import {
   type ProviderRouteId,
 } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
-import { createStartCheck } from "../start-check.ts";
+import { createStartCheck, oldestFirst } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -2719,7 +2719,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               );
               const gates = readyIssues.length > 0 ? yield* loadDispatchGates(policy) : undefined;
               const unblockCandidates: GhIssueSummary[] = [];
-              for (const candidate of readyIssues) {
+              for (const candidate of oldestFirst(readyIssues)) {
                 if (candidate.state !== "OPEN") continue;
                 // Specs go to `to-tickets`, which isn't milestone-gated.
                 if (
