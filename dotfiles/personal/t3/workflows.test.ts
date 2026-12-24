@@ -4215,8 +4215,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 20);
-      assert.equal(mod.default.length, 20);
+      assert.equal(registered.length, 21);
+      assert.equal(mod.default.length, 21);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4224,6 +4224,7 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4244,8 +4245,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 20);
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 21);
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -5673,6 +5674,15 @@ interface FakeGhState {
   actionsJobs?: Record<string, { status: string; runner_name: string | null; created_at: string } | null>;
   /** Workflow runs `gh run rerun` was called on. */
   rerunRuns?: string[];
+  /** Check runs by id, as GitHub's REST API returns them; a null or missing one's lookup fails. */
+  checkRuns?: Record<
+    string,
+    { status: string; conclusion: string | null; completed_at: string | null; head_sha: string } | null
+  >;
+  /** Jobs `gh run rerun --job` re-ran. */
+  rerunJobs?: string[];
+  /** How many more `gh run rerun --job` calls GitHub refuses, as it does while the run is still going. */
+  refuseJobReruns?: number;
   /** Changes a PR picks up as GitHub refuses its merge, like a push landing mid-merge. */
   changeOnRefusedMerge?: Record<string, { state?: string; headRefOid?: string; mergeable?: string }>;
   /** Checks that show up as GitHub refuses a PR's merge, like a job queued or failing after review. */
@@ -6031,6 +6041,18 @@ if (args[0] === "pr" && args[1] === "checks") {
   process.exit(0);
 }
 
+if (args[0] === "run" && args[1] === "rerun" && args.includes("--job")) {
+  if ((state.refuseJobReruns || 0) > 0) {
+    state.refuseJobReruns -= 1;
+    save();
+    process.stderr.write("cannot be rerun; This workflow is already running\\n");
+    process.exit(1);
+  }
+  state.rerunJobs = [...(state.rerunJobs || []), getFlagValues("--job")[0]];
+  save();
+  process.exit(0);
+}
+
 if (args[0] === "run" && args[1] === "rerun") {
   if (Object.values(state.prChecks || {}).flat().some((c) => c.bucket === "pending")) {
     save();
@@ -6045,6 +6067,17 @@ if (args[0] === "run" && args[1] === "rerun") {
     }
   }
   save();
+  process.exit(0);
+}
+
+if (args[0] === "api" && (args[1] || "").includes("/check-runs/")) {
+  save();
+  const checkRun = (state.checkRuns || {})[args[1].split("/").pop()];
+  if (!checkRun) {
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(checkRun));
   process.exit(0);
 }
 
@@ -10166,6 +10199,222 @@ describe("t3 workflows PR review convergence and budgets", () => {
         );
       });
     }
+
+    describe("a check GitHub leaves unfinished after it has a conclusion", () => {
+      /**
+       * Runs PR #650 while its `Vendored Skills` job ends after a minute. GitHub then leaves the first
+       * `stuckAttempts` attempts unfinished; a re-run is a new attempt with a new job id.
+       */
+      const drive = async (scenario: {
+        readonly version?: 11;
+        /** T3's wait lasts until a required check ends, and returns at once over any other. */
+        readonly required?: boolean;
+        readonly stuckAttempts?: number;
+        /** What GitHub reports for an unfinished job; a null lookup fails. */
+        readonly unfinished?: { readonly status: string; readonly conclusion: string | null } | null;
+        /** Minutes until a job that is still running ends. */
+        readonly jobMinutes?: number;
+        readonly refuseJobReruns?: number;
+        /** The job only runs on the head a base update makes, inside the merge turn. */
+        readonly onUpdatedHead?: boolean;
+        /** T3 reads the checks as failing while the job is unfinished. */
+        readonly readsFailing?: boolean;
+        readonly answer?: string;
+      }) => {
+        const asks: string[] = [];
+        const waits: string[] = [];
+        const jobMinutes = scenario.jobMinutes ?? 1;
+        const unfinished =
+          scenario.unfinished === undefined
+            ? { status: "in_progress", conclusion: "success" }
+            : scenario.unfinished;
+        let now = 0;
+        let reruns = 0;
+        let attemptSince = 0;
+        let firstHead = "";
+        let repo!: ReturnType<typeof prRepo>;
+        let outcome = "";
+        let merged = false;
+        let rerunJobs: ReadonlyArray<string> = [];
+        const rerunAfterMinutes: number[] = [];
+        let checkRunLookups = 0;
+        const passes = () =>
+          reruns >= (scenario.stuckAttempts ?? 1) && now - attemptSince >= jobMinutes;
+        /** Brings GitHub up to the simulated time. */
+        const refresh = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+          const state = readGh();
+          const head = state.prs!["650"]!.headRefOid;
+          if (scenario.onUpdatedHead && head === firstHead) return;
+          if ((state.rerunJobs?.length ?? 0) > reruns) {
+            rerunAfterMinutes.push(now - attemptSince - jobMinutes);
+            reruns = state.rerunJobs!.length;
+            attemptSince = now;
+          }
+          const id = 88 + reruns;
+          state.prChecks = {
+            "650": [
+              pass("Lint"),
+              passes()
+                ? job("Vendored Skills", id, "SUCCESS", "pass")
+                : job("Vendored Skills", id, "IN_PROGRESS", "pending"),
+            ],
+          };
+          const ended = now - attemptSince - jobMinutes;
+          state.checkRuns = {
+            [id]: unfinished && {
+              status: unfinished.status,
+              conclusion: ended >= 0 ? unfinished.conclusion : null,
+              completed_at:
+                ended >= 0 && unfinished.conclusion ? new Date(Date.now() - ended * 60_000).toISOString() : null,
+              head_sha: head,
+            },
+          };
+          writeGh(state);
+        };
+        const spend = (duration: string) => {
+          const [amount, unit] = duration.split(" ");
+          now += unit!.startsWith("second") ? Number(amount) / 60 : Number(amount);
+          assert.ok(now < 1000, "unbounded wait");
+        };
+
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), prChecks: { "650": [pass("Lint")] }, refuseJobReruns: scenario.refuseJobReruns },
+          {
+            onPrWait: (readGh, writeGh, timeout) => {
+              waits.push(timeout);
+              refresh(readGh, writeGh);
+              const waiting = () => readGh().prChecks!["650"]!.some((c) => c.bucket === "pending");
+              if (scenario.required && waiting()) {
+                spend(timeout);
+                refresh(readGh, writeGh);
+                if (waiting()) return null;
+              }
+              const checks = scenario.readsFailing && waiting() ? "failing" : "passing";
+              return { state: "open", checks, mergeability: "mergeable" };
+            },
+            onSleep: (_name, readGh, writeGh, _setUsage, _store, duration) => {
+              spend(duration);
+              refresh(readGh, writeGh);
+            },
+            onAgentTry: (name) => {
+              if (scenario.onUpdatedHead) repo.advanceMain("src/ledger.ts");
+              return {
+                outcome: "done",
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            },
+            onAsk: (name) => {
+              asks.push(name);
+              assert.ok(asks.length <= 2, "repeated asks");
+              return scenario.answer ? { _tag: "Some", value: { choice: scenario.answer } } : { _tag: "None" };
+            },
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            repo = prRepo(readGh, writeGh);
+            firstHead = repo.publishPrHead();
+            firstHead = readGh().prs!["650"]!.headRefOid;
+            const result = await runWorkflow(
+              registerPrLifecycleWorkflow({}, scenario.version),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-1",
+            );
+            outcome = result.outcome === "completed" ? "completed" : result.reason;
+            merged = readGh().prs!["650"]!.state === "MERGED";
+            rerunJobs = readGh().rerunJobs ?? [];
+            checkRunLookups = readGh().calls.filter((c) => c.args[1]?.includes("/check-runs/")).length;
+          },
+        );
+        return { outcome, merged, asks, waits, rerunJobs, rerunAfterMinutes, checkRunLookups };
+      };
+
+      for (const required of [false, true]) {
+        it(`re-runs it after about 5 minutes and goes on once it passes (${required ? "required" : "optional"} check)`, async () => {
+          const run = await drive({ required });
+          assert.equal(run.outcome, "completed");
+          assert.equal(run.merged, true);
+          assert.deepEqual(run.asks, []);
+          assert.deepEqual(run.rerunJobs, ["88"]);
+          const [stuckFor] = run.rerunAfterMinutes;
+          assert.ok(stuckFor! >= 5 && stuckFor! <= 8, `re-run after ${stuckFor} minutes`);
+        });
+      }
+
+      it("re-runs it when the checks read as failing with no failed check", async () => {
+        const run = await drive({ readsFailing: true });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.asks, []);
+        assert.deepEqual(run.rerunJobs, ["88"]);
+      });
+
+      it("gives the checks the whole wait again after the owner answers retry", async () => {
+        // Longer than one wait of 90 minutes, shorter than two.
+        const run = await drive({
+          required: true,
+          jobMinutes: 150,
+          unfinished: { status: "in_progress", conclusion: null },
+          stuckAttempts: 0,
+          answer: "retry",
+        });
+        assert.equal(run.outcome, "completed");
+        assert.equal(run.asks.length, 1);
+      });
+
+      it("re-runs it on the updated branch too, inside the merge turn", async () => {
+        const run = await drive({ required: true, onUpdatedHead: true });
+        assert.equal(run.outcome, "completed");
+        assert.equal(run.merged, true);
+        assert.deepEqual(run.asks, []);
+        assert.deepEqual(run.rerunJobs, ["88"]);
+      });
+
+      for (const status of ["in_progress", "queued"]) {
+        it(`never re-runs a check that is ${status} with no conclusion`, async () => {
+          for (const required of [false, true]) {
+            const run = await drive({ required, jobMinutes: 500, unfinished: { status, conclusion: null } });
+            assert.deepEqual(run.rerunJobs, []);
+            assert.equal(run.asks.length, 1);
+            assert.equal(run.merged, false);
+          }
+        });
+      }
+
+      it("re-runs it at most twice per head, then waits and asks as before", async () => {
+        for (const required of [false, true]) {
+          const run = await drive({ required, stuckAttempts: 99 });
+          assert.deepEqual(run.rerunJobs, ["88", "89"]);
+          assert.equal(run.asks.length, 1);
+          assert.match(run.asks[0]!, /^escalate-checks-1-/);
+          assert.equal(run.merged, false);
+        }
+      });
+
+      it("tries again when GitHub refuses the re-run, without counting that one", async () => {
+        const run = await drive({ stuckAttempts: 2, refuseJobReruns: 3 });
+        assert.equal(run.outcome, "completed");
+        assert.deepEqual(run.asks, []);
+        assert.deepEqual(run.rerunJobs, ["88", "89"]);
+      });
+
+      it("re-runs nothing when the lookup fails", async () => {
+        for (const required of [false, true]) {
+          const run = await drive({ required, unfinished: null });
+          assert.ok(run.checkRunLookups > 0);
+          assert.deepEqual(run.rerunJobs, []);
+          assert.equal(run.asks.length, 1);
+        }
+      });
+
+      it("leaves a run journaled on version 11 waiting and asking", async () => {
+        for (const required of [false, true]) {
+          const run = await drive({ version: 11, required });
+          assert.equal(run.checkRunLookups, 0);
+          assert.deepEqual(run.rerunJobs, []);
+          assert.equal(run.asks.length, 1);
+          assert.ok(run.waits.every((timeout) => timeout === "90 minutes"), run.waits.join());
+        }
+      });
+    });
 
     it("names a cancelled check in the CI fix brief", async () => {
       let fixBrief = "";
