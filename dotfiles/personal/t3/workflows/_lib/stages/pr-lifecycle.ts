@@ -24,10 +24,12 @@ import {
   CoveredNewIssuesSchema,
   deliverFollowUps,
   FollowUpsSchema,
+  formatRecordedNewIssues,
   isAwaitingFollowUps,
   listRecordedNewIssues,
   NewIssuesSchema,
   type OutOfScopeFindings,
+  RevisedNewIssuesSchema,
   saveFollowUps,
 } from "../follow-ups.ts";
 import {
@@ -69,6 +71,7 @@ import {
   parentSpecDirFor,
   prepareReviewWorktree,
   pushAndCreatePr,
+  recordedIssuesFileFor,
   rerunAbandonedChecks,
   type ReviewCiCheck,
   type ReviewParentSpecs,
@@ -430,6 +433,24 @@ function writeParentSpecsForReview(
 }
 
 /**
+ * Writes the defects recorded for the PR, with their bodies, beside the review worktree: they are too
+ * long to inline. Yields the file, or `undefined` when none are recorded.
+ */
+function writeRecordedNewIssuesForReview(
+  policy: RepoPolicy,
+  prNumber: number,
+  worktreePath: string,
+): T3WorkflowTypes.Effect<string | undefined> {
+  return Effect.gen(function* () {
+    const recorded = yield* formatRecordedNewIssues(policy, prNumber);
+    if (recorded === null) return undefined;
+    const file = recordedIssuesFileFor(worktreePath);
+    yield* Effect.sync(() => fs.writeFileSync(file, recorded));
+    return file;
+  });
+}
+
+/**
  * Version 2 waits for every head check to settle before review and before merge. Version 3 also
  * reads the checks in the step that merges, and asks before merging over a failed one. Version 4
  * starts a CI fix only once a check is listed as failed. Version 5 merges one PR per repo at a
@@ -552,6 +573,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     newIssues: Schema.optional(NewIssuesSchema()),
     /** Recorded new issues that another open issue covers, which are then not filed. */
     coveredNewIssues: Schema.optional(CoveredNewIssuesSchema()),
+    /** Recorded new issues the PR has since fixed: dropped, or rewritten when a `body` is given. */
+    revisedNewIssues: Schema.optional(RevisedNewIssuesSchema()),
   });
 
   const DispositionStatusSchema = Schema.Literals(["fixed", "disputed", "out_of_scope"]);
@@ -609,6 +632,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         gaps: Schema.Array(Schema.String),
       }),
     ),
+    recordedIssuesFile: Schema.optional(Schema.String),
   });
 
   const ReviewCiCheckSchema = Schema.Struct({
@@ -877,7 +901,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           // An issue this PR closes covers nothing: it closes at merge, taking the defect with it.
           const ownIssues = extractWorkflowPrIssueNumbers(pr);
           const coveredNewIssues = found.coveredNewIssues?.filter((c) => !ownIssues.includes(c.issueNumber));
-          if (!found.followUps?.length && !found.newIssues?.length && !coveredNewIssues?.length) return;
+          const { followUps, newIssues, revisedNewIssues } = found;
+          if (![followUps, newIssues, coveredNewIssues, revisedNewIssues].some((list) => list?.length)) return;
           yield* step(
             `save-follow-ups-${source}`,
             { returns: Schema.Void },
@@ -1928,7 +1953,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                         linkedNumbers,
                         worktree.worktreePath,
                       );
-                      return { ...worktree, parentSpecs };
+                      // An external author's review is not asked about them.
+                      const recordedIssuesFile =
+                        trustedAuthor || renovateAuthor
+                          ? yield* writeRecordedNewIssuesForReview(policy, pr.number, worktree.worktreePath)
+                          : undefined;
+                      return { ...worktree, parentSpecs, recordedIssuesFile };
                     }),
                   );
 
@@ -1962,6 +1992,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                         history: { reviewNumber, ledger: ledgerBefore },
                         ciChecks,
                         recordedNewIssues,
+                        recordedIssuesFile: reviewWorktree.recordedIssuesFile,
                         parentSpecs: reviewWorktree.parentSpecs,
                       },
                     ),

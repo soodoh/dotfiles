@@ -2859,6 +2859,11 @@ export function parentSpecDirFor(worktreePath: string): string {
   return `${path.resolve(worktreePath)}-parent-specs`;
 }
 
+/** Sibling of a review worktree that holds the defects recorded for the PR, with their bodies. */
+export function recordedIssuesFileFor(worktreePath: string): string {
+  return `${path.resolve(worktreePath)}-recorded-issues.md`;
+}
+
 /**
  * Copies the review rubric (code-review skill, repo standards docs and `reviewRubricPaths`,
  * review-diff script) from the base branch into `rubricDir`, so a PR cannot rewrite the rules it
@@ -2977,6 +2982,7 @@ export function cleanupReviewWorktree(
       fs.rmSync(resolvedTarget, { recursive: true, force: true });
       fs.rmSync(baseRubricDirFor(resolvedTarget), { recursive: true, force: true });
       fs.rmSync(parentSpecDirFor(resolvedTarget), { recursive: true, force: true });
+      fs.rmSync(recordedIssuesFileFor(resolvedTarget), { force: true });
     });
     yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
   });

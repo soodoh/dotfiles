@@ -4,7 +4,8 @@
  * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
  *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
  * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue. A review
- *   drops one that another open issue has come to cover since it was reported.
+ *   drops one that another open issue has come to cover since it was reported, or that the PR has
+ *   since fixed, and rewrites the body of one the PR has fixed in part.
  */
 import { isTrustedOperator, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
 import {
@@ -36,12 +37,19 @@ export interface CoveredNewIssue {
   readonly issueNumber: number;
 }
 
+/** A recorded new issue the PR has since fixed: in part with a `body`, which replaces the recorded one. */
+export interface RevisedNewIssue {
+  readonly title: string;
+  readonly body?: string;
+}
+
 /** The optional output fields of a stage that works on a PR. */
 export interface OutOfScopeFindings {
   readonly followUps?: ReadonlyArray<FollowUp>;
   readonly newIssues?: ReadonlyArray<NewIssue>;
-  /** Only reviews return these. */
+  /** Only reviews return these two. */
   readonly coveredNewIssues?: ReadonlyArray<CoveredNewIssue>;
+  readonly revisedNewIssues?: ReadonlyArray<RevisedNewIssue>;
 }
 
 export type FollowUpStage = "implement" | "fix" | "review";
@@ -85,6 +93,11 @@ export function NewIssuesSchema() {
 /** The optional `coveredNewIssues` field of a review's structured output. */
 export function CoveredNewIssuesSchema() {
   return Schema.Array(Schema.Struct({ title: Schema.String, issueNumber: Schema.Number }));
+}
+
+/** The optional `revisedNewIssues` field of a review's structured output. */
+export function RevisedNewIssuesSchema() {
+  return Schema.Array(Schema.Struct({ title: Schema.String, body: Schema.optional(Schema.String) }));
 }
 
 function PendingFollowUpsSchema() {
@@ -207,8 +220,29 @@ function findCoveredNewIssues(
 }
 
 /**
- * Adds what an agent reported to what waits for this PR to merge, and drops the recorded new issues
- * it found covered. Must be called inside a `step`.
+ * The recorded new issues with a review's revisions: one returned without a `body` is left out, and
+ * a `body` replaces the recorded one. The title stays, because `newIssueMarker` and the duplicate
+ * checks find the defect by it. A blank `body` changes nothing, so it cannot lose a defect.
+ */
+function reviseNewIssues(
+  recorded: ReadonlyArray<PendingNewIssue>,
+  revised: ReadonlyArray<RevisedNewIssue>,
+): { readonly kept: PendingNewIssue[]; readonly fixed: ReadonlyArray<PendingNewIssue> } {
+  const kept = [...recorded];
+  const fixed: PendingNewIssue[] = [];
+  for (const { title, body } of revised) {
+    const defect = findTicketWithSameTitle(title, kept);
+    if (!defect) continue;
+    const index = kept.indexOf(defect);
+    if (body === undefined) fixed.push(...kept.splice(index, 1));
+    else if (body.trim()) kept[index] = { ...defect, body: body.trim() };
+  }
+  return { kept, fixed };
+}
+
+/**
+ * Adds what an agent reported to what waits for this PR to merge, and drops or rewrites the recorded
+ * new issues it found covered or fixed. Must be called inside a `step`.
  */
 export function saveFollowUps(
   policy: RepoPolicy,
@@ -231,18 +265,22 @@ export function saveFollowUps(
     }
     const recorded = Option.isSome(saved) ? (saved.value.newIssues ?? []) : [];
     const covered = yield* findCoveredNewIssues(policy, recorded, found.coveredNewIssues ?? []);
-    const newIssues = recorded.filter((i) => !covered.includes(i));
+    const { kept: newIssues, fixed } = reviseNewIssues(
+      recorded.filter((i) => !covered.includes(i)),
+      found.revisedNewIssues ?? [],
+    );
+    const dropped = [...covered, ...fixed];
     for (const { title: rawTitle, body: rawBody } of found.newIssues ?? []) {
       const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, MAX_NEW_ISSUE_TITLE_CHARS);
       const body = rawBody.trim();
       if (!normalizeTicketTitle(title) || !body) continue;
       // Another stage, or a retried step, can report the same defect again.
-      if (findTicketWithSameTitle(title, [...covered, ...newIssues])) continue;
+      if (findTicketWithSameTitle(title, [...dropped, ...newIssues])) continue;
       if (newIssues.filter((i) => i.stage === stage).length >= MAX_NEW_ISSUES_PER_STAGE) break;
       newIssues.push({ title, body, stage });
     }
     if (notes.length === 0 && newIssues.length === 0) {
-      if (covered.length > 0) yield* entry.delete;
+      if (dropped.length > 0) yield* entry.delete;
       return;
     }
     yield* entry.set({ prNumber, notes, newIssues, failedDeliveries: 0, closed: false });
@@ -260,6 +298,25 @@ export function listRecordedNewIssues(
   return Effect.gen(function* () {
     const saved = yield* pendingEntry(policy, prNumber).get;
     return Option.isSome(saved) ? (saved.value.newIssues ?? []).map((i) => i.title) : [];
+  });
+}
+
+/**
+ * The recorded new issues with their bodies, as one document for a review to check them against the
+ * PR head, or `null` when none are recorded. Must be called inside a `step`.
+ */
+export function formatRecordedNewIssues(
+  policy: RepoPolicy,
+  prNumber: number,
+): T3WorkflowTypes.Effect<string | null> {
+  return Effect.gen(function* () {
+    const saved = yield* pendingEntry(policy, prNumber).get;
+    const recorded = Option.isSome(saved) ? (saved.value.newIssues ?? []) : [];
+    if (recorded.length === 0) return null;
+    const sections = recorded.map(
+      ({ title, body }) => `## ${title}\n\n${truncate(body, MAX_NEW_ISSUE_BODY_CHARS)}`,
+    );
+    return `# Defects recorded for PR #${prNumber}\n\n${sections.join("\n\n")}\n`;
   });
 }
 
