@@ -20,6 +20,7 @@ import {
   REVIEW_LIMIT,
 } from "../config.ts";
 import {
+  CoveredNewIssuesSchema,
   deliverFollowUps,
   FollowUpsSchema,
   isAwaitingFollowUps,
@@ -39,6 +40,7 @@ import {
   commentOnIssue,
   editIssueLabels,
   extractClosingIssueNumbers,
+  extractWorkflowPrIssueNumbers,
   extractReferencedNumbers,
   failedCheckNames,
   findMergeBlocker,
@@ -87,15 +89,16 @@ import {
   formatLinkedIssueContext,
   formatOwnerPrComments,
   formatParentSpec,
+  issueViewCommand,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
-  advisoryFindings,
   blockingFindings,
   cachedReviewFor,
   decideReviewBudget,
   deriveReviewVerdict,
   EMPTY_FIX_BUDGET,
+  formatAdvisorySection,
   formatFinding,
   formatLedger,
   formatReviewComment,
@@ -287,7 +290,8 @@ export function loadLinkedIssuesForReview(
             (num) => num !== pr.number && !linkedNumbers.includes(num),
           )
         : [];
-    let referencedIssues = 0;
+    // Appended last: an oversized brief is cut from its end, and the short lists below must outlive these.
+    const referencedChunks: string[] = [];
     const unmerged: string[] = [];
     const untrusted: number[] = [];
     const notLoaded = [
@@ -306,9 +310,8 @@ export function loadLinkedIssuesForReview(
         unmerged.push(`- #${found.number}${title} (${found.state})`);
       } else if (!isTrustedIssueAuthor(found, policy)) {
         untrusted.push(num);
-      } else if (referencedIssues < MAX_ISSUES_PER_KIND) {
-        referencedIssues += 1;
-        chunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
+      } else if (referencedChunks.length < MAX_ISSUES_PER_KIND) {
+        referencedChunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
       } else {
         notLoaded.push(num);
       }
@@ -316,13 +319,13 @@ export function loadLinkedIssuesForReview(
     if (unmerged.length > 0) chunks.push(`#### Unmerged dependencies\n${unmerged.join("\n")}`);
     if (notLoaded.length > 0) {
       chunks.push(
-        `Linked but not loaded (lookup failed or over the limit; \`gh issue view <N> -R ${policy.repo} --comments\` reads one): ${listNumbers(notLoaded)}`,
+        `Linked but not loaded (lookup failed or over the limit; \`${issueViewCommand(policy, "<N>")}\` reads one): ${listNumbers(notLoaded)}`,
       );
     }
     if (untrusted.length > 0) {
       chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
-    return { context: chunks.join("\n\n"), labels: [...labelSet] };
+    return { context: [...chunks, ...referencedChunks].join("\n\n"), labels: [...labelSet] };
   });
 }
 
@@ -334,7 +337,14 @@ export const MAX_STALLED_CHECK_RETRIES = 2;
 /** Extra rounds per run for checks that start between the settle gate and the merge. */
 const MAX_PENDING_MERGE_ROUNDS = 2;
 /** Automatic branch updates per PR when its base moved; beyond them the owner is asked. */
-const MAX_BASE_UPDATES = 3;
+const MAX_BASE_UPDATES = 10;
+const MAX_BASE_UPDATES_BEFORE_V9 = 3;
+/**
+ * Conflict fixes per PR. Other PRs merging first cause conflicts, so a high count says the repo is
+ * busy, not that this PR is bad: the cap only stops a PR that never gets through. A fix that fails
+ * asks the owner at once.
+ */
+const MAX_CONFLICT_FIXES = 8;
 
 type MergeResult =
   | { readonly outcome: "merged" }
@@ -403,11 +413,14 @@ function writeParentSpecsForReview(
  * against. Version 6 keeps its turn to merge while those checks run, so no other PR merges in between
  * and makes them stale again. Version 7 retries an agent whose turn was cut short. Version 8
  * also merges in that turn when the base changed lines next to the PR's own, instead of reviewing the
- * PR again. Earlier versions stay registered until their runs finish: T3 replays a run from the top,
- * so a check read its journal never recorded would run live, and could start a fix agent ahead of
- * the owner's recorded answer.
+ * PR again. Version 9 allows more branch updates and conflict fixes before it asks the owner, and asks
+ * where earlier versions stopped with the PR still open: a failed fix, a blocked push, checks that never
+ * finish, or too many rounds. Version 10 gives a conflict fix the linked issue, the owner's PR
+ * comments, and the open advisory findings, and has it follow rules the merge brings in. Earlier versions stay registered until their runs finish: T3 replays a
+ * run from the top, so a check read its journal never recorded would run live, and could start a fix
+ * agent ahead of the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 = 8) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 = 10) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
@@ -415,6 +428,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const holdMergeTurn = version >= 6;
   const retryInterrupted = version >= 7;
   const acceptCleanMerges = version >= 8;
+  const askBeforeStopping = version >= 9;
+  const briefConflictFixes = version >= 10;
+  const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
+  const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
     workflow,
     step,
@@ -502,6 +519,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
     followUps: Schema.optional(FollowUpsSchema()),
     /** Existing defects no ticket covers, filed as issues when the PR merges. */
     newIssues: Schema.optional(NewIssuesSchema()),
+    /** Recorded new issues that another open issue covers, which are then not filed. */
+    coveredNewIssues: Schema.optional(CoveredNewIssuesSchema()),
   });
 
   const DispositionStatusSchema = Schema.Literals(["fixed", "disputed", "out_of_scope"]);
@@ -690,8 +709,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       const trustedAuthor = isTrustedPrAuthor(pr, policy);
       const renovateAuthor = isRenovateBot(pr.author);
       // Trusted authors and same-repo Renovate PRs get agent fix rounds; everyone else gets none.
-      const budgets = agentFixBudgets(pr, policy);
       const canAutoFix = trustedAuthor || canAutoFixRenovatePr(pr);
+      const budgets = { ...agentFixBudgets(pr, policy), conflictAttempts: canAutoFix ? conflictAttempts : 0 };
 
       if (!trustedAuthor && !renovateAuthor) {
         const externalDecision = yield* ask("approve-external-pr", {
@@ -816,11 +835,14 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       ) =>
         Effect.gen(function* () {
           if (!trustedAuthor && !renovateAuthor) return;
-          if (!found.followUps?.length && !found.newIssues?.length) return;
+          // An issue this PR closes covers nothing: it closes at merge, taking the defect with it.
+          const ownIssues = extractWorkflowPrIssueNumbers(pr);
+          const coveredNewIssues = found.coveredNewIssues?.filter((c) => !ownIssues.includes(c.issueNumber));
+          if (!found.followUps?.length && !found.newIssues?.length && !coveredNewIssues?.length) return;
           yield* step(
             `save-follow-ups-${source}`,
             { returns: Schema.Void },
-            saveFollowUps(policy, pr.number, stage, found),
+            saveFollowUps(policy, pr.number, stage, { ...found, coveredNewIssues }),
           );
         });
 
@@ -872,6 +894,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           );
         });
 
+      const loadReviewLedger = (name: string) =>
+        step(
+          name,
+          { returns: Schema.NullOr(ReviewLedgerSchema) },
+          Effect.gen(function* () {
+            const saved = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
+            return Option.isSome(saved) ? saved.value : null;
+          }),
+        );
+
       const loadRecordedNewIssues = (source: string) =>
         step(
           `load-recorded-new-issues-${source}`,
@@ -916,7 +948,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       let maxTotalLoops =
         DEFAULT_BUDGETS.ciFixAttempts +
         DEFAULT_BUDGETS.reviewRoundsHardCap +
-        DEFAULT_BUDGETS.conflictAttempts +
+        conflictAttempts +
         1;
       const saveFixBudget = (name: string) => {
         const budget: PrFixBudget = {
@@ -930,6 +962,83 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         return step(name, { returns: Schema.Void }, store.entry(fixBudgetKey, FixBudgetSchema).set(budget));
       };
 
+      /**
+       * Asks the owner where the run would otherwise end with the PR still open: nothing starts a new
+       * run for an unchanged head, so the PR would wait unseen. Returns only when the owner wants the
+       * run to go on. Never call it while holding the merge turn. Versions before 9 stop.
+       */
+      const askInsteadOfStopping = (
+        name: string,
+        problem: string,
+        options: { readonly detail?: string; readonly retry: string; readonly again?: string },
+      ) =>
+        Effect.gen(function* () {
+          if (!askBeforeStopping) return yield* stop(problem);
+          // The PR can have been merged or closed while an agent worked or checks ran.
+          const state = yield* step(
+            `verify-open-before-${name}`,
+            { returns: Schema.String },
+            getPrState(policy.repo, payload.prNumber),
+          );
+          if (state && state !== "OPEN") return yield* stop(problem);
+          const detail = options.detail?.replace(/\s+/g, " ").trim();
+          const decision = yield* ask(name, {
+            kind: "escalate",
+            title: `PR ${policy.id}#${pr.number}: ${problem}${detail ? `: ${detail}` : ""}`.slice(0, 300),
+            choices: [
+              ...(options.again ? [{ value: "grant_round", description: options.again }] : []),
+              { value: "retry", description: options.retry },
+              { value: "hold", description: "Stop workflow and leave PR open" },
+            ],
+            data: { problem, detail: options.detail ?? "" },
+            links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+            timeout: "7 days",
+          });
+          if (Option.isNone(decision) || decision.value.choice === "hold") return yield* stop(problem);
+          maxTotalLoops++;
+          return { choice: decision.value.choice, note: decision.value.reason?.trim() ?? "" };
+        });
+
+      /**
+       * Runs a fix agent in a coding slot, and asks the owner when it fails or needs an answer. Returns
+       * the finished fix, or undefined when the owner wants the PR checked again instead.
+       */
+      const runFixOrAsk = (input: Parameters<typeof runFixAgent>[0], problem: string) =>
+        Effect.gen(function* () {
+          let attemptInput = input;
+          for (let again = 1; ; again++) {
+            const fix = yield* withCodingSlot(policy.id, runFixAgent(attemptInput));
+            if (fix.outcome === "done" && fix.value.outcome === "fixed") return fix;
+            const question = fix.outcome === "done" ? fix.value.question || fix.value.summary : "";
+            const next = yield* askInsteadOfStopping(`escalate-${attemptInput.name}`, problem, {
+              detail: fix.outcome === "done" ? question : fix.reason,
+              again: "Run the fix agent again, with your note if you add one",
+              retry: "I fixed it myself; re-check the PR",
+            });
+            if (next.choice !== "grant_round") return undefined;
+            attemptInput = {
+              ...input,
+              name: `${input.name}-again-${again}`,
+              branchSlug: `${input.branchSlug}-again-${again}`,
+              // A fresh agent saw none of the exchange, so it gets every question with its answer.
+              brief: [
+                attemptInput.brief,
+                question ? `An earlier agent on this fix asked: ${question}` : "",
+                next.note ? `Operator note: ${next.note}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              fresh: true,
+            };
+          }
+        });
+
+      /** For a fix the pre-publish guard refused to push. */
+      const askAboutGuard = (source: string, reason: string) =>
+        askInsteadOfStopping(`escalate-guard-${source}`, `pre-publish guard failed: ${reason}`, {
+          retry: "Re-check the PR, which can start a new fix",
+        });
+
       const readHeadChecks = (stepName: string) =>
         step(
           stepName,
@@ -942,7 +1051,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        * never rely on CI that is still queued or running. A failing or cancelled check, a conflict,
        * or a PR that is no longer open ends the wait early for the caller to route. Only a new head
        * (`awaitRegistration`) waits for checks to register; by the merge gate none means no CI. `label` keeps
-       * step names distinct per call site and poll, so a replayed run reads its own journal.
+       * step names distinct per call site and poll, so a replayed run reads its own journal. When checks
+       * never finish it asks the owner, or returns `pending` if the run holds the merge turn.
        */
       const settleChecks = (
         label: string,
@@ -951,7 +1061,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         holdsMergeTurn = false,
       ) =>
         Effect.gen(function* () {
-          const maxPolls = CHECKS_SETTLE_POLLS + (holdsMergeTurn ? MERGE_TURN_FAST_POLLS : 0);
+          let maxPolls = CHECKS_SETTLE_POLLS + (holdsMergeTurn ? MERGE_TURN_FAST_POLLS : 0);
+          const releaseTurn = askBeforeStopping && holdsMergeTurn;
+          const askAboutChecks = (poll: number, problem: string, detail?: string) =>
+            askInsteadOfStopping(`escalate-checks-${label}-${poll}`, problem, {
+              detail,
+              retry: "Wait for the checks again (re-run a stuck one on GitHub first)",
+            });
           let registrationPolls = 0;
           let pendingSleeps = 0;
           for (let poll = 0; ; poll++) {
@@ -961,7 +1077,15 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               { until: "checks", timeout: "90 minutes" },
             );
             if (Option.isNone(waited)) {
-              return yield* stop(`timed out waiting for CI checks on PR #${pr.number}`);
+              if (releaseTurn) {
+                return {
+                  standing: { state: "open", checks: "pending", mergeability: "unknown", url: pr.url } as const,
+                  assessment: "pending" as HeadChecksAssessment,
+                };
+              }
+              yield* askAboutChecks(poll, `timed out waiting for CI checks on PR #${pr.number}`);
+              maxPolls = poll + CHECKS_SETTLE_POLLS;
+              continue;
             }
             const standing = waited.value;
             // Version 1 journaled no check reads: it acts on the wait's standing alone.
@@ -984,7 +1108,14 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             if (assessment === "settled" || assessment === "failing") return { standing, assessment };
 
             if (poll >= maxPolls) {
-              return yield* stop(`CI checks on PR #${pr.number} were still ${assessment} after waiting`);
+              if (releaseTurn) return { standing, assessment };
+              yield* askAboutChecks(
+                poll,
+                `CI checks on PR #${pr.number} were still ${assessment} after waiting`,
+                headChecks.filter(isPendingCheck).map((check) => check.name).join(", "),
+              );
+              maxPolls = poll + CHECKS_SETTLE_POLLS;
+              continue;
             }
             if (assessment === "registering") {
               registrationPolls++;
@@ -1030,6 +1161,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         label: string,
         initial: SettledChecks,
         overridden: ReadonlyArray<string> = [],
+        holdsMergeTurn = false,
       ) =>
         Effect.gen(function* () {
           let settled = initial;
@@ -1060,7 +1192,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               if (stalled.pending === 0) attempts++;
               yield* sleep(`rerun-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
             }
-            settled = yield* settleChecks(`rerun-${label}-${poll}`, false, overridden);
+            settled = yield* settleChecks(
+              `rerun-${label}-${poll}`,
+              false,
+              overridden,
+              askBeforeStopping && holdsMergeTurn,
+            );
           }
           return settled;
         });
@@ -1130,7 +1267,24 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       // The owner's note on a granted CI round, held until a CI fix uses it.
       let ciOperatorNote = "";
 
-      for (let round = 1; round <= maxTotalLoops; round++) {
+      for (let round = 1; ; round++) {
+        if (round > maxTotalLoops) {
+          yield* askInsteadOfStopping(
+            `escalate-rounds-${round}`,
+            `PR #${pr.number} exceeded maximum lifecycle loops`,
+            { retry: "Re-check the PR for another round" },
+          );
+        }
+        /**
+         * Whether a refused merge goes to the next round's conflict fix. From version 9 it always does:
+         * conflict fixes have their own limit, and a merge retry cannot clear a conflict.
+         */
+        const goesToConflictFix = (mergeable: string) => {
+          if (mergeable !== "CONFLICTING") return false;
+          if (!askBeforeStopping) return round < maxTotalLoops;
+          maxTotalLoops++;
+          return true;
+        };
         if (round > 1) {
           const reloadedPr = yield* step(
             `reload-pr-${round}`,
@@ -1283,25 +1437,39 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
           conflictFixesUsed++;
           yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
+          // Advisory findings stay open in the ledger until the next review leaves them out, so this
+          // fix returns no dispositions for them.
+          let advisorySection = "";
+          let conflictOwnerComments = "";
+          if (briefConflictFixes) {
+            const saved = yield* loadReviewLedger(`load-review-ledger-conflict-${round}`);
+            advisorySection = formatAdvisorySection(
+              saved?.findings.filter((f) => f.status === "open") ?? [],
+              "Still open from earlier reviews. They are not blocking: fix one only when it is trivial and in scope.",
+            );
+            conflictOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-conflict-${round}`);
+          }
           const conflictDetails =
-            `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
+            `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}${advisorySection ? `\n\n${advisorySection}` : ""}`;
           const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
           const fixPr = yield* loadFixPr(`conflict-${round}`);
-          const conflictFix = yield* withCodingSlot(
-            policy.id,
-            runFixAgent({
+          const conflictFix = yield* runFixOrAsk(
+            {
               name: `fix-conflict-${round}`,
               tier: "standard",
               seed: `${policy.repo}#${pr.number}:conflict:${round}`,
               branchSlug: `pr-${pr.number}-conflict-${round}`,
               title: `Resolve conflicts ${policy.id}#${pr.number}`,
-              brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, { recordedNewIssues }),
-            }),
+              brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, {
+                ...(briefConflictFixes
+                  ? { linkedIssueContext, ownerPrComments: conflictOwnerComments, followMergedRules: true }
+                  : {}),
+                recordedNewIssues,
+              }),
+            },
+            `conflict resolution failed on round ${round}`,
           );
-
-          if (conflictFix.outcome !== "done" || conflictFix.value.outcome !== "fixed") {
-            return yield* stop(`conflict resolution failed on round ${round}`);
-          }
+          if (!conflictFix) continue;
           activeThread = conflictFix.thread;
           activeThreadProvider = conflictFix.provider ?? activeThreadProvider;
 
@@ -1310,7 +1478,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             { returns: PrePublishSchema },
             checkPrePublishGuards(policy, conflictFix.value.branch),
           );
-          if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+          if (!guard.ok) {
+            yield* askAboutGuard(`conflict-${round}`, guard.reason);
+            continue;
+          }
 
           yield* step(
             `push-conflict-${round}`,
@@ -1399,21 +1570,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           ciOperatorNote = "";
           const recordedNewIssues = yield* loadRecordedNewIssues(`ci-${round}`);
           const fixPr = yield* loadFixPr(`ci-${round}`);
-          const ciFix = yield* withCodingSlot(
-            policy.id,
-            runFixAgent({
+          const ciFix = yield* runFixOrAsk(
+            {
               name: `fix-ci-${round}`,
               tier: "standard",
               seed: `${policy.repo}#${pr.number}:ci:${round}`,
               branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
               title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
               brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, { recordedNewIssues }),
-            }),
+            },
+            `CI fix failed on round ${round}`,
           );
-
-          if (ciFix.outcome !== "done" || ciFix.value.outcome !== "fixed") {
-            return yield* stop(`CI fix failed on round ${round}`);
-          }
+          if (!ciFix) continue;
           activeThread = ciFix.thread;
           activeThreadProvider = ciFix.provider ?? activeThreadProvider;
 
@@ -1422,7 +1590,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             { returns: PrePublishSchema },
             checkPrePublishGuards(policy, ciFix.value.branch),
           );
-          if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+          if (!guard.ok) {
+            yield* askAboutGuard(`ci-${round}`, guard.reason);
+            continue;
+          }
 
           yield* step(
             `push-ci-${round}`,
@@ -1530,14 +1701,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         }
 
         if (!carriedPass && !approval) {
-          const loadedLedger = yield* step(
-            `load-review-ledger-${round}`,
-            { returns: Schema.NullOr(ReviewLedgerSchema) },
-            Effect.gen(function* () {
-              const saved = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
-              return Option.isSome(saved) ? saved.value : null;
-            }),
-          );
+          const loadedLedger = yield* loadReviewLedger(`load-review-ledger-${round}`);
           const ledgerBefore: ReviewLedger | undefined = loadedLedger ?? undefined;
           // A retry answer (or a new run) on a head that already has a completed review reuses it,
           // unless the linked issues changed since (an owner's decision or clarification there).
@@ -1704,7 +1868,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             ledger = updatedLedger;
 
             // Before the ledger is saved: a new run on this head reuses the saved review, which carries
-            // neither of these.
+            // none of these.
             yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value);
             yield* step(
               `save-review-ledger-${round}`,
@@ -1803,12 +1967,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             // implementer's thread has already failed to satisfy this review once.
             const freshStrongFix = !legacyReview && reviewFixesUsed >= 2;
             const blocking = blockingFindings(findings);
-            const advisory = advisoryFindings(findings);
             const findingsText = [
               blocking.length > 0 ? `#### Blocking findings\n${blocking.map((f) => `- ${formatFinding(f)}`).join("\n")}` : "",
-              advisory.length > 0
-                ? `#### Advisory findings (optional)\n${advisory.map((f) => `- ${formatFinding(f)}`).join("\n")}`
-                : "",
+              formatAdvisorySection(findings),
               freshStrongFix && ledger ? `#### Findings ledger (all review rounds)\n${formatLedger(ledger)}` : "",
             ]
               .filter(Boolean)
@@ -1817,9 +1978,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const recordedNewIssues = yield* loadRecordedNewIssues(`review-fix-${round}`);
             const fixPr = yield* loadFixPr(`review-fix-${round}`);
-            const reviewFix = yield* withCodingSlot(
-              policy.id,
-              runFixAgent({
+            const reviewFix = yield* runFixOrAsk(
+              {
                 name: freshStrongFix ? `fix-review-${round}-fresh` : `fix-review-${round}`,
                 tier: freshStrongFix ? "strong" : "standard",
                 seed: `${policy.repo}#${pr.number}:review-fix:${round}`,
@@ -1831,12 +1991,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   recordedNewIssues,
                 }),
                 fresh: freshStrongFix,
-              }),
+              },
+              `review fix failed on round ${round}`,
             );
-
-            if (reviewFix.outcome !== "done" || reviewFix.value.outcome !== "fixed") {
-              return yield* stop(`review fix failed on round ${round}`);
-            }
+            if (!reviewFix) continue;
             activeThread = reviewFix.thread;
             activeThreadProvider = reviewFix.provider ?? activeThreadProvider;
 
@@ -1855,7 +2013,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               { returns: PrePublishSchema },
               checkPrePublishGuards(policy, reviewFix.value.branch),
             );
-            if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+            if (!guard.ok) {
+              yield* askAboutGuard(`review-fix-${round}`, guard.reason);
+              continue;
+            }
 
             yield* step(
               `push-review-fix-${round}`,
@@ -1974,9 +2135,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const recordedNewIssues = yield* loadRecordedNewIssues(`owner-fix-${round}`);
             const fixPr = yield* loadFixPr(`owner-fix-${round}`);
-            const ownerFix = yield* withCodingSlot(
-              policy.id,
-              runFixAgent({
+            const ownerFix = yield* runFixOrAsk(
+              {
                 name: `fix-owner-${round}`,
                 tier: "standard",
                 seed: `${policy.repo}#${pr.number}:owner:${round}`,
@@ -1987,11 +2147,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   ownerPrComments: ownerFixComments,
                   recordedNewIssues,
                 }),
-              }),
+              },
+              "operator-requested fix failed",
             );
-            if (ownerFix.outcome !== "done" || ownerFix.value.outcome !== "fixed") {
-              return yield* stop("operator-requested fix failed");
-            }
+            if (!ownerFix) continue;
             activeThread = ownerFix.thread;
             activeThreadProvider = ownerFix.provider ?? activeThreadProvider;
 
@@ -2015,7 +2174,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 return yield* checkPrePublishGuards(policy, ownerFix.value.branch);
               }),
             );
-            if (!guard.ok) return yield* stop(`pre-publish guard failed: ${guard.reason}`);
+            if (!guard.ok) {
+              yield* askAboutGuard(`owner-fix-${round}`, guard.reason);
+              continue;
+            }
 
             yield* step(
               `push-owner-fix-${round}`,
@@ -2092,7 +2254,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             Effect.gen(function* () {
               const gained = `${pr.baseRefName} gained changes the checks never ran against (${files.slice(0, 3).join(", ")}${files.length > 3 ? ", ..." : ""})`;
               // An update drops an override of failed checks, so that needs the operator's word too.
-              if (!granted && (overriddenChecks.length > 0 || baseUpdatesUsed >= MAX_BASE_UPDATES)) {
+              if (!granted && (overriddenChecks.length > 0 || baseUpdatesUsed >= maxBaseUpdates)) {
                 const why =
                   overriddenChecks.length > 0
                     ? "an update would drop the override of failed checks"
@@ -2172,9 +2334,16 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               const settled = yield* recoverAbandonedChecks(
                 `turn-${stepName}`,
                 yield* settleChecks(`turn-${stepName}`, true, [], true),
+                [],
+                true,
               );
               const { standing } = settled;
-              if (standing.state !== "open" || standing.mergeability === "conflicting" || isCiFailing(settled)) {
+              if (
+                standing.state !== "open" ||
+                standing.mergeability === "conflicting" ||
+                settled.assessment === "pending" ||
+                isCiFailing(settled)
+              ) {
                 return false;
               }
               const updated = yield* step(
@@ -2306,7 +2475,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               if (afterMergeErr.headRefOid !== inspection.headSha) {
                 return yield* stopHeadMoved(afterMergeErr.headRefOid, "during merge");
               }
-              if (afterMergeErr.mergeable === "CONFLICTING" && round < maxTotalLoops) {
+              if (goesToConflictFix(afterMergeErr.mergeable)) {
                 continue;
               }
               // Any other refusal (a ruleset or branch-protection requirement, a GitHub outage) needs
@@ -2335,7 +2504,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   if (latest.headRefOid !== inspection.headSha) {
                     return yield* stopHeadMoved(latest.headRefOid, when);
                   }
-                  return latest.mergeable === "CONFLICTING" && round < maxTotalLoops
+                  return goesToConflictFix(latest.mergeable)
                     ? ("conflicting" as const)
                     : ("open" as const);
                 });
@@ -2434,7 +2603,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 if (afterRetry.headRefOid !== inspection.headSha) {
                   return yield* stopHeadMoved(afterRetry.headRefOid, "during merge");
                 }
-                if (afterRetry.mergeable === "CONFLICTING" && round < maxTotalLoops) {
+                if (goesToConflictFix(afterRetry.mergeable)) {
                   nextRound = true;
                   break;
                 }
@@ -2616,8 +2785,6 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
         return { prNumber: pr.number, merged: true, fixRounds: ciFixesUsed + reviewFixesUsed };
       }
-
-      return yield* stop(`PR #${pr.number} exceeded maximum lifecycle loops`);
     }),
   );
 }

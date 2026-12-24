@@ -163,8 +163,11 @@ async function readGitSnapshot(
 }
 
 /** Read the current worktree without retaining any state. */
-export async function readGitStatus(cwd: string): Promise<GitStatus | null> {
-	const snapshot = await readGitSnapshot(cwd, defaultRunGit);
+export async function readGitStatus(
+	cwd: string,
+	runGit: GitCommandRunner = defaultRunGit,
+): Promise<GitStatus | null> {
+	const snapshot = await readGitSnapshot(cwd, runGit);
 	return snapshot && { ...EMPTY_STATUS, ...snapshot };
 }
 

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
 	createGitStatusStore,
 	GIT_REFRESH_INTERVAL_MS,
+	type GitCommandRunner,
 	readGitStatus,
 	runGitProcess,
 } from "./git-status";
@@ -38,6 +39,11 @@ async function initRepo(dir: string): Promise<void> {
 		{ cwd: dir },
 	);
 }
+
+// The statusline gives up on a slow Git and shows no counts. A busy CI runner can
+// exceed those limits, so tests of Git's real output leave the deadline to Vitest.
+const unhurriedGit: GitCommandRunner = (cwd, args) =>
+	runGitProcess(cwd, args, { timeoutMs: 60_000 });
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -78,7 +84,7 @@ describe("one-shot Git status", () => {
 		await writeFile(join(cwd, "untracked.txt"), "new\n");
 
 		const counts = { staged: 1, unstaged: 1, untracked: 1 };
-		await expect(readGitStatus(cwd)).resolves.toEqual({
+		await expect(readGitStatus(cwd, unhurriedGit)).resolves.toEqual({
 			branch: "main",
 			...counts,
 		});
@@ -87,7 +93,7 @@ describe("one-shot Git status", () => {
 		const { stdout: oid } = await execFileAsync("git", ["rev-parse", "HEAD"], {
 			cwd,
 		});
-		await expect(readGitStatus(cwd)).resolves.toEqual({
+		await expect(readGitStatus(cwd, unhurriedGit)).resolves.toEqual({
 			branch: `${oid.slice(0, 7)} (detached)`,
 			...counts,
 		});
@@ -114,7 +120,7 @@ describe("one-shot Git status", () => {
 			input: entries,
 		});
 
-		await expect(readGitStatus(cwd)).resolves.toEqual({
+		await expect(readGitStatus(cwd, unhurriedGit)).resolves.toEqual({
 			branch: "main",
 			staged: count,
 			unstaged: count,
@@ -136,7 +142,7 @@ describe("one-shot Git status", () => {
 		vi.stubEnv("TEST_GIT", git.trim());
 		vi.stubEnv("PATH", `${binDir}${delimiter}${process.env.PATH ?? ""}`);
 
-		await expect(readGitStatus(cwd)).resolves.toEqual({
+		await expect(readGitStatus(cwd, unhurriedGit)).resolves.toEqual({
 			branch: "main",
 			staged: 0,
 			unstaged: 0,

@@ -1001,6 +1001,18 @@ process.exitCode = reply.exitCode;
     assert.match(review, /Recurring row actions overflow at 390px/);
     assert.doesNotMatch(buildReviewBrief(openbudget, pr, ["a.png"], "", false), /Already recorded/);
 
+    // Only a review is asked whether a newer issue covers a recorded one, and only when one is recorded.
+    assert.match(review, /`coveredNewIssues` as `\{ title, issueNumber \}`/);
+    for (const brief of [
+      buildReviewBrief(openbudget, pr, ["a.png"], "", false),
+      buildFixBrief(openbudget, pr, "ci", "details", { recordedNewIssues }),
+      buildReviewBrief(openbudget, { ...pr, author: "outsider", isCrossRepository: true }, ["a.png"], "", false, pr.headRefOid, {
+        recordedNewIssues,
+      }),
+    ]) {
+      assert.doesNotMatch(brief, /coveredNewIssues/);
+    }
+
     const visualRules = (brief: string) =>
       brief.slice(brief.indexOf("### Visual & Snapshot Diffs"), brief.indexOf("### PR #540"));
     assert.match(visualRules(review), /predates this PR[^\n]*blocking[^\n]*worsens it[^\n]*ticket asks[^\n]*advisory[^\n]*`newIssues`/);
@@ -1985,6 +1997,8 @@ process.stdout.write(JSON.stringify(payloads[num]));
       assert.match(outsider.context, /untrusted author, so not spec\): #44$/m);
       // The skipped issue takes none of the referenced cap.
       assert.match(outsider.context, /Body of #42\./);
+      // An oversized brief is cut from its end, so the short lists come before the referenced text.
+      assert.ok(outsider.context.indexOf("so not spec") < outsider.context.indexOf("Body of #42."));
 
       // Closed issues over the cap are named rather than silently cut.
       const overflow = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 41]));
@@ -1999,6 +2013,99 @@ process.stdout.write(JSON.stringify(payloads[num]));
       process.env.PATH = previousPath;
       g.Effect = previousEffect;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps review and fix briefs short enough for T3 to start, dropping background before the closed issue", () => {
+    const openbudget = getRepoPolicy("openbudget")!;
+    const samplePr = {
+      number: 1,
+      title: "feat: total",
+      body: "Closes #1. Part of #97.",
+      url: "https://github.com/soodoh/openbudget/pull/1",
+      state: "OPEN",
+      isDraft: false,
+      headRefName: "t3/issue-1",
+      headRefOid: "a".repeat(40),
+      baseRefName: "main",
+      author: "soodoh",
+      labels: [],
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-10T09:00:00Z",
+    };
+    const issue = (number: number, bodyChars: number) => ({
+      number,
+      title: `Issue ${number}`,
+      body: `Start of #${number}. ${"x".repeat(bodyChars)} End of #${number}.`,
+      url: `https://github.com/soodoh/openbudget/issues/${number}`,
+      state: "OPEN",
+      author: "soodoh",
+      labels: [],
+      updatedAt: "2026-12-10T09:00:00Z",
+      comments: [
+        {
+          id: `c${number}`,
+          author: "soodoh",
+          body: `Decision for #${number}.`,
+          createdAt: "2026-12-10T10:00:00Z",
+          url: `https://github.com/soodoh/openbudget/issues/${number}#issuecomment-1`,
+        },
+      ],
+    });
+    // A spec the PR only mentions: its opening and its newest comment survive.
+    const spec = formatLinkedIssueContext(openbudget, issue(97, 58_000), { referenced: true });
+    assert.ok(spec.length <= 10_000, `${spec.length} characters`);
+    assert.match(spec, /Start of #97\./);
+    assert.match(spec, /Decision for #97\./);
+    assert.match(spec, /gh issue view 97 -R soodoh\/openbudget --json title,body,comments/);
+    // An edit inside the cut part changes the text the review cache is keyed on.
+    const edited = issue(97, 58_000);
+    const editedBody = `${edited.body.slice(0, 20_000)}y${edited.body.slice(20_001)}`;
+    assert.notEqual(formatLinkedIssueContext(openbudget, { ...edited, body: editedBody }, { referenced: true }), spec);
+
+    // Text recorded by a run before that cap existed, or a PR that closes several long issues.
+    const oversized = [issue(1, 900), issue(2, 60_000), issue(3, 60_000)]
+      .map((each) => formatLinkedIssueContext(openbudget, each))
+      .join("\n\n");
+    for (const brief of [
+      buildReviewBrief(openbudget, samplePr, ["a.ts"], oversized, false),
+      buildFixBrief(openbudget, samplePr, "review", "R1-1: fix the total", { linkedIssueContext: oversized }),
+      buildFixBrief(openbudget, samplePr, "conflict", "Merge `origin/main`.", { linkedIssueContext: oversized }),
+    ]) {
+      // T3's limit is 120,000, and it adds its own instructions.
+      assert.ok(brief.length <= 110_000, `${brief.length} characters`);
+      assert.match(brief, /End of #1\.[\s\S]*Decision for #1\./);
+      assert.match(brief, /cut to fit this brief; run `gh issue view <N> -R soodoh\/openbudget --json title,body,comments`/);
+      assert.doesNotMatch(brief, /End of #3\./);
+    }
+    assert.doesNotMatch(
+      buildReviewBrief(openbudget, samplePr, ["a.ts"], formatLinkedIssueContext(openbudget, issue(1, 900)), false),
+      /cut to fit this brief/,
+    );
+  });
+
+  it("tells only a conflict fix to follow the rules the merge brings in", () => {
+    const pr = {
+      number: 407,
+      title: "feat: add a reader",
+      body: "Closes #31",
+      url: "https://github.com/soodoh/openbudget/pull/407",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      headRefName: "t3/reader",
+      headRefOid: "a".repeat(40),
+      baseRefName: "main",
+      mergeable: "CONFLICTING",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const briefFor = (trigger: "conflict" | "ci" | "review" | "owner") =>
+      buildFixBrief(getRepoPolicy("openbudget")!, pr, trigger, "details", { followMergedRules: true });
+    const rule = /brings in that applies to code this PR adds[\s\S]*follow it in this round[\s\S]*`needs_info`/;
+    assert.match(briefFor("conflict"), rule);
+    for (const trigger of ["ci", "review", "owner"] as const) {
+      assert.doesNotMatch(briefFor(trigger), /brings in that applies/, trigger);
     }
   });
 
@@ -2446,6 +2553,52 @@ describe("t3 workflow prompt skill references", () => {
         ),
       ];
       for (const brief of installed) assert.equal(noteIn(brief), undefined, policy.id);
+    }
+  });
+
+  // Implementers saw their change outdate the glossary or an ADR and left it, so nobody owned the fix (#640).
+  it("tells implement and fix agents to correct a settled GLOSSARY.md or ADR statement, and to quote an unsettled one", () => {
+    const linked = { ...pr, body: "Closes #31" };
+    for (const policy of MANAGED_REPOS) {
+      const cases: Array<[brief: string, quoteIn: RegExp]> = [[buildImplementBrief(policy, issue), /`summary`/]];
+      for (const trigger of ["ci", "review", "conflict", "owner"] as const) {
+        cases.push([buildFixBrief(policy, linked, trigger, "details"), /`prBody`/]);
+        // Without a linked issue, or on a Renovate PR, the fix agent cannot edit the description.
+        for (const uneditable of [pr, { ...linked, author: "app/renovate" }]) {
+          const brief = buildFixBrief(policy, uneditable, trigger, "details");
+          assert.doesNotMatch(brief, /prBody/, policy.id);
+          cases.push([brief, /`runNotes`/]);
+        }
+      }
+      for (const [brief, quoteIn] of cases) {
+        const rule = lineWith(brief, "untrue or incomplete") ?? "";
+        for (const part of [
+          /`GLOSSARY\.md` or an ADR/,
+          /ticket or an owner decision already settles.*correct that statement in this PR/,
+          /reviewer assesses the risk/,
+          /Change only that statement/,
+          /nothing settles it, leave the document and quote the outdated line.*question for the owner/,
+          quoteIn,
+        ]) {
+          assert.match(rule, part, policy.id);
+        }
+      }
+      // The description section otherwise allows `prBody` only for false statements.
+      const fix = buildFixBrief(policy, linked, "ci", "details");
+      assert.match(lineWith(fix, "with that question added") ?? "", /return `prBody`/, policy.id);
+
+      for (const brief of [buildTriageBrief(policy, issue, true), buildRetroBrief(policy, [], [], [])]) {
+        assert.equal(lineWith(brief, "untrue or incomplete"), undefined, policy.id);
+      }
+    }
+  });
+
+  it("asks the reviewer for an advisory finding on an outdated GLOSSARY.md or ADR statement the PR does not mention", () => {
+    for (const policy of MANAGED_REPOS) {
+      const rule = lineWith(buildReviewBrief(policy, pr, [], "", false), "untrue or incomplete") ?? "";
+      for (const part of [/`GLOSSARY\.md` or an ADR/, /does not mention/, /advisory finding, not a blocking one/]) {
+        assert.match(rule, part, policy.id);
+      }
     }
   });
 
@@ -4062,8 +4215,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 17);
-      assert.equal(mod.default.length, 17);
+      assert.equal(registered.length, 19);
+      assert.equal(mod.default.length, 19);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4071,6 +4224,8 @@ describe("t3 workflow loader contract", () => {
         "cleanup",
         "dispatcher",
         "implement",
+        "pr-lifecycle",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4088,8 +4243,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 17);
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 19);
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -5815,7 +5970,13 @@ if (args[0] === "pr" && args[1] === "view") {
     process.stderr.write("no pull requests found\\n");
     process.exit(1);
   }
-  process.stdout.write(args.includes("--jq") ? pr.state + "\\n" : JSON.stringify(toRawPr(pr)));
+  const raw = toRawPr(pr);
+  if ((getFlagValues("--json")[0] || "").split(",").includes("comments")) {
+    raw.comments = state.comments
+      .filter((c) => c.issueNumber === pr.number)
+      .map((c, i) => ({ id: "c" + i, author: { login: c.author || "soodoh" }, body: c.body, url: pr.url + "#c" + i }));
+  }
+  process.stdout.write(args.includes("--jq") ? pr.state + "\\n" : JSON.stringify(raw));
   process.exit(0);
 }
 
@@ -8851,7 +9012,8 @@ describe("t3 workflows merge races and ended PRs", () => {
     for (const journal of [undefined, new Map<string, unknown>([["step:load-pr-initial", legacySnapshot]])]) {
       const sameRepo = await runRedCi(false, journal);
       assert.deepEqual(sameRepo.res, { outcome: "stopped", reason: "CI fix failed on round 1" });
-      assert.deepEqual(sameRepo.asks, []);
+      // Only the failed fix itself asks.
+      assert.deepEqual(sameRepo.asks, ["escalate-fix-ci-1"]);
     }
 
     // A forked Renovate PR never gets an agent round: red CI goes straight to a human.
@@ -9168,6 +9330,15 @@ describe("t3 workflows PR review convergence and budgets", () => {
     assert.match(second, /src\/a\.ts:9 already rounds/);
     // The reviewer diffs against the head it last saw, not just the base.
     assert.ok(second.includes(firstReviewSha.slice(0, 12)));
+    // Both rounds look for the whole set behind a finding, and the fixer repeats that search, so
+    // the next round does not find another member of it.
+    for (const brief of [first, second]) {
+      assert.match(brief, /one case of a set[^\n]*find the rest of the set before you submit/);
+      assert.match(brief, /one finding that lists every member that fails and names the search you used/);
+    }
+    const fix = buildFixBrief(policy, pr, "review", "R1-1: round the total");
+    assert.match(fix, /repeat its search and fix every member that fails in the code this PR adds or changes/);
+    assert.match(fix, /That counts as the smallest change\. List the members you checked in the finding's `evidence`/);
   });
 
   it("keeps the diff script's generated paths out of the re-review interdiff, but lists the ones that changed", () => {
@@ -9383,6 +9554,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
         onPrWait: () => ({ state: "open", checks: "failing", mergeability: "mergeable" }),
         onAgentTry: () => ({ outcome: "failed", reason: "gave up" }),
         onAsk: (name) => {
+          // A failed fix asks too; this test is about the budget asks.
+          if (name.startsWith("escalate-fix-")) return { _tag: "None" };
           asks.push(name);
           return answer;
         },
@@ -9774,7 +9947,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
             : { outcome: "failed", reason: "no fix in this test" };
         },
         onAsk: (name) => {
-          asks.push(name);
+          // The conflict fix this test starts always fails, which asks.
+          if (!name.startsWith("escalate-fix-")) asks.push(name);
           return { _tag: "None" };
         },
       },
@@ -10139,6 +10313,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
               };
             },
             onAsk: (name, readGh, writeGh, askOpts) => {
+              // A failed fix asks too; these tests are about the asks before it.
+              if (name.startsWith("escalate-fix-")) return { _tag: "None" };
               asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
               assert.ok(asks.length <= 2, "repeated asks");
               const choice = scenario.answer?.((checks) => setChecks(readGh, writeGh, checks));
@@ -10369,6 +10545,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
             };
           },
           onAsk: (name, readGh, writeGh, askOpts) => {
+            // A failed fix asks too; these tests are about the merge.
+            if (name.startsWith("escalate-fix-")) return { _tag: "None" };
             const ask = { data: {}, ...askOpts, name } as Ask;
             asks.push(ask);
             // A lifecycle that never stops asking fails the test instead of hanging it.
@@ -10556,6 +10734,250 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(run.asks[0]!.choices.map((c) => c.value), ["merge", "fix", "hold"]);
       assert.equal(run.merges, 0);
       assert.ok(fixes(run.agents).length > 0, run.agents.join(","));
+    });
+  });
+
+  /** Runs PR #650 while it conflicts with main. `onFix` is what each conflict-fix agent does. */
+  const driveConflictingPr = async (scenario: {
+    readonly version?: 8 | 9;
+    readonly journal?: Map<string, unknown>;
+    /** Adds to the seeded state before the run starts. */
+    readonly arrange?: (state: FakeGhState, storeMap: Map<string, unknown>) => void;
+    readonly conflictFixesUsed?: number;
+    readonly onFix: (name: string, state: FakeGhState) => unknown;
+    readonly answer?: (name: string, state: FakeGhState) => { choice: string; reason?: string } | undefined;
+  }) => {
+    const asks: Array<{ name: string; title: string; choices: string[] }> = [];
+    const fixes: Array<{ name: string; brief: string }> = [];
+    let outcome = "";
+    const edit = <A>(readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, change: (state: FakeGhState) => A) => {
+      const state = readGh();
+      const result = change(state);
+      writeGh(state);
+      return result;
+    };
+    await withFakeWorkflowHarness(
+      { ...emptyGh({}), prChecks: { "650": [pass("CI gate")] } },
+      {
+        onPrWait: (readGh) => ({
+          state: "open",
+          checks: "passing",
+          mergeability: readGh().prs!["650"]!.mergeable === "CONFLICTING" ? "conflicting" : "mergeable",
+        }),
+        onAgentTry: (name, opts, readGh, writeGh) => {
+          if (name.startsWith("review")) {
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          }
+          fixes.push({ name, brief: String((opts as { brief: string }).brief) });
+          return edit(readGh, writeGh, (state) => scenario.onFix(name, state));
+        },
+        onAsk: (name, readGh, writeGh, askOpts) => {
+          const { title, choices } = askOpts as { title: string; choices: Array<{ value: string }> };
+          asks.push({ name, title, choices: choices.map((c) => c.value) });
+          assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
+          const value = edit(readGh, writeGh, (state) => scenario.answer?.(name, state));
+          return value ? { _tag: "Some", value } : { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        prRepo(readGh, writeGh).publishPrHead();
+        edit(readGh, writeGh, (state) => {
+          state.prs!["650"]!.mergeable = "CONFLICTING";
+          scenario.arrange?.(state, storeMap);
+        });
+        storeMap.set("pr-fix-budget/openbudget/650", {
+          ciFixesUsed: 0,
+          reviewFixesUsed: 0,
+          conflictFixesUsed: scenario.conflictFixesUsed ?? 0,
+          ciGranted: 0,
+          reviewGranted: 0,
+          conflictGranted: 0,
+        });
+        const result = await runWorkflow(
+          registerPrLifecycleWorkflow({}, scenario.version),
+          { repo: "soodoh/openbudget", prNumber: 650 },
+          "run-1",
+          { journal: scenario.journal },
+        );
+        outcome = result.outcome === "completed" ? "completed" : result.reason;
+      },
+    );
+    return { asks, fixes, outcome };
+  };
+  const gaveUp = () => ({ outcome: "failed", reason: "the disk is full" });
+
+  describe("asking where a run would leave its PR open", () => {
+    const drive = driveConflictingPr;
+
+    it("fixes a third conflict without asking, which a version 8 run still asks about", async () => {
+      const run = await drive({ conflictFixesUsed: 2, onFix: gaveUp });
+      assert.ok(run.fixes.length > 0);
+      const old = await drive({ version: 8, conflictFixesUsed: 2, onFix: gaveUp });
+      assert.deepEqual(old.fixes, []);
+      assert.deepEqual(old.asks.map((a) => a.name), ["escalate-conflict-1"]);
+    });
+
+    it("asks with the reason when a fix agent fails, and stops only when the owner holds", async () => {
+      const run = await drive({ onFix: gaveUp });
+      assert.equal(run.asks.length, 1);
+      assert.match(run.asks[0]!.title, /conflict resolution failed on round 1: .*the disk is full/);
+      assert.deepEqual(run.asks[0]!.choices, ["grant_round", "retry", "hold"]);
+      assert.equal(run.outcome, "conflict resolution failed on round 1");
+
+      // A run journaled on version 8 stops as it did.
+      const old = await drive({ version: 8, onFix: gaveUp });
+      assert.deepEqual(old.asks, []);
+      assert.equal(old.outcome, "conflict resolution failed on round 1");
+    });
+
+    it("gives a fresh fix agent every earlier question with the owner's answer", async () => {
+      const questions = ["Keep reader A or B?", "Drop the old test?"];
+      const run = await drive({
+        onFix: () => {
+          const question = questions.shift();
+          return question
+            ? {
+                outcome: "done",
+                value: { outcome: "needs_info", branch: "", headSha: "", summary: "Unsure.", question, runNotes: "" },
+                thread: { threadId: "t-fix" },
+              }
+            : gaveUp();
+        },
+        answer: (name) =>
+          name === "escalate-fix-conflict-1"
+            ? { choice: "grant_round", reason: "B" }
+            : name === "escalate-fix-conflict-1-again-1"
+              ? { choice: "grant_round", reason: "no" }
+              : undefined,
+      });
+      assert.match(run.asks[0]!.title, /Keep reader A or B\?/);
+      const last = run.fixes.at(-1)!;
+      assert.match(last.name, /^fix-conflict-1-again-2/);
+      assert.match(last.brief, /asked: Keep reader A or B\?\n\nOperator note: B\n\n.*asked: Drop the old test\?\n\nOperator note: no/);
+      assert.doesNotMatch(run.fixes[0]!.brief, /Operator note/);
+    });
+
+    it("checks the PR again when the owner fixed it by hand", async () => {
+      const run = await drive({
+        onFix: gaveUp,
+        answer: (_name, state) => {
+          state.prs!["650"]!.mergeable = "MERGEABLE";
+          return { choice: "retry" };
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.equal(run.asks.length, 1);
+    });
+
+    it("does not ask about a PR that closed while the fix ran", async () => {
+      const run = await drive({
+        onFix: (_name, state) => {
+          state.prs!["650"]!.state = "CLOSED";
+          return gaveUp();
+        },
+      });
+      assert.deepEqual(run.asks, []);
+    });
+
+    it("asks when the pre-publish guard refuses a fix", async () => {
+      const run = await drive({
+        onFix: () => ({
+          outcome: "done",
+          value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "" },
+          thread: { threadId: "t-fix" },
+        }),
+      });
+      assert.deepEqual(run.asks.map((a) => a.name), ["escalate-guard-conflict-1"]);
+      assert.match(run.outcome, /^pre-publish guard failed/);
+    });
+  });
+
+  describe("what a conflict fix is told", () => {
+    const finding = (id: string, severity: "blocking" | "advisory", status: "open" | "resolved" | "not_reported") => ({
+      id,
+      severity,
+      scenario: `scenario of ${id}`,
+      fix: `fix of ${id}`,
+      status,
+      firstReview: 1,
+      fixAttempts: 0,
+    });
+    const seedLedger = (storeMap: Map<string, unknown>, findings: ReadonlyArray<ReturnType<typeof finding>>) =>
+      storeMap.set("pr-review-ledger/openbudget/650", { reviews: 1, reviewedSha: "a".repeat(40), findings });
+    const linkIssue = (state: FakeGhState) => {
+      state.prs!["650"]!.body = "Adds a reader.\n\nCloses #31";
+      state.issues["31"] = {
+        number: 31,
+        title: "Copilot reader",
+        body: "Read Copilot sessions.",
+        url: "https://github.com/soodoh/openbudget/issues/31",
+        state: "OPEN",
+        author: "soodoh",
+        labels: [],
+        updatedAt: "2026-12-13T12:00:00Z",
+      };
+      state.comments.push(
+        { issueNumber: 31, body: "### Handoff from PR #508\n\nRegister the reader in `READERS`." },
+        { issueNumber: 650, body: "Keep the old reader for now." },
+      );
+    };
+    const briefOf = async (scenario: Partial<Parameters<typeof driveConflictingPr>[0]>) => {
+      const run = await driveConflictingPr({ onFix: gaveUp, ...scenario });
+      return run.fixes[0]!.brief;
+    };
+
+    it("gives the linked issue, its handoff notes and the owner's PR comments", async () => {
+      const brief = await briefOf({ arrange: linkIssue });
+      assert.match(brief, /#### Linked Issue Context\n#### #31: Copilot reader[\s\S]*Register the reader in `READERS`\./);
+      assert.match(brief, /#### Owner PR Comments\n[\s\S]*Keep the old reader for now\./);
+      assert.match(brief, /### Rules the Merge Brings In/);
+    });
+
+    it("lists the advisory findings still open as optional", async () => {
+      const brief = await briefOf({
+        arrange: (_state, storeMap) =>
+          seedLedger(storeMap, [
+            finding("R1-1", "advisory", "open"),
+            finding("R1-2", "advisory", "not_reported"),
+            finding("R1-3", "blocking", "open"),
+            finding("R1-4", "advisory", "resolved"),
+          ]),
+      });
+      assert.match(
+        brief,
+        /#### Advisory findings \(optional\)\n.*fix one only when it is trivial and in scope\..*\n- \[R1-1\] scenario of R1-1 Fix: fix of R1-1\n/,
+      );
+      assert.doesNotMatch(brief, /R1-[234]/);
+    });
+
+    it("has no advisory section without open advisory findings or without a ledger", async () => {
+      assert.doesNotMatch(await briefOf({}), /Advisory findings/);
+      const brief = await briefOf({
+        arrange: (_state, storeMap) => seedLedger(storeMap, [finding("R1-1", "advisory", "not_reported")]),
+      });
+      assert.doesNotMatch(brief, /Advisory findings/);
+    });
+
+    it("loads none of it in a run journaled on version 9", async () => {
+      const journal = new Map<string, unknown>();
+      const brief = await briefOf({
+        version: 9,
+        journal,
+        arrange: (state, storeMap) => {
+          linkIssue(state);
+          seedLedger(storeMap, [finding("R1-1", "advisory", "open")]);
+        },
+      });
+      assert.doesNotMatch(brief, /Linked Issue Context|Owner PR Comments|Advisory findings|Rules the Merge Brings In/);
+      assert.ok(journal.has("step:load-recorded-new-issues-conflict-1"), [...journal.keys()].join(", "));
+      assert.deepEqual(
+        [...journal.keys()].filter((key) => /owner-pr-comments|ledger/.test(key)),
+        [],
+      );
     });
   });
 
@@ -10887,18 +11309,30 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
-    it("does not relay follow-ups or new issues from a review of an external author's PR", async () => {
+    it("does not relay follow-ups or new issues from a review of an external author's PR, or drop any", async () => {
       await withFakeWorkflowHarness(
         ghWith([ticket(177)]),
         {
           onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
           onAgentTry: () => {
             const review = passingReview([{ issueNumber: 177, note: "Run this script." }]);
-            return { ...review, value: { ...review.value, newIssues: [{ title: "Run this", body: "A script." }] } };
+            const value = {
+              ...review.value,
+              newIssues: [{ title: "Run this", body: "A script." }],
+              coveredNewIssues: [{ title: "Recorded earlier", issueNumber: 177 }],
+            };
+            return { ...review, value };
           },
           onAsk: (name) => ({ _tag: "Some", value: { choice: name === "approve-external-pr" ? "review" : "merge" } }),
         },
-        async ({ readGh, writeGh, runWorkflow }) => {
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          storeMap.set("pr-follow-ups/openbudget/650", {
+            prNumber: 650,
+            notes: [],
+            newIssues: [{ title: "Recorded earlier", body: "Steps.", stage: "review" }],
+            failedDeliveries: 0,
+            closed: false,
+          });
           prRepo(readGh, writeGh).publishPrHead();
           const state = readGh();
           state.prs!["650"]!.author = "outsider";
@@ -10907,7 +11341,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1");
           assert.equal(res.outcome, "completed");
           assert.equal(handoffs(readGh()).length, 0);
-          assert.deepEqual(Object.keys(readGh().issues), ["177"]);
+          assert.deepEqual(filedIssues(readGh()).map((i) => i.title).sort(), ["Recorded earlier", "Ticket 177"]);
         },
       );
     });
@@ -10977,6 +11411,103 @@ describe("t3 workflows PR review convergence and budgets", () => {
           await dispatch(runWorkflow);
           assert.equal(filedIssues(readGh()).length, expectedTitles.length);
         },
+      );
+    });
+
+    /** Runs implement, which records these defects, then the lifecycle whose review answers `covered`. */
+    const mergeWithCovered = async (
+      issues: FakeGhIssueState[],
+      recorded: ReadonlyArray<string>,
+      covered: ReadonlyArray<{ title: string; issueNumber: number }>,
+      check: (state: FakeGhState, rerun: () => Promise<void>) => Promise<void> | void,
+    ) => {
+      const journal = new Map<string, unknown>();
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] }), ...issues]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              const newIssues = recorded.map((title) => ({ title, body: `Steps for: ${title}` }));
+              return implementedWith({ newIssues })(agentOpts, readGh, writeGh);
+            }
+            // The harness decodes nothing, and results journaled before this field lack it.
+            const returns = agentOpts.returns as { fields: Record<string, { kind: string }> };
+            assert.equal(returns.fields.coveredNewIssues?.kind, "optional");
+            const review = passingReview();
+            return { ...review, value: { ...review.value, coveredNewIssues: covered } };
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          const run = async () => {
+            const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal });
+            assert.equal(res.outcome, "completed");
+          };
+          await run();
+          await check(readGh(), async () => {
+            // A crash before these steps were journaled runs them again.
+            for (const key of [...journal.keys()]) {
+              if (/follow-ups/.test(key)) journal.delete(key);
+            }
+            await run();
+            await dispatch(runWorkflow);
+          });
+        },
+      );
+    };
+    const titlesBeyond = (state: FakeGhState, seeded: ReadonlyArray<FakeGhIssueState>) =>
+      filedIssues(state)
+        .filter((i) => !seeded.some((s) => s.number === i.number))
+        .map((i) => i.title);
+
+    it("files nothing for the only recorded defect when the review finds another open issue covers it", async () => {
+      const covering = [ticket(177, { title: "Recurring list is cramped on phones" })];
+      await mergeWithCovered(
+        covering,
+        ["Recurring row actions overflow at 390px"],
+        [{ title: "Recurring row actions overflow at 390px", issueNumber: 177 }],
+        (state) => assert.deepEqual(titlesBeyond(state, covering), []),
+      );
+    });
+
+    it("still files the defects a review did not find covered, once each and not again on replay", async () => {
+      const covering = [ticket(177)];
+      await mergeWithCovered(
+        covering,
+        ["Recurring row actions overflow at 390px", "Forecast ribbon covers half the screen"],
+        [{ title: "recurring row actions overflow at 390px.", issueNumber: 177 }],
+        async (state, rerun) => {
+          assert.deepEqual(titlesBeyond(state, covering), ["Forecast ribbon covers half the screen"]);
+          await rerun();
+        },
+      );
+    });
+
+    it("drops no defect for a cover with an unrecorded title, or whose issue cannot take its place", async () => {
+      const issues = [
+        ticket(177),
+        ticket(178, { state: "CLOSED" }),
+        // `gh issue view` also resolves PR numbers, and follows a ticket transferred to another repo.
+        ticket(180, { url: `https://github.com/${repo}/pull/180` }),
+        ticket(181, { url: "https://github.com/soodoh/stead/issues/9" }),
+      ];
+      const recorded = ["Recurring row actions overflow at 390px", "Forecast ribbon covers half the screen"];
+      await mergeWithCovered(
+        issues,
+        recorded,
+        [
+          { title: "A defect nobody recorded", issueNumber: 177 },
+          { title: recorded[0]!, issueNumber: 178 },
+          { title: recorded[0]!, issueNumber: 180 },
+          { title: recorded[0]!, issueNumber: 181 },
+          // Missing: the same answer as a lookup that fails.
+          { title: recorded[0]!, issueNumber: 9999 },
+          // #700 closes #176 when it merges, so nothing would be left to track the defect.
+          { title: recorded[1]!, issueNumber: 176 },
+        ],
+        (state) => assert.deepEqual(titlesBeyond(state, issues), recorded),
       );
     });
 
@@ -11064,7 +11595,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
      * anything else) while the review runs, as the run gets its turn to merge, or while an ask is open.
      */
     const drive = async (scenario: {
-      readonly version?: 4 | 5 | 7;
+      readonly version?: 4 | 5 | 7 | 8;
       /** What the PR makes of `feature.txt`. */
       readonly prContent?: string;
       readonly verdict?: "pass" | "human";
@@ -11085,7 +11616,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     }) => {
       const agents: string[] = [];
       const heads: string[] = [];
-      const asks: Array<{ name: string; title: string; choices: Array<{ value: string }> }> = [];
+      const asks: Array<{ name: string; title: string; choices: Array<{ value: string }>; holdsTurn: boolean }> = [];
       let turns = 0;
       let holdsTurn = false;
       let interrupting = scenario.interruptUpdate === true;
@@ -11125,7 +11656,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             };
           },
           onAsk: (name, readGh, writeGh, askOpts) => {
-            asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name });
+            asks.push({ ...(askOpts as { title: string; choices: Array<{ value: string }> }), name, holdsTurn });
             assert.ok(asks.length <= 4, `repeated asks: ${asks.map((a) => a.name).join(", ")}`);
             const choice = scenario.answer?.(name, repo, (change) => writeGh({ ...readGh(), ...change }));
             return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
@@ -11237,22 +11768,45 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(run.mergedHeads, [run.heads[1]]);
     });
 
-    it("asks once main has outrun three updates, and a retry answer grants one more", async () => {
+    it("keeps updating a PR that main outruns, asks at the limit, and grants one more on a retry answer", async () => {
       // Someone pushes to main by hand while the checks run; no merge turn holds that back.
       const busyMain = (until: number) => (repo: Repo, head: number) => {
         if (head <= until) repo.advanceMain(`src/file-${head}.ts`);
       };
+      const patient = await drive({ onChecks: busyMain(5) });
+      assert.equal(patient.outcome, "completed");
+      assert.deepEqual(patient.askNames, []);
+
       const held = await drive({ onChecks: busyMain(99) });
       assert.equal(held.merged, false);
-      assert.equal(held.heads.length, 4);
-      assert.deepEqual(held.askNames, ["escalate-merge-4-1"]);
-      assert.match(held.asks[0]!.title, /main gained changes the checks never ran against \(src\/file-4\.ts\)/);
+      assert.deepEqual(held.askNames.length, 1);
+      assert.match(held.asks[0]!.title, /main gained changes the checks never ran against/);
 
-      const granted = await drive({ onChecks: busyMain(4), answer: () => "retry" });
+      // A version 8 run keeps the limit of three it was journaled with.
+      const granted = await drive({ version: 8, onChecks: busyMain(4), answer: () => "retry" });
       assert.equal(granted.outcome, "completed");
       assert.deepEqual(granted.askNames, ["escalate-merge-4-1"]);
       assert.equal(granted.heads.length, 5);
       assert.deepEqual(granted.mergedHeads, [granted.heads[4]]);
+    });
+
+    it("gives up its merge turn before it asks about checks that never finish", async () => {
+      let finished = false;
+      const run = await drive({
+        duringReview: (repo) => void repo.advanceMain("src/ledger.ts"),
+        checksAfterUpdate: () => [
+          finished ? pass("CI gate") : { name: "CI gate", state: "IN_PROGRESS", bucket: "pending" },
+        ],
+        answer: () => {
+          finished = true;
+          return "retry";
+        },
+      });
+      assert.equal(run.asks.length, 1, run.askNames.join(","));
+      assert.match(run.asks[0]!.title, /still pending after waiting: CI gate/);
+      assert.equal(run.asks[0]!.holdsTurn, false);
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(run.mergedHeads, [run.heads[1]]);
     });
 
     it("keeps its merge turn while the updated branch's checks run, so no other PR outruns it", async () => {

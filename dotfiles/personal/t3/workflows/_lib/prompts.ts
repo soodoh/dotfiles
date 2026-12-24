@@ -28,7 +28,7 @@ import {
   type ReviewCiCheck,
   type ReviewParentSpecs,
 } from "./github.ts";
-import { formatLedger, type ReviewLedger } from "./pr-review-state.ts";
+import { formatLedger, reviewContextKey, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
 import type { StaleBun } from "./worktree.ts";
@@ -66,6 +66,14 @@ When you find a reproducible defect in existing behavior that this PR does not f
 - Report defects only: no feature ideas, refactors, or tooling friction, and nothing this PR causes or its ticket asks for.
 - Return at most ${MAX_NEW_ISSUES_PER_STAGE}, the ones that hurt users most. Leave \`newIssues\` out when you have none.
 - Make \`title\` name the defect. In \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), give the steps to reproduce it, the expected and actual result, and the files involved.${recorded}`;
+}
+
+/** For a review of a PR with recorded new issues: another issue may have been opened since. */
+function buildCoveredNewIssuesGuidance(policy: RepoPolicy): string {
+  return `### Recorded Defects Another Issue Now Covers
+An issue can be opened after a defect was recorded. Search open issues for each title listed under "Already recorded for this PR": \`gh issue list -R ${policy.repo} --search "<words from the title>"\`.
+- Return each one that another open issue covers, so that fixing that issue fixes the defect, in \`coveredNewIssues\` as \`{ title, issueNumber }\`, with the title as listed. The workflow then does not file it. An issue this PR closes does not count.
+- When the recorded defect adds a fact that issue lacks, also return the fact in \`followUps\`.`;
 }
 
 /** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
@@ -260,6 +268,14 @@ ${compareList}
 const TEST_SLOT_NOTE = `- Start every full test suite and visual test run through \`test-slot.sh\` where this brief shows it, not only the final one. It may wait a few minutes for a free slot, so give the command a 10-minute timeout. Run single test files directly, without it.
 - When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
+/**
+ * For implement and fix briefs: later agents read these documents first and reviewers grade against
+ * them, and the preamble's Elevated-Review Path line alone reads as "leave them alone". `quoteIn` is
+ * where this agent can put a question for the owner.
+ */
+const outdatedDocsRule = (quoteIn: string) =>
+  `- When your change makes a statement in \`GLOSSARY.md\` or an ADR untrue or incomplete, and the ticket or an owner decision already settles the new behaviour, correct that statement in this PR: the ticket requires it, even when the document is an Elevated-Review Path, and the reviewer assesses the risk. Change only that statement. When nothing settles it, leave the document and quote the outdated line in ${quoteIn} as a question for the owner.`;
+
 export function buildImplementBrief(
   policy: RepoPolicy,
   issue: GhIssueSummary,
@@ -290,6 +306,7 @@ ${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`) in your structured output.
 - \`prTitle\` is a Conventional Commit whose subject starts with a lowercase verb (\`feat(fx): add Frankfurter rates\`). If the repo has a \`commitlint.config.*\`, check it with \`${PR_TITLE_LINT_COMMAND}\`.
 - For \`outcome: "implemented"\`, \`summary\` becomes the PR body and the squash commit message. Describe the change and its verification as a reader of the merged commit needs them. The workflow adds the \`Closes\` line and handles pushing, so leave both out.
+${outdatedDocsRule("your `summary`")}
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
 - When \`tdd\` asks you to confirm test seams with the user, take them from the ticket's acceptance criteria and the repo's testing docs, list them in \`summary\` with one line each, and proceed.
@@ -327,6 +344,31 @@ export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
 const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 /** Separate from the owner-comment budget, so neither crowds out the other. */
 const MAX_HANDOFF_COMMENTS_CHARS = 12_000;
+/** An issue the PR only refers to is background, and it can be a spec of 100,000 characters. */
+export const MAX_REFERENCED_ISSUE_CHARS = 10_000;
+/** T3 refuses to start a thread whose first message is over 120,000 characters; this leaves it a margin. */
+export const MAX_BRIEF_CHARS = 110_000;
+
+/** Prints an issue's body and comments: off a TTY, `--comments` prints only the comments. */
+export function issueViewCommand(policy: RepoPolicy, issueNumber: number | "<N>"): string {
+  return `gh issue view ${issueNumber} -R ${policy.repo} --json title,body,comments`;
+}
+
+/**
+ * Builds a brief around the linked issues' text, cut from its end when the brief would be too long for
+ * T3 to accept. The issues the PR closes come first in that text, so background goes before the contract.
+ */
+function fitIssueContext(
+  policy: RepoPolicy,
+  issueContext: string,
+  build: (issueContext: string) => string,
+): string {
+  const brief = build(issueContext);
+  const excess = brief.length - MAX_BRIEF_CHARS;
+  if (excess <= 0 || issueContext === "") return brief;
+  const notice = `\n\n...[cut to fit this brief; run \`${issueViewCommand(policy, "<N>")}\` for the full text of a linked issue]`;
+  return build(`${issueContext.slice(0, Math.max(0, issueContext.length - excess - notice.length))}${notice}`);
+}
 
 export const WORKFLOW_COMMENT_PREFIXES = {
   implementFailed: "Automated implementation failed and needs human attention:",
@@ -574,7 +616,14 @@ export function formatLinkedIssueContext(
 ): string {
   const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
   const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
-  return `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
+  const context = `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
+  if (!options?.referenced || context.length <= MAX_REFERENCED_ISSUE_CHARS) return context;
+  // The review cache is keyed on this text, so an edit inside the cut part must still change it.
+  return truncateMiddleWithNotice(
+    context.replace("\nURL: ", () => `\nFull-text version: ${reviewContextKey(context)}\nURL: `),
+    MAX_REFERENCED_ISSUE_CHARS,
+    issueViewCommand(policy, issue.number),
+  );
 }
 
 /** A parent spec as a standalone document: body and trusted comments, oldest first. */
@@ -631,8 +680,10 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
   - a contract break or regression this diff introduces;
   - a violation of a repo rule the standards state as must or never.
 - \`severity: "advisory"\` for everything else: style, naming, SSOT or refactor suggestions, PR title or description wording, and speculative concerns without a concrete scenario. At most 3 new ones; repeating an open advisory finding from an earlier review does not count toward that limit. They are posted on the PR and never block the merge.
+- When this PR leaves a statement in \`GLOSSARY.md\` or an ADR untrue or incomplete and its description does not mention it, report that as an advisory finding, not a blocking one.
 - This severity rule overrides the \`code-review\` skill's "do not merge or rerank" instruction: rank every finding you report. No blocking findings is the preferred outcome.
 - Before raising a blocking finding about how an external API, library, or tool behaves, check it against a primary source (docs, source, or release notes).
+- When a blocking finding is one case of a set (texts a tool injects, states a record can be in, callers of a changed function), find the rest of the set before you submit: search the source that defines it, and check each member against the code. Report them as one finding that lists every member that fails and names the search you used.
 - \`verdict: "pass"\` when no finding is blocking (advisory findings may remain); \`verdict: "changes"\` when at least one is. The workflow derives \`pass\` or \`changes\` from the severities.
 - \`verdict: "human"\` when a genuine human decision, irreversible or policy exception, or a dependency change that no fix can adopt requires operator review. A breaking dependency change that code or config changes can adopt is blocking findings, not \`"human"\`. With \`human\`, set \`humanReason\` (\`product_decision\`, \`breaking_public_contract\`, \`security_or_trust_boundary\`, \`irreversible_data_change\`, \`spec_conflict\`, or \`dependency_major_breaking\`; use \`spec_conflict\` when none fits) and \`recommendedOption\`: the option you recommend, stated so the owner can approve it as written.
 - Owner decisions in Linked Issue Context are settled; never re-raise them.
@@ -835,6 +886,20 @@ export function buildReviewBrief(
   headSha: string = pr.headRefOid,
   extras: ReviewBriefExtras = {},
 ): string {
+  return fitIssueContext(policy, linkedIssueContext, (context) =>
+    renderReviewBrief(policy, pr, changedFiles, context, isRenovate, headSha, extras),
+  );
+}
+
+function renderReviewBrief(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+  changedFiles: ReadonlyArray<string>,
+  linkedIssueContext: string,
+  isRenovate: boolean,
+  headSha: string,
+  extras: ReviewBriefExtras,
+): string {
   const resolvedHeadSha = headSha || pr.headRefOid;
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
@@ -889,7 +954,9 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
   changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
 }
-${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}
+${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}${
+  keepsFollowUps && extras.recordedNewIssues?.length ? `\n${buildCoveredNewIssuesGuidance(policy)}\n` : ""
+}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}
@@ -916,9 +983,20 @@ const REVIEW_FIX_SECTION = `
 
 ### Review Findings Contract
 - Fix every blocking finding with the smallest change inside this PR's scope. Advisory findings are optional: fix one only when it is trivial and in scope.
+- When a finding is one case of a set, repeat its search and fix every member that fails in the code this PR adds or changes. That counts as the smallest change. List the members you checked in the finding's \`evidence\`.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
 - Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
+
+/**
+ * A conflict fix brings in code its PR was not written against. The next review blocks on a new rule
+ * the PR's code ignores, so the merge is the round to follow it.
+ */
+const CONFLICT_FIX_SECTION = `
+
+### Rules the Merge Brings In
+- Read what the merge brings in that applies to code this PR adds, such as a contract, a registry, or a check. Change the PR's code to follow it in this round. A passing check or a resolved conflict does not show that it does.
+- If following a rule needs a decision, return \`needs_info\` with the question.`;
 
 /**
  * Whether fix rounds may correct a PR's description. With a linked issue the issue is the spec;
@@ -947,6 +1025,7 @@ Do not edit the PR title or description: the description is the spec the review 
 ### PR Title and Description
 Do not edit the PR yourself. The linked issue is the spec, and the description below can become the squash commit message, so it has to stay true.
 - When your changes (including a base-branch merge) made a statement in it false, or a finding shows one already is (migration names, known limits, behavior, test results), return \`prBody\`: the whole description with only those statements corrected. Keep the \`### Run notes\` section and every closing reference (\`Closes #N\`), and add no reference. The workflow publishes it after the push.
+- When you have a question for the owner about an outdated \`GLOSSARY.md\` or ADR line that the description does not already ask, return \`prBody\` with that question added.
 - Otherwise omit \`prBody\`.
 
 #### Current description
@@ -1000,19 +1079,37 @@ export function formatOwnerPrComments(
   );
 }
 
+type FixTrigger = "ci" | "review" | "conflict" | "owner";
+
+interface FixBriefContext {
+  /** `formatLinkedIssueContext` output for the PR's linked issues. */
+  readonly linkedIssueContext?: string;
+  /** `formatOwnerPrComments` output. */
+  readonly ownerPrComments?: string;
+  /** `listRecordedNewIssues` output. */
+  readonly recordedNewIssues?: ReadonlyArray<string>;
+  /** Conflict fixes: ask for the PR's code to follow rules the merge brings in. */
+  readonly followMergedRules?: boolean;
+}
+
 export function buildFixBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
-  trigger: "ci" | "review" | "conflict" | "owner",
+  trigger: FixTrigger,
   details: string,
-  context: {
-    /** `formatLinkedIssueContext` output for the PR's linked issues. */
-    readonly linkedIssueContext?: string;
-    /** `formatOwnerPrComments` output. */
-    readonly ownerPrComments?: string;
-    /** `listRecordedNewIssues` output. */
-    readonly recordedNewIssues?: ReadonlyArray<string>;
-  } = {},
+  context: FixBriefContext = {},
+): string {
+  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) =>
+    renderFixBrief(policy, pr, trigger, details, { ...context, linkedIssueContext }),
+  );
+}
+
+function renderFixBrief(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+  trigger: FixTrigger,
+  details: string,
+  context: FixBriefContext,
 ): string {
   const checks =
     policy.verificationChecks.length > 0
@@ -1031,10 +1128,11 @@ Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in thi
 - Start from the current PR head before changing anything: \`git fetch origin ${pr.headRefName}\` then \`git merge --ff-only FETCH_HEAD\` (a reused worktree may be behind). If that fails, stop and say so. Also run \`git fetch origin ${pr.baseRefName}\` afterwards so \`origin/${pr.baseRefName}\` is current.
 - Add new commits on top of the PR head. To bring in \`${pr.baseRefName}\` changes, run \`git merge origin/${pr.baseRefName}\`; don't rebase, amend, or squash commits that are already on the PR.
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
+${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you return as `prBody`" : "`runNotes`")}
 - Ensure zero merge-conflict markers remain and verify locally in the foreground:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 

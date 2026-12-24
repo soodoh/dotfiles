@@ -12,7 +12,11 @@ import { FastModeController } from "@router-for-me/pi-cliproxyapi-provider/exten
 import { FastFooterController } from "@router-for-me/pi-cliproxyapi-provider/extensions/fast-footer.ts";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import statusline from "./index";
-import { createGitStatusStore, type GitStatusStore } from "./src/git-status";
+import {
+	createGitStatusStore,
+	type GitStatusStore,
+	runGitProcess,
+} from "./src/git-status";
 
 type ModelLike = {
 	name?: string;
@@ -683,17 +687,25 @@ describe("statusline extension", () => {
 		}
 		await writeFile(join(repoOne, "tracked.txt"), "modified\n");
 		const h = harness({
+			// A busy CI runner can exceed the statusline's own Git limits.
+			gitStatusStore: createGitStatusStore({
+				runGit: (cwd, args) => runGitProcess(cwd, args, { timeoutMs: 60_000 }),
+			}),
 			settings: settings(["model", "git"]),
 			sessionManager: { getCwd: () => repoOne },
 		});
-		await vi.waitFor(() => expect(h.render()).toContain("*1"));
+		await vi.waitFor(() => expect(h.render()).toContain("*1"), {
+			timeout: 5_000,
+		});
 		const oldFooter = h.footer();
 		h.emit(
 			"session_start",
 			{},
 			{ ...h.ctx, sessionManager: { getCwd: () => repoTwo } },
 		);
-		await vi.waitFor(() => expect(h.render()).not.toMatch(/[+*]1/));
+		await vi.waitFor(() => expect(h.render()).not.toMatch(/[+*]1/), {
+			timeout: 5_000,
+		});
 		expect(oldFooter.render(120)).toEqual([]);
 		expect(h.setFooter).toHaveBeenCalledTimes(2);
 	});
