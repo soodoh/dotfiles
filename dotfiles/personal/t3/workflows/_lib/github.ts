@@ -1035,6 +1035,11 @@ export function tryGetIssueRelations(
   });
 }
 
+/** Whether an issue title names a milestone gate (`M<n> accepted…`). */
+export function isMilestoneGateTitle(title: string): boolean {
+  return /^M\d+ accepted\b/i.test(title);
+}
+
 /**
  * Open issues that wait for this one through a `blocked_by` link, without milestone gates, which wait
  * for every ticket of their milestone. Null when GitHub could not be read.
@@ -1083,7 +1088,7 @@ export function tryListOpenDependents(
       const nodes = parsed.data?.repository?.issue?.blocking?.nodes;
       if (!nodes) return null;
       return nodes
-        .filter((n) => n.state === "OPEN" && !/^M\d+ accepted\b/i.test(n.title))
+        .filter((n) => n.state === "OPEN" && !isMilestoneGateTitle(n.title))
         .map((n) => n.number);
     } catch {
       return null;
@@ -3271,7 +3276,7 @@ function loadMilestoneGateIndexAttempt(
       ok: true,
       value: {
         milestones,
-        gates: issues.filter((i) => /^M\d+ accepted\b/i.test(i.title)),
+        gates: issues.filter((i) => isMilestoneGateTitle(i.title)),
       },
     } as const;
   });

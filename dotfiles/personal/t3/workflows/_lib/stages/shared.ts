@@ -1,10 +1,17 @@
 import {
+  isTrustedIssueAuthor,
   parseIssueNumberFromRunKey,
   REPO_WORK_LIMIT,
+  type RepoPolicy,
   TOTAL_WORK_LIMIT,
   WORKFLOW_LABELS,
 } from "../config.ts";
-import { clearWorkingLabel, editIssueLabels } from "../github.ts";
+import {
+  clearWorkingLabel,
+  editIssueLabels,
+  type MilestoneGateIndex,
+  tryLoadMilestoneGateIndex,
+} from "../github.ts";
 import { withPartialWorkNotice, withStaleBunNotice } from "../prompts.ts";
 import {
   checkRouteForStage,
@@ -55,6 +62,95 @@ export function nextIssueRunKey(
     (run) => run.status === "skipped" && WAITING_SKIP.test(run.detail ?? ""),
   );
   return onlyWaited ? `${issueKey}/retry-${attempts.length}` : null;
+}
+
+/** `M2`, `m2`, `M2 Local daily driver` -> 2. */
+export function parseMilestoneOrdinal(value: string | undefined): number | null {
+  const match = /^M(\d+)\b/i.exec((value ?? "").trim());
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * The open `M<n-1> accepted` gate that holds a ticket in milestone `M<n>`, or `null` when the
+ * ticket has no `M<n>` milestone or the previous milestone has no open gate. Gates are enforced
+ * here (by the dispatcher and `to-tickets`' own queueing) rather than as `blocked_by` edges,
+ * because GitHub caps an issue at 100 blocking relations.
+ */
+export function openPreviousMilestoneGate(
+  milestoneTitle: string | undefined,
+  index: MilestoneGateIndex,
+): number | null {
+  const n = parseMilestoneOrdinal(milestoneTitle);
+  if (n === null) return null;
+  for (const gate of index.gates) {
+    if (parseMilestoneOrdinal(gate.title) === n - 1 && gate.state.toUpperCase() === "OPEN") {
+      return gate.number;
+    }
+  }
+  return null;
+}
+
+/**
+ * Gate state for holding tickets: `undefined` for a repo without `milestoneGates`, `"unknown"`
+ * when GitHub couldn't be read (hold every ticket that has a milestone), else the gate index.
+ */
+export type DispatchGates = MilestoneGateIndex | "unknown" | undefined;
+
+/** Loads `DispatchGates` once per repo per pass. */
+export function loadDispatchGates(policy: {
+  readonly repo: string;
+  readonly milestoneGates?: boolean;
+}): T3WorkflowTypes.Effect<DispatchGates> {
+  return Effect.gen(function* () {
+    if (!policy.milestoneGates) return undefined;
+    return (yield* tryLoadMilestoneGateIndex(policy.repo)) ?? "unknown";
+  });
+}
+
+/**
+ * Whether an open `M<n-1> accepted` gate holds this issue back from implementation. The owner's
+ * `start-early` label lifts only this hold: a `blocked_by` link, also one to a gate issue, still counts.
+ */
+export function isHeldByMilestoneGate(
+  issue: { readonly milestone?: string; readonly labels: ReadonlyArray<string> },
+  gates: DispatchGates,
+): boolean {
+  if (gates === undefined || issue.labels.includes(WORKFLOW_LABELS.startEarly)) return false;
+  if (gates === "unknown") return parseMilestoneOrdinal(issue.milestone) !== null;
+  return openPreviousMilestoneGate(issue.milestone, gates) !== null;
+}
+
+/**
+ * Whether an issue's own state, labels, author, and milestone gate let the dispatcher start it
+ * (`to-tickets` for a `spec`, `implement` otherwise). Callers also check relations, claiming PRs,
+ * parent specs, and run keys (`nextIssueRunKey`).
+ */
+export function canStartIssue(
+  issue: {
+    readonly state: string;
+    readonly author: string;
+    readonly labels: ReadonlyArray<string>;
+    readonly milestone?: string;
+  },
+  policy: RepoPolicy,
+  gates: DispatchGates,
+  options?: { readonly implementOnly?: boolean; readonly hasActiveRun?: boolean },
+): boolean {
+  if (issue.state !== "OPEN" || !issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) return false;
+  const isSpec = issue.labels.includes(WORKFLOW_LABELS.spec);
+  if (options?.implementOnly && isSpec) return false;
+  // Specs go to `to-tickets`, which isn't gated (see triage), so only implementable tickets are held.
+  if (!isSpec && isHeldByMilestoneGate(issue, gates)) return false;
+  if (!isTrustedIssueAuthor(issue, policy)) return false;
+  if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) return false;
+  if (
+    !options?.hasActiveRun &&
+    (issue.labels.includes(WORKFLOW_LABELS.agentWorking) ||
+      issue.labels.includes(WORKFLOW_LABELS.agentWaiting))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function workingClaimKey(repo: string, issueNumber: number): string {

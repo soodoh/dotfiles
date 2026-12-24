@@ -20,7 +20,6 @@ import {
   loadMilestoneGateIndex,
   type MilestoneGateIndex,
   planSpecFileFor,
-  tryLoadMilestoneGateIndex,
   viewIssue,
   viewIssueWithComments,
 } from "../github.ts";
@@ -31,14 +30,27 @@ import { createStartCheck } from "../start-check.ts";
 import {
   claimWorkingLabel,
   clearWorkingLabelOnEnd,
+  type DispatchGates,
+  isHeldByMilestoneGate,
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
+  loadDispatchGates,
+  openPreviousMilestoneGate,
+  parseMilestoneOrdinal,
   releaseWorkingClaim,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   voided,
   type WorkflowRegistry,
 } from "./shared.ts";
+
+export {
+  type DispatchGates,
+  isHeldByMilestoneGate,
+  loadDispatchGates,
+  openPreviousMilestoneGate,
+  parseMilestoneOrdinal,
+};
 
 export function buildChildTicketLabels(
   ticket: { readonly strongTier: boolean; readonly smallTier?: boolean },
@@ -282,12 +294,6 @@ export interface MilestoneGating {
   readonly previousGate: number | null;
 }
 
-/** `M2`, `m2`, `M2 Local daily driver` -> 2. */
-export function parseMilestoneOrdinal(value: string | undefined): number | null {
-  const match = /^M(\d+)\b/i.exec((value ?? "").trim());
-  return match ? Number(match[1]) : null;
-}
-
 /**
  * Resolves each draft's `M<n>` milestone against the repo's GitHub milestones and `M<n> accepted`
  * gate issues. Errors (a missing or unknown milestone, or a ticket blocked by a ticket in a later
@@ -359,56 +365,6 @@ export function planMilestoneGating(
     });
   }
   return { ok: true, byDraft };
-}
-
-/**
- * The open `M<n-1> accepted` gate that holds a ticket in milestone `M<n>`, or `null` when the
- * ticket has no `M<n>` milestone or the previous milestone has no open gate. Gates are enforced
- * here (by the dispatcher and `to-tickets`' own queueing) rather than as `blocked_by` edges,
- * because GitHub caps an issue at 100 blocking relations.
- */
-export function openPreviousMilestoneGate(
-  milestoneTitle: string | undefined,
-  index: MilestoneGateIndex,
-): number | null {
-  const n = parseMilestoneOrdinal(milestoneTitle);
-  if (n === null) return null;
-  for (const gate of index.gates) {
-    if (parseMilestoneOrdinal(gate.title) === n - 1 && gate.state.toUpperCase() === "OPEN") {
-      return gate.number;
-    }
-  }
-  return null;
-}
-
-/**
- * Gate state for holding tickets: `undefined` for a repo without `milestoneGates`, `"unknown"`
- * when GitHub couldn't be read (hold every ticket that has a milestone), else the gate index.
- */
-export type DispatchGates = MilestoneGateIndex | "unknown" | undefined;
-
-/** Loads `DispatchGates` once per repo per pass. */
-export function loadDispatchGates(policy: {
-  readonly repo: string;
-  readonly milestoneGates?: boolean;
-}): T3WorkflowTypes.Effect<DispatchGates> {
-  return Effect.gen(function* () {
-    if (!policy.milestoneGates) return undefined;
-    return (yield* tryLoadMilestoneGateIndex(policy.repo)) ?? "unknown";
-  });
-}
-
-/**
- * Whether an open `M<n-1> accepted` gate holds this issue back from implementation. The owner's
- * `start-early` label lifts only this hold: a `blocked_by` link, also one to a gate issue, still counts.
- */
-export function isHeldByMilestoneGate(
-  issue: { readonly milestone?: string; readonly labels: ReadonlyArray<string> },
-  gates: DispatchGates,
-): boolean {
-  if (gates === undefined || issue.labels.includes(WORKFLOW_LABELS.startEarly)) return false;
-  if (gates === "unknown") return parseMilestoneOrdinal(issue.milestone) !== null;
-  return openPreviousMilestoneGate(issue.milestone, gates) !== null;
 }
 
 export function registerToTicketsWorkflow(registry: WorkflowRegistry) {

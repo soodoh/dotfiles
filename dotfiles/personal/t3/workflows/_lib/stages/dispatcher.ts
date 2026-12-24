@@ -1,7 +1,6 @@
 import {
   canHoldTickets,
   getEnabledRepos,
-  isTrustedIssueAuthor,
   isTriageDispatchable,
   parsePrNumberFromRunKey,
   WORKFLOW_LABELS,
@@ -28,12 +27,14 @@ import { createStartCheck, oldestFirst } from "../start-check.ts";
 import { startCleanupIfDiskLow } from "./cleanup.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
+  canStartIssue,
   findInFlightToTicketsParents,
   isActiveStatus,
+  loadDispatchGates,
   nextIssueRunKey,
   type WorkflowRegistry,
 } from "./shared.ts";
-import { extractParentSpecNumber, isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
+import { extractParentSpecNumber } from "./to-tickets.ts";
 import { isTriageBackedOff, triageFailureKey, TriageFailureSchema } from "./triage.ts";
 
 export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
@@ -256,15 +257,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
             }> = [];
             for (const issue of oldestFirst(readyIssues)) {
               if (holdAllReadyIssues || heldIssues.has(issue.number)) continue;
-              // Before any per-issue GitHub call: most tickets wait on a milestone gate. Specs go to
-              // `to-tickets`, which isn't gated (see triage), so only implementable tickets are held.
-              if (!issue.labels.includes(WORKFLOW_LABELS.spec) && isHeldByMilestoneGate(issue, gates)) {
-                continue;
-              }
-              if (!isTrustedIssueAuthor(issue, policy)) continue;
-              if (issue.labels.includes(WORKFLOW_LABELS.specSplit)) continue;
-              if (issue.labels.includes(WORKFLOW_LABELS.agentWorking)) continue;
-              if (issue.labels.includes(WORKFLOW_LABELS.agentWaiting)) continue;
+              if (!canStartIssue(issue, policy, gates)) continue;
 
               // Defer child tickets while their parent's `to-tickets` run is still running/paused
               // and wiring `blocked_by` edges (`to-tickets` queues unblocked children itself).

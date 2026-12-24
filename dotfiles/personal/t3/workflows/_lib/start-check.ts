@@ -36,7 +36,13 @@ import {
 } from "./github.ts";
 import { extractPlannedFiles, findFileOverlap } from "./planned-files.ts";
 import { WORKFLOW_COMMENT_PREFIXES } from "./prompts.ts";
-import { isActiveStatus } from "./stages/shared.ts";
+import {
+  canStartIssue,
+  type DispatchGates,
+  isActiveStatus,
+  loadDispatchGates,
+  nextIssueRunKey,
+} from "./stages/shared.ts";
 
 export interface StartCandidate {
   readonly number: number;
@@ -130,7 +136,7 @@ function createHolderFinder(policy: RepoPolicy) {
       }
 
       const overlapping: Holder[] = [];
-      for (const [ticket, files] of (reservations ??= yield* loadReservations(policy))) {
+      for (const [ticket, files] of (reservations ??= yield* loadReservations(policy, openPrs))) {
         if (ticket === issue.number || plannedByTicket.has(ticket) || ticketsWithPr.has(ticket)) continue;
         const shared = findFileOverlap(planned, files, policy);
         if (shared.length > 0) overlapping.push({ kind: "reservation", number: ticket, files: shared });
@@ -145,25 +151,52 @@ function createHolderFinder(policy: RepoPolicy) {
 }
 
 /**
- * The planned files of each ticket that a start check held, that is otherwise still ready, and that
- * other tickets wait for.
+ * The planned files of each ticket that a start check held, that could start if its file overlap
+ * were gone, and that other tickets wait for.
  */
 function loadReservations(
   policy: RepoPolicy,
+  openPrs: ReadonlyArray<{ readonly pr: GhPrSummary }>,
 ): T3WorkflowTypes.Effect<ReadonlyMap<number, ReadonlyArray<string>>> {
   return Effect.gen(function* () {
     const reservations = new Map<number, ReadonlyArray<string>>();
     const prefix = holdPrefix(policy);
+    let gates: DispatchGates = undefined;
+    let gatesLoaded = false;
     for (const { key } of yield* T3.store.entries(prefix, HoldSchema())) {
       const number = Number(key.slice(prefix.length));
+      if (openPrs.some(({ pr }) => prLinksIssue(policy, pr, number))) continue;
       const ticket = yield* tryViewIssue(policy.repo, number);
-      if (ticket?.state !== "OPEN" || !ticket.labels.includes(WORKFLOW_LABELS.readyForAgent)) continue;
+      if (!ticket || !canStartIssue(ticket, policy, undefined, { implementOnly: true, hasActiveRun: true })) {
+        continue;
+      }
       const files = extractPlannedFiles(ticket.body);
       if (files.length === 0) continue;
+      const runPrefix = `implement/${policy.repo}#${number}/`;
+      const existing = yield* T3.runs({
+        workflow: "implement",
+        keyPrefix: runPrefix,
+        limit: 50,
+      });
+      const hasActiveRun = existing.some((run) => isActiveStatus(run.status));
+      if (!hasActiveRun && !nextIssueRunKey(`${runPrefix}${ticket.updatedAt}`, existing)) continue;
+      if (!canStartIssue(ticket, policy, undefined, { implementOnly: true, hasActiveRun })) continue;
       const dependents = yield* tryListOpenDependents(policy.repo, number);
       if (!dependents?.length) continue;
       const relations = yield* tryGetIssueRelations(policy.repo, number);
-      if (relations?.openBlockers.length === 0) reservations.set(number, files);
+      if (relations?.subIssueCount !== 0 || relations.openBlockers.length !== 0) continue;
+      if (
+        !gatesLoaded &&
+        policy.milestoneGates &&
+        ticket.milestone &&
+        !ticket.labels.includes(WORKFLOW_LABELS.startEarly)
+      ) {
+        gates = yield* loadDispatchGates(policy);
+        gatesLoaded = true;
+      }
+      if (canStartIssue(ticket, policy, gates, { implementOnly: true, hasActiveRun })) {
+        reservations.set(number, files);
+      }
     }
     return reservations;
   });
@@ -252,11 +285,11 @@ function formatHolders(holders: ReadonlyArray<Holder>): string {
     }[kind];
     return `- ${name}, which ${does} ${shown}${more}`;
   });
-  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket must not run next to work in progress on the same files. It waits for:
+  return `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket must not start on these files yet. It waits for:
 
 ${lines.join("\n")}
 
-It starts on its own once nothing overlaps. To start it anyway, add the \`${WORKFLOW_LABELS.startAnyway}\` label.`;
+It starts on its own once nothing holds it. To start it anyway, add the \`${WORKFLOW_LABELS.startAnyway}\` label.`;
 }
 
 /** Best-effort: a comment that cannot be written is tried again on the next poll. */
@@ -287,7 +320,7 @@ function showHolders(
       yield* createLabelIfMissing(
         policy.repo,
         WORKFLOW_LABELS.startAnyway,
-        "Start this ticket although its files overlap with work in progress",
+        "Start this ticket despite overlapping work or a ticket that goes first",
       );
       commentId = yield* tryCreateIssueComment(policy.repo, issueNumber, body);
     } else if (!(yield* tryEditIssueComment(policy.repo, commentId, body))) {

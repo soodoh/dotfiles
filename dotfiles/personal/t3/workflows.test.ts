@@ -5997,6 +5997,8 @@ interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
   prs?: Record<string, FakeGhPrState>;
+  /** Milestone titles returned by `api repos/<repo>/milestones`. */
+  milestones?: string[];
   /** `gh issue list` returns the newest issue first, as real `gh` does. */
   listNewestFirst?: boolean;
   staleListLabels?: Record<string, string[]>;
@@ -6186,6 +6188,7 @@ if (args[0] === "issue" && args[1] === "view") {
 if (args[0] === "issue" && args[1] === "list") {
   const repo = getFlagValues("-R")[0] || "";
   const labelFilter = getFlagValues("--label")[0] || null;
+  const searchFilter = getFlagValues("--search")[0] || null;
   const stateFilter = (getFlagValues("--state")[0] || "open").toUpperCase();
   const list = Object.values(state.issues)
     .filter((iss) => !repo || iss.url.includes("/" + repo + "/"))
@@ -6200,6 +6203,7 @@ if (args[0] === "issue" && args[1] === "list") {
     })
     .filter((iss) => stateFilter === "ALL" || iss.state === stateFilter)
     .filter((iss) => !labelFilter || iss.labels.includes(labelFilter))
+    .filter((iss) => !searchFilter || iss.title.toLowerCase().includes(searchFilter.replace(/ in:title$/i, "").toLowerCase()))
     .sort((a, b) => (state.listNewestFirst ? b.number - a.number : 0))
     .map(toRawIssue);
   save();
@@ -6549,6 +6553,11 @@ if (prFilesMatch) {
 
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
+  if (/^repos\\/[^/]+\\/[^/]+\\/milestones(?:\\?|$)/.test(endpoint)) {
+    save();
+    process.stdout.write(JSON.stringify(state.milestones || []));
+    process.exit(0);
+  }
   // The REST issue list reads the issues themselves, so it never lags like \`issue list --label\`.
   const listMatch = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(endpoint);
   if (listMatch) {
@@ -13019,6 +13028,22 @@ describe("t3 workflows PR review convergence and budgets", () => {
         "the held ticket is closed": (state) => (state.issues["80"]!.state = "CLOSED"),
         "the held ticket got a blocker": (state) =>
           (state.relations["80"] = { openBlockers: [60], subIssueCount: 0 }),
+        "the held ticket has sub-issues": (state) =>
+          (state.relations["80"] = { openBlockers: [], subIssueCount: 1 }),
+        "the held ticket is a spec": (state) => state.issues["80"]!.labels.push("spec"),
+        "the held ticket is split": (state) => state.issues["80"]!.labels.push("spec:split"),
+        "the held ticket's author is untrusted": (state) => (state.issues["80"]!.author = "outsider"),
+        "the held ticket has a stale agent-working label": (state) =>
+          state.issues["80"]!.labels.push("agent-working"),
+        "the held ticket has a stale agent-waiting label": (state) =>
+          state.issues["80"]!.labels.push("agent-waiting"),
+        "a trusted fork PR links the held ticket on other files": (state) =>
+          (state.prs!["601"] = forkPr(601, {
+            author: "soodoh",
+            body: "Closes #80",
+            headRefName: "fork/fix-80",
+            files: ["src/other.ts"],
+          })),
       };
       for (const [name, edit] of Object.entries(released)) {
         it(`does not hold the other ticket when ${name}`, async () => {
@@ -13032,6 +13057,91 @@ describe("t3 workflows PR review convergence and budgets", () => {
           });
         });
       }
+
+      it("does not hold the other ticket when the held ticket's last run failed before the overlap check", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        await withFakeWorkflowHarness(
+          state,
+          { existingRuns: [implementRun(80, { status: "failed", detail: "HTTP 502" })] },
+          async (ctx) => {
+            ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [70]);
+          },
+        );
+      });
+
+      it("keeps holding the other ticket when the held ticket's last run only waited on overlap", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        await withFakeWorkflowHarness(
+          state,
+          {
+            existingRuns: [
+              implementRun(80, {
+                status: "skipped",
+                detail: "issue #80 is held by file overlap with PR #600",
+              }),
+            ],
+          },
+          async (ctx) => {
+            ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+          },
+        );
+      });
+
+      it("does not hold the other ticket when the held ticket is behind an open milestone gate, unless it has start-early", async () => {
+        const steadRepo = "soodoh/stead";
+        const steadTicket = (
+          number: number,
+          files: string[],
+          extra: Partial<FakeGhIssueState> = {},
+        ): FakeGhIssueState => ({
+          ...ticket(number, files, extra),
+          url: `https://github.com/${steadRepo}/issues/${number}`,
+        });
+        const makeState = (extraLabels: string[] = []): FakeGhState => {
+          const state = gh(
+            [
+              steadTicket(70, ["src/b.ts"], { milestone: "M1 Walking skeleton" }),
+              steadTicket(80, ["src/a.ts", "src/b.ts"], {
+                milestone: "M2 Local daily driver",
+                labels: ["ready-for-agent", ...extraLabels],
+              }),
+              steadTicket(85, ["src/z.ts"], { labels: [] }),
+              steadTicket(90, [], { title: "M1 accepted: walking skeleton", labels: [] }),
+            ],
+            [
+              {
+                ...openPr(600, 60, ["src/a.ts"]),
+                url: `https://github.com/${steadRepo}/pull/600`,
+              },
+            ],
+          );
+          state.milestones = ["M1 Walking skeleton", "M2 Local daily driver"];
+          state.relations["85"] = { openBlockers: [80], subIssueCount: 0 };
+          return state;
+        };
+        const pollStead = ({ runWorkflow }: Pick<Harness, "runWorkflow">) =>
+          withOnlyRepoEnabled("stead", () =>
+            runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+          );
+
+        await withFakeWorkflowHarness(makeState(), {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${steadRepo}#80`, { commentId: 1, body: "held" });
+          await pollStead(ctx);
+          assert.deepEqual(takeStarted(ctx), [70]);
+        });
+
+        await withFakeWorkflowHarness(makeState(["start-early"]), {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${steadRepo}#80`, { commentId: 1, body: "held" });
+          await pollStead(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+        });
+      });
     });
 
     describe("tickets with no planned files", () => {
