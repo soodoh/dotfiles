@@ -841,8 +841,9 @@ export function isPrivilegedCiFile(filePath: string): boolean {
  * comments included: `${{ }}` expressions are interpolated even inside shell comments in `run:`).
  */
 const PRIVILEGED_WORKFLOW_PATTERNS: ReadonlyArray<{ readonly label: string; readonly pattern: RegExp }> = [
-  // `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block, `toJSON(secrets)`.
-  { label: "references secrets", pattern: /\bsecrets\s*(?:\.|\[|:|\))/ },
+  // `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block, `toJSON(secrets)`. Not after
+  // a `/`: expressions have no such operator, so `settings/secrets.rs` is a file path.
+  { label: "references secrets", pattern: /(?<!\/)\bsecrets\s*(?:\.|\[|:|\))/ },
   { label: "grants write permissions", pattern: /:\s*write\b|\bwrite-all\b/ },
   {
     label: "uses a privileged trigger (pull_request_target or workflow_run)",
