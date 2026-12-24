@@ -504,7 +504,12 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
         "apps/web/e2e/visual/__screenshots__/",
       ],
     },
-    extraElevatedPaths: [],
+    extraElevatedPaths: [
+      "apps/web/scripts/Dockerfile.visual",
+      "apps/web/scripts/visual-test.sh",
+      "apps/web/playwright.visual.config.ts",
+      "apps/web/vitest.visual.config.ts",
+    ],
     trivialFiles: ["bun.lock", "skills-lock.json"],
     reviewRubricPaths: [
       "apps/web/TESTING.md",
