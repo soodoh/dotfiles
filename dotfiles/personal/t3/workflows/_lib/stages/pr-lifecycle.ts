@@ -12,6 +12,7 @@ import {
   getRepoPolicy,
   isRenovateBot,
   isTrustedIssueAuthor,
+  isTrustedParentSpec,
   isTrustedPrAuthor,
   ISSUE_CLAIM_LABELS,
   type MergePolicy,
@@ -412,8 +413,7 @@ function writeParentSpecsForReview(
         gaps.push(`Parent spec #${number} could not be loaded.`);
         continue;
       }
-      // Any ticket author can name a spec in the body. `spec:split` marks one that was trusted.
-      if (!isTrustedIssueAuthor(spec, policy) && !spec.labels.includes(WORKFLOW_LABELS.specSplit)) {
+      if (!isTrustedParentSpec(spec, policy)) {
         gaps.push(`Parent spec #${number} was not loaded: its author is not trusted.`);
         continue;
       }

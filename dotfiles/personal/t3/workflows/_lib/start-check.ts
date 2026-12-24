@@ -4,7 +4,8 @@
  *
  * Every path that starts `implement` asks `createStartCheck` first, so a held ticket costs no run.
  * `implement` asks again with `holdOverlappingRun`, which settles two paths starting overlapping
- * tickets at the same moment.
+ * tickets at the same moment. A ticket with no planned files passes the first check; `implement`
+ * estimates them (`stages/estimate-files.ts`) before it asks again.
  */
 import { isTrustedOperator, parseIssueNumberFromRunKey, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
 import {
@@ -55,7 +56,10 @@ function createHolderFinder(policy: RepoPolicy) {
     readonly files: ReadonlyArray<string> | null;
   }> | null = null;
 
-  /** With `runId`, only runs that started before that one count, so of two runs exactly one yields. */
+  /**
+   * With `runId`, a run that started after that one counts only if it already went ahead, so of two
+   * runs exactly one yields. Checks of one repo must then not run at the same time.
+   */
   return (issue: StartCandidate, runId?: string): T3WorkflowTypes.Effect<ReadonlyArray<Holder>> =>
     Effect.gen(function* () {
       const planned = extractPlannedFiles(issue.body);
@@ -70,9 +74,13 @@ function createHolderFinder(policy: RepoPolicy) {
       const self = runs.find((run) => run.id === runId);
       for (const run of runs) {
         if (!isActiveStatus(run.status)) continue;
-        if (self && !startedBefore(run, self)) continue;
         const ticket = parseIssueNumberFromRunKey(run.key, "implement", policy.repo);
         if (ticket === null || ticket === issue.number || plannedByTicket.has(ticket)) continue;
+        // A later run can go ahead while an earlier one still estimates its files.
+        if (self && !startedBefore(run, self)) {
+          const passed = yield* lastPassedRun(policy, ticket).get;
+          if (Option.isNone(passed) || passed.value.runId !== run.id) continue;
+        }
         const running = yield* tryViewIssue(policy.repo, ticket);
         // Closing a ticket does not end its run, which can stay paused or wait on the owner for days.
         const files = running?.state === "OPEN" ? extractPlannedFiles(running.body) : [];
@@ -144,6 +152,7 @@ export function holdOverlappingRun(
   return Effect.gen(function* () {
     const holders = yield* createHolderFinder(policy)(issue, runId);
     if (holders.length === 0) {
+      yield* lastPassedRun(policy, issue.number).set({ runId });
       yield* markStarted(policy, issue.number);
       return null;
     }
@@ -151,6 +160,11 @@ export function holdOverlappingRun(
     const names = holders.map((h) => `${h.kind} #${h.number}${h.files ? "" : " (files could not be read)"}`);
     return `issue #${issue.number} is held by file overlap with ${names.join(", ")}`;
   });
+}
+
+/** The ticket's last `implement` run that `holdOverlappingRun` let go ahead. */
+function lastPassedRun(policy: RepoPolicy, issueNumber: number) {
+  return T3.store.entry(`start-passed/${policy.repo}#${issueNumber}`, Schema.Struct({ runId: Schema.String }));
 }
 
 // A ticket has at most one hold comment. It is edited when what holds the ticket changes, and the

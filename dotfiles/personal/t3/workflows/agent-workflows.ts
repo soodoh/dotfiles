@@ -26,6 +26,7 @@ registry.implement = registerImplementWorkflow(registry);
 registry.prLifecycle = registerPrLifecycleWorkflow(registry);
 // Runs journaled on an earlier version replay on it; new runs start on the latest.
 const implementV1 = registerImplementWorkflow(registry, 1);
+const implementV2 = registerImplementWorkflow(registry, 2);
 const prLifecycleV1 = registerPrLifecycleWorkflow(registry, 1);
 const prLifecycleV2 = registerPrLifecycleWorkflow(registry, 2);
 const prLifecycleV3 = registerPrLifecycleWorkflow(registry, 3);
@@ -49,6 +50,7 @@ export default [
   registry.toTickets,
   registry.implement,
   implementV1,
+  implementV2,
   registry.prLifecycle,
   prLifecycleV1,
   prLifecycleV2,

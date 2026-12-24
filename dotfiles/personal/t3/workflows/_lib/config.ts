@@ -125,6 +125,9 @@ export const REVIEW_LIMIT = 6;
 /** Issue triages running at once, across every repo. */
 export const TRIAGE_LIMIT = 4;
 
+/** Planned-file estimates for unlisted tickets running at once, across every repo. */
+export const ESTIMATE_LIMIT = 4;
+
 export const MAX_AUTO_TICKETS = 8;
 
 export const WORKFLOW_LABELS = {
@@ -672,6 +675,14 @@ export function isTrustedIssueAuthor(
   if (issue.labels.includes(WORKFLOW_LABELS.readyForAgent)) return true;
   const createdMs = Date.parse(issue.createdAt ?? "");
   return Number.isFinite(createdMs) && createdMs < Date.parse(LEGACY_APP_AUTHOR_CUTOFF);
+}
+
+/** Any ticket author can name a parent spec in the body. `spec:split` marks one that was trusted. */
+export function isTrustedParentSpec(
+  spec: { readonly author: string; readonly labels: ReadonlyArray<string> },
+  policy: RepoPolicy,
+): boolean {
+  return isTrustedIssueAuthor(spec, policy) || spec.labels.includes(WORKFLOW_LABELS.specSplit);
 }
 
 /**

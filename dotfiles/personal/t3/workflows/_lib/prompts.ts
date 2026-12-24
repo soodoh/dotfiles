@@ -199,6 +199,31 @@ ${issue.body || "(empty body)"}
 ${formatIssueCommentSections(policy, issue)}`;
 }
 
+/** What a `plannedFiles` list holds, for every agent that writes one. */
+const PLANNED_FILES_RULE =
+  "every file you expect the ticket's PR to edit, create, rename, or delete, tests included, as exact repo-relative paths (no folders or globs)";
+
+const PLANNED_FILES_USE =
+  "The workflow records the list on the ticket and holds the ticket while other work in progress touches one of those files, so check the paths against the codebase and leave out files you only expect to read.";
+
+/** For a ticket with no planned files, about to start. `issueContext` is its text and its parent spec's. */
+export function buildFileEstimateBrief(
+  policy: RepoPolicy,
+  issueNumber: number,
+  issueContext: string,
+): string {
+  return fitIssueContext(policy, issueContext, (context) => `${UNATTENDED_PREAMBLE}
+
+## Stage: Estimate planned files (${policy.repo}#${issueNumber})
+Work out which files the ticket below will change. Another agent implements it: do not edit files, commit, push, or change anything on GitHub.
+
+- Read the ticket, its parent spec if one follows it, and the codebase.
+- List in \`plannedFiles\` ${PLANNED_FILES_RULE}. ${PLANNED_FILES_USE}
+- Return an empty list only if you cannot tell which files it will change, and say why in \`summary\`.
+
+${context}`);
+}
+
 export function buildToTicketsPlanBrief(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
@@ -212,7 +237,7 @@ ${readSkill(policy, "to-tickets")} to break this spec into vertical-slice implem
 - Read the codebase and \`AGENTS.md\` / \`GLOSSARY.md\` as needed, but do NOT edit files or create GitHub issues yet.
 - Number draft tickets \`T1\`, \`T2\`, etc. so they never collide with real GitHub issue numbers.
 - Identify real dependencies, where one ticket needs another's work or a one-way decision it makes; express dependencies between this spec's tickets using draft IDs (e.g. \`blockedBy: ["T1"]\`) with NO cycles. Do not add a dependency only because two tickets edit the same files: the workflow never runs those two at once.
-- List in \`plannedFiles\` every file you expect the ticket's PR to edit, create, rename, or delete, tests included, as exact repo-relative paths (no folders or globs). The workflow records the list on the ticket and holds the ticket while other work in progress touches one of those files, so check the paths against the codebase and leave out files you only expect to read. A ticket without a list can run at the same time as work on the same files.
+- List in \`plannedFiles\` ${PLANNED_FILES_RULE}. ${PLANNED_FILES_USE} For a ticket without a list, the workflow has to estimate one when the ticket starts, knowing less about the plan than you do.
 - To make a ticket wait on an issue that already exists in \`${policy.repo}\` (for example a ticket created from an upstream spec that was already split), put its number in \`blockedBy\` as \`"#N"\` next to the draft IDs (e.g. \`blockedBy: ["T1", "#173"]\`). Only name issues you have verified are OPEN, never this spec (#${issue.number}), and do not list such cross-spec dependencies only in \`summary\`: the workflow wires a \`#N\` entry as a real blocker and ignores one that is closed or not an issue. Verify with \`gh issue view N -R ${policy.repo}\`.
 - Mark complex architectural tickets with \`strongTier: true\`.
 - Mark a ticket with \`smallTier: true\` only if ${SMALL_TIER_CRITERIA}.
