@@ -23,9 +23,10 @@ import {
   formatLinkedIssueContext,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
+import { extractPlannedFiles } from "../planned-files.ts";
 import { resolvePrTitle } from "../pr-title.ts";
 import { recordRunNote } from "../run-notes.ts";
-import { holdOverlappingRun } from "../start-check.ts";
+import { holdOverlappingRun, type StartCandidate } from "../start-check.ts";
 import {
   claimWorkingLabel,
   clearWorkingLabelOnEnd,
@@ -38,6 +39,7 @@ import {
   type WorkflowRegistry,
   withCodingSlot,
 } from "./shared.ts";
+import { estimatePlannedFiles } from "./estimate-files.ts";
 import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
 
 /**
@@ -72,9 +74,10 @@ export function buildImplementPrBody(input: {
 
 /**
  * Version 2 adds the file-overlap check. A run journaled on version 1 may already have an agent at
- * work, so it must not be held.
+ * work, so it must not be held. Version 3 first estimates the files of a ticket that lists none, and
+ * makes one check at a time in a repo.
  */
-export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 = 2) {
+export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 = 3) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
@@ -225,15 +228,32 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
         return yield* skip(`#${issue.number} was just delivered by merged PR #${recentMerge.number}`);
       }
 
+      let candidate: StartCandidate = issue;
+      if (version >= 3 && extractPlannedFiles(issue.body).length === 0) {
+        const current = yield* estimatePlannedFiles(policy, issue, {
+          runId: run.id,
+          preferredProvider: payload.preferredProvider,
+        });
+        // The estimate can wait and run for long enough that the ticket is pulled meanwhile.
+        if (current.state !== "OPEN" || !current.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
+          return yield* skip(`issue #${issue.number} was closed or released while its files were estimated`);
+        }
+        candidate = current;
+      }
+
       if (version >= 2) {
-        const held = yield* step(
+        const check = step(
           "check-file-overlap",
           {
             returns: Schema.NullOr(Schema.String),
             retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
           },
-          holdOverlappingRun(policy, issue, run.id),
+          holdOverlappingRun(policy, candidate, run.id),
         );
+        // Two checks at once could each miss that the other ticket goes ahead.
+        const held = yield* version >= 3
+          ? T3.within(`start-check:${policy.repo}`, { limit: 1 }, check)
+          : check;
         if (held) return yield* skip(held);
       }
 

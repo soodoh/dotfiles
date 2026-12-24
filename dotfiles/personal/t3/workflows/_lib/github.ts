@@ -694,6 +694,16 @@ function runGhWithMissingLabelCreation(
   });
 }
 
+export function editIssueBody(
+  repo: string,
+  number: number,
+  body: string,
+): T3WorkflowTypes.Effect<void> {
+  return Effect.gen(function* () {
+    yield* runGh(["issue", "edit", String(number), "-R", repo, "--body", body]);
+  });
+}
+
 export function editIssueLabels(
   repo: string,
   number: number,

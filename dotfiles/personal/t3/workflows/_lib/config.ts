@@ -125,6 +125,9 @@ export const REVIEW_LIMIT = 6;
 /** Issue triages running at once, across every repo. */
 export const TRIAGE_LIMIT = 4;
 
+/** Planned-file estimates for unlisted tickets running at once, across every repo. */
+export const ESTIMATE_LIMIT = 4;
+
 export const MAX_AUTO_TICKETS = 8;
 
 export const WORKFLOW_LABELS = {

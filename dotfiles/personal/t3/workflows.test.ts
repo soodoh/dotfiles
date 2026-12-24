@@ -4228,14 +4228,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 21);
-      assert.equal(mod.default.length, 21);
+      assert.equal(registered.length, 22);
+      assert.equal(mod.default.length, 22);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "cleanup",
         "dispatcher",
+        "implement",
         "implement",
         "implement",
         "pr-lifecycle",
@@ -4258,8 +4259,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 21);
-      assert.ok([1, 2].every((v) => keys.has(`implement@${v}`)));
+      assert.equal(keys.size, 22);
+      assert.ok([1, 2, 3].every((v) => keys.has(`implement@${v}`)));
       assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
@@ -5647,6 +5648,7 @@ interface FakeGhIssueState {
   labels: string[];
   updatedAt: string;
   createdAt: string;
+  milestone?: string;
 }
 
 interface FakeGhPrState {
@@ -5821,6 +5823,7 @@ function toRawIssue(iss) {
     labels: iss.labels.map((name) => ({ name })),
     updatedAt: iss.updatedAt,
     createdAt: iss.createdAt,
+    milestone: iss.milestone ? { title: iss.milestone } : null,
   };
 }
 
@@ -5940,6 +5943,7 @@ if (args[0] === "issue" && args[1] === "edit") {
   for (const l of toAdd) {
     if (!iss.labels.includes(l)) iss.labels.push(l);
   }
+  if (args.includes("--body")) iss.body = getFlagValues("--body")[0];
   iss.updatedAt = new Date(Date.now() + state.calls.length * 1000).toISOString();
   save();
   process.exit(0);
@@ -11042,7 +11046,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     const ticket = (number: number, extra: Partial<FakeGhIssueState> = {}): FakeGhIssueState => ({
       number,
       title: `Ticket ${number}`,
-      body: `Details of ${number}.`,
+      body: `Details of ${number}.\n\n${formatPlannedFiles([`src/ticket-${number}.ts`])}`,
       url: `https://github.com/${repo}/issues/${number}`,
       state: "OPEN",
       author: "soodoh",
@@ -11973,6 +11977,132 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    describe("tickets with no planned files", () => {
+      /** Answers the estimate with `estimate`; `implement` fails, so a run that reaches it stops. */
+      const agents = (estimate: (brief: string) => unknown) => {
+        const launched: string[] = [];
+        return {
+          launched,
+          onAgentTry: (name: string, agentOpts: Record<string, unknown>) => {
+            launched.push(name);
+            if (!name.startsWith("estimate-files")) return { outcome: "failed", reason: "reached the agent" };
+            return estimate(String(agentOpts.brief));
+          },
+        };
+      };
+      const estimated = (...plannedFiles: string[]) => ({
+        outcome: "done",
+        thread: { threadId: "t-estimate" },
+        value: { plannedFiles, summary: "Read the code." },
+      });
+      const implement = () => registerImplementWorkflow(registry);
+      const runNotes = (storeMap: Map<string, unknown>) =>
+        [...storeMap.entries()]
+          .filter(([key]) => key.startsWith("run-notes/"))
+          .map(([, value]) => value as { outcome: string; notes: string });
+
+      it("records an estimate on the ticket before it starts, holds it while that overlaps, and does not estimate it again", async () => {
+        let brief = "";
+        const fake = agents((text) => {
+          brief = text;
+          return estimated("./src/a.ts", "src/new.ts");
+        });
+        await withFakeWorkflowHarness(
+          gh(
+            [
+              ticket(50, [], { body: "The spec: keep totals in cents.", labels: ["spec:split"] }),
+              ticket(80, [], { body: "Sum the totals.\n\nParent spec: #50" }),
+            ],
+            [openPr(600, 70, ["src/a.ts"])],
+          ),
+          { onAgentTry: fake.onAgentTry },
+          async (ctx) => {
+            const held = await ctx.runWorkflow(implement(), { repo, issueNumber: 80 });
+            assert.ok(held.outcome === "skipped");
+            assert.match(held.reason, /held by file overlap with PR #600/);
+            assert.match(brief, /Sum the totals\./);
+            assert.match(brief, /keep totals in cents/);
+            const { body } = ctx.readGh().issues["80"]!;
+            assert.match(body, /^Sum the totals\./);
+            assert.equal(extractParentSpecNumber(body), 50);
+            assert.deepEqual(extractPlannedFiles(body), ["src/a.ts", "src/new.ts"]);
+
+            const state = ctx.readGh();
+            state.prs!["600"]!.state = "CLOSED";
+            ctx.writeGh(state);
+            const ran = await ctx.runWorkflow(implement(), { repo, issueNumber: 80 });
+            assert.ok(ran.outcome === "stopped");
+            assert.deepEqual(
+              fake.launched.filter((name) => !name.endsWith("-fallback")),
+              ["estimate-files", "implement-agent"],
+            );
+          },
+        );
+      });
+
+      const failures = {
+        "the agent fails": () => ({ outcome: "failed", reason: "agent crashed" }),
+        "the agent names no file": () => estimated(),
+      };
+      for (const [name, estimate] of Object.entries(failures)) {
+        it(`still starts the ticket and leaves a Run Note when ${name}`, async () => {
+          const fake = agents(estimate);
+          await withFakeWorkflowHarness(
+            gh([ticket(80)], [openPr(600, 70, ["src/a.ts"])]),
+            { onAgentTry: fake.onAgentTry },
+            async (ctx) => {
+              const ran = await ctx.runWorkflow(implement(), { repo, issueNumber: 80 });
+              assert.ok(ran.outcome === "stopped");
+              assert.match(ran.reason, /reached the agent/);
+              assert.match(fake.launched.at(-1)!, /^implement-agent/);
+              assert.deepEqual(extractPlannedFiles(ctx.readGh().issues["80"]!.body), []);
+              const note = runNotes(ctx.storeMap).find((n) => n.outcome === "estimate-failed");
+              assert.ok(note, "expected a Run Note about the estimate");
+            },
+          );
+        });
+      }
+
+      it("does not estimate a ticket that is blocked or held by a milestone gate", async () => {
+        const fake = agents(() => estimated("src/a.ts"));
+        const gate = ticket(10, [], {
+          title: "M1 accepted: walking skeleton",
+          url: "https://github.com/soodoh/stead/issues/10",
+          labels: ["ready-for-human"],
+        });
+        const state = gh([gate, ticket(80), ticket(81, [], { milestone: "M2 Reports" })]);
+        state.relations["80"] = { openBlockers: [70], subIssueCount: 0 };
+        await withFakeWorkflowHarness(state, { onAgentTry: fake.onAgentTry }, async ({ runWorkflow }) => {
+          const blocked = await runWorkflow(implement(), { repo, issueNumber: 80 });
+          assert.ok(blocked.outcome === "skipped");
+          assert.match(blocked.reason, /blocked by #70/);
+          const gated = await runWorkflow(implement(), { repo: "soodoh/stead", issueNumber: 81 });
+          assert.ok(gated.outcome === "skipped");
+          assert.match(gated.reason, /milestone gate/);
+          assert.deepEqual(fake.launched, []);
+        });
+      });
+
+      it("holds the earlier of two overlapping runs when the later one finishes its estimate first", async () => {
+        const first = implementRun(81, { startedAt: "2026-12-20T12:00:00.001Z" });
+        const second = implementRun(80, { startedAt: "2026-12-20T12:00:00.002Z" });
+        const fake = agents(() => estimated("src/a.ts"));
+        await withFakeWorkflowHarness(
+          gh([ticket(80), ticket(81)]),
+          { existingRuns: [second, first], onAgentTry: fake.onAgentTry },
+          async (ctx) => {
+            // #81's run started first but is still estimating, so #80 has nothing to wait for.
+            const ran = await ctx.runWorkflow(implement(), { repo, issueNumber: 80 }, second.id);
+            assert.ok(ran.outcome === "stopped");
+            assert.match(ran.reason, /reached the agent/);
+            const held = await ctx.runWorkflow(implement(), { repo, issueNumber: 81 }, first.id);
+            assert.ok(held.outcome === "skipped");
+            assert.match(held.reason, /ticket #80/);
+          },
+        );
+      });
+    });
+
     it("holds a ticket while an open PR's files cannot be read, and says so", async () => {
       await withFakeWorkflowHarness(
         gh([ticket(80, ["src/a.ts"]), ticket(81)], [openPr(600, 70, "unreadable")]),
@@ -12901,6 +13031,11 @@ describe("t3 workflows issue-path retries and routing", () => {
     createdAt: "2026-12-15T09:00:00Z",
     ...extra,
   });
+  /** With planned files, so `implement` has none to estimate. */
+  const listed = (issue: FakeGhIssueState): FakeGhIssueState => ({
+    ...issue,
+    body: `${issue.body}\n\n${formatPlannedFiles([`src/issue-${issue.number}.ts`])}`,
+  });
   const ghState = (
     issues: FakeGhIssueState[],
     extra: Partial<FakeGhState> = {},
@@ -13074,7 +13209,7 @@ describe("t3 workflows issue-path retries and routing", () => {
     const briefs = new Map<number, string>();
     await withFakeWorkflowHarness(
       ghState(
-        [issueIn(repo, 91, ["ready-for-agent"]), issueIn(repo, 92, ["ready-for-agent"])],
+        [listed(issueIn(repo, 91, ["ready-for-agent"])), listed(issueIn(repo, 92, ["ready-for-agent"]))],
         {
           comments: [
             { issueNumber: 92, body: "Decision: keep the legacy column until v2.", createdAt: "2026-12-15T09:30:00Z" },
@@ -13147,7 +13282,7 @@ describe("t3 workflows issue-path retries and routing", () => {
     let current = 0;
 
     await withFakeWorkflowHarness(
-      ghState([...scenarios.keys()].map((n) => issueIn(repo, n, ["ready-for-agent"]))),
+      ghState([...scenarios.keys()].map((n) => listed(issueIn(repo, n, ["ready-for-agent"])))),
       {
         onAgentTry: (name, opts) => {
           const scenario = scenarios.get(current)!;
