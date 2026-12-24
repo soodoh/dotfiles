@@ -60,6 +60,7 @@ import {
   findSupersedingMergedPr,
   findTicketWithSameTitle,
   getFailedChecksSummary,
+  getHeadChecks,
   inspectPrDiff,
   isCoreDumpPath,
   cargoLockComesFromParents,
@@ -10805,6 +10806,91 @@ describe("t3 workflows PR review convergence and budgets", () => {
         );
       });
     }
+
+    describe("a job without a runner in a repo whose gate check decides", () => {
+      const passedGate = job("CI gate", 91, "SUCCESS", "pass");
+      const linux = (state: string, bucket: string) => job("Test (ubuntu-latest)", 87, state, bucket);
+      /** Runs PR #650 with macOS abandoned. Each sleep moves on to the next of `checks`. */
+      const drive = async (...checks: Array<NonNullable<FakeGhState["prChecks"]>[string]>) => {
+        const policy = getRepoPolicy("openbudget")! as { gateCheck?: string };
+        const agents: string[] = [];
+        const briefs: string[] = [];
+        policy.gateCheck = "CI gate";
+        try {
+          return await withFakeWorkflowHarness(
+            { ...emptyGh({}), abandonedJobs: ["88"], clearRefusalOnRerun: true },
+            {
+              // T3 reads only the required checks, and the gate is the one that is required.
+              onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+              onSleep: (_name, readGh, writeGh) => {
+                if (checks.length > 1) checks.shift();
+                setChecks(readGh, writeGh, checks[0]!);
+              },
+              onAgentTry: (name, agentOpts) => {
+                agents.push(name);
+                briefs.push(String(agentOpts.brief));
+                return {
+                  outcome: "done",
+                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              },
+              onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+            },
+            async ({ readGh, writeGh, runWorkflow }) => {
+              prRepo(readGh, writeGh).publishPrHead();
+              setChecks(readGh, writeGh, checks[0]!);
+              const result = await runWorkflow(
+                registerPrLifecycleWorkflow({}),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+              );
+              assert.equal(result.outcome, "completed");
+              assert.equal(readGh().prs!["650"]!.state, "MERGED");
+              return { agents, briefs, reruns: readGh().rerunRuns ?? [], stepsLeft: checks.length };
+            },
+          );
+        } finally {
+          delete policy.gateCheck;
+        }
+      };
+
+      it("merges without a re-run or a CI fix once the gate passes", async () => {
+        const run = await drive([abandoned, linux("SUCCESS", "pass"), passedGate]);
+        assert.deepEqual(run.reruns, []);
+        assert.equal(run.agents.length, 1);
+        assert.match(run.agents[0]!, /^review/);
+        assert.match(run.briefs[0]!, /- Test \(macos-latest\): SKIPPED \(no runner available\)/);
+      });
+
+      it("waits for the gate, which registers only after the other jobs finish", async () => {
+        const run = await drive(
+          [abandoned, linux("IN_PROGRESS", "pending")],
+          [abandoned, linux("SUCCESS", "pass")],
+          [abandoned, linux("SUCCESS", "pass"), passedGate],
+        );
+        assert.equal(run.stepsLeft, 1);
+        assert.deepEqual(run.reruns, []);
+        assert.equal(run.agents.length, 1);
+      });
+
+      it("re-runs the job when the gate fails", async () => {
+        const run = await drive([abandoned, failedGate]);
+        assert.deepEqual(run.reruns, ["77"]);
+      });
+
+      it("keeps a macOS job that ran and failed as a failed check", async () => {
+        const policy = { repo: "soodoh/openbudget", gateCheck: "CI gate" };
+        const failed = job("Test (macos-latest)", 89, "FAILURE", "fail");
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), abandonedJobs: ["88"], prChecks: { "650": [failed, passedGate] } },
+          {},
+          async () => {
+            assert.deepEqual(await runRealEffect(() => getHeadChecks(policy, 650)), [failed, passedGate]);
+          },
+        );
+      });
+    });
 
     describe("a check GitHub leaves unfinished after it has a conclusion", () => {
       /**

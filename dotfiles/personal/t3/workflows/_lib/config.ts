@@ -25,6 +25,11 @@ export interface RepoPolicy {
   readonly renovateUsesExemption: boolean;
   readonly trustedOperators: ReadonlyArray<string>;
   readonly verificationChecks: ReadonlyArray<string>;
+  /**
+   * CI check that decides whether an Actions job that never got a runner blocks a PR. While it passes,
+   * such a job in its workflow run counts as skipped. Without one, the job is re-run.
+   */
+  readonly gateCheck?: string;
   readonly visualTesting?: VisualTestingConfig;
   /**
    * Repo-specific Elevated-Review Paths on top of the defaults: literal files, or directory
@@ -547,6 +552,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["mise run check"],
+    gateCheck: "CI gate",
     extraElevatedPaths: ["fixtures/protocol/", "crates/stead-harness/fixtures/"],
     trivialFiles: [
       "Cargo.lock",

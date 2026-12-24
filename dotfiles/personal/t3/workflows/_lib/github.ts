@@ -1917,6 +1917,27 @@ export function isAbandonedActionsJob(job: {
   );
 }
 
+/** Looks up whether a finished job never got a runner. Best effort: a failed lookup says it did. */
+function wasActionsJobAbandoned(repo: string, jobId: string): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const res = yield* runGh(
+      [
+        "api",
+        `repos/${repo}/actions/jobs/${jobId}`,
+        "--jq",
+        "{conclusion, runnerName: .runner_name, stepCount: (.steps | length)}",
+      ],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0) return false;
+    try {
+      return isAbandonedActionsJob(JSON.parse(res.stdout));
+    } catch {
+      return false;
+    }
+  });
+}
+
 export interface StalledChecks {
   /** Checks still pending on the PR head. */
   readonly pending: number;
@@ -1932,21 +1953,12 @@ export interface StalledChecks {
  * failed lookup reports nothing stalled, which leaves the refusal to a human.
  */
 export function rerunAbandonedChecks(
-  repo: string,
+  policy: Pick<RepoPolicy, "repo" | "gateCheck">,
   prNumber: number,
 ): T3WorkflowTypes.Effect<StalledChecks> {
   return Effect.gen(function* () {
-    const res = yield* runGh(
-      ["pr", "checks", String(prNumber), "-R", repo, "--json", "name,state,bucket,link"],
-      { allowFailure: true },
-    );
-    let checks: ReadonlyArray<{ readonly bucket?: string; readonly link?: string }> = [];
-    try {
-      const parsed = JSON.parse(res.stdout || "[]");
-      if (Array.isArray(parsed)) checks = parsed;
-    } catch {
-      checks = [];
-    }
+    const { repo } = policy;
+    const checks = yield* getHeadChecks(policy, prNumber);
     const pending = checks.filter((c) => c.bucket === "pending").length;
     const rerunRunIds = new Set<string>();
     const refusedRunIds = new Set<string>();
@@ -1954,23 +1966,7 @@ export function rerunAbandonedChecks(
       if (check.bucket !== "fail" && check.bucket !== "cancel") continue;
       const match = /\/actions\/runs\/(\d+)\/job\/(\d+)\b/.exec(check.link ?? "");
       if (!match || rerunRunIds.has(match[1]!) || refusedRunIds.has(match[1]!)) continue;
-      const jobRes = yield* runGh(
-        [
-          "api",
-          `repos/${repo}/actions/jobs/${match[2]}`,
-          "--jq",
-          "{conclusion, runnerName: .runner_name, stepCount: (.steps | length)}",
-        ],
-        { allowFailure: true },
-      );
-      if (jobRes.exitCode !== 0) continue;
-      let job: { conclusion: string | null; runnerName: string | null; stepCount: number };
-      try {
-        job = JSON.parse(jobRes.stdout);
-      } catch {
-        continue;
-      }
-      if (!isAbandonedActionsJob(job)) continue;
+      if (!(yield* wasActionsJobAbandoned(repo, match[2]!))) continue;
       const rerun = yield* runGh(["run", "rerun", match[1]!, "-R", repo, "--failed"], {
         allowFailure: true,
       });
@@ -2024,14 +2020,49 @@ export interface ReviewCiCheck {
 }
 
 /**
- * Every check run on the PR's current head (`gh pr checks`), for the review brief. Best effort: a
- * failed or unparseable lookup yields no checks rather than blocking the review.
+ * Applies the repo's `gateCheck` to jobs that never got a runner: skipped once the gate of their
+ * workflow run passed, and pending until it finishes. When the gate failed they stay failed.
+ */
+function applyGateCheck(
+  policy: Pick<RepoPolicy, "repo" | "gateCheck">,
+  checks: ReadonlyArray<ReviewCiCheck>,
+): T3WorkflowTypes.Effect<ReadonlyArray<ReviewCiCheck>> {
+  return Effect.gen(function* () {
+    if (!policy.gateCheck) return checks;
+    const runId = (check: ReviewCiCheck) => /\/actions\/runs\/(\d+)\//.exec(check.link ?? "")?.[1];
+    const result: ReviewCiCheck[] = [];
+    for (const check of checks) {
+      const jobId = extractGitHubActionsJobId(check.link);
+      const gate = checks.find((c) => c.name === policy.gateCheck && runId(c) === runId(check));
+      if (
+        !jobId ||
+        check === gate ||
+        !isFailedCheck(check) ||
+        (gate && isFailedCheck(gate)) ||
+        !(yield* wasActionsJobAbandoned(policy.repo, jobId))
+      ) {
+        result.push(check);
+      } else if (gate?.bucket === "pass") {
+        result.push({ ...check, state: "SKIPPED (no runner available)", bucket: "skipping" });
+      } else {
+        // The gate job registers only after the jobs it needs have finished.
+        result.push({ ...check, state: "PENDING", bucket: "pending" });
+      }
+    }
+    return result;
+  });
+}
+
+/**
+ * Every check run on the PR's current head (`gh pr checks`), with the repo's `gateCheck` applied. Best
+ * effort: a failed or unparseable lookup yields no checks rather than blocking the review.
  */
 export function getHeadChecks(
-  repo: string,
+  policy: Pick<RepoPolicy, "repo" | "gateCheck">,
   prNumber: number,
 ): T3WorkflowTypes.Effect<ReadonlyArray<ReviewCiCheck>> {
   return Effect.gen(function* () {
+    const { repo } = policy;
     const res = yield* runGh(
       ["pr", "checks", String(prNumber), "-R", repo, "--json", "name,state,bucket,link"],
       { allowFailure: true },
@@ -2040,7 +2071,8 @@ export function getHeadChecks(
     try {
       const parsed = JSON.parse(res.stdout) as ReadonlyArray<ReviewCiCheck>;
       if (!Array.isArray(parsed)) return [];
-      return parsed.filter((c) => typeof c?.name === "string" && typeof c.state === "string");
+      const checks = parsed.filter((c) => typeof c?.name === "string" && typeof c.state === "string");
+      return yield* applyGateCheck(policy, checks);
     } catch {
       return [];
     }
