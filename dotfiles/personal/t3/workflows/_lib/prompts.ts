@@ -76,6 +76,18 @@ An issue can be opened after a defect was recorded. Search open issues for each 
 - When the recorded defect adds a fact that issue lacks, also return the fact in \`followUps\`.`;
 }
 
+/**
+ * For a review of a PR with recorded new issues: fix rounds since may have fixed them. `file` holds
+ * the recorded bodies.
+ */
+function buildRevisedNewIssuesGuidance(file: string): string {
+  return `### Recorded Defects This PR Has Since Fixed
+A defect is filed as recorded, even after a later commit of this PR fixed all or part of it. \`${file}\` holds the body of each title listed under "Already recorded for this PR". Check each one against the PR head: its symptom, cause and steps.
+- Return each one that no longer matches in \`revisedNewIssues\` as \`{ title, body? }\`, with the title as listed. Leave \`body\` out only when nothing of the defect is left: the workflow then does not file it.
+- When part of it is left, give the whole new \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), which replaces the recorded one. The title stays, so say in the body what of it no longer happens.
+- Leave out each one that still matches, and leave \`revisedNewIssues\` out when all do.`;
+}
+
 /** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
 export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined): string {
   if (!staleBun) return brief;
@@ -680,6 +692,8 @@ export interface ReviewBriefExtras {
   readonly ciChecks?: ReadonlyArray<ReviewCiCheck>;
   /** `listRecordedNewIssues` output. */
   readonly recordedNewIssues?: ReadonlyArray<string>;
+  /** Their bodies, written beside the review worktree. */
+  readonly recordedIssuesFile?: string;
 }
 
 function buildCiChecksSection(headSha: string, checks: ReadonlyArray<ReviewCiCheck>): string {
@@ -941,6 +955,15 @@ function renderReviewBrief(
   const ciChecksSection = buildCiChecksSection(resolvedHeadSha, extras.ciChecks ?? []);
   // The workflow drops these outputs from reviews of external authors' PRs, so don't ask for them.
   const keepsFollowUps = isRenovate || isTrustedPrAuthor(pr, policy);
+  const recordedGuidance =
+    keepsFollowUps && extras.recordedNewIssues?.length
+      ? [
+          buildCoveredNewIssuesGuidance(policy),
+          ...(extras.recordedIssuesFile ? [buildRevisedNewIssuesGuidance(extras.recordedIssuesFile)] : []),
+        ]
+          .map((section) => `\n${section}\n`)
+          .join("")
+      : "";
   const plainDiffStep = `set \`REVIEW_DIR=$(mktemp -d /tmp/code-review.XXXXXX)\` and write \`git diff origin/${pr.baseRefName}...HEAD\` to \`REVIEW_DIR/pr.diff\`.`;
   const indexHandOff = extras.baseRubric?.index
     ? ` Also give them \`${extras.baseRubric.index}\`, which lists the base branch's files under ${formatPathList(reviewIndexPaths(policy))}, so they can find the ones that apply. For a listed file this PR changes, or one the worktree lacks, give them the base copy in \`REVIEW_DIR\` (see Review Rubric), never the worktree's.`
@@ -981,9 +1004,7 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
   changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
 }
-${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}${
-  keepsFollowUps && extras.recordedNewIssues?.length ? `\n${buildCoveredNewIssuesGuidance(policy)}\n` : ""
-}
+${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}${recordedGuidance}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}
