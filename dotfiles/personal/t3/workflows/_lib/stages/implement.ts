@@ -26,7 +26,7 @@ import {
 import { extractPlannedFiles } from "../planned-files.ts";
 import { resolvePrTitle } from "../pr-title.ts";
 import { recordRunNote } from "../run-notes.ts";
-import { holdOverlappingRun, type StartCandidate } from "../start-check.ts";
+import { holdOverlappingRun } from "../start-check.ts";
 import {
   claimWorkingLabel,
   clearWorkingLabelOnEnd,
@@ -74,8 +74,8 @@ export function buildImplementPrBody(input: {
 
 /**
  * Version 2 adds the file-overlap check. A run journaled on version 1 may already have an agent at
- * work, so it must not be held. Version 3 first estimates the files of a ticket that lists none, and
- * makes one check at a time in a repo.
+ * work, so it must not be held. Version 3 first estimates the files of a ticket that lists none,
+ * claiming the ticket meanwhile, and makes one overlap check at a time in a repo.
  */
 export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 = 3) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
@@ -172,73 +172,94 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
         return yield* stop(`refusing unattended implement on untrusted author @${issue.author}`);
       }
 
-      const relations = yield* step(
-        "check-relations",
-        {
-          returns: Schema.Struct({
-            openBlockers: Schema.Array(Schema.Number),
-            subIssueCount: Schema.Number,
-          }),
-        },
-        getIssueRelations(policy.repo, issue.number),
-      );
-      if (relations.subIssueCount > 0) {
-        return yield* skip(`issue #${issue.number} already has ${relations.subIssueCount} sub-issues`);
-      }
-      if (relations.openBlockers.length > 0) {
-        return yield* skip(`issue #${issue.number} is blocked by #${relations.openBlockers.join(", #")}`);
-      }
-
-      const heldByGate = yield* step(
-        "check-milestone-gate",
-        { returns: Schema.Boolean },
+      /** Why the ticket is not ready to start, or null. `check` prefixes the names of its steps. */
+      const whyNotReady = (ticket: typeof issue, check: "check" | "recheck") =>
         Effect.gen(function* () {
-          const gates = yield* loadDispatchGates(policy);
-          return isHeldByMilestoneGate(issue, gates);
-        }),
-      );
-      if (heldByGate) {
-        return yield* skip(`issue #${issue.number} is held by its milestone gate`);
-      }
+          const relations = yield* step(
+            `${check}-relations`,
+            {
+              returns: Schema.Struct({
+                openBlockers: Schema.Array(Schema.Number),
+                subIssueCount: Schema.Number,
+              }),
+            },
+            getIssueRelations(policy.repo, ticket.number),
+          );
+          if (relations.subIssueCount > 0) {
+            return `issue #${ticket.number} already has ${relations.subIssueCount} sub-issues`;
+          }
+          if (relations.openBlockers.length > 0) {
+            return `issue #${ticket.number} is blocked by #${relations.openBlockers.join(", #")}`;
+          }
 
-      const existingPr = yield* step(
-        "check-existing-pr",
-        { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
-        Effect.gen(function* () {
-          const found = yield* findOpenPrForIssue(policy.repo, issue.number);
-          return found ? { number: found.number, url: found.url } : null;
-        }),
-      );
-      if (existingPr) {
-        return yield* skip(`open PR #${existingPr.number} already exists for #${issue.number}`);
-      }
+          const heldByGate = yield* step(
+            `${check}-milestone-gate`,
+            { returns: Schema.Boolean },
+            Effect.gen(function* () {
+              const gates = yield* loadDispatchGates(policy);
+              return isHeldByMilestoneGate(ticket, gates);
+            }),
+          );
+          if (heldByGate) {
+            return `issue #${ticket.number} is held by its milestone gate`;
+          }
 
-      // Right after a merge the issue is still open and ready but no open PR claims it, until
-      // GitHub or post-merge cleanup closes it. Don't redo work that was just merged.
-      const recentMerge = yield* step(
-        "check-recently-merged-pr",
-        { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
-        Effect.gen(function* () {
-          const merged = yield* listRecentMergedPrs(policy.repo, 50);
-          const found = findRecentMergeClosingIssue(merged, issue.number, Date.now());
-          return found ? { number: found.number, url: found.url } : null;
-        }),
-      );
-      if (recentMerge) {
-        return yield* skip(`#${issue.number} was just delivered by merged PR #${recentMerge.number}`);
-      }
+          const existingPr = yield* step(
+            `${check}-existing-pr`,
+            { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
+            Effect.gen(function* () {
+              const found = yield* findOpenPrForIssue(policy.repo, ticket.number);
+              return found ? { number: found.number, url: found.url } : null;
+            }),
+          );
+          if (existingPr) {
+            return `open PR #${existingPr.number} already exists for #${ticket.number}`;
+          }
 
-      let candidate: StartCandidate = issue;
+          // Right after a merge the issue is still open and ready but no open PR claims it, until
+          // GitHub or post-merge cleanup closes it. Don't redo work that was just merged.
+          const recentMerge = yield* step(
+            `${check}-recently-merged-pr`,
+            { returns: Schema.NullOr(Schema.Struct({ number: Schema.Number, url: Schema.String })) },
+            Effect.gen(function* () {
+              const merged = yield* listRecentMergedPrs(policy.repo, 50);
+              const found = findRecentMergeClosingIssue(merged, ticket.number, Date.now());
+              return found ? { number: found.number, url: found.url } : null;
+            }),
+          );
+          return recentMerge
+            ? `#${ticket.number} was just delivered by merged PR #${recentMerge.number}`
+            : null;
+        });
+
+      const notReady = yield* whyNotReady(issue, "check");
+      if (notReady) return yield* skip(notReady);
+
+      let candidate = issue;
       if (version >= 3 && extractPlannedFiles(issue.body).length === 0) {
-        const current = yield* estimatePlannedFiles(policy, issue, {
+        // The estimate can wait and run for long: no other run may take the ticket meanwhile.
+        yield* step(
+          "mark-working-for-estimate",
+          { returns: Schema.Void },
+          claimWorkingLabel(policy.repo, issue.number, run.id),
+        );
+        yield* estimatePlannedFiles(policy, issue, {
           runId: run.id,
           preferredProvider: payload.preferredProvider,
         });
-        // The estimate can wait and run for long enough that the ticket is pulled meanwhile.
-        if (current.state !== "OPEN" || !current.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
-          return yield* skip(`issue #${issue.number} was closed or released while its files were estimated`);
+        candidate = yield* step(
+          "reload-issue",
+          { returns: IssueSnapshotSchema },
+          viewIssue(policy.repo, issue.number),
+        );
+        if (candidate.state !== "OPEN") {
+          return yield* skip(`issue #${issue.number} is ${candidate.state}`);
         }
-        candidate = current;
+        if (!candidate.labels.includes(WORKFLOW_LABELS.readyForAgent)) {
+          return yield* skip(`issue #${issue.number} is not labeled ${WORKFLOW_LABELS.readyForAgent}`);
+        }
+        const changed = yield* whyNotReady(candidate, "recheck");
+        if (changed) return yield* skip(changed);
       }
 
       if (version >= 2) {

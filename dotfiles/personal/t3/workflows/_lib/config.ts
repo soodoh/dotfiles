@@ -677,6 +677,14 @@ export function isTrustedIssueAuthor(
   return Number.isFinite(createdMs) && createdMs < Date.parse(LEGACY_APP_AUTHOR_CUTOFF);
 }
 
+/** Any ticket author can name a parent spec in the body. `spec:split` marks one that was trusted. */
+export function isTrustedParentSpec(
+  spec: { readonly author: string; readonly labels: ReadonlyArray<string> },
+  policy: RepoPolicy,
+): boolean {
+  return isTrustedIssueAuthor(spec, policy) || spec.labels.includes(WORKFLOW_LABELS.specSplit);
+}
+
 /**
  * Extracts the issue number from an issue-stage idempotency key (`<stage>/<owner>/<repo>#<num>/...`).
  */

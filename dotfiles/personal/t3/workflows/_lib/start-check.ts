@@ -78,7 +78,7 @@ function createHolderFinder(policy: RepoPolicy) {
         if (ticket === null || ticket === issue.number || plannedByTicket.has(ticket)) continue;
         // A later run can go ahead while an earlier one still estimates its files.
         if (self && !startedBefore(run, self)) {
-          const passed = yield* passedCheck(policy, ticket).get;
+          const passed = yield* lastPassedRun(policy, ticket).get;
           if (Option.isNone(passed) || passed.value.runId !== run.id) continue;
         }
         const running = yield* tryViewIssue(policy.repo, ticket);
@@ -152,7 +152,7 @@ export function holdOverlappingRun(
   return Effect.gen(function* () {
     const holders = yield* createHolderFinder(policy)(issue, runId);
     if (holders.length === 0) {
-      yield* passedCheck(policy, issue.number).set({ runId });
+      yield* lastPassedRun(policy, issue.number).set({ runId });
       yield* markStarted(policy, issue.number);
       return null;
     }
@@ -163,7 +163,7 @@ export function holdOverlappingRun(
 }
 
 /** The ticket's last `implement` run that `holdOverlappingRun` let go ahead. */
-function passedCheck(policy: RepoPolicy, issueNumber: number) {
+function lastPassedRun(policy: RepoPolicy, issueNumber: number) {
   return T3.store.entry(`start-passed/${policy.repo}#${issueNumber}`, Schema.Struct({ runId: Schema.String }));
 }
 

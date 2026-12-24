@@ -12083,6 +12083,64 @@ describe("t3 workflows PR review convergence and budgets", () => {
         });
       });
 
+      /** What can happen to a ticket while it waits for its estimate, and the skip it must cause. */
+      const meanwhile: Record<string, { change: (state: FakeGhState) => void; reason: RegExp }> = {
+        "was closed": { change: (state) => (state.issues["80"]!.state = "CLOSED"), reason: /is CLOSED/ },
+        "was released": {
+          change: (state) => (state.issues["80"]!.labels = ["agent-working"]),
+          reason: /not labeled ready-for-agent/,
+        },
+        "got a blocker": {
+          change: (state) => (state.relations["80"] = { openBlockers: [70], subIssueCount: 0 }),
+          reason: /blocked by #70/,
+        },
+        "got a PR": {
+          change: (state) => (state.prs!["601"] = openPr(601, 80, ["src/z.ts"])),
+          reason: /open PR #601 already exists/,
+        },
+      };
+      for (const [name, { change, reason }] of Object.entries(meanwhile)) {
+        it(`does not start a ticket that ${name} during a failed estimate`, async () => {
+          const launched: string[] = [];
+          await withFakeWorkflowHarness(
+            gh([ticket(80)]),
+            {
+              onAgentTry: (agent, _opts, readGh, writeGh) => {
+                launched.push(agent);
+                const state = readGh();
+                change(state);
+                writeGh(state);
+                return { outcome: "failed", reason: "agent crashed" };
+              },
+            },
+            async ({ runWorkflow }) => {
+              const res = await runWorkflow(implement(), { repo, issueNumber: 80 });
+              assert.ok(res.outcome === "skipped");
+              assert.match(res.reason, reason);
+              assert.ok(launched.every((agent) => agent.startsWith("estimate-files")), launched.join(", "));
+            },
+          );
+        });
+      }
+
+      it("claims the ticket while it is estimated, so no other run takes it, and releases it when held", async () => {
+        let labels: string[] = [];
+        await withFakeWorkflowHarness(
+          gh([ticket(80)], [openPr(600, 70, ["src/a.ts"])]),
+          {
+            onAgentTry: (_name, _opts, readGh) => {
+              labels = readGh().issues["80"]!.labels;
+              return estimated("src/a.ts");
+            },
+          },
+          async ({ runWorkflow, readGh }) => {
+            assert.equal((await runWorkflow(implement(), { repo, issueNumber: 80 })).outcome, "skipped");
+            assert.ok(labels.includes("agent-working"));
+            assert.equal(readGh().issues["80"]!.labels.includes("agent-working"), false);
+          },
+        );
+      });
+
       it("holds the earlier of two overlapping runs when the later one finishes its estimate first", async () => {
         const first = implementRun(81, { startedAt: "2026-12-20T12:00:00.001Z" });
         const second = implementRun(80, { startedAt: "2026-12-20T12:00:00.002Z" });
