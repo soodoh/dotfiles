@@ -71,5 +71,8 @@
 		"pi-web-access",
 		"@juicesharp/rpiv-ask-user-question",
 		"pi-subagents"
-	]
+	],
+	"patchedDependencies": {
+		"pi-vim@0.16.0": "patches/pi-vim@0.16.0.patch"
+	}
 }

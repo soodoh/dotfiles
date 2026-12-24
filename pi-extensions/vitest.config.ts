@@ -24,6 +24,6 @@ export default defineConfig({
 			reportsDirectory: "coverage",
 		},
 		exclude: ["**/node_modules/**", "**/dist/**"],
-		include: ["packages/**/*.{test,spec}.{ts,js}"],
+		include: ["packages/**/*.{test,spec}.{ts,js}", "pi-vim.test.ts"],
 	},
 });
