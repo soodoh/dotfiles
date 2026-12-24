@@ -2614,6 +2614,125 @@ export function isCleanBaseMerge(
   });
 }
 
+const CARGO_LOCK = "Cargo.lock";
+
+/** A `[[package]]` entry exactly as Cargo writes it, up to the next entry's header. */
+const CARGO_LOCK_PACKAGE =
+  /^name = "([^"\\\n]+)"\nversion = "([^"\\\n]+)"\n(?:source = "([^"\\\n]+)"\n)?(?:checksum = "([^"\\\n]+)"\n)?(?:dependencies = \[\n(?: "[^"\\\n]+",\n)*\]\n)?\n*$/;
+
+/**
+ * The packages of a Cargo.lock, each as its name, version, source and checksum. Undefined when the
+ * file holds anything else, such as a conflict marker, a `[metadata]` table or an unused patch.
+ */
+function parseCargoLockPackages(lockfile: string): ReadonlySet<string> | undefined {
+  const [header = "", ...entries] = lockfile.split(/^\[\[package\]\]\n/m);
+  if (!header.split("\n").every((line) => /^(?:#.*|version = \d+)?$/.test(line))) return undefined;
+  const packages = new Set<string>();
+  for (const entry of entries) {
+    const fields = CARGO_LOCK_PACKAGE.exec(entry);
+    if (!fields) return undefined;
+    packages.add(JSON.stringify(fields.slice(1, 5)));
+  }
+  return packages;
+}
+
+/**
+ * Whether a merged Cargo.lock holds only packages that one of the merge's parents had, and all of the
+ * base's. Takes the text of each lockfile, empty for a parent without one. A lockfile it cannot read
+ * counts as no.
+ */
+export function cargoLockComesFromParents(merged: string, branch: string, base: string): boolean {
+  const mergedPackages = parseCargoLockPackages(merged);
+  const branchPackages = parseCargoLockPackages(branch);
+  const basePackages = parseCargoLockPackages(base);
+  if (!mergedPackages || !branchPackages || !basePackages) return false;
+  return (
+    [...mergedPackages].every((pkg) => branchPackages.has(pkg) || basePackages.has(pkg)) &&
+    [...basePackages].every((pkg) => mergedPackages.has(pkg))
+  );
+}
+
+/**
+ * The tree git makes of a merge on its own, or undefined when anything but Cargo.lock conflicts. Reads
+ * `git merge-tree --write-tree -z --name-only`: the tree, the conflicted files, an empty field, then
+ * messages of `<path count> <paths...> <type> <text>`. Some conflicts are only in the messages, and a
+ * resolution can equal the tree git left, so comparing trees does not show every conflict.
+ */
+function autoMergedTree(merge: ExecResult): string | undefined {
+  const fields = merge.stdout.split("\0");
+  const tree = fields[0]?.trim();
+  if (!tree) return undefined;
+  if (merge.exitCode === 0) return tree;
+  if (merge.exitCode !== 1) return undefined;
+  const filesEnd = fields.indexOf("", 1);
+  if (filesEnd <= 1 || fields.slice(1, filesEnd).some((file) => file !== CARGO_LOCK)) return undefined;
+  for (let at = filesEnd + 1; at < fields.length - 1; ) {
+    const type = at + 1 + Number(fields[at]);
+    if (!Number.isInteger(type) || type >= fields.length) return undefined;
+    const onlyCargoLock = fields.slice(at + 1, type).every((file) => file === CARGO_LOCK);
+    if (fields[type] !== "Auto-merging" && !onlyCargoLock) return undefined;
+    at = type + 2;
+  }
+  return tree;
+}
+
+/**
+ * Whether the PR only took in its base since `passed.headSha`: every commit on the first-parent chain
+ * from there to `headSha` merges a base commit, just as git merges the two on its own, except that
+ * Cargo.lock may differ. `cargoLockComesFromParents` must hold for every merge, a clean one too. False
+ * when one of the merges had a review of its own (`latestReviewSha`): that review stands, not the pass.
+ */
+export function onlyMergedBaseSince(
+  policy: RepoPolicy,
+  pr: Pick<GhPrSummary, "number" | "baseRefName" | "headRefOid">,
+  passed: { readonly headSha: string; readonly latestReviewSha?: string },
+  headSha: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const { baseRef } = yield* fetchPrRefs(policy, pr);
+    const git = (...args: string[]) => runGit(policy.projectPath, args);
+    const tryGit = (...args: string[]) => runGit(policy.projectPath, args, { allowFailure: true });
+    // A head that was force-pushed away can be gone.
+    const chain = yield* tryGit("rev-list", "--first-parent", "--parents", `${passed.headSha}..${headSha}`);
+    const commits = chain.stdout.split("\n").filter(Boolean);
+    if (chain.exitCode !== 0 || commits.length === 0) return false;
+
+    const readCargoLock = (commit: string) =>
+      Effect.gen(function* () {
+        const listed = yield* git("ls-tree", commit, "--", CARGO_LOCK);
+        return listed.stdout === "" ? "" : (yield* git("cat-file", "blob", `${commit}:${CARGO_LOCK}`)).stdout;
+      });
+
+    let expected = headSha;
+    for (const line of commits) {
+      const [commit, branch, base, ...others] = line.split(" ");
+      if (commit !== expected || !branch || !base || others.length > 0) return false;
+      if (commit === passed.latestReviewSha) return false;
+      if ((yield* tryGit("merge-base", "--is-ancestor", base, baseRef)).exitCode !== 0) return false;
+      const tree = autoMergedTree(yield* tryGit("merge-tree", "--write-tree", "-z", "--name-only", branch, base));
+      if (!tree) return false;
+      // The checkout's `.gitmodules` can otherwise hide a changed submodule.
+      const edited = yield* git(
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        tree,
+        commit,
+      );
+      if (edited.stdout.split("\0").some((file) => file !== "" && file !== CARGO_LOCK)) return false;
+      const lockfiles = [];
+      for (const side of [commit, branch, base]) lockfiles.push(yield* readCargoLock(side));
+      const [merged = "", ofBranch = "", ofBase = ""] = lockfiles;
+      if (!cargoLockComesFromParents(merged, ofBranch, ofBase)) return false;
+      expected = branch;
+    }
+    return expected === passed.headSha;
+  });
+}
+
 export function inspectPrDiff(
   policy: RepoPolicy,
   pr: GhPrSummary,
