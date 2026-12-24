@@ -12225,6 +12225,75 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    const strangersPr = (number: number, extra: Partial<FakeGhPrState> = {}): FakeGhPrState => ({
+      ...openPr(number, 70, ["src/a.ts"]),
+      author: "outsider",
+      isCrossRepository: true,
+      ...extra,
+    });
+
+    const ignoredPrs: Record<string, FakeGhPrState> = {
+      "a stranger's fork": strangersPr(600),
+      "a stranger's branch in this repo": strangersPr(600, { isCrossRepository: false }),
+      "a stranger's fork on a Renovate branch": strangersPr(600, { headRefName: "renovate/all-minor-patch" }),
+      "a fork by Renovate": strangersPr(600, { author: "app/renovate", headRefName: "renovate/all-minor-patch" }),
+      "a fork claiming the retired App's workflow branch": strangersPr(600, {
+        author: "app/",
+        headRefName: "agent/70-work",
+      }),
+      "a stranger's fork whose files cannot be read": strangersPr(600, { files: "unreadable" }),
+    };
+    for (const [name, pr] of Object.entries(ignoredPrs)) {
+      it(`is not held by ${name}, and does not read its files`, async () => {
+        await withFakeWorkflowHarness(
+          gh([ticket(80, ["src/a.ts"])], [pr]),
+          { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+          async (ctx) => {
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [80]);
+            const ran = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+            assert.equal(ran.outcome, "stopped", "implement's own check does not hold it either");
+            assert.equal(ctx.readGh().calls.some(({ args }) => args.join(" ").includes("pulls/600/files")), false);
+          },
+        );
+      });
+    }
+
+    const countedPrs: Record<string, FakeGhPrState> = {
+      "a trusted author's fork": strangersPr(600, { author: "soodoh" }),
+      "Renovate's PR from this repo": strangersPr(600, {
+        author: "app/renovate",
+        isCrossRepository: false,
+        headRefName: "renovate/all-minor-patch",
+      }),
+    };
+    for (const [name, pr] of Object.entries(countedPrs)) {
+      it(`is held by ${name}`, async () => {
+        await withFakeWorkflowHarness(gh([ticket(80, ["src/a.ts"])], [pr]), {}, async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+          const ran = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+          assert.ok(ran.outcome === "skipped");
+          assert.match(ran.reason, /held by file overlap with PR #600/);
+        });
+      });
+    }
+
+    it("keeps a running ticket's plan when a PR that cannot hold claims that ticket", async () => {
+      await withFakeWorkflowHarness(
+        gh(
+          [ticket(70, ["src/a.ts"], { labels: ["ready-for-agent", "agent-working"] }), ticket(80, ["src/a.ts"])],
+          [strangersPr(600, { isCrossRepository: false, files: ["src/other.ts"] })],
+        ),
+        { existingRuns: [implementRun(70)] },
+        async (ctx) => {
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+          assert.match(holdComments(ctx.readGh(), 80)[0]!.body, /#70, which is running/);
+        },
+      );
+    });
+
     it("says what a ticket waits for in one comment, touched only when that changes, and starts it on the owner's label", async () => {
       await withFakeWorkflowHarness(
         gh([ticket(80, ["src/a.ts", "src/b.ts"])], [openPr(600, 70, ["src/a.ts"])]),
