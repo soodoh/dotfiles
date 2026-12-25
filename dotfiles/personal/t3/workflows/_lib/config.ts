@@ -612,6 +612,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "dotfiles/common/antigravity/",
       "dotfiles/personal/antigravity/",
       "dotfiles/work/antigravity/",
+      "dotfiles/linux/antigravity/",
       "docker/",
     ],
     trivialFiles: [

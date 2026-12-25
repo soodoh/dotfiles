@@ -414,9 +414,11 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   workflow). Work hides Glean's `code_search` and Mixpanel's mutation tools with
   `disabledTools` (which applies in both TUI and `-p` mode).
 - **MCP servers** merge from `dotfiles/common/antigravity/mcp_config.json`
-  (Context7, through its stdio server so the key comes from the environment) and
-  the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`, which
-  T3 Code also symlinks into each Antigravity instance. agy
+  (Context7, through its stdio server so the key comes from the environment),
+  the Linux platform layer `dotfiles/linux/antigravity/mcp_config.json` (wired from
+  `mise.linux.toml` to enforce `YNAB_READ_ONLY="true"`), and the profile's
+  `mcp_config.json` into `~/.gemini/config/mcp_config.json`, which T3 Code also
+  symlinks into each Antigravity instance. agy
   does not expand `${VAR}`; stdio servers inherit agy's environment, shell-wrapped
   servers expand their own env vars (Azure, Grafana, Azure DevOps), and
   `mcp-remote` bridges Krew (`--no-oauth` + `Krew-Require-Approval: false`), direct

@@ -459,7 +459,13 @@ describe("t3 workflows config & guardrails", () => {
     // dotfiles: the files that wire workflow source and harness settings into the workstation,
     // and the code the write-token repository-updates workflow runs, are elevated too.
     const dotfiles = getDotfilesRepoPolicy();
-    for (const wiring of ["mise.personal.toml", "mise.linux.toml", "mise.lock.py", "dotfiles/linux/t3/settings.json"]) {
+    for (const wiring of [
+      "mise.personal.toml",
+      "mise.linux.toml",
+      "mise.lock.py",
+      "dotfiles/linux/t3/settings.json",
+      "dotfiles/linux/antigravity/mcp_config.json",
+    ]) {
       assert.ok(isElevatedPath(wiring, dotfiles), wiring);
     }
     // stead: a re-recorded protocol or harness fixture changes what the tests prove, so the
