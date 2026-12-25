@@ -861,28 +861,38 @@ export function isPrivilegedCiFile(filePath: string): boolean {
   return isGithubWorkflowFile(filePath) || isGithubActionFile(filePath);
 }
 
+const PRIVILEGED_LABELS = {
+  secrets: "references secrets",
+  write: "grants write permissions",
+  trigger: "uses a privileged trigger (pull_request_target or workflow_run)",
+  environment: "uses a deployment environment",
+} as const;
+
 /**
- * Constructs that give a GitHub workflow credentials or privilege outside `${{ ... }}` expressions
- * (expressions are scanned separately by `scanWorkflowExpressions` so quoted expression strings do
- * not match). YAML comments are included because `${{ }}` is interpolated inside shell comments in
- * `run:`.
+ * Constructs that give a GitHub workflow credentials or privilege. `outsideOnly` entries match
+ * text outside `${{ ... }}` expressions (scanned separately by `scanWorkflowExpressions` so quoted
+ * expression strings stay silent); the rest match raw lines so an unclosed `${{` cannot hide YAML
+ * keys or values. YAML comments are included because `${{ }}` is interpolated inside shell comments
+ * in `run:`.
  */
-const PRIVILEGED_WORKFLOW_PATTERNS: ReadonlyArray<{ readonly label: string; readonly pattern: RegExp }> = [
+const PRIVILEGED_WORKFLOW_PATTERNS: ReadonlyArray<{
+  readonly label: string;
+  readonly pattern: RegExp;
+  readonly outsideOnly?: boolean;
+}> = [
   // Outside `${{ }}`: `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block,
   // quoted `"secrets":` / `'secrets':`, or `toJSON(secrets)`. Not after a `/`: expressions have
   // no such operator, so `settings/secrets.rs` is a file path. Case-sensitive so prose such as
   // `# Secrets: rotate quarterly` stays silent.
   {
-    label: "references secrets",
+    label: PRIVILEGED_LABELS.secrets,
     pattern: /(?<!\/)\bsecrets\s*(?:\.|\[|:|\))|(?<![\w-])(?:"secrets"|'secrets')\s*:/,
+    outsideOnly: true,
   },
-  { label: "grants write permissions", pattern: /:\s*(?:"write"|'write'|write\b)|\bwrite-all\b/ },
+  { label: PRIVILEGED_LABELS.write, pattern: /:\s*(?:"write"|'write'|write\b)|\bwrite-all\b/ },
+  { label: PRIVILEGED_LABELS.trigger, pattern: /\b(?:pull_request_target|workflow_run)\b/ },
   {
-    label: "uses a privileged trigger (pull_request_target or workflow_run)",
-    pattern: /\b(?:pull_request_target|workflow_run)\b/,
-  },
-  {
-    label: "uses a deployment environment",
+    label: PRIVILEGED_LABELS.environment,
     pattern: /(?:^\s*(?:-\s*)?|[{,]\s*)(?:"environment"|'environment'|environment)\s*:/,
   },
 ];
@@ -899,29 +909,27 @@ const WORKFLOW_TOKEN_DOT_PATTERN = /(?<![\w-])github\s*\.\s*token(?![\w-])/i;
 const WORKFLOW_TOKEN_BRACKET_PATTERN = /(?<![\w-])github\s*\[\s*(?:'token'|"token")\s*\](?![\w-])/i;
 const WORKFLOW_TOKEN_ENV_PATTERN = /\bGITHUB_TOKEN\b/;
 
-/** Placeholder left in `outside` where a `${{ ... }}` expression stood so `key: ${{ x }}` does not look like a pending key value. */
+/**
+ * Placeholder left in `outside` where a closed `${{ ... }}` expression stood so adjacent tokens
+ * never merge into a fake keyword. Ambiguous/unclosed segments follow it with a space so the
+ * trailing `_` cannot block `(?<![\w-])` on the restored text.
+ */
 const EXPRESSION_PLACEHOLDER = "__EXPR__";
 
 const TOP_LEVEL_PERMISSIONS_KEY_PATTERN = /^(?:"permissions"|'permissions'|permissions)\s*:/;
 const PERMISSIONS_KEY_PATTERN = /^\s*(?:"permissions"|'permissions'|permissions)\s*:/;
 
-interface ScannedExpression {
-  /** Raw text after `${{`, up to the closing `}}` (or EOF if unclosed). */
-  readonly raw: string;
-  /** Same text with closed single-quoted expression strings replaced by `''`, or `null` if unclosed. */
-  readonly stripped: string | null;
-}
-
 /**
  * Scans `text` in a single linear pass (no backtracking) for GitHub Actions `${{ ... }}`
  * expressions. An expression ends at the first `}}` outside a single-quoted expression string
- * (`''` escapes a quote). Returns the text outside expressions alongside each scanned body.
+ * (`''` escapes a quote). Returns the text outside expressions alongside each scanned body
+ * (string-stripped when unambiguous, raw when unclosed or ambiguous so the guard fails closed).
  */
 function scanWorkflowExpressions(text: string): {
   readonly outside: string;
-  readonly expressions: ReadonlyArray<ScannedExpression>;
+  readonly expressions: ReadonlyArray<string>;
 } {
-  const expressions: ScannedExpression[] = [];
+  const expressions: string[] = [];
   let outside = "";
   let pos = 0;
 
@@ -938,12 +946,34 @@ function scanWorkflowExpressions(text: string): {
     let strStart = -1;
     let inBracketString = false;
     let lastNonWs = "";
+    let sawColon = false;
     let stripped = "";
     let closed = false;
+    let aborted = false;
 
     while (i < text.length) {
       const ch = text[i]!;
+      // Another `${{` before `}}` (even inside a quote) means the earlier open was ambiguous
+      // (e.g. `# ${{` in a YAML comment): fail closed on the span and restart cleanly at it.
+      if (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{") {
+        const segment = text.slice(bodyStart, i);
+        expressions.push(segment);
+        outside += `${EXPRESSION_PLACEHOLDER} ${segment}`;
+        pos = i;
+        aborted = true;
+        break;
+      }
       if (inString) {
+        if (ch === "\n") {
+          // A newline inside an open expression string is ambiguous (e.g. `# ${{ isn't`):
+          // fail closed on the rest of this line and resume normal scanning on the next line.
+          const segment = text.slice(bodyStart, i);
+          expressions.push(segment);
+          outside += `${EXPRESSION_PLACEHOLDER} ${segment}\n`;
+          pos = i + 1;
+          aborted = true;
+          break;
+        }
         if (ch === "'") {
           if (text[i + 1] === "'") {
             i += 2;
@@ -971,23 +1001,32 @@ function scanWorkflowExpressions(text: string): {
         continue;
       }
       if (ch === "}" && text[i + 1] === "}") {
-        expressions.push({ raw: text.slice(bodyStart, i), stripped });
-        outside += EXPRESSION_PLACEHOLDER;
+        if (sawColon) {
+          // Expressions have no `:` operator, so a `:` outside strings means this span contains
+          // YAML (e.g. `# ${{` closed by a later `}}`): fail closed on the raw text.
+          const raw = text.slice(bodyStart, i);
+          expressions.push(raw);
+          outside += `${EXPRESSION_PLACEHOLDER} ${raw}`;
+        } else {
+          expressions.push(stripped);
+          outside += EXPRESSION_PLACEHOLDER;
+        }
         pos = i + 2;
         closed = true;
         break;
       }
+      if (ch === ":") sawColon = true;
       stripped += ch;
       if (!/\s/.test(ch)) lastNonWs = ch;
       i += 1;
     }
 
-    if (!closed) {
+    if (!closed && !aborted) {
       // Unclosed expressions fail closed: scan the remainder both as expression text and as YAML
-      // so an unclosed `${{ '` cannot hide a later `environment:`, `permissions:`, or `write`.
+      // so an unclosed `${{ '` cannot hide a later `'secrets':` or token reference.
       const tail = text.slice(bodyStart);
-      expressions.push({ raw: tail, stripped: null });
-      outside += `${EXPRESSION_PLACEHOLDER}${tail}`;
+      expressions.push(tail);
+      outside += `${EXPRESSION_PLACEHOLDER} ${tail}`;
       break;
     }
   }
@@ -1012,21 +1051,26 @@ function scanPrivilegedLabels(text: string): {
   let usesToken = false;
 
   for (const expr of expressions) {
-    const target = expr.stripped ?? expr.raw;
-    if (SECRETS_EXPRESSION_PATTERN.test(target)) labels.add("references secrets");
-    if (usesWorkflowToken(target)) usesToken = true;
+    if (SECRETS_EXPRESSION_PATTERN.test(expr)) labels.add(PRIVILEGED_LABELS.secrets);
+    if (usesWorkflowToken(expr)) usesToken = true;
+  }
+
+  for (const line of outside.split("\n")) {
+    for (const { label, pattern, outsideOnly } of PRIVILEGED_WORKFLOW_PATTERNS) {
+      if (outsideOnly && pattern.test(line)) labels.add(label);
+    }
+    if (usesWorkflowToken(line)) usesToken = true;
   }
 
   let prevKeyColon = false;
-  for (const line of outside.split("\n")) {
-    for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
-      if (pattern.test(line)) labels.add(label);
+  for (const line of text.split("\n")) {
+    for (const { label, pattern, outsideOnly } of PRIVILEGED_WORKFLOW_PATTERNS) {
+      if (!outsideOnly && pattern.test(line)) labels.add(label);
     }
-    if (usesWorkflowToken(line)) usesToken = true;
     const trimmed = line.trim();
     if (trimmed !== "" && !trimmed.startsWith("#")) {
       if (prevKeyColon && WRAPPED_WRITE_VALUE_PATTERN.test(line)) {
-        labels.add("grants write permissions");
+        labels.add(PRIVILEGED_LABELS.write);
       }
       prevKeyColon = KEY_WITH_PENDING_VALUE_PATTERN.test(line);
     }
@@ -1083,7 +1127,7 @@ function privilegedContentReasons(content: string, workflow: boolean): ReadonlyA
   const { labels: reasons, usesToken } = scanPrivilegedLabels(content);
   const inherits = workflow && workflowInheritsDefaultPermissions(content);
   if (inherits) reasons.add("permissions not declared (inherits the repository default token)");
-  if (usesToken && (inherits || reasons.has("grants write permissions"))) {
+  if (usesToken && (inherits || reasons.has(PRIVILEGED_LABELS.write))) {
     reasons.add("uses the job token with write or undeclared permissions");
   }
   return [...reasons];

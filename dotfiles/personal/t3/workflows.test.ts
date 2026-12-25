@@ -682,6 +682,58 @@ describe("t3 workflows config & guardrails", () => {
           ".github/workflows/ci.yml: uses a deployment environment",
         ),
       );
+
+      // Unclosed `${{` in comments/non-expression fields must not pair with a later `}}` to hide
+      // privileged YAML or expressions in between.
+      for (const [label, snippet, expected] of [
+        [
+          "unclosed comment expression before wrapped write and github.ref",
+          "      # ${{\n      packages:\n        write\n      - run: echo ${{ github.ref }}",
+          ".github/workflows/ci.yml: grants write permissions",
+        ],
+        [
+          "unclosed comment expression before deployment environment and echo }}",
+          '      # ${{\n    environment: production\n      - run: echo "}}"',
+          ".github/workflows/ci.yml: uses a deployment environment",
+        ],
+        [
+          "unclosed comment expression before pull_request_target and github.ref",
+          "      # ${{\n      pull_request_target:\n      - run: echo ${{ github.ref }}",
+          ".github/workflows/ci.yml: uses a privileged trigger (pull_request_target or workflow_run)",
+        ],
+        [
+          "unclosed comment expression before single-quoted secrets key and echo }}",
+          "      # ${{\n      'secrets': inherit\n      - run: echo \"}}\"",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before secrets.DEPLOY_KEY",
+          "      # ${{ isn't\n      TOKEN: ${{ secrets.DEPLOY_KEY }}\n      # That's\n      - run: echo '}}'",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before multiline secrets",
+          "      # ${{ isn't\n      TOKEN: ${{\n        secrets\n        .X\n      }}\n      # That's\n      - run: echo '}}'",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression before single-quoted secrets key on the same line",
+          "      # ${{ 'secrets': inherit }}",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+      ] as const) {
+        assert.ok(
+          floor(`${secretFreePrWorkflow}\n${snippet}`).includes(expected),
+          label,
+        );
+      }
+      const writeWithUnclosedCommentToken = `${secretFreePrWorkflow.replace("contents: read", "contents: write")}\n      # \${{ isn't\n      GH_TOKEN: \${{ github.token }}\n      # That's\n      - run: echo '}}'`;
+      assert.ok(
+        floor(writeWithUnclosedCommentToken).includes(
+          ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
+        ),
+        "unclosed comment expression with apostrophe before github.token",
+      );
     });
 
     it("asks a human when a workflow leaves its token permissions to the repository default", () => {
