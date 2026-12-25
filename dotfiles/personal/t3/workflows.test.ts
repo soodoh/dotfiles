@@ -2643,7 +2643,7 @@ describe("t3 workflow prompt skill references", () => {
         for (const part of [
           /reviewer's explicit risk assessment/,
           /keep them to what the ticket or dependency update requires/,
-          /includes any edit the repo's `AGENTS\.md` requires because of that change/,
+          /includes any edit .*`AGENTS\.md` requires because of the ticket/,
         ]) {
           assert.match(rule, part, policy.id);
         }
