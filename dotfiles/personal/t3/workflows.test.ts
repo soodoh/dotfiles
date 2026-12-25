@@ -5223,14 +5223,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 26);
-      assert.equal(mod.default.length, 26);
+      assert.equal(registered.length, 27);
+      assert.equal(mod.default.length, 27);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "cleanup",
         "dispatcher",
+        "implement",
         "implement",
         "implement",
         "implement",
@@ -5258,8 +5259,8 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 26);
-      assert.ok([1, 2, 3, 4].every((v) => keys.has(`implement@${v}`)));
+      assert.equal(keys.size, 27);
+      assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
       assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
@@ -7101,6 +7102,10 @@ interface FakeGhState {
   nextIssueCreateFailures?: Array<"rejected" | "timed_out">;
   /** Issues whose label removals fail while additions still land. */
   failLabelRemovalFor?: number[];
+  /** Issues whose `gh issue view` calls fail, like a transient GitHub outage. */
+  failIssueViewFor?: number[];
+  /** Comment IDs (1-indexed) whose `gh api .../issues/comments/<id>` calls fail transiently. */
+  failCommentLookups?: number[];
   /** Labels the repo doesn't define: like real `gh`, an edit naming one fails as a whole. */
   missingRepoLabels?: string[];
   linkedSubIssues?: Record<string, number[]>;
@@ -7224,6 +7229,11 @@ function toRawIssue(iss) {
 
 if (args[0] === "issue" && args[1] === "view") {
   const num = String(args[2]);
+  if ((state.failIssueViewFor || []).includes(Number(num))) {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
   const iss = state.issues[num];
   save();
   if (!iss) {
@@ -7619,7 +7629,13 @@ if (prFilesMatch) {
 
 const oneComment = args[0] === "api" && /^repos\\/[^/]+\\/[^/]+\\/issues\\/comments\\/(\\d+)$/.exec(args[1] || "");
 if (oneComment) {
-  const found = state.comments[Number(oneComment[1]) - 1];
+  const commentId = Number(oneComment[1]);
+  if ((state.failCommentLookups || []).includes(commentId)) {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  const found = state.comments[commentId - 1];
   save();
   if (!found) {
     process.stderr.write("gh: Not Found (HTTP 404)\\n");
@@ -8230,7 +8246,7 @@ describe("comments a ticket's body links as its spec", () => {
           /implement agent reached/,
         );
         // The ticket's own comment 3 came with the ticket.
-        assert.deepEqual(commentLookups(readGh()).sort((a, b) => a - b), [1, 2, 4, 99]);
+        assert.deepEqual([...new Set(commentLookups(readGh()))].sort((a, b) => a - b), [1, 2, 4, 99]);
 
         const openbudget = getRepoPolicy("openbudget")!;
         const pr = {
@@ -17500,6 +17516,415 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
           assert.equal(agentsRun, 0);
           assert.equal(asksOpened, 0);
           assert.deepEqual(implementNotesOf(storeMap), []);
+        },
+      );
+    });
+  });
+
+  describe("refreshing the ticket before each fresh implement agent", () => {
+    const repo = "soodoh/openbudget";
+    const ghState = (
+      issues: FakeGhIssueState[],
+      comments: FakeGhState["comments"] = [],
+    ): FakeGhState => ({
+      nextIssueNumber: 500,
+      issues: Object.fromEntries(issues.map((iss) => [String(iss.number), iss])),
+      relations: Object.fromEntries(
+        issues.map((iss) => [String(iss.number), { openBlockers: [], subIssueCount: 0 }]),
+      ),
+      comments,
+      calls: [],
+    });
+    const makeTicket = (number: number, body: string, labels: string[] = ["ready-for-agent"]): FakeGhIssueState => ({
+      ...issueIn(repo, number, labels),
+      title: `Ticket ${number}`,
+      body: `${body}\n${formatPlannedFiles(["src/a.ts"])}`,
+    });
+
+    it("gives the fallback the updated body and a changed notice when the body changes during the first attempt", async () => {
+      const briefs = new Map<string, string>();
+      const titles = new Map<string, string>();
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(301, "Old scope: keep column A.")]),
+        {
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            briefs.set(name, String(opts.brief));
+            titles.set(name, String(opts.title));
+            if (name === "implement-agent") {
+              const st = readGh();
+              st.issues["301"]!.title = "Ticket 301 revised";
+              st.issues["301"]!.body = `New scope: drop column A.\n${formatPlannedFiles(["src/a.ts"])}`;
+              writeGh(st);
+              return { outcome: "failed", reason: "timed out" };
+            }
+            return { outcome: "failed", reason: "stop after inspecting fallback" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          const res = await runWorkflow(implement, { repo, issueNumber: 301 }, "run-301");
+          assert.equal(res.outcome, "stopped");
+          const first = briefs.get("implement-agent")!;
+          const fallback = briefs.get("implement-agent-fallback")!;
+          assert.match(first, /Old scope: keep column A\./);
+          assert.doesNotMatch(first, /## Ticket changed since the previous attempt/);
+          assert.match(fallback, /## Partial work from an interrupted attempt/);
+          assert.match(fallback, /## Ticket changed since the previous attempt/);
+          assert.match(fallback, /partial work from the earlier attempt may follow the old version/i);
+          assert.match(fallback, /current acceptance criteria/i);
+          assert.match(fallback, /New scope: drop column A\./);
+          assert.doesNotMatch(fallback, /Old scope: keep column A\./);
+          assert.ok(
+            fallback.indexOf("## Ticket changed since the previous attempt") <
+              fallback.indexOf("## Unattended Execution Rules"),
+          );
+          assert.equal(titles.get("implement-agent-fallback"), "Implement openbudget#301: Ticket 301 revised (fallback)");
+        },
+      );
+    });
+
+    it("refreshes on a new trusted comment and an edited linked trusted comment", async () => {
+      for (const scenario of [
+        {
+          issueNumber: 302,
+          refNumber: 303,
+          initialLinked: "Initial linked spec.",
+          mutate: (st: FakeGhState) => {
+            st.comments.push({ issueNumber: 302, body: "Owner decision: keep legacy flag." });
+          },
+          expectedFirst: /Initial linked spec\./,
+          expectedFallback: /Owner decision: keep legacy flag\./,
+        },
+        {
+          issueNumber: 304,
+          refNumber: 305,
+          initialLinked: "Linked v1 spec.",
+          mutate: (st: FakeGhState) => {
+            st.comments[0]!.body = "Linked v2 spec.";
+          },
+          expectedFirst: /Linked v1 spec\./,
+          expectedFallback: /Linked v2 spec\./,
+          unexpectedFallback: /Linked v1 spec\./,
+        },
+      ]) {
+        const briefs = new Map<string, string>();
+        const linkedUrl = `https://github.com/${repo}/issues/${scenario.refNumber}#issuecomment-1`;
+        await withFakeWorkflowHarness(
+          ghState(
+            [makeTicket(scenario.issueNumber, `Follow ${linkedUrl}.`), makeTicket(scenario.refNumber, "Ref.")],
+            [{ issueNumber: scenario.refNumber, body: scenario.initialLinked }],
+          ),
+          {
+            onAgentTry: (name, opts, readGh, writeGh) => {
+              briefs.set(name, String(opts.brief));
+              if (name === "implement-agent") {
+                const st = readGh();
+                scenario.mutate(st);
+                writeGh(st);
+                return { outcome: "failed", reason: "timed out" };
+              }
+              return { outcome: "failed", reason: "stop" };
+            },
+          },
+          async ({ runWorkflow }) => {
+            const implement = registerImplementWorkflow({});
+            await runWorkflow(implement, { repo, issueNumber: scenario.issueNumber }, `run-${scenario.issueNumber}`);
+            const first = briefs.get("implement-agent")!;
+            const fallback = briefs.get("implement-agent-fallback")!;
+            assert.match(first, scenario.expectedFirst);
+            assert.match(fallback, /## Ticket changed since the previous attempt/);
+            assert.match(fallback, scenario.expectedFallback);
+            if (scenario.unexpectedFallback) {
+              assert.doesNotMatch(fallback, scenario.unexpectedFallback);
+            }
+          },
+        );
+      }
+    });
+
+    it("refreshes after waiting for a coding slot or quota without warning the first agent", async () => {
+      const briefs = new Map<string, string>();
+      let enteredSlot = false;
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(306, "Before slot wait.")]),
+        {
+          onEnterWithin: (pool, readGh, writeGh) => {
+            if (pool === "coding-agents" && !enteredSlot) {
+              enteredSlot = true;
+              const st = readGh();
+              st.issues["306"]!.body = `After slot wait.\n${formatPlannedFiles(["src/a.ts"])}`;
+              writeGh(st);
+            }
+          },
+          onSleep: (name, readGh, writeGh) => {
+            if (name.startsWith("implement-agent-retry-1")) {
+              const st = readGh();
+              st.issues["306"]!.body = `After quota wait.\n${formatPlannedFiles(["src/a.ts"])}`;
+              writeGh(st);
+            }
+          },
+          onAgentTry: (name, opts) => {
+            briefs.set(name, String(opts.brief));
+            if (name === "implement-agent" || name === "implement-agent-fallback") {
+              return { outcome: "failed", reason: "429 rate limit exceeded" };
+            }
+            return { outcome: "failed", reason: "timed out" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 306 }, "run-306");
+          const first = briefs.get("implement-agent")!;
+          assert.match(first, /After slot wait\./);
+          assert.doesNotMatch(first, /Before slot wait\./);
+          assert.doesNotMatch(first, /## Ticket changed since the previous attempt/);
+
+          const retry = briefs.get("implement-agent-retry-1")!;
+          assert.match(retry, /After quota wait\./);
+          assert.doesNotMatch(retry, /After slot wait\./);
+          assert.match(retry, /## Ticket changed since the previous attempt/);
+
+          const retryFallback = briefs.get("implement-agent-retry-1-fallback");
+          if (retryFallback !== undefined) {
+            assert.match(retryFallback, /After quota wait\./);
+            assert.doesNotMatch(retryFallback, /## Ticket changed since the previous attempt/);
+          }
+        },
+      );
+    });
+
+    it("leaves the fallback brief unchanged (with its partial-work notice) when nothing changed", async () => {
+      const briefs = new Map<string, string>();
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(307, "Unchanged scope.")]),
+        {
+          onAgentTry: (name, opts) => {
+            briefs.set(name, String(opts.brief));
+            return { outcome: "failed", reason: "timed out" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 307 }, "run-307");
+          const first = briefs.get("implement-agent")!;
+          const fallback = briefs.get("implement-agent-fallback")!;
+          assert.match(first, /Labels: ready-for-agent, agent-working/);
+          assert.match(fallback, /## Partial work from an interrupted attempt/);
+          assert.doesNotMatch(fallback, /## Ticket changed since the previous attempt/);
+          assert.equal(fallback.slice(fallback.indexOf("## Unattended Execution Rules")), first);
+        },
+      );
+    });
+
+    it("ignores untrusted comments (on the issue and linked from its body) for both text and change detection", async () => {
+      const briefs = new Map<string, string>();
+      const linkedUrl = `https://github.com/${repo}/issues/309#issuecomment-1`;
+      await withFakeWorkflowHarness(
+        ghState(
+          [makeTicket(308, `See ${linkedUrl}.`), makeTicket(309, "Other issue.")],
+          [{ issueNumber: 309, author: "outsider", body: "First outsider text." }],
+        ),
+        {
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            briefs.set(name, String(opts.brief));
+            if (name === "implement-agent") {
+              const st = readGh();
+              st.comments[0]!.body = "Edited outsider text.";
+              st.comments.push({ issueNumber: 308, author: "outsider", body: "Direct outsider comment." });
+              writeGh(st);
+              return { outcome: "failed", reason: "timed out" };
+            }
+            return { outcome: "failed", reason: "stop" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 308 }, "run-308");
+          const fallback = briefs.get("implement-agent-fallback")!;
+          assert.ok(fallback.includes(linkedUrl));
+          assert.match(fallback, /Not included: its author is not trusted/);
+          assert.doesNotMatch(fallback, /First outsider text|Edited outsider text|Direct outsider comment/);
+          assert.doesNotMatch(fallback, /## Ticket changed since the previous attempt/);
+        },
+      );
+    });
+
+    it("stops without starting another agent and preserves operator labels when a ticket is closed or released", async () => {
+      for (const scenario of [
+        {
+          issueNumber: 310,
+          mutate: (iss: FakeGhIssueState) => {
+            iss.state = "CLOSED";
+            iss.labels = ["ready-for-human", "agent-working"];
+          },
+          expectedReason: /is CLOSED/,
+          expectedLabels: ["ready-for-human"],
+        },
+        {
+          issueNumber: 311,
+          mutate: (iss: FakeGhIssueState) => {
+            iss.labels = ["needs-info", "agent-working"];
+          },
+          expectedReason: /not labeled ready-for-agent/,
+          expectedLabels: ["needs-info"],
+        },
+      ]) {
+        const launched: string[] = [];
+        await withFakeWorkflowHarness(
+          ghState([makeTicket(scenario.issueNumber, "Ticket body.")]),
+          {
+            onAgentTry: (name, _opts, readGh, writeGh) => {
+              launched.push(name);
+              const st = readGh();
+              scenario.mutate(st.issues[String(scenario.issueNumber)]!);
+              writeGh(st);
+              return { outcome: "failed", reason: "timed out" };
+            },
+          },
+          async ({ runWorkflow, readGh }) => {
+            const implement = registerImplementWorkflow({});
+            const res = await runWorkflow(implement, { repo, issueNumber: scenario.issueNumber }, `run-${scenario.issueNumber}`);
+            assert.equal(res.outcome, "skipped");
+            assert.match(res.reason, scenario.expectedReason);
+            assert.deepEqual(launched, ["implement-agent"]);
+            assert.deepEqual(readGh().issues[String(scenario.issueNumber)]!.labels, scenario.expectedLabels);
+            assert.equal(
+              readGh().comments.some((c) => c.issueNumber === scenario.issueNumber),
+              false,
+            );
+          },
+        );
+      }
+    });
+
+    it("falls back to the last read text when a refresh fails", async () => {
+      const briefs = new Map<string, string>();
+      let enteredSlot = false;
+      await withFakeWorkflowHarness(
+        ghState(
+          [makeTicket(312, "Initial loaded body.")],
+          [{ issueNumber: 312, body: "Initial trusted comment." }],
+        ),
+        {
+          onEnterWithin: (pool, readGh, writeGh) => {
+            if (pool === "coding-agents" && !enteredSlot) {
+              enteredSlot = true;
+              const st = readGh();
+              st.failIssueViewFor = [312];
+              writeGh(st);
+            }
+          },
+          onAgentTry: (name, opts) => {
+            briefs.set(name, String(opts.brief));
+            return { outcome: "failed", reason: "timed out" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          const res = await runWorkflow(implement, { repo, issueNumber: 312 }, "run-312");
+          assert.equal(res.outcome, "stopped");
+          for (const name of ["implement-agent", "implement-agent-fallback"]) {
+            const brief = briefs.get(name)!;
+            assert.match(brief, /Initial loaded body\./);
+            assert.match(brief, /Initial trusted comment\./);
+            assert.doesNotMatch(brief, /## Ticket changed since the previous attempt/);
+          }
+        },
+      );
+
+      // A title/body update captured by load-issue-context stays consistent even if the pre-agent refresh fails.
+      const firstBriefs = new Map<string, string>();
+      const firstTitles = new Map<string, string>();
+      let mutatedBeforeContext = false;
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(314, "Before load-issue-context.")]),
+        {
+          onEnterWithin: (pool, readGh, writeGh) => {
+            if (pool === "start-check:soodoh/openbudget" && !mutatedBeforeContext) {
+              mutatedBeforeContext = true;
+              const st = readGh();
+              st.issues["314"]!.title = "Ticket 314 updated before context";
+              st.issues["314"]!.body = `After overlap check.\n${formatPlannedFiles(["src/a.ts"])}`;
+              writeGh(st);
+            } else if (pool === "coding-agents") {
+              const st = readGh();
+              st.failIssueViewFor = [314];
+              writeGh(st);
+            }
+          },
+          onAgentTry: (name, opts) => {
+            firstBriefs.set(name, String(opts.brief));
+            firstTitles.set(name, String(opts.title));
+            return { outcome: "failed", reason: "stop" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 314 }, "run-314");
+          assert.match(firstBriefs.get("implement-agent")!, /### Issue #314: Ticket 314 updated before context/);
+          assert.match(firstBriefs.get("implement-agent")!, /After overlap check\./);
+          assert.equal(firstTitles.get("implement-agent"), "Implement openbudget#314: Ticket 314 updated before context");
+        },
+      );
+
+      // A transient linked-comment lookup failure on refresh keeps the previously read text without warning of a change.
+      const linkedBriefs = new Map<string, string>();
+      const linkedUrl = `https://github.com/${repo}/issues/316#issuecomment-1`;
+      await withFakeWorkflowHarness(
+        ghState(
+          [makeTicket(315, `Follow ${linkedUrl}.`), makeTicket(316, "Ref.")],
+          [{ issueNumber: 316, body: "Preserved linked spec." }],
+        ),
+        {
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            linkedBriefs.set(name, String(opts.brief));
+            if (name === "implement-agent") {
+              const st = readGh();
+              st.failCommentLookups = [1];
+              writeGh(st);
+              return { outcome: "failed", reason: "timed out" };
+            }
+            return { outcome: "failed", reason: "stop" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 315 }, "run-315");
+          const fallback = linkedBriefs.get("implement-agent-fallback")!;
+          assert.match(fallback, /Preserved linked spec\./);
+          assert.doesNotMatch(fallback, /the lookup failed/);
+          assert.doesNotMatch(fallback, /## Ticket changed since the previous attempt/);
+        },
+      );
+    });
+
+    it("replays a version 4 run unchanged without refresh steps", async () => {
+      const journal = new Map<string, unknown>();
+      const briefs = new Map<string, string>();
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(313, "V4 original body.")]),
+        {
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            briefs.set(name, String(opts.brief));
+            if (name === "implement-agent") {
+              const st = readGh();
+              st.issues["313"]!.body = `V4 changed body.\n${formatPlannedFiles(["src/a.ts"])}`;
+              writeGh(st);
+              return { outcome: "failed", reason: "timed out" };
+            }
+            return { outcome: "failed", reason: "stop" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implementV4 = registerImplementWorkflow({}, 4);
+          const res = await runWorkflow(implementV4, { repo, issueNumber: 313 }, "run-313", { journal });
+          assert.equal(res.outcome, "stopped");
+          assert.equal(typeof journal.get("step:load-issue-context"), "string");
+          assert.equal([...journal.keys()].some((k) => k.includes("refresh-issue")), false);
+          const fallback = briefs.get("implement-agent-fallback")!;
+          assert.match(fallback, /V4 original body\./);
+          assert.doesNotMatch(fallback, /V4 changed body\./);
+          assert.doesNotMatch(fallback, /## Ticket changed since the previous attempt/);
         },
       );
     });

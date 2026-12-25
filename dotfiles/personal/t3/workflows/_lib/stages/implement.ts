@@ -27,6 +27,8 @@ import {
   buildImplementBrief,
   buildPrTitleBrief,
   formatLinkedIssueContext,
+  implementTicketContentKey,
+  restoreFailedLinkedComments,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import { extractPlannedFiles } from "../planned-files.ts";
@@ -102,9 +104,12 @@ export function buildImplementPrBody(policy: RepoPolicy, input: {
  * Version 2 adds the file-overlap check. A run journaled on version 1 may already have an agent at
  * work, so it must not be held. Version 3 first estimates the files of a ticket that lists none,
  * claiming the ticket meanwhile, and makes one overlap check at a time in a repo. Version 4 leaves coding
- * slots free for PR fixes.
+ * slots free for PR fixes. Version 5 refreshes the ticket before each fresh implement agent starts.
  */
-export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 = 4) {
+export function registerImplementWorkflow(
+  registry: WorkflowRegistry,
+  version: 1 | 2 | 3 | 4 | 5 = 5,
+) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
@@ -133,6 +138,12 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
     updatedAt: Schema.String,
     createdAt: Schema.String,
     milestone: Schema.optional(Schema.String),
+  });
+
+  const IssueContextSnapshotSchema = Schema.Struct({
+    issue: IssueSnapshotSchema,
+    linkedIssueContext: Schema.String,
+    contentKey: Schema.String,
   });
 
   const PrePublishSchema = Schema.Struct({
@@ -287,18 +298,49 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
         if (held) return yield* skip(held);
       }
 
-      // The same context the reviewer grades against: triage Agent Brief and owner comments.
-      const linkedIssueContext = yield* step(
-        "load-issue-context",
-        { returns: Schema.String, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+      const loadIssueContextSnapshot = (previousLinkedIssueContext?: string) =>
         Effect.gen(function* () {
           const withComments = yield* viewIssueWithComments(policy.repo, issue.number);
           const context = formatLinkedIssueContext(policy, withComments);
           // Read in this step: a new one would break the replay of in-flight runs.
-          const linked = yield* loadLinkedComments(policy, [withComments], context);
-          return [context, linked].filter(Boolean).join("\n\n");
-        }),
-      );
+          const rawLinked = yield* loadLinkedComments(policy, [withComments], context);
+          const linked = previousLinkedIssueContext
+            ? restoreFailedLinkedComments(rawLinked, previousLinkedIssueContext)
+            : rawLinked;
+          const { comments: _comments, ...snapshot } = withComments;
+          return {
+            issue: snapshot,
+            linkedIssueContext: [context, linked].filter(Boolean).join("\n\n"),
+            contentKey: implementTicketContentKey(policy, withComments, linked),
+          };
+        });
+
+      // The same context the reviewer grades against: triage Agent Brief and owner comments.
+      let latestSnapshot: {
+        readonly issue: typeof candidate;
+        readonly linkedIssueContext: string;
+        readonly contentKey: string | null;
+      };
+      if (version >= 5) {
+        latestSnapshot = yield* step(
+          "load-issue-context",
+          {
+            returns: IssueContextSnapshotSchema,
+            retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
+          },
+          loadIssueContextSnapshot(),
+        );
+      } else {
+        const linkedIssueContext = yield* step(
+          "load-issue-context",
+          { returns: Schema.String, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+          Effect.gen(function* () {
+            const loaded = yield* loadIssueContextSnapshot();
+            return loaded.linkedIssueContext;
+          }),
+        );
+        latestSnapshot = { issue: candidate, linkedIssueContext, contentKey: null };
+      }
 
       yield* step(
         "mark-working",
@@ -307,31 +349,79 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
       );
 
       const tier = tierOfLabels(candidate.labels);
+      let previousLaunchContentKey: string | null = null;
+
+      const baseImplementAgent = {
+        name: "implement-agent",
+        tier,
+        seed: `${policy.repo}#${issue.number}:implement`,
+        preferredProvider: payload.preferredProvider,
+        project: policy.projectPath,
+        issue: { project: policy.projectPath, url: issue.url },
+        brief: buildImplementBrief(policy, latestSnapshot.issue, {
+          linkedIssueContext: latestSnapshot.linkedIssueContext,
+          reason: payload.reason,
+        }),
+        returns: ImplementOutcomeSchema,
+        writableWorktree: {
+          stage: "implement" as const,
+          baseBranch: policy.defaultBranch,
+          branchSlug: `issue-${issue.number}-${candidate.title}`,
+        },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        title: `Implement ${policy.id}#${issue.number}: ${latestSnapshot.issue.title}`,
+        timeout: "60 minutes",
+        longChecks: true,
+      };
+
+      const refreshBeforeLaunch = (stepPrefix: string) =>
+        Effect.gen(function* () {
+          const refreshed = yield* T3.step.try(
+            `${stepPrefix}-refresh-issue`,
+            {
+              returns: IssueContextSnapshotSchema,
+              retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
+            },
+            loadIssueContextSnapshot(latestSnapshot.linkedIssueContext),
+          );
+          if (refreshed.outcome === "done") {
+            const stoppedReason = whyNotAgentWork(refreshed.value.issue);
+            if (stoppedReason) return { skipReason: stoppedReason };
+            latestSnapshot = refreshed.value;
+          }
+          const ticketChanged =
+            previousLaunchContentKey !== null &&
+            latestSnapshot.contentKey !== null &&
+            latestSnapshot.contentKey !== previousLaunchContentKey;
+          previousLaunchContentKey = latestSnapshot.contentKey;
+          return {
+            skipReason: null,
+            brief: buildImplementBrief(policy, latestSnapshot.issue, {
+              linkedIssueContext: latestSnapshot.linkedIssueContext,
+              reason: payload.reason,
+              ticketChanged,
+            }),
+            title: `Implement ${policy.id}#${issue.number}: ${latestSnapshot.issue.title}`,
+            issue: { project: policy.projectPath, url: latestSnapshot.issue.url },
+          };
+        });
 
       // Cap heavy work per repo and in total; see REPO_WORK_LIMIT.
       const implAttempt = yield* (version >= 4 ? withNewTicketSlot : withCodingSlot)(
         policy.id,
-        runAgentWithFallback({
-          name: "implement-agent",
-          tier,
-          seed: `${policy.repo}#${issue.number}:implement`,
-          preferredProvider: payload.preferredProvider,
-          project: policy.projectPath,
-          issue: { project: policy.projectPath, url: issue.url },
-          brief: buildImplementBrief(policy, candidate, { linkedIssueContext, reason: payload.reason }),
-          returns: ImplementOutcomeSchema,
-          writableWorktree: {
-            stage: "implement",
-            baseBranch: policy.defaultBranch,
-            branchSlug: `issue-${issue.number}-${candidate.title}`,
-          },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          title: `Implement ${policy.id}#${issue.number}: ${candidate.title}`,
-          timeout: "60 minutes",
-          longChecks: true,
-        }),
+        version >= 5
+          ? runAgentWithFallback({
+              ...baseImplementAgent,
+              beforeEachLaunch: true,
+              beforeLaunch: refreshBeforeLaunch,
+            })
+          : runAgentWithFallback(baseImplementAgent),
       );
+
+      if (implAttempt.outcome === "skipped") {
+        return yield* skip(implAttempt.reason);
+      }
 
       if (implAttempt.outcome === "failed") {
         yield* step(
@@ -558,7 +648,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           resolvePrTitle(policy, { branch: result.branch, proposedTitle }),
         );
 
-      let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || candidate.title);
+      let titleCheck = yield* checkTitle("check-pr-title", result.prTitle || latestSnapshot.issue.title);
 
       if (titleCheck.outcome === "done" && titleCheck.value.title === null) {
         const retitled = yield* withCodingSlot(

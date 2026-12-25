@@ -106,6 +106,15 @@ ${brief}`;
 ${brief}`;
 }
 
+/** Leads an implement brief when the ticket or its included comments changed since the previous attempt. */
+export function withTicketChangedNotice(brief: string, changed: boolean | undefined): string {
+  if (!changed) return brief;
+  return `## Ticket changed since the previous attempt
+The ticket's text or its included comments changed after the previous agent of this run started. Any partial work from the earlier attempt may follow the old version—check it against the current acceptance criteria below before reusing any of it.
+
+${brief}`;
+}
+
 /** Points a new attempt at whatever `discardFailedWorktree` kept of earlier ones. */
 export function withPartialWorkNotice(
   brief: string,
@@ -344,6 +353,8 @@ export function buildImplementBrief(
     readonly linkedIssueContext?: string;
     /** Why the run started (`poll`, `triage`, `retro-from-…`). */
     readonly reason?: string;
+    /** Whether the ticket text or included comments changed since the previous agent of this run started. */
+    readonly ticketChanged?: boolean;
   } = {},
 ): string {
   const checks =
@@ -352,7 +363,9 @@ export function buildImplementBrief(
       : "- Run the repository's documented lint/test checks.";
   const visualGuidance = buildVisualTestingGuidance(policy, "implement");
 
-  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) => `${UNATTENDED_PREAMBLE}
+  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) =>
+    withTicketChangedNotice(
+      `${UNATTENDED_PREAMBLE}
 
 ## Stage: Implement (${policy.repo}#${issue.number})
 ${readSkill(policy, "implement")}, plus the \`tdd\` skill, to implement this issue on your isolated worktree branch.
@@ -386,7 +399,10 @@ The reviewer grades this PR against the same context: a **Triage Agent Brief** b
 
 ${linkedIssueContext}`
     : issue.body || "(empty body)"
-}`);
+}`,
+      context.ticketChanged,
+    ),
+  );
 }
 
 /** Sent back to the implement thread when the workflow cannot find a title commitlint accepts. */
@@ -434,6 +450,55 @@ export interface LinkedComment {
   readonly link: IssueCommentLink;
   /** Null when the lookup failed; absent past `MAX_LINKED_COMMENTS`, where none is made. */
   readonly comment?: GhComment | null;
+}
+
+const FAILED_LINKED_COMMENT_PREFIX = "_(Not included: the lookup failed.";
+
+function extractLinkedCommentContents(text: string): Map<string, string> {
+  const contents = new Map<string, string>();
+  for (const match of text.matchAll(LINKED_COMMENT_HEADING)) {
+    const commentId = match[2]!;
+    const contentStart = match.index! + match[0].length + 1;
+    const endMarker = `\n${linkedCommentEnd(commentId)}`;
+    const contentEnd = text.indexOf(endMarker, contentStart);
+    if (contentEnd === -1) continue;
+    const content = text.slice(contentStart, contentEnd);
+    if (!content.startsWith(FAILED_LINKED_COMMENT_PREFIX)) {
+      contents.set(commentId, content);
+    }
+  }
+  return contents;
+}
+
+/**
+ * Keeps the previously fetched linked comment text when a later refresh lookup fails transiently,
+ * avoiding both losing spec text and firing a false ticket-changed notice.
+ */
+export function restoreFailedLinkedComments(
+  currentLinked: string,
+  previousLinkedIssueContext: string,
+): string {
+  if (!currentLinked.includes(FAILED_LINKED_COMMENT_PREFIX) || !previousLinkedIssueContext) {
+    return currentLinked;
+  }
+  const previous = extractLinkedCommentContents(previousLinkedIssueContext);
+  if (previous.size === 0) return currentLinked;
+  let result = "";
+  let cursor = 0;
+  for (const match of currentLinked.matchAll(LINKED_COMMENT_HEADING)) {
+    const commentId = match[2]!;
+    const contentStart = match.index! + match[0].length + 1;
+    const endMarker = `\n${linkedCommentEnd(commentId)}`;
+    const contentEnd = currentLinked.indexOf(endMarker, contentStart);
+    if (contentEnd === -1) continue;
+    const content = currentLinked.slice(contentStart, contentEnd);
+    const fallback = previous.get(commentId);
+    if (content.startsWith(FAILED_LINKED_COMMENT_PREFIX) && fallback !== undefined) {
+      result += currentLinked.slice(cursor, contentStart) + fallback;
+      cursor = contentEnd;
+    }
+  }
+  return result + currentLinked.slice(cursor);
 }
 
 /**
@@ -632,13 +697,28 @@ interface IssueCommentSectionOptions {
  * Handoff comments (`follow-ups.ts`) come from the trusted account but are agent-written, so they get
  * their own section, labeled as background. A Triage Agent Brief posted later does not supersede them.
  */
+function isTrustedVisibleComment(policy: RepoPolicy, comment: GhComment): boolean {
+  return !comment.isMinimized && isTrustedOperator(comment.author, policy);
+}
+
+function isHandoffIssueComment(policy: RepoPolicy, comment: GhComment): boolean {
+  return isTrustedVisibleComment(policy, comment) && isHandoffComment(comment.body);
+}
+
+function isOwnerIssueComment(policy: RepoPolicy, comment: GhComment): boolean {
+  return (
+    isTrustedVisibleComment(policy, comment) &&
+    comment.body.trim().length > 0 &&
+    !isWorkflowStatusComment(comment.body)
+  );
+}
+
 function formatIssueCommentSections(
   policy: RepoPolicy,
   issue: GhIssueWithComments,
   options: IssueCommentSectionOptions = {},
 ): string {
-  const isHandoff = (comment: GhComment) =>
-    !comment.isMinimized && isTrustedOperator(comment.author, policy) && isHandoffComment(comment.body);
+  const isHandoff = (comment: GhComment) => isHandoffIssueComment(policy, comment);
   const handoffs = issue.comments.filter(isHandoff);
   const ownerSections = formatOwnerCommentSections(
     policy,
@@ -668,13 +748,7 @@ function formatOwnerCommentSections(
     options.maxCommentChars ??
     (mode === "spec" ? MAX_SPEC_ISSUE_COMMENTS_CHARS : MAX_LINKED_ISSUE_COMMENTS_CHARS);
   const ghCommentsCmd = issueCommentsCommand(policy, issue);
-  const relevantComments = issue.comments.filter(
-    (comment) =>
-      !comment.isMinimized &&
-      comment.body.trim().length > 0 &&
-      isTrustedOperator(comment.author, policy) &&
-      !isWorkflowStatusComment(comment.body),
-  );
+  const relevantComments = issue.comments.filter((comment) => isOwnerIssueComment(policy, comment));
 
   if (relevantComments.length === 0) {
     if (issue.comments.length === 0) {
@@ -744,6 +818,26 @@ function formatOwnerCommentSections(
   }
 
   return sections.join("\n\n");
+}
+
+/**
+ * Key for the ticket text and included comments that an implement brief carries.
+ * Excludes labels, timestamps, untrusted issue comments, minimized/empty comments, and workflow-status comments.
+ */
+export function implementTicketContentKey(
+  policy: RepoPolicy,
+  issue: GhIssueWithComments,
+  linkedComments: string,
+): string {
+  const included = {
+    ...issue,
+    comments: issue.comments.filter(
+      (comment) => isHandoffIssueComment(policy, comment) || isOwnerIssueComment(policy, comment),
+    ),
+  };
+  return reviewContextKey(
+    [formatLinkedIssueContext(policy, included), linkedComments].filter(Boolean).join("\n\n"),
+  );
 }
 
 export function formatLinkedIssueContext(
