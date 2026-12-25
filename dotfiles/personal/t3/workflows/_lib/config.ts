@@ -571,6 +571,11 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "apps/e2e/playwright.visual.config.ts",
     ],
     trivialFiles: ["bun.lock", "skills-lock.json"],
+    reviewRubricPaths: [
+      "docs/agents/",
+      "docs/web-runtime.md",
+      "docs/web-runtime/",
+    ],
   },
   {
     id: "stead",

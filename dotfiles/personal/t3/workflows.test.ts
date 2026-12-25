@@ -1649,6 +1649,71 @@ process.exitCode = reply.exitCode;
     assert.doesNotMatch(noBaseScript, runsHeadScript);
   });
 
+  it("wires openstudy reviewRubricPaths into elevated-path matching and review briefs", () => {
+    const openstudy = getRepoPolicy("openstudy")!;
+    assert.deepEqual(openstudy.reviewRubricPaths, [
+      "docs/agents/",
+      "docs/web-runtime.md",
+      "docs/web-runtime/",
+    ]);
+    assert.deepEqual(
+      findElevatedPaths(
+        [
+          "docs/agents/workflow.md",
+          "docs/web-runtime.md",
+          "docs/web-runtime/app-api.md",
+          "docs/self-hosting.md",
+        ],
+        openstudy,
+      ),
+      [
+        "docs/agents/workflow.md",
+        "docs/web-runtime.md",
+        "docs/web-runtime/app-api.md",
+      ],
+    );
+
+    const pr = {
+      number: 321,
+      title: "docs: update runtime guidance",
+      body: "",
+      url: "https://github.com/soodoh/openstudy/pull/321",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/321",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const dir = "/wt/review-pr-321-abc-r1-base-rubric";
+    const rubricFiles = [
+      "docs/agents/workflow.md",
+      "docs/web-runtime.md",
+      "docs/web-runtime/app-api.md",
+    ];
+    const brief = buildReviewBrief(openstudy, pr, ["docs/self-hosting.md"], "", false, pr.headRefOid, {
+      baseRubric: { dir, files: [...rubricFiles, "docs/self-hosting.md"] },
+    });
+    const rubricSection = brief.slice(
+      brief.indexOf("### Review Rubric"),
+      brief.indexOf("### Sub-agent Review Inputs"),
+    );
+    for (const file of rubricFiles) {
+      assert.ok(rubricSection.includes(`${dir}/${file}`), file);
+    }
+    assert.ok(!rubricSection.includes(`${dir}/docs/self-hosting.md`));
+
+    // Without materialized copies, the reviewer is still pointed at the base rubric paths.
+    const fallback = buildReviewBrief(openstudy, pr, [], "", false);
+    for (const entry of openstudy.reviewRubricPaths!) {
+      assert.ok(fallback.includes(`\`${entry}\``), entry);
+    }
+  });
+
   it("asks the reviewer for an explicit risk assessment only when the PR touches Elevated-Review Paths", () => {
     const dotfiles = getDotfilesRepoPolicy();
     const pr = {
@@ -4513,7 +4578,7 @@ describe("t3 workflows routing & usage caps", () => {
     });
   });
 
-  it("defers t3_submit_output reminders via bounded quiet grace on Antigravity threads only", () => {
+  it("defers t3_submit_output reminders via bounded quiet grace on Antigravity and longChecks coding threads", () => {
     withMockT3Effect(({ g, stringCodec, runSyncGen }) => {
       const recordedCalls: Array<{
         readonly name: string;
@@ -4652,6 +4717,93 @@ describe("t3 workflows routing & usage caps", () => {
         assert.equal(recordedCalls[0]?.options.model, undefined);
         assert.equal(recordedCalls[0]?.options.project, undefined);
       }
+
+      // 4. Coding stages (`longChecks: true`) extend quiet grace up to 15 minutes on both Claude and Antigravity
+      //    (fresh and continued), still clamped to `timeout / 4` (e.g. 675 seconds for 45-minute fix runs).
+      nextRoute = {
+        primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
+        fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
+        readings: [],
+      };
+      recordedCalls.length = 0;
+      const longCheckFallbackRes = runSyncGen(
+        runAgentWithFallback({
+          name: "implement-agent",
+          tier: "standard",
+          seed: "stead#699",
+          project: "/repo/stead",
+          brief: "implement",
+          returns: stringCodec,
+          timeout: "60 minutes",
+          longChecks: true,
+        }),
+      );
+      assert.equal(longCheckFallbackRes.outcome, "done");
+      assert.equal(recordedCalls.length, 2);
+      assert.equal(recordedCalls[0]?.options.quiet, "15 minutes");
+      assert.equal(recordedCalls[1]?.options.quiet, "15 minutes");
+
+      for (const [timeout, expectedQuiet] of [
+        ["80 minutes", "15 minutes"],
+        ["60 minutes", "15 minutes"],
+        ["45 minutes", "675 seconds"],
+        ["20 minutes", "5 minutes"],
+        ["12 minutes", "3 minutes"],
+      ] as const) {
+        recordedCalls.length = 0;
+        const res = runSyncGen(
+          runAgentWithFallback({
+            name: "coding-stage",
+            tier: "standard",
+            seed: `stead#${timeout}`,
+            project: "/repo/stead",
+            brief: "check",
+            returns: stringCodec,
+            timeout,
+            longChecks: true,
+          }),
+        );
+        assert.equal(res.outcome, "done");
+        assert.equal(recordedCalls[0]?.options.quiet, expectedQuiet);
+      }
+
+      for (const threadProvider of ["claudeAgent", "antigravity", undefined] as const) {
+        recordedCalls.length = 0;
+        const resumed = runSyncGen(
+          runAgentWithFallback({
+            name: "implement-resume",
+            tier: "standard",
+            seed: "stead#699:resume",
+            thread: { threadId: `thread-${threadProvider ?? "legacy"}` },
+            threadProvider,
+            brief: "resume",
+            returns: stringCodec,
+            timeout: "60 minutes",
+            longChecks: true,
+          }),
+        );
+        assert.equal(resumed.outcome, "done");
+        assert.equal(recordedCalls[0]?.options.quiet, "15 minutes");
+        assert.equal(recordedCalls[0]?.options.model, undefined);
+        assert.equal(recordedCalls[0]?.options.project, undefined);
+      }
+
+      recordedCalls.length = 0;
+      const claudeFixResume = runSyncGen(
+        runAgentWithFallback({
+          name: "fix-ci-claude",
+          tier: "standard",
+          seed: "stead#699:ci:claude",
+          thread: { threadId: "claude-thread-1" },
+          threadProvider: "claudeAgent",
+          brief: "fix ci",
+          returns: stringCodec,
+          timeout: "45 minutes",
+          longChecks: true,
+        }),
+      );
+      assert.equal(claudeFixResume.outcome, "done");
+      assert.equal(recordedCalls[0]?.options.quiet, "675 seconds");
     });
   });
 });
@@ -6638,7 +6790,7 @@ g.Effect = {
 };
 
 const workflows = new Map<string, any>();
-const launches: Array<{ name: string; workspace: any; thread: any }> = [];
+const launches: Array<{ name: string; workspace: any; thread: any; quiet: any; model: any }> = [];
 const storeMap = new Map<string, unknown>();
 let waitRound = 0;
 let reviewCount = 0;
@@ -6670,7 +6822,7 @@ g.T3 = {
   ),
   agent: Object.assign(() => ({}), {
     try: (name: string, options: any) => {
-      launches.push({ name, workspace: options.workspace, thread: options.thread });
+      launches.push({ name, workspace: options.workspace, thread: options.thread, quiet: options.quiet, model: options.model });
       return {
         [Symbol.iterator]: function* () {
           return yield {
@@ -6790,11 +6942,18 @@ assert.equal(mergeCalls[0][mergeCalls[0].indexOf("--match-head-commit") + 1], re
 assert.notEqual(reviewedHead, ${JSON.stringify(driftedPrSha)});
 assert.equal(countWorktrees(), 1);
 assert.equal(launches.find((l) => l.name === "fix-ci-1")?.workspace?.type, "existing_worktree");
-const review2Workspace = launches.find((l) => l.name === "review-2")?.workspace;
+assert.equal(launches.find((l) => l.name === "fix-ci-1")?.quiet, "675 seconds");
+const review2Launch = launches.find((l) => l.name === "review-2");
+const review2Workspace = review2Launch?.workspace;
 assert.equal(review2Workspace?.type, "existing_worktree");
 assert.match(String(review2Workspace?.worktreePath), /[/]worktrees[/]openbudget[/]review-pr-500-/);
+assert.equal(
+  review2Launch?.quiet,
+  review2Launch?.model?.instanceId === "antigravity" ? "5 minutes" : undefined,
+);
 assert.equal(launches.find((l) => l.name === "fix-review-2")?.workspace, undefined);
 assert.deepEqual(launches.find((l) => l.name === "fix-review-2")?.thread, { threadId: "thread-fix-ci-1" });
+assert.equal(launches.find((l) => l.name === "fix-review-2")?.quiet, "675 seconds");
 
 // 3. implement permanent provisioning failure (broken bun.lock on origin/main) escalates to ready-for-human via step.try instead of pausing!
 execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "checkout", "main"]);
@@ -16769,6 +16928,7 @@ describe("t3 workflows issue-path retries and routing", () => {
       [106, { config: true, detach: true, prTitle: "feat(fx): add rates", commits: ["feat(fx): add client"], expected: null }],
     ]);
     const retitleBriefs: string[] = [];
+    const implementInstanceByIssue = new Map<number, string>();
     let current = 0;
 
     await withFakeWorkflowHarness(
@@ -16780,8 +16940,14 @@ describe("t3 workflows issue-path retries and routing", () => {
           if (name.startsWith("implement-retitle")) {
             retitleBriefs.push(String(opts.brief));
             assert.deepEqual(opts.thread, thread);
+            assert.equal(
+              opts.quiet,
+              implementInstanceByIssue.get(current) === "antigravity" ? "225 seconds" : undefined,
+            );
             return { outcome: "done", thread, value: { prTitle: scenario.retitle! } };
           }
+          implementInstanceByIssue.set(current, (opts.model as { instanceId: string }).instanceId);
+          assert.equal(opts.quiet, "15 minutes");
           const { worktreePath, branch } = opts.workspace as { worktreePath: string; branch: string };
           const git = (...args: string[]) =>
             execFileSync("git", ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8" }).trim();
@@ -17058,6 +17224,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         {
           onAgentTry: (name, opts) => {
             if (name === "implement-agent") {
+              assert.equal(opts.quiet, "15 minutes");
               const ws = opts.workspace as { worktreePath: string; branch: string };
               worktreePath = ws.worktreePath;
               branch = ws.branch;
@@ -17076,6 +17243,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
               };
             }
             assert.equal(name, "implement-resume");
+            assert.equal(opts.quiet, "15 minutes");
             const headSha = commitIn(worktreePath, "feature.txt", "feat(core): add feature");
             return {
               outcome: "done",

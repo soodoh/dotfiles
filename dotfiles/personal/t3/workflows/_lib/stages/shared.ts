@@ -322,6 +322,7 @@ export const WORKFLOW_RESUME_AFTER: ReadonlyArray<string> = [
 const MAX_RATE_LIMIT_AGENT_RETRIES = 2;
 const DEFAULT_AGENT_TIMEOUT = "45 minutes";
 const DEFAULT_ANTIGRAVITY_QUIET_MS = 5 * 60_000;
+const LONG_CHECK_QUIET_MS = 15 * 60_000;
 
 function parseDurationMs(duration: string): number | null {
   const match =
@@ -350,14 +351,17 @@ function providerRouteIdOf(model: T3WorkflowTypes.AgentModel): ProviderRouteId |
 }
 
 /**
- * Antigravity ACP caps `run_command` synchronous wait at 10s (`WaitMsBeforeAsync <= 10000`),
- * waking the session across turns when backgrounded commands finish. Passing `quiet` tells
- * T3 Code's `WorkflowAgentThreads.result` to wait for `run.output-submitted` across reactive
- * wakeup turns (resetting on each wakeup turn and completing immediately once `t3_submit_output`
- * is called) instead of firing an immediate `t3_submit_output` correction prompt on turn end.
+ * Passing `quiet` tells T3 Code's `WorkflowAgentThreads.result` to wait for
+ * `run.output-submitted` across reactive wakeup turns (resetting on each wakeup turn and
+ * completing immediately once `t3_submit_output` is called) instead of firing an immediate
+ * `t3_submit_output` correction prompt on turn end.
  *
- * `Claude` runs omit `quiet` (both on fresh threads and continued threads tagged `claudeAgent`)
- * so genuinely idle Claude turns receive immediate correction prompts. Clamp `quiet <= timeout / 4`
+ * Antigravity ACP caps `run_command` synchronous wait at 10s (`WaitMsBeforeAsync <= 10000`), so
+ * Antigravity threads always receive a 5-minute grace window by default. Non-coding `Claude`
+ * runs omit `quiet` (both fresh and continued threads tagged `claudeAgent`) so genuinely idle
+ * turns receive immediate correction prompts. Coding stages that run long verification checks
+ * opt in with `longChecks: true` (for Claude's 10-minute foreground Bash limit as well as
+ * Antigravity), extending the cap to 15 minutes on both providers. Clamp `quiet <= timeout / 4`
  * so both correction retries still fit comfortably inside cumulative step `timeout`.
  */
 export function resolveAgentQuiet(options: {
@@ -365,18 +369,22 @@ export function resolveAgentQuiet(options: {
   readonly model?: T3WorkflowTypes.AgentModel;
   readonly isContinuedThread?: boolean;
   readonly threadProvider?: ProviderRouteId;
+  readonly longChecks?: boolean;
 }): string | undefined {
-  const needsBackgroundWakeGrace = options.isContinuedThread
-    ? options.threadProvider !== "claudeAgent"
-    : options.model?.instanceId === "antigravity";
+  const needsBackgroundWakeGrace =
+    options.longChecks === true ||
+    (options.isContinuedThread
+      ? options.threadProvider !== "claudeAgent"
+      : options.model?.instanceId === "antigravity");
   if (!needsBackgroundWakeGrace) {
     return undefined;
   }
+  const capMs = options.longChecks ? LONG_CHECK_QUIET_MS : DEFAULT_ANTIGRAVITY_QUIET_MS;
   const timeoutMs = parseDurationMs(options.timeout ?? DEFAULT_AGENT_TIMEOUT);
   const quietMs =
     timeoutMs !== null
-      ? Math.max(1_000, Math.min(DEFAULT_ANTIGRAVITY_QUIET_MS, Math.floor(timeoutMs / 4)))
-      : DEFAULT_ANTIGRAVITY_QUIET_MS;
+      ? Math.max(1_000, Math.min(capMs, Math.floor(timeoutMs / 4)))
+      : capMs;
   return formatSleepDuration(quietMs);
 }
 
@@ -522,6 +530,11 @@ export interface RunAgentBaseInput<A> {
   readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
   readonly timeout?: string;
   /**
+   * Extends `quiet` grace up to 15 minutes (still clamped to `timeout / 4`) and enables it on
+   * Claude as well as Antigravity so backgrounded verification checks finish without reminders.
+   */
+  readonly longChecks?: boolean;
+  /**
    * Whether a fresh agent whose turn was cut short is retried like a quota error, which T3 reports
    * the same way. Off for runs whose journal may already hold such a failure without the retry.
    */
@@ -567,6 +580,7 @@ export function runAgentWithFallback<A>(
         timeout,
         isContinuedThread: true,
         threadProvider: input.threadProvider,
+        longChecks: input.longChecks,
       });
       const continuedOptions = {
         thread: input.thread,
@@ -649,7 +663,7 @@ export function runAgentWithFallback<A>(
           };
         }
 
-        const quiet = resolveAgentQuiet({ timeout, model });
+        const quiet = resolveAgentQuiet({ timeout, model, longChecks: input.longChecks });
         const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
           brief: withStaleBunNotice(
