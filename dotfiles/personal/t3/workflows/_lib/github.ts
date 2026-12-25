@@ -2076,6 +2076,35 @@ export function rerunFailedChecks(
   return rerunMatchingFailedChecks(policy, prNumber, { excludeRunIds });
 }
 
+const DIAGNOSTIC_PASS_LINE = /^\s*(?:PASS|SKIP|IGNORED)\s+\[/;
+const DIAGNOSTIC_HEADER_LINE =
+  /^\s*error\[[^\]]+\]:|^\s*FAIL(?:\s|:|$)|\bpanicked at\b|\bAssertionError\b|\.\.\.\s+FAILED$/;
+
+function isDiagnosticLine(line: string): boolean {
+  return !DIAGNOSTIC_PASS_LINE.test(line) && DIAGNOSTIC_HEADER_LINE.test(line);
+}
+
+function takeTailWithinBudget(
+  lines: ReadonlyArray<string>,
+  endIdx: number,
+  maxLines: number,
+  maxChars: number,
+): string {
+  if (maxChars <= 0 || maxLines <= 0 || endIdx <= 0) return "";
+  const minIdx = Math.max(0, endIdx - maxLines);
+  let startIdx = endIdx;
+  let usedChars = 0;
+  for (let i = endIdx - 1; i >= minIdx; i--) {
+    const added = (lines[i]?.length ?? 0) + (startIdx < endIdx ? 1 : 0);
+    if (usedChars + added > maxChars) break;
+    usedChars += added;
+    startIdx = i;
+  }
+  if (startIdx < endIdx) return lines.slice(startIdx, endIdx).join("\n");
+  const lastLine = lines[endIdx - 1] ?? "";
+  return lastLine.length > maxChars ? lastLine.slice(lastLine.length - maxChars) : lastLine;
+}
+
 export function extractFailedJobLogExcerpt(
   rawLog: string,
   maxLines = 35,
@@ -2106,9 +2135,93 @@ export function extractFailedJobLogExcerpt(
     if (postCleanupIdx > 0) endIdx = postCleanupIdx;
   }
 
-  const startIdx = Math.max(0, endIdx - maxLines);
-  const excerpt = cleanedLines.slice(startIdx, endIdx).join("\n");
-  return excerpt.length > maxChars ? excerpt.slice(excerpt.length - maxChars) : excerpt;
+  const tailStartIdx = Math.max(0, endIdx - maxLines);
+  const tailText = cleanedLines.slice(tailStartIdx, endIdx).join("\n");
+  const defaultTail = tailText.length > maxChars ? tailText.slice(tailText.length - maxChars) : tailText;
+
+  const separator = "\n...\n";
+  if (maxLines < 3 || maxChars <= separator.length + 2) return defaultTail;
+
+  let effectiveTailStartIdx = endIdx;
+  let tailChars = 0;
+  for (let i = endIdx - 1; i >= tailStartIdx; i--) {
+    const added = (cleanedLines[i]?.length ?? 0) + (effectiveTailStartIdx < endIdx ? 1 : 0);
+    if (tailChars + added > maxChars) break;
+    tailChars += added;
+    effectiveTailStartIdx = i;
+  }
+
+  const matchIndices: number[] = [];
+  for (let i = 0; i < effectiveTailStartIdx; i++) {
+    if (isDiagnosticLine(cleanedLines[i] ?? "")) matchIndices.push(i);
+  }
+  if (matchIndices.length === 0) return defaultTail;
+
+  const diagMaxChars = Math.floor((maxChars - separator.length) * 0.6);
+  const diagMaxLines = Math.max(1, Math.min(maxLines - 2, Math.floor(maxLines * 0.55)));
+  const maxBlocks = 3;
+  const blocks: string[] = [];
+  let usedDiagLines = 0;
+  let usedDiagChars = 0;
+  let cursor = 0;
+
+  for (const start of matchIndices) {
+    if (start < cursor || blocks.length >= maxBlocks) continue;
+
+    const sepCost = blocks.length > 0 ? separator.length : 0;
+    const sepLines = blocks.length > 0 ? 1 : 0;
+    const remainingChars = diagMaxChars - usedDiagChars - sepCost;
+    const remainingLines = diagMaxLines - usedDiagLines - sepLines;
+    if (remainingChars <= 0 || remainingLines <= 0) break;
+
+    const hasLaterMatch = matchIndices.some((idx) => idx > start);
+    const reserveForNext = hasLaterMatch && blocks.length < maxBlocks - 1;
+    const blockCharLimit = reserveForNext
+      ? Math.max(1, Math.floor(remainingChars / 2))
+      : remainingChars;
+    const blockLineLimit = reserveForNext
+      ? Math.max(1, Math.min(remainingLines, Math.max(6, Math.floor(remainingLines / 2))))
+      : remainingLines;
+
+    const blockLines: string[] = [];
+    let blockChars = 0;
+    let i = start;
+    for (; i < effectiveTailStartIdx && blockLines.length < blockLineLimit; i++) {
+      const line = cleanedLines[i] ?? "";
+      if (i > start && DIAGNOSTIC_PASS_LINE.test(line)) break;
+      if (
+        reserveForNext &&
+        i > start &&
+        isDiagnosticLine(line) &&
+        blockLines.length >= blockLineLimit - 3
+      ) {
+        break;
+      }
+      const added = line.length + (blockLines.length > 0 ? 1 : 0);
+      if (blockChars + added > blockCharLimit) {
+        if (blockLines.length === 0) {
+          blockLines.push(line.slice(0, blockCharLimit));
+          blockChars = blockLines[0]?.length ?? 0;
+          i++;
+        }
+        break;
+      }
+      blockLines.push(line);
+      blockChars += added;
+    }
+
+    if (blockLines.length === 0) continue;
+    blocks.push(blockLines.join("\n"));
+    usedDiagLines += sepLines + blockLines.length;
+    usedDiagChars += sepCost + blockChars;
+    cursor = i;
+  }
+
+  const diagText = blocks.join(separator);
+  const tailBudgetChars = maxChars - diagText.length - separator.length;
+  const tailBudgetLines = Math.max(1, maxLines - usedDiagLines - 1);
+  const tailSnippet = takeTailWithinBudget(cleanedLines, endIdx, tailBudgetLines, tailBudgetChars);
+  return `${diagText}${separator}${tailSnippet}`;
 }
 
 /** One check run from `gh pr checks --json name,state,bucket,link`. */
@@ -2433,9 +2546,10 @@ export function getFailedChecksSummary(
           logRes = yield* runGh(apiArgs, logOptions);
         }
         const excerpt = logRes.exitCode === 0 ? extractFailedJobLogExcerpt(logRes.stdout) : "";
+        const fetchCommand = `gh ${apiArgs.join(" ")}`;
         const body = excerpt
-          ? `\`\`\`\n${excerpt}\n\`\`\``
-          : `Log unavailable. Fetch it with \`gh ${apiArgs.join(" ")}\`.`;
+          ? `Full log: \`${fetchCommand}\`\n\`\`\`\n${excerpt}\n\`\`\``
+          : `Log unavailable. Fetch it with \`${fetchCommand}\`.`;
         excerpts.push(`#### ${check.name} (job ${jobId})\n${body}`);
       }
 

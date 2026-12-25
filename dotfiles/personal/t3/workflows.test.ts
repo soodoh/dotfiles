@@ -1179,6 +1179,69 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(extractFailedJobLogExcerpt(noErrorLog), "assertion failed in home.spec.ts");
   });
 
+  it("retains cargo deny error[rejected] details ahead of 600+ trailing dependency tree lines", () => {
+    const treeLines = Array.from(
+      { length: 620 },
+      (_, i) => `Supply chain\tRun cargo deny\t2026-12-25T00:01:00.000Z   │   ├── icu_collections_${i} v1.5.0`,
+    );
+    const rawLog = [
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.000Z error[rejected]: failed to satisfy license requirements",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.001Z   ┌─ /home/runner/work/stead/stead/Cargo.toml:1:1",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.002Z   = license \"BSL-1.0\" is not allowed",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.003Z   ├── xxhash-rust v0.8.21",
+      ...treeLines,
+      "Supply chain\tRun cargo deny\t2026-12-25T00:01:05.000Z bans ok, licenses FAILED, sources ok",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:01:05.100Z ##[error]Process completed with exit code 4.",
+      "Supply chain\tPost\t2026-12-25T00:01:06.000Z Post job cleanup.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500, `expected <= 2500 chars, got ${excerpt.length}`);
+    assert.match(excerpt, /error\[rejected\]: failed to satisfy license requirements/);
+    assert.match(excerpt, /BSL-1\.0/);
+    assert.match(excerpt, /xxhash-rust v0\.8\.21/);
+    assert.match(excerpt, /bans ok, licenses FAILED, sources ok/);
+    assert.match(excerpt, /##\[error\]Process completed with exit code 4\./);
+  });
+
+  it("retains cargo nextest FAIL and panicked at lines ahead of 500+ trailing PASS lines", () => {
+    const passLines = Array.from(
+      { length: 550 },
+      (_, i) =>
+        `Test (macos-latest)\tRun nextest\t2026-12-25T00:02:00.000Z         PASS [   0.042s] (${489 + i}/2287) stead-daemon::suite pass_test_${i}`,
+    );
+    const rawLog = [
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:58.000Z         PASS [   0.010s] ( 487/2287) stead-daemon::suite handles_panicked at_message",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.000Z         FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.010Z   stdout ───",
+      ...Array.from(
+        { length: 25 },
+        (_, i) => `Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug stdout line ${i}`,
+      ),
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.030Z   stderr ───",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.031Z     thread 'test_claude_session' panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.032Z     assertion `left == right` failed",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.033Z       left: false",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.034Z      right: true",
+      ...passLines,
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.000Z ────────────",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.010Z      Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.100Z ##[error]Process completed with exit code 100.",
+      "Test (macos-latest)\tPost\t2026-12-25T00:02:31.000Z Post job cleanup.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500, `expected <= 2500 chars, got ${excerpt.length}`);
+    assert.doesNotMatch(excerpt, /handles_panicked at_message/);
+    assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+    assert.match(excerpt, /panicked at crates\/stead-daemon\/tests\/common\/claude\.rs:215:9:/);
+    assert.match(excerpt, /assertion `left == right` failed/);
+    assert.match(excerpt, /left: false/);
+    assert.match(excerpt, /right: true/);
+    assert.match(excerpt, /Summary \[\s+31\.200s\] 2287 tests run: 2286 passed, 1 failed, 0 skipped/);
+    assert.match(excerpt, /##\[error\]Process completed with exit code 100\./);
+  });
+
   describe("failed job logs while sibling jobs are still running", () => {
     // The jobs API returns the whole job log: no job/step columns, and post-job cleanup included.
     const rawApiLog = [
@@ -1243,6 +1306,7 @@ process.exitCode = reply.exitCode;
     ] as const) {
       it(`excerpts the jobs API log when gh run view ${label}`, async () => {
         const summary = await summarize(view, { exitCode: 0, stdout: rawApiLog });
+        assert.ok(summary.includes(`gh ${apiArgs}`), summary);
         assert.ok(
           summary.endsWith(
             "src/app.ts:3:7 error no-unused-vars\n##[error]Process completed with exit code 1.\n```",
@@ -1251,6 +1315,17 @@ process.exitCode = reply.exitCode;
         );
       });
     }
+
+    it("includes the --allow-escape-sequences fetch command even when gh run view returns a log", async () => {
+      const summary = await summarize({ exitCode: 0, stdout: rawApiLog }, refused);
+      assert.match(summary, /Lint \(job 222\)\nFull log: `gh api --allow-escape-sequences repos\/soodoh\/openfit\/actions\/jobs\/222\/logs`/);
+      assert.ok(
+        summary.endsWith(
+          "src/app.ts:3:7 error no-unused-vars\n##[error]Process completed with exit code 1.\n```",
+        ),
+        summary,
+      );
+    });
 
     it("says the log was unavailable and how to fetch it when both calls fail", async () => {
       // A failing `gh api` prints the error body on stdout.
