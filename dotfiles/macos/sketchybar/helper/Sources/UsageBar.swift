@@ -377,11 +377,13 @@ func fitNotchUsage(
   func effectiveCap(_ cap: Int, index: Int) -> Int {
     cap > 0 && cap < lengths[index] ? cap : 0
   }
+  let firstVisible = groups.firstIndex { $0.item.geometry?.drawing == "on" }
   func totalWidth(size: Int, caps: [Int]) -> Int {
     groups.enumerated().reduce(0) { total, pair in
       let (index, group) = pair
-      // `available` already excludes the first item's inset.
-      let sum = total + (index == 0 ? 0 : group.item.geometry?.paddingLeft ?? 0)
+      guard group.item.geometry?.drawing == "on" else { return total }
+      // `available` already excludes the first visible item's inset.
+      let sum = total + (index == firstVisible ? 0 : group.item.geometry?.paddingLeft ?? 0)
       let cap = effectiveCap(caps[index], index: index)
       let (icon, padding) = separatorPart(group)
       if group.isProviderIcon {

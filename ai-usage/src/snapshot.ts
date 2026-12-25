@@ -236,21 +236,45 @@ export function compactFor(
 	return { kind: "text", text: `?${staleMark}`, level: "dim" };
 }
 
+function poolNames(account: AccountData): string[] {
+	return [...new Set(account.windows.flatMap((window) => window.pool ?? []))];
+}
+
+function uniquePoolId(base: string, used: Set<string>): string {
+	if (!used.has(base)) {
+		used.add(base);
+		return base;
+	}
+	for (let n = 2; ; n += 1) {
+		const suffix = `-${n}`;
+		const prefix = base.slice(0, 64 - suffix.length);
+		const candidate = `${prefix.replace(/-+$/, "") || prefix}${suffix}`;
+		if (!used.has(candidate)) {
+			used.add(candidate);
+			return candidate;
+		}
+	}
+}
+
 /** An account split into its quota pools, or whole when it has at most one. */
 function accountPools(
 	account: AccountData,
-): { id: string; data: AccountData }[] {
-	const names = new Set(account.windows.flatMap((window) => window.pool ?? []));
-	if (account.signIn || names.size < 2)
+): { id: string; synthetic?: true; data: AccountData }[] {
+	const names = poolNames(account);
+	if (account.signIn || names.length < 2)
 		return [{ id: account.id, data: account }];
-	return [...names].map((name) => {
-		const slug = name
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.slice(0, 24);
+	return names.map((name, index) => {
+		const slug =
+			name
+				.toLowerCase()
+				.replace(/[^a-z0-9]+/g, "-")
+				.replace(/^-+|-+$/g, "")
+				.slice(0, 24)
+				.replace(/-+$/g, "") || `pool-${index + 1}`;
 		return {
 			// Renderers accept ids of at most 64 characters.
 			id: `${account.id.slice(0, 63 - slug.length)}-${slug}`,
+			synthetic: true,
 			data: {
 				...account,
 				windows: account.windows
@@ -942,6 +966,11 @@ export function buildSnapshot(options: {
 			state?.fetchedAt !== undefined &&
 			options.now - state.fetchedAt > staleAfter;
 		const briefParts = providerBriefParts(accounts, auth, f, stale);
+		const usedIds = new Set(
+			(accounts ?? [])
+				.filter((account) => account.signIn || poolNames(account).length < 2)
+				.map((account) => account.id),
+		);
 		const accountViews: AccountView[] =
 			availability.ready && !state?.auth && accounts?.length
 				? accounts.flatMap((account) => {
@@ -951,7 +980,7 @@ export function buildSnapshot(options: {
 						const popup = accountPopupFor(id, account, state, accountStale, f);
 						return accountPools(account).map(
 							(pool, index): AccountView => ({
-								id: pool.id,
+								id: pool.synthetic ? uniquePoolId(pool.id, usedIds) : pool.id,
 								...(index > 0 ? { continuesAccount: true as const } : {}),
 								compact: account.signIn
 									? { kind: "text", text: LOCK, level: "dim" }

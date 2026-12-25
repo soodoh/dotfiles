@@ -678,6 +678,72 @@ describe("several accounts of one provider", () => {
 		expect(build({ ...account, signIn: true })?.accounts).toHaveLength(1);
 	});
 
+	test("synthesized quota pool ids stay unique, trimmed, and within 64 chars", () => {
+		const win = (id: string, pool: string): AccountData["windows"][number] => ({
+			id,
+			label: id,
+			kind: "weekly",
+			usedPercent: 10,
+			pool,
+		});
+		const prefix = "a".repeat(24);
+		const longAccountId = "x".repeat(64);
+		const view = buildSnapshot({
+			config: {
+				providers: ["antigravity"],
+				refreshMinutes: 5,
+				settings: {},
+				warnings: [],
+			},
+			state: {
+				version: 1,
+				providers: {
+					antigravity: {
+						fetchedAt: NOW,
+						data: {
+							accounts: [
+								{
+									id: "antigravity",
+									windows: [
+										win("g", "Gemini"),
+										win("p1", "Foo/Bar!"),
+										win("p2", "!Foo Bar"),
+										win("empty", "---"),
+									],
+								},
+								{
+									id: "antigravity-gemini",
+									windows: [win("solo", "Only")],
+								},
+								{
+									id: longAccountId,
+									windows: [win("l1", `${prefix} 1`), win("l2", `${prefix} 2`)],
+								},
+							],
+						},
+					},
+				},
+			},
+			availability: () => ({ ready: true }),
+			now: NOW,
+			timeZone: "UTC",
+		}).providers[0];
+		const ids = view?.accounts.map((entry) => entry.id) ?? [];
+		expect(ids).toEqual([
+			"antigravity-gemini-2",
+			"antigravity-foo-bar",
+			"antigravity-foo-bar-2",
+			"antigravity-pool-4",
+			"antigravity-gemini",
+			`${"x".repeat(39)}-${prefix}`,
+			`${"x".repeat(39)}-${"a".repeat(22)}-2`,
+		]);
+		expect(new Set(ids).size).toBe(ids.length);
+		for (const id of ids) {
+			expect(id).toMatch(/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/);
+		}
+	});
+
 	test("disabled accounts render dimmed, annotate their popover, and never count as headroom", () => {
 		const snapshot = buildSnapshot({
 			config: {

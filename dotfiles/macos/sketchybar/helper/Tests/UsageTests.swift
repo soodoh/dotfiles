@@ -568,6 +568,62 @@ final class UsageTests {
     }
   }
 
+  func testFitNotchUsageSkipsHiddenAnchorAndCountsPoolGap() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    func entry(_ id: String, continues: Bool = false) -> [String: Any] {
+      var entry: [String: Any] = [
+        "id": id, "popup": [],
+        "compact": [
+          "kind": "fraction", "top": "12% (2h)", "topLevel": "ok", "bottom": "3% (1d3h)",
+          "bottomLevel": "ok", "suffix": "",
+        ],
+      ]
+      if continues { entry["continuesAccount"] = true }
+      return entry
+    }
+    var fixture = providerFixture("antigravity")
+    fixture["accounts"] = [entry("a-gemini"), entry("a-claude", continues: true)]
+    try fake.controller().render(snapshot([fixture]), now: testNow)
+    func notchGroups() throws -> [NotchUsageGroup] {
+      let state: BarState = try fake.client.query("bar")
+      let names = state.items.filter {
+        $0 == "notch.ai_usage.providers" || ($0.hasPrefix("notch.") && usageBarItem($0))
+      }
+      return try names.map { try NotchUsageGroup(name: $0, state: state, bar: fake.client) }
+    }
+    let palette = Palette(environment: [:])
+    let groups = try notchGroups()
+    try requireEqual(groups.first?.name, "notch.ai_usage.providers")
+    try requireEqual(groups.first?.item.geometry?.drawing, "off")
+    try requireEqual(groups[1].item.geometry?.paddingLeft, BarStyle.notchInset)
+    let numberWidth = max(textWidth("12% (2h)", size: 9), textWidth("3% (1d3h)", size: 9)) + 4
+    let exactWidth =
+      textWidth(groups[1].item.label?.value ?? "", size: 12) + Usage.groupIconGap
+      + numberWidth
+      + Usage.poolGap + numberWidth + BarStyle.gutter
+    var exact = Commands()
+    fitNotchUsage(groups, available: exactWidth, palette: palette, commands: &exact)
+    try fake.client.apply(exact)
+    try requireEqual(fake.items["notch.ai_usage.antigravity.icon"]?["label.font.size"], "12")
+    try requireEqual(fake.items["notch.ai_usage.antigravity__a-claude.top"]?["scroll_texts"], "off")
+    var tight = Commands()
+    fitNotchUsage(groups, available: exactWidth - 1, palette: palette, commands: &tight)
+    try fake.client.apply(tight)
+    try requireNotEqual(fake.items["notch.ai_usage.antigravity.icon"]?["label.font.size"], "12")
+    // Hidden usage items after a visible anchor contribute neither width nor padding.
+    for group in groups.dropFirst() { fake.items[group.name]?["drawing"] = "off" }
+    fake.items["notch.ai_usage.providers"]?["drawing"] = "on"
+    fake.items["notch.ai_usage.providers"]?["label"] = "12%"
+    let anchorOnly = try notchGroups()
+    var anchorFit = Commands()
+    fitNotchUsage(
+      anchorOnly, available: textWidth("12%", size: 12), palette: palette, commands: &anchorFit)
+    try fake.client.apply(anchorFit)
+    try requireEqual(fake.items["notch.ai_usage.providers"]?["label.font.size"], "12")
+    try requireEqual(fake.items["notch.ai_usage.providers"]?["scroll_texts"], "off")
+  }
+
   func testCliSnapshotContract() throws {
     let repoRoot = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -676,6 +732,10 @@ final class UsageTests {
     ("notch keeps stacking across shrink and scroll", testNotchKeepsStackingAcrossShrinkAndScroll),
     ("multi-account stacking and isolated popups", testMultiAccountItemsStackIndependentlyWithIsolatedPopups),
     ("quota pools set apart from accounts", testQuotaPoolsAreSetApartFromAccounts),
+    (
+      "fitNotchUsage skips hidden anchor and counts pool gap",
+      testFitNotchUsageSkipsHiddenAnchorAndCountsPoolGap
+    ),
     ("TS -> Swift snapshot contract", testCliSnapshotContract),
   ]
 }
