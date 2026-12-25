@@ -1722,7 +1722,7 @@ version = "1.11.0"
 backend = "npm:@earendil-works/pi-coding-agent"
 
 [[tools."npm:@upstash/context7-mcp"]]
-version = "4.9.16"
+version = "4.9.17"
 backend = "npm:@upstash/context7-mcp"
 
 [[tools."npm:awk-language-server"]]
