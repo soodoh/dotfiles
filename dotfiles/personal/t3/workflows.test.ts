@@ -1927,6 +1927,24 @@ process.exitCode = reply.exitCode;
     assert.equal(findMergeBlocker([titlePass]), null);
   });
 
+  it("configures openstudy gateCheck so PR title alone neither settles nor clears merge", () => {
+    const gateCheck = getRepoPolicy("openstudy")?.gateCheck;
+    assert.equal(gateCheck, "CI gate");
+
+    const titlePass = { name: "PR title", state: "SUCCESS", bucket: "pass" };
+    const gatePass = { name: "CI gate", state: "SUCCESS", bucket: "pass" };
+
+    assert.equal(assessHeadChecks("passing", [titlePass], true, [], gateCheck), "registering");
+    assert.equal(assessHeadChecks("passing", [titlePass], false, [], gateCheck), "pending");
+    assert.equal(assessHeadChecks("passing", [titlePass, gatePass], false, [], gateCheck), "settled");
+
+    assert.deepEqual(findMergeBlocker([titlePass], [], gateCheck), {
+      kind: "pending",
+      names: ["CI gate"],
+    });
+    assert.equal(findMergeBlocker([titlePass, gatePass], [], gateCheck), null);
+  });
+
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
     const openbudget = getRepoPolicy("openbudget")!;
     const samplePr = {
