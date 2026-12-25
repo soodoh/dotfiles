@@ -106,6 +106,15 @@ ${brief}`;
 ${brief}`;
 }
 
+/** Leads an implement brief when the ticket or its included comments changed since the previous attempt. */
+export function withTicketChangedNotice(brief: string, changed: boolean | undefined): string {
+  if (!changed) return brief;
+  return `## Ticket changed since the previous attempt
+The ticket's text or its included comments changed after the previous agent of this run started. Any partial work from the earlier attempt may follow the old version—check it against the current acceptance criteria below before reusing any of it.
+
+${brief}`;
+}
+
 /** Points a new attempt at whatever `discardFailedWorktree` kept of earlier ones. */
 export function withPartialWorkNotice(
   brief: string,
@@ -344,6 +353,8 @@ export function buildImplementBrief(
     readonly linkedIssueContext?: string;
     /** Why the run started (`poll`, `triage`, `retro-from-…`). */
     readonly reason?: string;
+    /** Whether the ticket text or included comments changed since the previous agent of this run started. */
+    readonly ticketChanged?: boolean;
   } = {},
 ): string {
   const checks =
@@ -352,7 +363,9 @@ export function buildImplementBrief(
       : "- Run the repository's documented lint/test checks.";
   const visualGuidance = buildVisualTestingGuidance(policy, "implement");
 
-  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) => `${UNATTENDED_PREAMBLE}
+  return fitIssueContext(policy, context.linkedIssueContext ?? "", (linkedIssueContext) =>
+    withTicketChangedNotice(
+      `${UNATTENDED_PREAMBLE}
 
 ## Stage: Implement (${policy.repo}#${issue.number})
 ${readSkill(policy, "implement")}, plus the \`tdd\` skill, to implement this issue on your isolated worktree branch.
@@ -386,7 +399,10 @@ The reviewer grades this PR against the same context: a **Triage Agent Brief** b
 
 ${linkedIssueContext}`
     : issue.body || "(empty body)"
-}`);
+}`,
+      context.ticketChanged,
+    ),
+  );
 }
 
 /** Sent back to the implement thread when the workflow cannot find a title commitlint accepts. */
@@ -744,6 +760,30 @@ function formatOwnerCommentSections(
   }
 
   return sections.join("\n\n");
+}
+
+function isIncludedIssueComment(policy: RepoPolicy, comment: GhComment): boolean {
+  return (
+    !comment.isMinimized &&
+    comment.body.trim().length > 0 &&
+    isTrustedOperator(comment.author, policy) &&
+    (isHandoffComment(comment.body) || !isWorkflowStatusComment(comment.body))
+  );
+}
+
+/**
+ * Key for the ticket text and included comments that an implement brief carries.
+ * Excludes labels, timestamps, untrusted issue comments, minimized/empty comments, and workflow-status comments.
+ */
+export function implementTicketContentKey(
+  policy: RepoPolicy,
+  issue: GhIssueWithComments,
+  linkedComments: string,
+): string {
+  const included = { ...issue, comments: issue.comments.filter((c) => isIncludedIssueComment(policy, c)) };
+  return reviewContextKey(
+    [formatLinkedIssueContext(policy, included), linkedComments].filter(Boolean).join("\n\n"),
+  );
 }
 
 export function formatLinkedIssueContext(

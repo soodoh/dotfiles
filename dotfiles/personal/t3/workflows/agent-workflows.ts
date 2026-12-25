@@ -28,6 +28,7 @@ registry.prLifecycle = registerPrLifecycleWorkflow(registry);
 const implementV1 = registerImplementWorkflow(registry, 1);
 const implementV2 = registerImplementWorkflow(registry, 2);
 const implementV3 = registerImplementWorkflow(registry, 3);
+const implementV4 = registerImplementWorkflow(registry, 4);
 const prLifecycleV1 = registerPrLifecycleWorkflow(registry, 1);
 const prLifecycleV2 = registerPrLifecycleWorkflow(registry, 2);
 const prLifecycleV3 = registerPrLifecycleWorkflow(registry, 3);
@@ -55,6 +56,7 @@ export default [
   implementV1,
   implementV2,
   implementV3,
+  implementV4,
   registry.prLifecycle,
   prLifecycleV1,
   prLifecycleV2,

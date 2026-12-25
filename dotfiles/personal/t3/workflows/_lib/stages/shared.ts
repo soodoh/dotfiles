@@ -549,11 +549,14 @@ export function runAgentWithFallback<A>(
 export function runAgentWithFallback<A>(
   input: RunAgentBaseInput<A> & {
     readonly beforeLaunch: (stepPrefix: string) => T3WorkflowTypes.Effect<BeforeAgentLaunchResult>;
+    /** Run `beforeLaunch` before fallback launches too, not only before each attempt's primary agent. */
+    readonly beforeEachLaunch?: boolean;
   },
 ): T3WorkflowTypes.Effect<RunAgentResult<A> | SkippedAgentLaunch>;
 export function runAgentWithFallback<A>(
   input: RunAgentBaseInput<A> & {
     readonly beforeLaunch?: (stepPrefix: string) => T3WorkflowTypes.Effect<BeforeAgentLaunchResult>;
+    readonly beforeEachLaunch?: boolean;
   },
 ): T3WorkflowTypes.Effect<RunAgentResult<A> | SkippedAgentLaunch> {
   return Effect.gen(function* () {
@@ -710,15 +713,21 @@ export function runAgentWithFallback<A>(
         let brief = input.brief;
         let title = input.title;
         let issue = input.issue;
-        if (input.beforeLaunch) {
-          const pre = yield* input.beforeLaunch(stepPrefix);
-          if (pre.skipReason !== null) {
-            return { outcome: "skipped" as const, reason: pre.skipReason };
-          }
-          if (pre.brief !== undefined) brief = pre.brief;
-          if (pre.title !== undefined) title = pre.title;
-          if (pre.issue !== undefined) issue = pre.issue;
-        }
+        const applyBeforeLaunch = (launchStepPrefix: string) =>
+          Effect.gen(function* () {
+            if (!input.beforeLaunch) return null;
+            const pre = yield* input.beforeLaunch(launchStepPrefix);
+            if (pre.skipReason !== null) {
+              return { outcome: "skipped" as const, reason: pre.skipReason };
+            }
+            if (pre.brief !== undefined) brief = pre.brief;
+            if (pre.title !== undefined) title = pre.title;
+            if (pre.issue !== undefined) issue = pre.issue;
+            return null;
+          });
+
+        const skippedPrimary = yield* applyBeforeLaunch(stepPrefix);
+        if (skippedPrimary) return skippedPrimary;
 
         const primaryAttempt = yield* launchFreshAgent(stepPrefix, route.primary, {
           brief,
@@ -731,6 +740,11 @@ export function runAgentWithFallback<A>(
           !route.fallback
         ) {
           return attachProvider(primaryAttempt, providerRouteIdOf(route.primary));
+        }
+
+        if (input.beforeEachLaunch) {
+          const skippedFallback = yield* applyBeforeLaunch(`${stepPrefix}-fallback`);
+          if (skippedFallback) return skippedFallback;
         }
 
         const fallbackAttempt = yield* launchFreshAgent(`${stepPrefix}-fallback`, route.fallback, {
