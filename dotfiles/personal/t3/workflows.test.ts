@@ -634,6 +634,12 @@ describe("t3 workflows config & guardrails", () => {
         "TOKEN: '${{ '' }} '' && SECRETS.DEPLOY_KEY }}'",
         "TOKEN: '${{ ''${{ }}'' && SECRETS.DEPLOY_KEY }}'",
         "TOKEN: '${{ ''}} ${{ }}'' && SECRETS.DEPLOY_KEY }}'",
+        "TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}'",
+        "MSG: '${{ format(''{1}'', ''}}'', SECRETS.DEPLOY_KEY, ''${{'') }}'",
+        "TOKEN: '${{ ''}}'' && join(secrets, '','') && ''${{'' }}'",
+        "TOKEN: '${{ ''}}'' && toJSON(secrets || github) && ''${{'' }}'",
+        "TOKEN: '${{ ''}}'' && secrets && ''${{'' }}'",
+        "env: { TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' }",
         '"secrets": inherit',
         "'secrets': inherit",
       ]) {
@@ -659,6 +665,11 @@ describe("t3 workflows config & guardrails", () => {
         ["YAML-folded multiline string before split secrets .DEPLOY_KEY", "      - env:\n          TOKEN: ${{ 'a\n            b' && secrets\n            .DEPLOY_KEY }}"],
         ["YAML-folded multiline string containing }} before SECRETS", "      - env:\n          TOKEN: ${{ 'a\n            }}b' && SECRETS.DEPLOY_KEY }}"],
         ["YAML single-quoted scalar with ''}}'' before split secrets", "      - env:\n          TOKEN: '${{ ''}}'' && secrets\n            .DEPLOY_KEY }}'"],
+        ["wrapped YAML single-quoted scalar with ''}}'' and ''${{''", "      - env:\n          TOKEN:\n            '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}'"],
+        ["multiline YAML single-quoted scalar with ':' before inner ${{ and SECRETS", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && SECRETS.DEPLOY_KEY }}'"],
+        ["multiline YAML single-quoted scalar with ':' before inner ${{ and join(secrets)", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && join(secrets, '','') }}'"],
+        ["multiline YAML single-quoted scalar with ':' before inner ${{ and toJSON(secrets || github)", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && toJSON(secrets || github) }}'"],
+        ["multiline YAML single-quoted scalar with ':' before inner ${{ and standalone secrets", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && secrets }}'"],
       ] as const) {
         assert.ok(
           floor(`${secretFreePrWorkflow}\n${extra}`).includes(".github/workflows/ci.yml: references secrets"),
@@ -677,6 +688,14 @@ describe("t3 workflows config & guardrails", () => {
         "      # Secrets: rotate quarterly",
         "      - name: Audit Secrets: phase 2",
         "      - if: ${{ github.ref != '' }}\n      - name: Check secrets, tokens and keys\n      - run: echo \"}}\"",
+        "      - if: ${{ github.ref != '' }}\n      - name: Check secrets, tokens and keys\n      - run: if [ \"$A\" = '' ]; then echo '{\"a\": {\"b\": 1}}'; fi",
+        "      - if: ${{ github.ref != '' }}\n      - crates/stead-daemon/src/settings/secrets.rs\n      - run: if [ \"$A\" = '' ]; then echo '{\"a\": {\"b\": 1}}'; fi",
+        "      - if: ${{ contains(github.event.issue.body, '${{') }}\n      - name: Check secrets, tokens and keys\n      - run: echo '{\"a\": {\"b\": 1}}'",
+        "      - if: ${{ contains(github.event.issue.body, '${{') }}\n      - crates/stead-daemon/src/settings/secrets.rs\n      - run: echo '{\"a\": {\"b\": 1}}'",
+        "      - if: ${{ 'hello\n          world' != '' }}\n      - name: Check secrets, tokens and keys\n      - run: echo '{\"a\": {\"b\": 1}}'",
+        "      - if: ${{ 'hello\n          world' != '' }}\n      - crates/stead-daemon/src/settings/secrets.rs\n      - run: echo '{\"a\": {\"b\": 1}}'",
+        "      - if: '${{ contains(github.event.label.name, ''secrets'') }}'\n      - name: Check secrets, tokens and keys",
+        "      - run: |\n          echo '${{ github.ref != '' }}'\n          # Check secrets, tokens and keys\n          if [ \"$A\" = '' ]; then echo '{\"a\": {\"b\": 1}}'; fi",
         "      - if: ${{ github.ref != '' }}\n      - run: echo ${{ hashFiles('settings/secrets.rs') }}\n      - name: Check secrets, tokens and keys\n      - run: if [ \"$A\" = '' ]; then echo '{\"a\": {\"b\": 1}}'; fi",
       ]) {
         const withBenign = `${secretFreePrWorkflow}\n${benign}`;
@@ -687,12 +706,16 @@ describe("t3 workflows config & guardrails", () => {
         assert.deepEqual(floor(withBenign, benignDiff, false, withBenign), [], benign);
       }
 
-      // Unclosed `${{` followed by many quotes must finish quickly without backtracking, and still
-      // cannot hide privileged YAML lines that follow it.
-      const pathological = `${secretFreePrWorkflow}\n      - run: echo \${{ ${"'".repeat(10_000)}`;
-      const startMs = Date.now();
-      assert.deepEqual(floor(pathological, lintStepDiff, false, pathological), []);
-      assert.ok(Date.now() - startMs < 1000, "guard took >= 1s on unclosed expression with 10,000 quotes");
+      // Unclosed `${{` followed by many quotes (plain or YAML single-quoted) must finish quickly
+      // without backtracking, and still cannot hide privileged YAML lines that follow it.
+      for (const pathological of [
+        `${secretFreePrWorkflow}\n      - run: echo \${{ ${"'".repeat(10_000)}`,
+        `${secretFreePrWorkflow}\n      - env:\n          TOKEN: '\${{ ${"'".repeat(10_000)}`,
+      ]) {
+        const startMs = Date.now();
+        assert.deepEqual(floor(pathological, lintStepDiff, false, pathological), []);
+        assert.ok(Date.now() - startMs < 1000, "guard took >= 1s on unclosed expression with 10,000 quotes");
+      }
       assert.ok(
         floor(`${secretFreePrWorkflow}\n      - run: echo \${{ '\n    environment: production`).includes(
           ".github/workflows/ci.yml: uses a deployment environment",
@@ -747,19 +770,65 @@ describe("t3 workflows config & guardrails", () => {
           "      # ${{ isn't\n      OTHER: ${{ 'a }} ${{ ' && SECRETS.X }} # ' }}",
           ".github/workflows/ci.yml: references secrets",
         ],
+        [
+          "unclosed comment expression with apostrophe before quoted ${{ and lowercase secrets",
+          "      # ${{ isn't\n      OTHER: ${{ 'a ${{ ' && secrets.DEPLOY_KEY }} # ' }}",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before quoted }} and double ${{ before SECRETS",
+          "      # ${{ isn't\n      OTHER: ${{ 'a }} ${{ ${{ ' && SECRETS.X }} # ' }}",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before multiline quoted }} and ${{ before secrets",
+          "      # ${{ isn't\n      OTHER: ${{ 'a }}\n        ${{ ' && secrets.DEPLOY_KEY }} # ' }}",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before format with quoted }} and trailing '${{'",
+          "      # ${{ isn't\n      OTHER: ${{ format('{1}', 'a }} ', SECRETS.X, '${{') }}",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed flow-key expression with apostrophe before quoted ${{ and lowercase secrets",
+          '      env: { "${{ isn\'t": x, OTHER: "${{ \'a ${{ \' && secrets.DEPLOY_KEY }}" } # \' }}',
+          ".github/workflows/ci.yml: references secrets",
+        ],
       ] as const) {
         assert.ok(
           floor(`${secretFreePrWorkflow}\n${snippet}`).includes(expected),
           label,
         );
       }
-      const writeWithUnclosedCommentToken = `${secretFreePrWorkflow.replace("contents: read", "contents: write")}\n      # \${{ isn't\n      GH_TOKEN: \${{ github.token }}\n      # That's\n      - run: echo '}}'`;
       assert.ok(
-        floor(writeWithUnclosedCommentToken).includes(
-          ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
-        ),
-        "unclosed comment expression with apostrophe before github.token",
+        floor(
+          `${secretFreePrWorkflow.replace("name: CI", "name: ${{ isn't")}\n      OTHER: \${{ 'a \${{ ' && secrets.DEPLOY_KEY }} # ' }}`,
+        ).includes(".github/workflows/ci.yml: references secrets"),
+        "unclosed top-level name expression with apostrophe before quoted ${{ and secrets",
       );
+      const writeWorkflowForComments = secretFreePrWorkflow.replace("contents: read", "contents: write");
+      for (const [label, snippet] of [
+        [
+          "unclosed comment expression with apostrophe before github.token",
+          "      # ${{ isn't\n      GH_TOKEN: ${{ github.token }}\n      # That's\n      - run: echo '}}'",
+        ],
+        [
+          "unclosed comment expression with apostrophe before quoted ${{ and github.token",
+          "      # ${{ isn't\n      GH_TOKEN: ${{ 'a ${{ ' && github.token }} # ' }}",
+        ],
+        [
+          "unclosed comment expression with apostrophe before multiline quoted }} and ${{ before github.token",
+          "      # ${{ isn't\n      GH_TOKEN: ${{ 'a }}\n        ${{ ' && github.token }} # ' }}",
+        ],
+      ] as const) {
+        assert.ok(
+          floor(`${writeWorkflowForComments}\n${snippet}`).includes(
+            ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
+          ),
+          label,
+        );
+      }
     });
 
     it("asks a human when a workflow leaves its token permissions to the repository default", () => {
@@ -808,6 +877,8 @@ describe("t3 workflows config & guardrails", () => {
         `"\${{ '\${{' && github.token }}" # ' }}'`,
         "'${{ github[''token''] }}'",
         "'${{ ''}}'' && github[''token''] }}'",
+        "'${{ ''}}'' && github\n            .token && ''${{'' }}'",
+        "'${{ ''}} prefix:\n            ${{ }}'' && github\n            .token }}'",
         "${{ 'a\n            b' && github\n            .token }}",
         "${{ 'a\n            }}b' && github['token'] }}",
       ]) {
