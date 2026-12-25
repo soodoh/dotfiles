@@ -201,7 +201,7 @@ ${readSkill(policy, "triage")} to classify this issue without editing files or p
 
 ${trustNotice}
 
-- Check \`AGENTS.md\`, \`GLOSSARY.md\`, and \`docs/agents/\` if present.
+- Check \`AGENTS.md\`, \`GLOSSARY.md\`, and \`docs/agents/\` if present. Read \`.out-of-scope/*.md\` when that directory exists; treat its absence as expected (no rejected enhancements recorded yet) and proceed silently.
 ${DEPENDENCY_SOURCE_NOTE}
 - Set \`isSpec: true\` if this issue is a multi-ticket specification that should go through \`to-tickets\` before implementation, or when one PR would clearly exceed the size target: ${TICKET_SIZE_TARGET}.
 - Set \`needsStrongModel: true\` if the work is cross-cutting, architectural, or spans many modules.
