@@ -356,8 +356,27 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
       let thread = implAttempt.thread;
       let threadProvider = implAttempt.provider;
 
+      const recordExitNote = (outcome: string, current: typeof result) =>
+        recordRunNote(policy.id, {
+          runId: run.id,
+          repo: policy.repo,
+          stage: "implement",
+          targetRef: `#${issue.number}`,
+          outcome,
+          notes: current.runNotes || current.summary.slice(0, 400),
+          fixRounds: 0,
+        });
+
       // Handle interactive NeedsInfo directly in T3's Needs You inbox, then resume the same thread!
       if (result.outcome === "needs_info") {
+        // Recorded before marking waiting or asking, so the first attempt's notes survive
+        // holds, failed resumes, and replays of in-flight runs without this step.
+        yield* step(
+          "record-implement-needs-info-note",
+          { returns: Schema.Void },
+          recordExitNote("needs-info", result),
+        );
+
         yield* step(
           "mark-waiting-info",
           { returns: Schema.Void },
@@ -437,6 +456,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
               remove: [WORKFLOW_LABELS.agentWorking],
             });
             yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+            yield* recordExitNote("self-blocked", result);
           }),
         );
         return yield* stop(`self-blocked: ${result.summary}`);
@@ -468,6 +488,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
                 remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
               });
               yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+              yield* recordExitNote("no-output-delivered", result);
             }),
           );
           return yield* skip(`no output: ${delivered}`);
@@ -486,13 +507,14 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
               remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
             });
             yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+            yield* recordExitNote("no-output", result);
           }),
         );
         return yield* stop(`no output: ${result.summary}`);
       }
 
       /** Hands the issue to a human with the unpublished branch and why it was held back. */
-      const blockPublish = (stepName: string, reason: string) =>
+      const blockPublish = (stepName: string, reason: string, noteOutcome: string) =>
         step(
           stepName,
           { returns: Schema.Void },
@@ -507,6 +529,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
               remove: [WORKFLOW_LABELS.readyForAgent, WORKFLOW_LABELS.agentWorking],
             });
             yield* releaseWorkingClaim(policy.repo, issue.number, run.id);
+            yield* recordExitNote(noteOutcome, result);
           }),
         );
 
@@ -518,7 +541,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
       );
 
       if (!guards.ok) {
-        yield* blockPublish("report-guard-failure", guards.reason);
+        yield* blockPublish("report-guard-failure", guards.reason, "pre-publish-guard-failed");
         return yield* stop(`pre-publish guard failed: ${guards.reason}`);
       }
 
@@ -560,7 +583,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           checkPrePublishGuards(policy, result.branch),
         );
         if (!recheck.ok) {
-          yield* blockPublish("report-guard-failure", recheck.reason);
+          yield* blockPublish("report-guard-failure", recheck.reason, "pre-publish-guard-failed");
           return yield* stop(`pre-publish guard failed: ${recheck.reason}`);
         }
       }
@@ -569,7 +592,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           titleCheck.outcome === "failed"
             ? `could not lint the PR title: ${titleCheck.reason}`
             : `commitlint rejected the PR title:\n\n\`\`\`\n${titleCheck.value.rejection}\n\`\`\``;
-        yield* blockPublish("report-title-failure", reason);
+        yield* blockPublish("report-title-failure", reason, "pr-title-failed");
         return yield* stop(`no lint-passing PR title for ${result.branch}`);
       }
       const prTitle = titleCheck.value.title;

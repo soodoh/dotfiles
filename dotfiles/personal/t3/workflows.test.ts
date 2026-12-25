@@ -16414,6 +16414,377 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     );
   });
 
+  describe("Run Notes for implement runs that stop without a PR", () => {
+    const repo = "soodoh/openbudget";
+    const implementNotesOf = (storeMap: Map<string, unknown>) =>
+      [...storeMap]
+        .filter(([key]) => key.startsWith("run-notes/"))
+        .map(([, value]) => value as {
+          runId: string;
+          repo: string;
+          stage: string;
+          targetRef: string;
+          outcome: string;
+          notes: string;
+          fixRounds: number;
+        })
+        .filter((note) => note.stage === "implement")
+        .map(({ repo: noteRepo, targetRef, outcome, notes, fixRounds }) => ({
+          repo: noteRepo,
+          targetRef,
+          outcome,
+          notes,
+          fixRounds,
+        }));
+
+    const gitIn = (worktreePath: string, ...args: string[]) =>
+      execFileSync(
+        "git",
+        ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+        { encoding: "utf8" },
+      ).trim();
+
+    const commitIn = (worktreePath: string, fileName: string, subject: string, content = "x\n") => {
+      fs.writeFileSync(path.join(worktreePath, fileName), content);
+      gitIn(worktreePath, "add", "-A");
+      gitIn(worktreePath, "commit", "-q", "-m", subject);
+      return gitIn(worktreePath, "rev-parse", "HEAD");
+    };
+
+    const withFakeCommitlint = async (fn: () => Promise<void>) => {
+      const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-fake-bunx-note-"));
+      const previousPath = process.env.PATH;
+      fs.writeFileSync(
+        path.join(binDir, "bunx"),
+        `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") !== "--bun commitlint") process.exit(127);
+const title = require("node:fs").readFileSync(0, "utf8").trim();
+if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
+  process.stdout.write("input: " + title + "\\nsubject must not be sentence-case [subject-case]\\n");
+  process.exit(1);
+}
+`,
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        await fn();
+      } finally {
+        process.env.PATH = previousPath;
+        fs.rmSync(binDir, { recursive: true, force: true });
+      }
+    };
+
+    it("records a needs-info Run Note when the owner holds, falling back to summary when runNotes is empty", async () => {
+      const longSummary = "y".repeat(450);
+      await withFakeWorkflowHarness(
+        ghState([listed(issueIn(repo, 210, ["ready-for-agent"])), listed(issueIn(repo, 211, ["ready-for-agent"]))]),
+        {
+          onAgentTry: (_name, opts) => {
+            const issueNumber = /#(\d+)/.exec(String(opts.title))?.[1];
+            return {
+              outcome: "done",
+              thread: { threadId: `t-${issueNumber}` },
+              value: {
+                outcome: "needs_info",
+                branch: "",
+                headSha: "",
+                prTitle: "",
+                summary: issueNumber === "211" ? longSummary : "Blocked on decision.",
+                question: "Which schema?",
+                runNotes: issueNumber === "211" ? "" : "bun test timed out once.",
+              },
+            };
+          },
+          onAsk: () => ({ _tag: "Some", value: { choice: "hold" } }),
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          const heldWithNotes = await runWorkflow(implement, { repo, issueNumber: 210 }, "run-210");
+          assert.equal(heldWithNotes.outcome, "stopped");
+          assert.deepEqual(implementNotesOf(storeMap), [
+            { repo, targetRef: "#210", outcome: "needs-info", notes: "bun test timed out once.", fixRounds: 0 },
+          ]);
+
+          storeMap.clear();
+          const heldWithSummary = await runWorkflow(implement, { repo, issueNumber: 211 }, "run-211");
+          assert.equal(heldWithSummary.outcome, "stopped");
+          assert.deepEqual(implementNotesOf(storeMap), [
+            { repo, targetRef: "#211", outcome: "needs-info", notes: longSummary.slice(0, 400), fixRounds: 0 },
+          ]);
+        },
+      );
+    });
+
+    it("preserves the first needs-info Run Note when the owner replies and resume opens a PR", async () => {
+      let worktreePath = "";
+      let branch = "";
+      await withFakeWorkflowHarness(
+        ghState([listed(issueIn(repo, 212, ["ready-for-agent"]))]),
+        {
+          onAgentTry: (name, opts) => {
+            if (name === "implement-agent") {
+              const ws = opts.workspace as { worktreePath: string; branch: string };
+              worktreePath = ws.worktreePath;
+              branch = ws.branch;
+              return {
+                outcome: "done",
+                thread: { threadId: "t-212" },
+                value: {
+                  outcome: "needs_info",
+                  branch,
+                  headSha: "",
+                  prTitle: "",
+                  summary: "Need schema confirmation.",
+                  question: "Keep column?",
+                  runNotes: "first attempt friction",
+                },
+              };
+            }
+            assert.equal(name, "implement-resume");
+            const headSha = commitIn(worktreePath, "feature.txt", "feat(core): add feature");
+            return {
+              outcome: "done",
+              thread: { threadId: "t-212" },
+              value: {
+                outcome: "implemented",
+                branch,
+                headSha,
+                prTitle: "feat(core): add feature",
+                summary: "Implemented after reply.",
+                runNotes: "resumed cleanly",
+              },
+            };
+          },
+          onAsk: () => ({ _tag: "Some", value: { choice: "reply", reason: "Keep it." } }),
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          const res = await runWorkflow(implement, { repo, issueNumber: 212 }, "run-212");
+          assert.equal(res.outcome, "completed");
+          assert.deepEqual(implementNotesOf(storeMap), [
+            { repo, targetRef: "#212", outcome: "needs-info", notes: "first attempt friction", fixRounds: 0 },
+            { repo, targetRef: "#212 -> PR #0", outcome: "pr-opened", notes: "resumed cleanly", fixRounds: 0 },
+          ]);
+        },
+      );
+    });
+
+    it("preserves the first needs-info Run Note when resume fails without a result", async () => {
+      await withFakeWorkflowHarness(
+        ghState([listed(issueIn(repo, 213, ["ready-for-agent"]))]),
+        {
+          onAgentTry: (name) => {
+            if (name === "implement-agent") {
+              return {
+                outcome: "done",
+                thread: { threadId: "t-213" },
+                value: {
+                  outcome: "needs_info",
+                  branch: "",
+                  headSha: "",
+                  prTitle: "",
+                  summary: "Need clarification.",
+                  question: "Keep it?",
+                  runNotes: "first attempt note",
+                },
+              };
+            }
+            return { outcome: "failed", reason: "resume crashed" };
+          },
+          onAsk: () => ({ _tag: "Some", value: { choice: "reply", reason: "Yes." } }),
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          const res = await runWorkflow(implement, { repo, issueNumber: 213 }, "run-213");
+          assert.equal(res.outcome, "stopped");
+          assert.deepEqual(implementNotesOf(storeMap), [
+            { repo, targetRef: "#213", outcome: "needs-info", notes: "first attempt note", fixRounds: 0 },
+          ]);
+        },
+      );
+    });
+
+    it("records distinct Run Notes for self_blocked, no_output delivered, and no_output human handoff", async () => {
+      const outcomes = new Map<number, { outcome: string; summary: string; runNotes: string; blockerIssueNumbers?: number[] }>([
+        [214, { outcome: "self_blocked", summary: "Blocked on #50.", runNotes: "waited on missing API", blockerIssueNumbers: [] }],
+        [215, { outcome: "no_output", summary: "Already landed on main.", runNotes: "" }],
+        [216, { outcome: "no_output", summary: "Could not reproduce.", runNotes: "flaky repro script" }],
+      ]);
+      await withFakeWorkflowHarness(
+        ghState([
+          listed(issueIn(repo, 214, ["ready-for-agent"])),
+          listed(issueIn(repo, 215, ["ready-for-agent"])),
+          listed(issueIn(repo, 216, ["ready-for-agent"])),
+        ]),
+        {
+          onAgentTry: (_name, opts, readGh, writeGh) => {
+            const issueNumber = Number(/#(\d+)/.exec(String(opts.title))?.[1]);
+            if (issueNumber === 215) {
+              const state = readGh();
+              state.issues["215"]!.state = "CLOSED";
+              writeGh(state);
+            }
+            const spec = outcomes.get(issueNumber)!;
+            return {
+              outcome: "done",
+              thread: { threadId: `t-${issueNumber}` },
+              value: { branch: "", headSha: "", prTitle: "", ...spec },
+            };
+          },
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          assert.equal((await runWorkflow(implement, { repo, issueNumber: 214 }, "run-214")).outcome, "stopped");
+          assert.equal((await runWorkflow(implement, { repo, issueNumber: 215 }, "run-215")).outcome, "skipped");
+          assert.equal((await runWorkflow(implement, { repo, issueNumber: 216 }, "run-216")).outcome, "stopped");
+          assert.deepEqual(implementNotesOf(storeMap), [
+            { repo, targetRef: "#214", outcome: "self-blocked", notes: "waited on missing API", fixRounds: 0 },
+            { repo, targetRef: "#215", outcome: "no-output-delivered", notes: "Already landed on main.", fixRounds: 0 },
+            { repo, targetRef: "#216", outcome: "no-output", notes: "flaky repro script", fixRounds: 0 },
+          ]);
+        },
+      );
+    });
+
+    it("records Run Notes for initial and post-retitle pre-publish guard failures and PR title lint failures", async () => {
+      const worktrees = new Map<number, { worktreePath: string; branch: string }>();
+      await withFakeCommitlint(async () => {
+        await withFakeWorkflowHarness(
+          ghState([
+            listed(issueIn(repo, 217, ["ready-for-agent"])),
+            listed(issueIn(repo, 218, ["ready-for-agent"])),
+            listed(issueIn(repo, 219, ["ready-for-agent"])),
+          ]),
+          {
+            onAgentTry: (name, opts) => {
+              if (name.startsWith("implement-retitle")) {
+                const threadId = (opts.thread as { threadId: string }).threadId;
+                const issueNumber = Number(threadId.replace("t-", ""));
+                if (issueNumber === 218) {
+                  // Drop the commit so the post-retitle guard rejects the branch.
+                  gitIn(worktrees.get(218)!.worktreePath, "reset", "-q", "--hard", "HEAD~1");
+                }
+                return { outcome: "done", thread: { threadId }, value: { prTitle: "feat(fx): Bad title" } };
+              }
+              const issueNumber = Number(/#(\d+)/.exec(String(opts.title))?.[1]);
+              const ws = opts.workspace as { worktreePath: string; branch: string };
+              worktrees.set(issueNumber, ws);
+              if (issueNumber === 217) {
+                return {
+                  outcome: "done",
+                  thread: { threadId: "t-217" },
+                  value: {
+                    outcome: "implemented",
+                    branch: ws.branch,
+                    headSha: "",
+                    prTitle: "feat(core): empty branch",
+                    summary: "Guard summary.",
+                    runNotes: "forgot to commit",
+                  },
+                };
+              }
+              fs.writeFileSync(path.join(ws.worktreePath, "commitlint.config.ts"), "export default {};\n");
+              const headSha = commitIn(ws.worktreePath, `f-${issueNumber}.txt`, "feat(fx): Bad commit");
+              return {
+                outcome: "done",
+                thread: { threadId: `t-${issueNumber}` },
+                value: {
+                  outcome: "implemented",
+                  branch: ws.branch,
+                  headSha,
+                  prTitle: "feat(fx): Bad title",
+                  summary: issueNumber === 218 ? "Retitle guard summary." : "Title lint summary.",
+                  runNotes: issueNumber === 218 ? "retitle broke branch" : "commitlint rejected title",
+                },
+              };
+            },
+          },
+          async ({ runWorkflow, storeMap }) => {
+            const implement = registerImplementWorkflow({});
+            assert.equal((await runWorkflow(implement, { repo, issueNumber: 217 }, "run-217")).outcome, "stopped");
+            assert.equal((await runWorkflow(implement, { repo, issueNumber: 218 }, "run-218")).outcome, "stopped");
+            assert.equal((await runWorkflow(implement, { repo, issueNumber: 219 }, "run-219")).outcome, "stopped");
+            assert.deepEqual(implementNotesOf(storeMap), [
+              { repo, targetRef: "#217", outcome: "pre-publish-guard-failed", notes: "forgot to commit", fixRounds: 0 },
+              { repo, targetRef: "#218", outcome: "pre-publish-guard-failed", notes: "retitle broke branch", fixRounds: 0 },
+              { repo, targetRef: "#219", outcome: "pr-title-failed", notes: "commitlint rejected title", fixRounds: 0 },
+            ]);
+          },
+        );
+      });
+    });
+
+    it("records no implement Run Note when implement-agent fails without a result", async () => {
+      await withFakeWorkflowHarness(
+        ghState([listed(issueIn(repo, 220, ["ready-for-agent"]))]),
+        { onAgentTry: () => ({ outcome: "failed", reason: "agent crashed" }) },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          const res = await runWorkflow(implement, { repo, issueNumber: 220 }, "run-220");
+          assert.equal(res.outcome, "stopped");
+          assert.deepEqual(implementNotesOf(storeMap), []);
+        },
+      );
+    });
+
+    it("replays an in-flight needs_info journal missing the note step by writing the note once without rerunning agents or asks", async () => {
+      const journal = new Map<string, unknown>();
+      let agentsRun = 0;
+      let asksOpened = 0;
+      await withFakeWorkflowHarness(
+        ghState([listed(issueIn(repo, 221, ["ready-for-agent"]))]),
+        {
+          onAgentTry: () => {
+            agentsRun++;
+            return {
+              outcome: "done",
+              thread: { threadId: "t-221" },
+              value: {
+                outcome: "needs_info",
+                branch: "",
+                headSha: "",
+                prTitle: "",
+                summary: "Need info.",
+                question: "Which option?",
+                runNotes: "replayed implement friction.",
+              },
+            };
+          },
+          onAsk: () => {
+            asksOpened++;
+            return { _tag: "Some", value: { choice: "hold" } };
+          },
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 221 }, "run-221", { journal });
+          assert.ok(journal.has("step:record-implement-needs-info-note"), [...journal.keys()].join(", "));
+          assert.ok(journal.has("agent:implement-agent"));
+          assert.ok(journal.has("ask:clarify-implement"));
+          journal.delete("step:record-implement-needs-info-note");
+
+          storeMap.clear();
+          agentsRun = 0;
+          asksOpened = 0;
+          await runWorkflow(implement, { repo, issueNumber: 221 }, "run-221", { journal });
+          assert.equal(agentsRun, 0);
+          assert.equal(asksOpened, 0);
+          assert.deepEqual(implementNotesOf(storeMap), [
+            { repo, targetRef: "#221", outcome: "needs-info", notes: "replayed implement friction.", fixRounds: 0 },
+          ]);
+          assert.ok(journal.has("step:record-implement-needs-info-note"));
+
+          storeMap.clear();
+          await runWorkflow(implement, { repo, issueNumber: 221 }, "run-221", { journal });
+          assert.equal(agentsRun, 0);
+          assert.equal(asksOpened, 0);
+          assert.deepEqual(implementNotesOf(storeMap), []);
+        },
+      );
+    });
+  });
+
   it("files retro findings for dotfiles as needs-triage and triages them like its other new issues", async () => {
     const dotfiles = "soodoh/dotfiles";
     await withFakeWorkflowHarness(
