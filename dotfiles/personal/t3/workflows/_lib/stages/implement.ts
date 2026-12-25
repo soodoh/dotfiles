@@ -329,6 +329,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
           interactionMode: "default",
           title: `Implement ${policy.id}#${issue.number}: ${candidate.title}`,
           timeout: "60 minutes",
+          longChecks: true,
         }),
       );
 
@@ -423,6 +424,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
             brief: `Operator answered your question:\n\n> ${answer.value.reason}\n\nProceed with implementation on your current worktree branch, run verification checks to completion (awaiting any background task wakeups before calling \`t3_submit_output\`), commit locally (do NOT push), and return the structured outcome.`,
             returns: ImplementOutcomeSchema,
             timeout: "60 minutes",
+            longChecks: true,
           }),
         );
 
