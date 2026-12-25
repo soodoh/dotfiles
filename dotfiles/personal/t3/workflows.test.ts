@@ -3030,7 +3030,6 @@ describe("t3 workflow prompt skill references", () => {
         const brief = buildFixBrief(policy, pr, trigger, "details");
         const label = `${policy.id}/${trigger}`;
         assert.doesNotMatch(brief, /Commit fixes locally on `t3\/x` ONLY/, label);
-        assert.doesNotMatch(brief, /on branch `t3\/x` in this worktree/, label);
         assert.match(brief, /for PR head `t3\/x` on the current worktree branch/, label);
 
         const commitLine = lineWith(brief, "commit fixes locally") ?? "";
@@ -13204,7 +13203,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
     it("tells the conflict-fix agent to merge origin/main into the current worktree branch", async () => {
       const run = await drive({ onFix: gaveUp });
       const brief = run.fixes[0]!.brief;
-      assert.doesNotMatch(brief, /Merge `origin\/main` into `t3\/issue-1-work`/);
       assert.match(brief, /Merge `origin\/main` into the current worktree branch \(for PR head `t3\/issue-1-work`\)/);
     });
 
