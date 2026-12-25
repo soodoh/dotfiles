@@ -2635,6 +2635,22 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Implementers read the path limit as "leave it alone" and skipped edits AGENTS.md asked for (#665).
+  it("counts an edit that AGENTS.md requires as part of the ticket, also on an Elevated-Review Path", () => {
+    for (const policy of MANAGED_REPOS) {
+      for (const brief of [buildImplementBrief(policy, issue), buildFixBrief(policy, pr, "ci", "details")]) {
+        const rule = lineWith(brief, "Changes to Elevated-Review Paths") ?? "";
+        for (const part of [
+          /reviewer's explicit risk assessment/,
+          /keep them to what the ticket or dependency update requires/,
+          /includes any edit .*`AGENTS\.md` requires because of the ticket/,
+        ]) {
+          assert.match(rule, part, policy.id);
+        }
+      }
+    }
+  });
+
   // Implementers saw their change outdate the glossary or an ADR and left it, so nobody owned the fix (#640).
   it("tells implement and fix agents to correct a settled GLOSSARY.md or ADR statement, and to quote an unsettled one", () => {
     const linked = { ...pr, body: "Closes #31" };
