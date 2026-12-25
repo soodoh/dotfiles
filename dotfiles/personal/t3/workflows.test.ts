@@ -3317,8 +3317,9 @@ describe("t3 workflows routing & usage caps", () => {
     ];
     const agyFull = agyReadings.map((r) => ({ ...r, status: "exhausted" as const, usedPercent: 100, resetAtMs: weekEnd }));
 
-    // At 90% of the week new work moves away, or waits until the reserve is released.
-    const reserved = claude({ usedPercent: 92 });
+    // Below 95% is still open; at 95% of the week new work moves away, or waits until the reserve is released.
+    assert.equal(claude({ usedPercent: 94 }).reserved, undefined);
+    const reserved = claude({ usedPercent: 96 });
     assert.equal(check([reserved, ...agyReadings]).primary?.instanceId, "antigravity");
     const waiting = check([reserved, ...agyFull]);
     assert.equal(waiting.primary, null);
@@ -3334,10 +3335,10 @@ describe("t3 workflows routing & usage caps", () => {
 
     // An expiring reset, or the week's end, lifts the limit and puts the pool first.
     for (const reading of [
-      claude({ usedPercent: 95 }, { items: [banked] }),
+      claude({ usedPercent: 96 }, { items: [banked] }),
       // An aged answer still counts while the latest read fails.
-      claude({ usedPercent: 95 }, { items: [banked], problem: "HTTP 429" }),
-      claude({ usedPercent: 95, resetAt: nowMs + 11 * hour }),
+      claude({ usedPercent: 96 }, { items: [banked], problem: "HTTP 429" }),
+      claude({ usedPercent: 96, resetAt: nowMs + 11 * hour }),
     ]) {
       assert.equal(check([reading, ...agyReadings]).primary?.instanceId, "claudeAgent");
     }
@@ -3359,7 +3360,7 @@ describe("t3 workflows routing & usage caps", () => {
       { items: [{ ...banked, clears: ["five_hour"] }] },
       { items: [{ ...banked, paused: true }] },
     ]) {
-      const reading = claude({ usedPercent: 92 }, resets);
+      const reading = claude({ usedPercent: 96 }, resets);
       assert.equal(reading.reserved, true, JSON.stringify(resets));
       assert.equal(reading.prefer, undefined, JSON.stringify(resets));
     }
@@ -3391,8 +3392,8 @@ describe("t3 workflows routing & usage caps", () => {
         nowMs,
         "anthropic",
       )!;
-    assert.equal(accounts(92, 20).reserved, undefined);
-    assert.equal(accounts(92, 100).reserved, true);
+    assert.equal(accounts(96, 20).reserved, undefined);
+    assert.equal(accounts(96, 100).reserved, true);
 
     // agy: only the weekly bucket has a reserve.
     const agy = (fiveHour: number, weekly: number) =>
@@ -3420,6 +3421,198 @@ describe("t3 workflows routing & usage caps", () => {
     // Full with a reset to spend: check again within minutes, not at the week's end.
     const aboutToReset = check([claude({ usedPercent: 100 }, { items: [banked] }), ...agyFull]);
     assert.equal(aboutToReset.waitMs, 15 * 60_000);
+  });
+
+  it("paces subscriptions by required weekly burn rate and respects 5-hour session headroom", () => {
+    const nowMs = Date.parse("2026-12-24T23:40:00Z");
+    const hour = 60 * 60_000;
+
+    const claudeSnap = (weeklyUsed: number, hoursLeft: number) =>
+      parseAiUsageSnapshot(
+        JSON.stringify({
+          generatedAt: nowMs,
+          providers: [
+            {
+              id: "anthropic",
+              auth: "ok",
+              accounts: [
+                {
+                  windows: [
+                    {
+                      id: "seven_day",
+                      kind: "weekly",
+                      usedPercent: weeklyUsed,
+                      resetAt: nowMs + hoursLeft * hour,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        nowMs,
+        "anthropic",
+      )!;
+
+    const agyPools = (input: {
+      geminiWeekly: number;
+      geminiHoursLeft: number | null;
+      gemini5h?: number;
+      claudeWeekly: number;
+      claudeHoursLeft: number | null;
+      claude5h?: number;
+    }): ProviderUsageReading[] => {
+      const raw = JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-weekly",
+                    window: "weekly",
+                    remaining_fraction: 1 - input.geminiWeekly / 100,
+                    reset_time:
+                      input.geminiHoursLeft !== null
+                        ? new Date(nowMs + input.geminiHoursLeft * hour).toISOString()
+                        : 0,
+                  },
+                  {
+                    id: "gemini-5h",
+                    window: "5h",
+                    remaining_fraction: 1 - (input.gemini5h ?? 0) / 100,
+                    reset_time: new Date(nowMs + 3 * hour).toISOString(),
+                  },
+                ],
+              },
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  {
+                    id: "claude-weekly",
+                    window: "weekly",
+                    remaining_fraction: 1 - input.claudeWeekly / 100,
+                    reset_time:
+                      input.claudeHoursLeft !== null
+                        ? new Date(nowMs + input.claudeHoursLeft * hour).toISOString()
+                        : 0,
+                  },
+                  {
+                    id: "claude-5h",
+                    window: "5h",
+                    remaining_fraction: 1 - (input.claude5h ?? 0) / 100,
+                    reset_time: new Date(nowMs + 3 * hour).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      return [
+        parseAgyUsageJson(raw, nowMs, "antigravity"),
+        parseAgyUsageJson(raw, nowMs, "antigravity-claude"),
+      ];
+    };
+
+    const pickAll = (readings: ProviderUsageReading[]) => {
+      const models = new Set<string>();
+      for (let i = 0; i < 48; i++) {
+        const res = evaluateRouteAvailability("strong", readings, `seed-${i}`, nowMs);
+        models.add(`${res.primary?.instanceId}/${res.primary?.model}`);
+      }
+      return [...models].sort();
+    };
+
+    // Staggered resets: Gemini (89% / 28h = 3.18%/hr) beats agy Claude (68% / 31h = 2.19%/hr)
+    // and Claude Ultra (99% / 82h = 1.21%/hr) even though Claude Ultra has the lowest raw usage.
+    const initial = [
+      claudeSnap(1, 82),
+      ...agyPools({
+        geminiWeekly: 11,
+        geminiHoursLeft: 28,
+        gemini5h: 13,
+        claudeWeekly: 32,
+        claudeHoursLeft: 31,
+        claude5h: 0,
+      }),
+    ];
+    assert.deepEqual(pickAll(initial), ["antigravity/gemini-4-neon-xhigh"]);
+    // Fallback crosses provider instances so an agy outage still fails over to Claude.
+    const first = evaluateRouteAvailability("strong", initial, "seed-0", nowMs);
+    assert.equal(first.fallback?.instanceId, "claudeAgent");
+
+    // Once Gemini burns to 38% (62% / 27h = 2.30%/hr), it matches agy Claude (68% / 30h = 2.27%/hr)
+    // within the balance band; both agy pools share traffic while Claude Ultra (1.22%/hr) waits.
+    const caughtUp = [
+      claudeSnap(1, 81),
+      ...agyPools({
+        geminiWeekly: 38,
+        geminiHoursLeft: 27,
+        gemini5h: 55, // moderate 5h spike must not distort weekly pacing
+        claudeWeekly: 32,
+        claudeHoursLeft: 30,
+        claude5h: 10,
+      }),
+    ];
+    assert.deepEqual(pickAll(caughtUp), [
+      "antigravity/claude-opus-5-5-high",
+      "antigravity/gemini-4-neon-xhigh",
+    ]);
+
+    // When Gemini nears its 5-hour cap (>= 90%), fresh turns move to agy Claude instead of
+    // slamming into Gemini's 5-hour wall, while still keeping Claude Ultra saved.
+    const sessionHot = [
+      claudeSnap(1, 81),
+      ...agyPools({
+        geminiWeekly: 11,
+        geminiHoursLeft: 28,
+        gemini5h: 92,
+        claudeWeekly: 32,
+        claudeHoursLeft: 31,
+        claude5h: 20,
+      }),
+    ];
+    assert.deepEqual(pickAll(sessionHot), ["antigravity/claude-opus-5-5-high"]);
+
+    // After agy resets back to 0% / 7d (0.60%/hr), Claude Ultra (90% / 50h = 1.80%/hr) takes over.
+    const afterAgyReset = [
+      claudeSnap(10, 50),
+      ...agyPools({
+        geminiWeekly: 0,
+        geminiHoursLeft: 168,
+        claudeWeekly: 0,
+        claudeHoursLeft: null, // untouched bucket also defaults to 7d horizon
+      }),
+    ];
+    assert.deepEqual(pickAll(afterAgyReset), ["claudeAgent/claude-opus-5-6"]);
+
+    // Inside the last 12h (week_ends_soon), a pool finishes its final 5% ahead of normal pools,
+    // and between two week_ends_soon pools the higher required burn rate goes first.
+    const endingSoon = [
+      claudeSnap(95, 10), // 0.50%/hr, week_ends_soon
+      ...agyPools({
+        geminiWeekly: 20,
+        geminiHoursLeft: 24, // 3.33%/hr, normal
+        claudeWeekly: 60,
+        claudeHoursLeft: 10, // 4.00%/hr, week_ends_soon
+      }),
+    ];
+    assert.deepEqual(pickAll(endingSoon), ["antigravity/claude-opus-5-5-high"]);
+
+    const onlyClaudeEnding = [
+      claudeSnap(95, 10), // week_ends_soon, cap lifted from 95% -> 100%
+      ...agyPools({
+        geminiWeekly: 20,
+        geminiHoursLeft: 24,
+        claudeWeekly: 20,
+        claudeHoursLeft: 24,
+      }),
+    ];
+    assert.deepEqual(pickAll(onlyClaudeEnding), ["claudeAgent/claude-opus-5-6"]);
   });
 
   it("extracts blocking window reset times and schedules quota sleeps across 5-hour resets", () => {
