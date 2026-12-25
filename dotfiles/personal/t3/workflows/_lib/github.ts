@@ -2005,13 +2005,48 @@ function wasActionsJobAbandoned(repo: string, jobId: string): T3WorkflowTypes.Ef
   });
 }
 
-export interface StalledChecks {
+export interface CheckRerunResult {
   /** Checks still pending on the PR head. */
   readonly pending: number;
-  /** Workflow runs whose failed jobs were re-run because a job never got a runner. */
+  /** Workflow runs whose failed jobs were re-run. */
   readonly rerunRunIds: ReadonlyArray<string>;
-  /** Runs with an abandoned job whose re-run GitHub refused, as it does while the run is going. */
+  /** Matching runs whose re-run GitHub refused, as it does while the run is still going. */
   readonly refused: number;
+}
+
+function rerunMatchingFailedChecks(
+  policy: Pick<RepoPolicy, "repo" | "gateCheck">,
+  prNumber: number,
+  options?: {
+    readonly shouldRerunJob?: (jobId: string) => T3WorkflowTypes.Effect<boolean>;
+    readonly excludeRunIds?: ReadonlySet<string>;
+  },
+): T3WorkflowTypes.Effect<CheckRerunResult> {
+  return Effect.gen(function* () {
+    const { repo } = policy;
+    const checks = yield* getHeadChecks(policy, prNumber);
+    const pending = checks.filter(isPendingCheck).length;
+    const rerunRunIds = new Set<string>();
+    const refusedRunIds = new Set<string>();
+    for (const check of checks) {
+      if (!isFailedCheck(check)) continue;
+      const job = parseGitHubActionsJobLink(check.link);
+      if (
+        !job ||
+        options?.excludeRunIds?.has(job.runId) ||
+        rerunRunIds.has(job.runId) ||
+        refusedRunIds.has(job.runId)
+      ) {
+        continue;
+      }
+      if (options?.shouldRerunJob && !(yield* options.shouldRerunJob(job.jobId))) continue;
+      const rerun = yield* runGh(["run", "rerun", job.runId, "-R", repo, "--failed"], {
+        allowFailure: true,
+      });
+      (rerun.exitCode === 0 ? rerunRunIds : refusedRunIds).add(job.runId);
+    }
+    return { pending, rerunRunIds: [...rerunRunIds], refused: refusedRunIds.size };
+  });
 }
 
 /**
@@ -2022,25 +2057,23 @@ export interface StalledChecks {
 export function rerunAbandonedChecks(
   policy: Pick<RepoPolicy, "repo" | "gateCheck">,
   prNumber: number,
-): T3WorkflowTypes.Effect<StalledChecks> {
-  return Effect.gen(function* () {
-    const { repo } = policy;
-    const checks = yield* getHeadChecks(policy, prNumber);
-    const pending = checks.filter((c) => c.bucket === "pending").length;
-    const rerunRunIds = new Set<string>();
-    const refusedRunIds = new Set<string>();
-    for (const check of checks) {
-      if (check.bucket !== "fail" && check.bucket !== "cancel") continue;
-      const job = parseGitHubActionsJobLink(check.link);
-      if (!job || rerunRunIds.has(job.runId) || refusedRunIds.has(job.runId)) continue;
-      if (!(yield* wasActionsJobAbandoned(repo, job.jobId))) continue;
-      const rerun = yield* runGh(["run", "rerun", job.runId, "-R", repo, "--failed"], {
-        allowFailure: true,
-      });
-      (rerun.exitCode === 0 ? rerunRunIds : refusedRunIds).add(job.runId);
-    }
-    return { pending, rerunRunIds: [...rerunRunIds], refused: refusedRunIds.size };
+): T3WorkflowTypes.Effect<CheckRerunResult> {
+  return rerunMatchingFailedChecks(policy, prNumber, {
+    shouldRerunJob: (jobId) => wasActionsJobAbandoned(policy.repo, jobId),
   });
+}
+
+/**
+ * Re-runs failed jobs for every failed or cancelled Actions workflow run on the PR head (`--failed`),
+ * deduplicated per run (skipping any run IDs in `excludeRunIds`). Reports `{ pending, rerunRunIds, refused }`
+ * so callers can wait and retry when sibling jobs in a run are still in progress.
+ */
+export function rerunFailedChecks(
+  policy: Pick<RepoPolicy, "repo" | "gateCheck">,
+  prNumber: number,
+  excludeRunIds?: ReadonlySet<string>,
+): T3WorkflowTypes.Effect<CheckRerunResult> {
+  return rerunMatchingFailedChecks(policy, prNumber, { excludeRunIds });
 }
 
 export function extractFailedJobLogExcerpt(

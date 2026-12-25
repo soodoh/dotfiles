@@ -1250,6 +1250,20 @@ const REVIEW_FIX_SECTION = `
 - Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
 
 /**
+ * CI-fix rules: confirm the failure is caused by this PR before editing, and request a rerun
+ * instead of touching out-of-scope files when CI hit an unrelated pre-existing flake.
+ */
+const CI_FIX_SECTION = (baseRefName: string) => `
+
+### CI Failure Scope and Flake Rerun Contract
+- Before editing anything, verify whether the failing check is caused by this PR's diff using \`Linked Issue Context\` below and \`git diff origin/${baseRefName}...HEAD\`.
+- Only edit files inside this PR's scope to fix failures caused by this PR or its base-branch merge. Do not edit unrelated files or implement another open issue or PR to work around an unrelated failure.
+- When the failure is an unrelated pre-existing flake (especially one that passes locally or is already covered by another open issue or PR):
+  - Leave the branch and worktree untouched (make no edits or commits).
+  - Record it in \`newIssues\` if no open issue covers it, or in \`followUps\` if an open issue covers it and you have useful evidence to add.
+  - Return \`outcome: "rerun_ci"\` with concrete evidence in \`summary\` (the failing check/test, why this PR's diff is unrelated, and local pass results or the covering open issue/PR). The workflow will rerun the failed CI jobs without pushing a commit (at most once per head SHA; if this head SHA already used its rerun budget, a real fix or \`needs_info\` is required).`;
+
+/**
  * A conflict fix brings in code its PR was not written against. The next review blocks on a new rule
  * the PR's code ignores, so the merge is the round to follow it.
  */
@@ -1351,6 +1365,8 @@ interface FixBriefContext {
   readonly recordedNewIssues?: ReadonlyArray<string>;
   /** Conflict fixes: ask for the PR's code to follow rules the merge brings in. */
   readonly followMergedRules?: boolean;
+  /** CI fixes: include the scope and `rerun_ci` flake contract (defaults to true; false on legacy pre-v15 replay). */
+  readonly allowRerunCi?: boolean;
 }
 
 export function buildFixBrief(
@@ -1393,7 +1409,7 @@ ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you re
 - Ensure zero merge-conflict markers remain and verify locally to completion before committing ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "ci" && context.allowRerunCi !== false ? CI_FIX_SECTION(pr.baseRefName) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 

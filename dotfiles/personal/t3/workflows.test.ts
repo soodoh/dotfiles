@@ -68,6 +68,7 @@ import {
   prepareReviewWorktree,
   prLinksIssue,
   pushAndCreatePr,
+  rerunFailedChecks,
   scanConflictMarkers,
 } from "./workflows/_lib/github.ts";
 import {
@@ -1260,6 +1261,103 @@ process.exitCode = reply.exitCode;
       assert.match(summary, /Lint \(job 222\)\nLog unavailable/);
       assert.ok(summary.includes(`gh ${apiArgs}`), summary);
       assert.doesNotMatch(summary, /Not Found/);
+    });
+  });
+
+  describe("rerunFailedChecks", () => {
+    const runWithFakeGh = async (
+      checks: ReadonlyArray<{ name: string; state: string; bucket?: string; link?: string }>,
+      rerunExitByRunId: Readonly<Record<string, number>>,
+      options?: { readonly gateCheck?: string; readonly abandonedJobs?: ReadonlyArray<string> },
+    ) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-rerun-failed-"));
+      const logPath = path.join(tmpDir, "calls.json");
+      fs.writeFileSync(logPath, "[]");
+      const previousPath = process.env.PATH;
+      fs.writeFileSync(
+        path.join(tmpDir, "gh"),
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const calls = JSON.parse(fs.readFileSync(${JSON.stringify(logPath)}, "utf8"));
+calls.push(args);
+fs.writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(calls));
+if (args[0] === "pr" && args[1] === "checks") {
+  process.stdout.write(${JSON.stringify(JSON.stringify(checks))});
+  process.exit(0);
+}
+if (args[0] === "run" && args[1] === "rerun") {
+  const exitCode = (${JSON.stringify(rerunExitByRunId)})[args[2]] ?? 0;
+  process.exit(exitCode);
+}
+if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
+  const jobId = args[1].split("/").pop();
+  const abandoned = ${JSON.stringify(options?.abandonedJobs ?? [])}.includes(jobId);
+  process.stdout.write(JSON.stringify(
+    abandoned
+      ? { conclusion: "cancelled", runnerName: "", stepCount: 0 }
+      : { conclusion: "failure", runnerName: "GitHub Actions 1", stepCount: 4 },
+  ));
+  process.exit(0);
+}
+process.exit(2);
+`,
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${tmpDir}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        const result = await runRealEffect(() =>
+          rerunFailedChecks({ repo: "soodoh/openstudy", gateCheck: options?.gateCheck }, 321),
+        );
+        const calls = JSON.parse(fs.readFileSync(logPath, "utf8")) as string[][];
+        return { result, calls };
+      } finally {
+        process.env.PATH = previousPath;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    it("deduplicates failed Actions runs, skips passing and non-Actions checks, and calls --failed", async () => {
+      const { result, calls } = await runWithFakeGh(
+        [
+          { name: "Unit", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openstudy/actions/runs/111/job/1" },
+          { name: "CI gate", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openstudy/actions/runs/111/job/2" },
+          { name: "E2E", state: "CANCELLED", bucket: "cancel", link: "https://github.com/soodoh/openstudy/actions/runs/222/job/3" },
+          { name: "Lint", state: "SUCCESS", bucket: "pass", link: "https://github.com/soodoh/openstudy/actions/runs/333/job/4" },
+          { name: "External status", state: "FAILURE", bucket: "fail", link: "https://ci.example.com/build/9" },
+        ],
+        { "111": 0, "222": 0 },
+      );
+      assert.deepEqual(result, { pending: 0, rerunRunIds: ["111", "222"], refused: 0 });
+      const rerunCalls = calls.filter((c) => c[0] === "run" && c[1] === "rerun");
+      assert.deepEqual(rerunCalls, [
+        ["run", "rerun", "111", "-R", "soodoh/openstudy", "--failed"],
+        ["run", "rerun", "222", "-R", "soodoh/openstudy", "--failed"],
+      ]);
+    });
+
+    it("reports pending siblings and refused count when gh run rerun fails while another job runs", async () => {
+      const { result } = await runWithFakeGh(
+        [
+          { name: "Unit", state: "FAILURE", bucket: "fail", link: "https://github.com/soodoh/openstudy/actions/runs/111/job/1" },
+          { name: "E2E", state: "IN_PROGRESS", bucket: "pending", link: "https://github.com/soodoh/openstudy/actions/runs/111/job/2" },
+        ],
+        { "111": 1 },
+      );
+      assert.deepEqual(result, { pending: 1, rerunRunIds: [], refused: 1 });
+    });
+
+    it("skips an abandoned job already covered by a passing gateCheck", async () => {
+      const { result, calls } = await runWithFakeGh(
+        [
+          { name: "Test (macos)", state: "CANCELLED", bucket: "cancel", link: "https://github.com/soodoh/openstudy/actions/runs/111/job/88" },
+          { name: "CI gate", state: "SUCCESS", bucket: "pass", link: "https://github.com/soodoh/openstudy/actions/runs/111/job/91" },
+        ],
+        { "111": 0 },
+        { gateCheck: "CI gate", abandonedJobs: ["88"] },
+      );
+      assert.deepEqual(result, { pending: 0, rerunRunIds: [], refused: 0 });
+      assert.equal(calls.filter((c) => c[0] === "run" && c[1] === "rerun").length, 0);
     });
   });
 
@@ -2640,6 +2738,39 @@ process.stdout.write(JSON.stringify(payloads[num]));
     assert.match(briefFor("conflict"), rule);
     for (const trigger of ["ci", "review", "owner"] as const) {
       assert.doesNotMatch(briefFor(trigger), /brings in that applies/, trigger);
+    }
+  });
+
+  it("includes Linked Issue Context, Owner PR Comments, and CI_FIX_SECTION rerun_ci guidance only on ci fix briefs", () => {
+    const pr = {
+      number: 321,
+      title: "test(web): pin safe default dayRolloverHour in HTTP test harnesses",
+      body: "Closes #316",
+      url: "https://github.com/soodoh/openstudy/pull/321",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      headRefName: "t3/issue-316",
+      headRefOid: "b".repeat(40),
+      baseRefName: "release",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-25T00:00:00Z",
+      labels: [],
+    };
+    const policy = getRepoPolicy("openstudy")!;
+    const context = {
+      linkedIssueContext: "#### #316: Pin default dayRolloverHour\nOnly touch HTTP test harnesses.",
+      ownerPrComments: "- @soodoh (2026-12-25): Keep this PR test-only.",
+    };
+    const ciBrief = buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", context);
+    assert.match(ciBrief, /#### Linked Issue Context\n#### #316: Pin default dayRolloverHour/);
+    assert.match(ciBrief, /#### Owner PR Comments\n- @soodoh \(2026-12-25\): Keep this PR test-only\./);
+    assert.match(ciBrief, /`git diff origin\/release\.\.\.HEAD`/);
+    assert.match(ciBrief, /`newIssues`[\s\S]*`followUps`/);
+    assert.match(ciBrief, /`outcome: "rerun_ci"`[\s\S]*`summary`/);
+    assert.doesNotMatch(buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { ...context, allowRerunCi: false }), /rerun_ci/);
+    for (const trigger of ["review", "conflict", "owner"] as const) {
+      assert.doesNotMatch(buildFixBrief(policy, pr, trigger, "details", context), /rerun_ci/, trigger);
     }
   });
 
@@ -5249,8 +5380,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 27);
-      assert.equal(mod.default.length, 27);
+      assert.equal(registered.length, 28);
+      assert.equal(mod.default.length, 28);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -5276,6 +5407,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -5285,9 +5417,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 27);
+      assert.equal(keys.size, 28);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -7502,12 +7634,17 @@ if (args[0] === "run" && args[1] === "rerun" && args.includes("--job")) {
 }
 
 if (args[0] === "run" && args[1] === "rerun") {
-  if (Object.values(state.prChecks || {}).flat().some((c) => c.bucket === "pending")) {
+  const runId = String(args[2]);
+  if (
+    Object.values(state.prChecks || {})
+      .flat()
+      .some((c) => c.bucket === "pending" && (!c.link || c.link.includes("/actions/runs/" + runId + "/")))
+  ) {
     save();
     process.stderr.write("cannot be rerun; This workflow is already running\\n");
     process.exit(1);
   }
-  state.rerunRuns = [...(state.rerunRuns || []), String(args[2])];
+  state.rerunRuns = [...(state.rerunRuns || []), runId];
   if (state.clearRefusalOnRerun) {
     delete state.mergeRefusals;
     for (const key of Object.keys(state.prChecks || {})) {
@@ -13547,6 +13684,507 @@ describe("t3 workflows PR review convergence and budgets", () => {
         [...journal.keys()].filter((key) => /owner-pr-comments|ledger/.test(key)),
         [],
       );
+    });
+  });
+
+  describe("CI fix context and flake reruns", () => {
+    const failedJob = (name: string, runId: number, jobId: number) => ({
+      name,
+      state: "FAILURE",
+      bucket: "fail",
+      link: `https://github.com/soodoh/openbudget/actions/runs/${runId}/job/${jobId}`,
+    });
+    const pendingJob = (name: string, runId: number, jobId: number) => ({
+      name,
+      state: "IN_PROGRESS",
+      bucket: "pending",
+      link: `https://github.com/soodoh/openbudget/actions/runs/${runId}/job/${jobId}`,
+    });
+
+    it("passes Linked Issue Context and Owner PR Comments to fix-ci (and omits them on version 14 replay)", async () => {
+      const driveContext = async (version?: 14) => {
+        const briefs: string[] = [];
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          {
+            ...emptyGh({}),
+            prChecks: { "650": [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)] },
+          },
+          {
+            onPrWait: () => ({ state: "open", checks: "failing", mergeability: "mergeable" }),
+            onAgentTry: (name, opts) => {
+              if (name.startsWith("fix-ci-")) briefs.push(String((opts as { brief: string }).brief));
+              return { outcome: "failed", reason: "stop after inspecting brief" };
+            },
+            onAsk: () => ({ _tag: "None" }),
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            prRepo(readGh, writeGh).publishPrHead();
+            const state = readGh();
+            state.prs!["650"]!.body = "Test-only harness fix.\n\nCloses #31";
+            state.issues["31"] = {
+              number: 31,
+              title: "Pin default dayRolloverHour",
+              body: "Keep changes strictly in HTTP test harnesses.",
+              url: "https://github.com/soodoh/openbudget/issues/31",
+              state: "OPEN",
+              author: "soodoh",
+              labels: [],
+              updatedAt: "2026-12-25T00:00:00Z",
+            };
+            state.comments.push({ issueNumber: 650, body: "Do not touch production UI files in this PR." });
+            writeGh(state);
+            await runWorkflow(
+              registerPrLifecycleWorkflow({}, version),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              "run-ci-ctx",
+              { journal },
+            );
+          },
+        );
+        return { brief: briefs[0] ?? "", journal };
+      };
+
+      const v15 = await driveContext();
+      assert.match(v15.brief, /#### Linked Issue Context\n#### #31: Pin default dayRolloverHour/);
+      assert.match(v15.brief, /#### Owner PR Comments[\s\S]*Do not touch production UI files in this PR\./);
+      assert.match(v15.brief, /`outcome: "rerun_ci"`/);
+      assert.ok(v15.journal.has("step.try:load-owner-pr-comments-ci-1"));
+
+      const v14 = await driveContext(14);
+      assert.doesNotMatch(v14.brief, /#### Linked Issue Context|#### Owner PR Comments|rerun_ci/);
+      assert.equal(v14.journal.has("step.try:load-owner-pr-comments-ci-1"), false);
+      assert.deepEqual(
+        [...v14.journal.keys()].filter((k) => /flake-rerun|auto-rerun/.test(k)),
+        [],
+      );
+    });
+
+    it("auto-reruns failed checks once after a clean base merge on a previously-passing PR and stops after 1 rerun per head SHA", async () => {
+      type AutoScenario = {
+        readonly clearOnRerun: boolean;
+        readonly extraPrCommit?: boolean;
+        readonly startPendingThenFail?: boolean;
+        readonly pendingSiblingOnce?: boolean;
+      };
+      const driveAutoRerun = async (scenario: AutoScenario) => {
+        const agents: string[] = [];
+        const sleeps: string[] = [];
+        let merged = false;
+        let reruns: string[] = [];
+        let flakeStore: unknown;
+        let mergedHead = "";
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), mergeRefusals: { "650": "Temporary merge refusal." } },
+          {
+            onPrWait: (readGh) => {
+              const checks = readGh().prChecks?.["650"] ?? [];
+              const failing = checks.some((c) => c.bucket === "fail" || c.bucket === "cancel");
+              return { state: "open", checks: failing ? "failing" : "passing", mergeability: "mergeable" };
+            },
+            onSleep: (name, readGh, writeGh) => {
+              sleeps.push(name);
+              if (scenario.startPendingThenFail && name.startsWith("checks-pending-sleep-")) {
+                setChecks(readGh, writeGh, [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)]);
+              } else if (scenario.pendingSiblingOnce && name.startsWith("rerun-failed-refused-sleep-")) {
+                setChecks(readGh, writeGh, [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)]);
+              }
+            },
+            onAgentTry: (name) => {
+              agents.push(name);
+              if (name.startsWith("review")) {
+                return {
+                  outcome: "done",
+                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              }
+              return { outcome: "failed", reason: "no fix in this test" };
+            },
+            onAsk: () => ({ _tag: "None" }),
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            const repo = prRepo(readGh, writeGh);
+            repo.publishPrHead();
+            const run = (id: string) =>
+              runWorkflow(registerPrLifecycleWorkflow({}), { repo: "soodoh/openbudget", prNumber: 650 }, id);
+            assert.equal((await run("run-1")).outcome, "stopped");
+            assert.deepEqual(agents, ["review-1"]);
+
+            repo.advanceMain("unrelated-base.txt");
+            mergedHead = repo.mergeIntoPr();
+            if (scenario.extraPrCommit) {
+              mergedHead = repo.pushToPr("extra-pr-change.txt");
+            }
+            const initialChecks = scenario.startPendingThenFail
+              ? [pendingJob("Unit", 77, 88), pendingJob("CI gate", 77, 91)]
+              : scenario.pendingSiblingOnce
+                ? [failedJob("Unit", 77, 88), pendingJob("E2E", 77, 89)]
+                : [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)];
+            writeGh({
+              ...readGh(),
+              mergeRefusals: {},
+              clearRefusalOnRerun: scenario.clearOnRerun,
+              rerunRuns: [],
+              prChecks: { "650": initialChecks },
+            });
+            agents.length = 0;
+            sleeps.length = 0;
+            await run("run-2");
+            merged = readGh().prs!["650"]!.state === "MERGED";
+            reruns = readGh().rerunRuns ?? [];
+            flakeStore = storeMap.get("pr-flake-reruns/openbudget/650");
+          },
+        );
+        return { agents, sleeps, merged, reruns, flakeStore, mergedHead };
+      };
+
+      // Clean base merge where rerun succeeds: merges without launching fix-ci or a second review.
+      const recovered = await driveAutoRerun({ clearOnRerun: true });
+      assert.deepEqual(recovered.reruns, ["77"]);
+      assert.deepEqual(recovered.agents, []);
+      assert.equal(recovered.merged, true);
+      assert.deepEqual(recovered.flakeStore, { headSha: recovered.mergedHead, reruns: 1 });
+
+      // Same when CI starts pending (reviewWhileChecksRun carries pass first) and fails while waiting.
+      const pendingThenFlaked = await driveAutoRerun({ clearOnRerun: true, startPendingThenFail: true });
+      assert.deepEqual(pendingThenFlaked.reruns, ["77"]);
+      assert.deepEqual(pendingThenFlaked.agents, []);
+      assert.equal(pendingThenFlaked.merged, true);
+
+      // Waits for an in-progress sibling job before retrying gh run rerun --failed.
+      const siblingPending = await driveAutoRerun({ clearOnRerun: true, pendingSiblingOnce: true });
+      assert.deepEqual(siblingPending.reruns, ["77"]);
+      assert.ok(siblingPending.sleeps.some((s) => s.startsWith("rerun-failed-refused-sleep-")), siblingPending.sleeps.join(","));
+      assert.deepEqual(siblingPending.agents, []);
+      assert.equal(siblingPending.merged, true);
+
+      // When the single auto-rerun still fails on the same head SHA, stops after 1 rerun and falls through to fix-ci.
+      const stillFailing = await driveAutoRerun({ clearOnRerun: false });
+      assert.deepEqual(stillFailing.reruns, ["77"]);
+      assert.ok(stillFailing.agents.some((a) => a.startsWith("fix-ci-")), stillFailing.agents.join(","));
+      assert.equal(stillFailing.merged, false);
+      assert.deepEqual(stillFailing.flakeStore, { headSha: stillFailing.mergedHead, reruns: 1 });
+
+      // Extra unreviewed PR commit after base merge does NOT qualify for auto-rerun.
+      const extraCommit = await driveAutoRerun({ clearOnRerun: true, extraPrCommit: true });
+      assert.deepEqual(extraCommit.reruns, []);
+      assert.ok(extraCommit.agents.some((a) => a.startsWith("fix-ci-")), extraCommit.agents.join(","));
+      assert.equal(extraCommit.merged, false);
+    });
+
+    it("handles fix-ci outcome rerun_ci by rerunning failed checks, saving followUps/newIssues and runNotes, and skipping guard/push", async () => {
+      const agents: string[] = [];
+      const sleeps: string[] = [];
+      const asks: string[] = [];
+      let headBefore = "";
+      let headAfter = "";
+      let reruns: string[] = [];
+      let merged = false;
+      let savedStore = new Map<string, unknown>();
+      let followUpComments: FakeGhState["comments"] = [];
+      let filedIssues: FakeGhIssueState[] = [];
+      const journal = new Map<string, unknown>();
+
+      await withFakeWorkflowHarness(
+        {
+          ...emptyGh({}),
+          clearRefusalOnRerun: true,
+          prChecks: { "650": [failedJob("Unit", 77, 88), pendingJob("E2E", 77, 89)] },
+        },
+        {
+          onPrWait: (readGh) => {
+            const checks = readGh().prChecks?.["650"] ?? [];
+            const failing = checks.some((c) => c.bucket === "fail" || c.bucket === "cancel");
+            return { state: "open", checks: failing ? "failing" : "passing", mergeability: "mergeable" };
+          },
+          onSleep: (name, readGh, writeGh) => {
+            sleeps.push(name);
+            if (name.startsWith("rerun-failed-refused-sleep-")) {
+              setChecks(readGh, writeGh, [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)]);
+            }
+          },
+          onAgentTry: (name) => {
+            agents.push(name);
+            if (name.startsWith("fix-ci-")) {
+              return {
+                outcome: "done",
+                value: {
+                  // A nonexistent branch proves checkPrePublishGuards and pushAndCreatePr are skipped.
+                  outcome: "rerun_ci",
+                  branch: "no-such-branch",
+                  headSha: headBefore,
+                  summary: "visual-runner.test.ts passed 5/5 locally; unrelated to this PR.",
+                  runNotes: "Hit pre-existing visual-runner.test.ts flake in CI run 77.",
+                  followUps: [{ issueNumber: 42, note: "Active-review test flaked again on CI run 77." }],
+                  newIssues: [
+                    {
+                      title: "visual-runner.test.ts flakes intermittently in CI",
+                      body: "Failed in CI job 88 while passing 5/5 locally.",
+                    },
+                  ],
+                },
+                thread: { threadId: "t-fix-ci-1" },
+              };
+            }
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name) => {
+            asks.push(name);
+            return { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          savedStore = storeMap;
+          prRepo(readGh, writeGh).publishPrHead();
+          const state = readGh();
+          headBefore = state.prs!["650"]!.headRefOid;
+          state.issues["42"] = {
+            number: 42,
+            title: "Active review flake",
+            body: "Track active-review test flake.",
+            url: "https://github.com/soodoh/openbudget/issues/42",
+            state: "OPEN",
+            author: "soodoh",
+            labels: [],
+            updatedAt: "2026-12-25T00:00:00Z",
+          };
+          writeGh(state);
+
+          const res = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-rerun-ci",
+            { journal },
+          );
+          assert.equal(res.outcome, "completed");
+          const after = readGh();
+          headAfter = after.prs!["650"]!.headRefOid;
+          reruns = after.rerunRuns ?? [];
+          merged = after.prs!["650"]!.state === "MERGED";
+          followUpComments = after.comments.filter((c) => c.issueNumber === 42);
+          filedIssues = Object.values(after.issues).filter((i) => i.title.includes("visual-runner.test.ts"));
+        },
+      );
+
+      assert.deepEqual(asks, []);
+      assert.deepEqual(reruns, ["77"]);
+      assert.ok(sleeps.some((s) => s.startsWith("rerun-failed-refused-sleep-ci-1-")), sleeps.join(","));
+      assert.equal(headAfter, headBefore);
+      assert.equal(merged, true);
+      assert.deepEqual(agents, ["fix-ci-1", "review-2"]);
+      assert.equal(journal.has("step:guard-ci-1"), false);
+      assert.equal(journal.has("step:push-ci-1"), false);
+      assert.deepEqual(savedStore.get("pr-flake-reruns/openbudget/650"), { headSha: headBefore, reruns: 1 });
+      assert.equal((savedStore.get("pr-fix-budget/openbudget/650") as { ciFixesUsed: number }).ciFixesUsed, 0);
+      const fixNotes = [...savedStore]
+        .filter(([k]) => k.startsWith("run-notes/"))
+        .map(([, v]) => v as { stage: string; outcome: string; notes: string })
+        .filter((n) => n.stage === "fix");
+      assert.deepEqual(
+        fixNotes.map((n) => [n.outcome, n.notes]),
+        [["ci-rerun", "Hit pre-existing visual-runner.test.ts flake in CI run 77."]],
+      );
+      assert.equal(followUpComments.length, 1);
+      assert.match(followUpComments[0]!.body, /Active-review test flaked again on CI run 77\./);
+      assert.equal(filedIssues.length, 1);
+      assert.match(filedIssues[0]!.body, /Failed in CI job 88/);
+    });
+
+    it("rejects a second rerun_ci on the same head SHA and escalates instead of looping or rerunning again", async () => {
+      const agents: string[] = [];
+      const briefs: string[] = [];
+      const asks: Array<{ name: string; title: string }> = [];
+      let reruns: string[] = [];
+      let savedStore = new Map<string, unknown>();
+
+      await withFakeWorkflowHarness(
+        {
+          ...emptyGh({}),
+          clearRefusalOnRerun: false,
+          prChecks: { "650": [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)] },
+        },
+        {
+          onPrWait: () => ({ state: "open", checks: "failing", mergeability: "mergeable" }),
+          onAgentTry: (name, opts) => {
+            agents.push(name);
+            briefs.push(String((opts as { brief: string }).brief));
+            return {
+              outcome: "done",
+              value: {
+                outcome: "rerun_ci",
+                branch: "no-such-branch",
+                headSha: "a".repeat(40),
+                summary: "Still claims it is a flake.",
+                runNotes: `claimed flake on ${name}`,
+              },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name, _readGh, _writeGh, askOpts) => {
+            asks.push({ name, title: String((askOpts as { title: string }).title) });
+            return { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          savedStore = storeMap;
+          prRepo(readGh, writeGh).publishPrHead();
+          const res = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-rerun-cap",
+          );
+          assert.equal(res.outcome, "stopped");
+          reruns = readGh().rerunRuns ?? [];
+        },
+      );
+
+      assert.deepEqual(agents, ["fix-ci-1", "fix-ci-2"]);
+      assert.deepEqual(reruns, ["77"]);
+      assert.deepEqual(asks.map((a) => a.name), ["escalate-fix-ci-2"]);
+      assert.match(asks[0]!.title, /rerun_ci/i);
+      assert.match(briefs[1]!, /already rerun once on this head SHA/i);
+      const fixNotes = [...savedStore]
+        .filter(([k]) => k.startsWith("run-notes/"))
+        .map(([, v]) => v as { stage: string; outcome: string })
+        .filter((n) => n.stage === "fix");
+      assert.deepEqual(
+        fixNotes.map((n) => n.outcome),
+        ["ci-rerun", "fix-ci-2-rerun-ci-rejected"],
+      );
+    });
+
+    it("rejects rerun_ci from non-CI fix stages and escalates without rerunning checks", async () => {
+      const run = await driveConflictingPr({
+        onFix: () => ({
+          outcome: "done",
+          value: {
+            outcome: "rerun_ci",
+            branch: "no-such-branch",
+            headSha: "a".repeat(40),
+            summary: "Misrouted rerun request.",
+            runNotes: "bad outcome on conflict fix",
+          },
+          thread: { threadId: "t-conflict" },
+        }),
+      });
+      assert.deepEqual(run.asks.map((a) => a.name), ["escalate-fix-conflict-1"]);
+      assert.match(run.asks[0]!.title, /rerun_ci/i);
+    });
+
+    it("escalates when fix-ci requests rerun_ci but no Actions run can be rerun", async () => {
+      const asks: string[] = [];
+      let reruns: string[] = [];
+      await withFakeWorkflowHarness(
+        {
+          ...emptyGh({}),
+          // No Actions link: rerunFailedChecks cannot rerun an external status check.
+          prChecks: { "650": [{ name: "External check", state: "FAILURE", bucket: "fail" }] },
+        },
+        {
+          onPrWait: () => ({ state: "open", checks: "failing", mergeability: "mergeable" }),
+          onAgentTry: () => ({
+            outcome: "done",
+            value: {
+              outcome: "rerun_ci",
+              branch: "no-such-branch",
+              headSha: "a".repeat(40),
+              summary: "External check flaked.",
+              runNotes: "external flake",
+            },
+            thread: { threadId: "t-fix-ci-1" },
+          }),
+          onAsk: (name) => {
+            asks.push(name);
+            return { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          const res = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-unrerunnable",
+          );
+          assert.equal(res.outcome, "stopped");
+          reruns = readGh().rerunRuns ?? [];
+        },
+      );
+      assert.deepEqual(reruns, []);
+      assert.deepEqual(asks, ["escalate-ci-rerun-1"]);
+    });
+
+    it("retries a refused second workflow run after its sibling finishes without spending a second head rerun", async () => {
+      const sleeps: string[] = [];
+      let reruns: string[] = [];
+      let flakeStore: unknown;
+      let headSha = "";
+      await withFakeWorkflowHarness(
+        {
+          ...emptyGh({}),
+          // Run 77 is finished & failed; Run 88 has a failed job and a pending sibling job.
+          prChecks: {
+            "650": [failedJob("Unit", 77, 1), failedJob("E2E", 88, 2), pendingJob("E2E-shard-2", 88, 3)],
+          },
+        },
+        {
+          onPrWait: (readGh) => {
+            const checks = readGh().prChecks?.["650"] ?? [];
+            const failing = checks.some((c) => c.bucket === "fail" || c.bucket === "cancel");
+            return { state: "open", checks: failing ? "failing" : "passing", mergeability: "mergeable" };
+          },
+          onSleep: (name, readGh, writeGh) => {
+            sleeps.push(name);
+            if (name.startsWith("rerun-failed-refused-sleep-")) {
+              // Run 88's sibling finished; Run 77 already finished failing again fast to verify excludeRunIds.
+              setChecks(readGh, writeGh, [failedJob("Unit", 77, 1), failedJob("E2E", 88, 2)]);
+              const state = readGh();
+              state.clearRefusalOnRerun = true;
+              writeGh(state);
+            }
+          },
+          onAgentTry: (name) => {
+            if (name.startsWith("fix-ci-")) {
+              return {
+                outcome: "done",
+                value: {
+                  outcome: "rerun_ci",
+                  branch: "no-such-branch",
+                  headSha,
+                  summary: "Both workflow runs hit pre-existing flakes.",
+                  runNotes: "two runs flaked",
+                },
+                thread: { threadId: "t-fix-ci-1" },
+              };
+            }
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          headSha = readGh().prs!["650"]!.headRefOid;
+          const res = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-multi-wf",
+          );
+          assert.equal(res.outcome, "completed");
+          reruns = readGh().rerunRuns ?? [];
+          flakeStore = storeMap.get("pr-flake-reruns/openbudget/650");
+        },
+      );
+      assert.ok(sleeps.some((s) => s.startsWith("rerun-failed-refused-sleep-")), sleeps.join(","));
+      assert.deepEqual(reruns, ["77", "88"]);
+      assert.deepEqual(flakeStore, { headSha, reruns: 1 });
     });
   });
 
