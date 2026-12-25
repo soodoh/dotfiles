@@ -11346,17 +11346,162 @@ describe("t3 workflows PR review convergence and budgets", () => {
     const dir = "/wt/base-rubric";
     // Without materialized copies the script's presence is only known at review time.
     for (const section of [history({ dir, files: ["scripts/review-diff.sh"] }), history()]) {
+      assert.match(section, /`git rev-list --first-parent --merges a{12}\.\.HEAD`/);
+      assert.match(section, /`git diff a{12} HEAD`/);
+      assert.match(section, /`git log -p --reverse --first-parent --remerge-diff --format= a{12}\.\.HEAD`/);
       assert.match(section, /`EXCLUDED`/);
-      assert.match(section, /`git diff [^`]*-- \. ':\(exclude\)<path>'`/);
-      assert.match(section, /`git show --remerge-diff [^`]*<merge-sha> -- \. ':\(exclude\)<path>'`/);
+      assert.match(section, /`git diff a{12} HEAD -- \. ':\(exclude\)<path>'`/);
+      assert.match(
+        section,
+        /`git log -p --reverse --first-parent --remerge-diff --format= a{12}\.\.HEAD -- \. ':\(exclude\)<path>'`/,
+      );
       assert.match(section, /`git diff --stat=200 a{12} HEAD -- '<path>'`/);
-      assert.match(section, /`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'`/);
-      assert.match(section, /`REVIEW_DIR\/interdiff-excluded\.txt` for the sub-agents/);
+      assert.match(
+        section,
+        /`git log --reverse --first-parent --remerge-diff --stat=200 --format= a{12}\.\.HEAD -- '<path>'`/,
+      );
+      assert.match(section, /`REVIEW_DIR\/interdiff-excluded\.txt`/);
       assert.match(section, /that list is empty/);
+      assert.doesNotMatch(section, /git show --remerge-diff|git log --first-parent --no-merges/);
     }
     const noScript = history({ dir, files: [] });
-    assert.match(noScript, /git show --remerge-diff --format= <merge-sha>/);
-    assert.doesNotMatch(noScript, /EXCLUDED|:\(exclude\)|interdiff-excluded/);
+    assert.match(noScript, /`git rev-list --first-parent --merges a{12}\.\.HEAD`/);
+    assert.match(noScript, /`git diff a{12} HEAD`/);
+    assert.match(noScript, /`git log -p --reverse --first-parent --remerge-diff --format= a{12}\.\.HEAD`/);
+    assert.doesNotMatch(
+      noScript,
+      /EXCLUDED|:\(exclude\)|interdiff-excluded|git show --remerge-diff|git log --first-parent --no-merges/,
+    );
+  });
+
+  it("isolates PR-only merge and fix changes with --first-parent --remerge-diff in a real git repo", () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "t3-remerge-interdiff-"));
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
+        { cwd: repo, encoding: "utf8" },
+      );
+    const write = (rel: string, content: string) => fs.writeFileSync(path.join(repo, rel), content);
+    const commit = (msg: string, ...files: string[]) => {
+      git("add", ...files);
+      git("commit", "-q", "-m", msg);
+      return git("rev-parse", "--short=12", "HEAD").trim();
+    };
+    const remergePatch = (prev: string, excluded = false) =>
+      git(
+        "log",
+        "-p",
+        "--reverse",
+        "--first-parent",
+        "--remerge-diff",
+        "--format=",
+        `${prev}..HEAD`,
+        ...(excluded ? ["--", ".", ":(exclude)gen.txt"] : []),
+      );
+    const remergeExcludedStat = (prev: string) =>
+      git(
+        "log",
+        "--reverse",
+        "--first-parent",
+        "--remerge-diff",
+        "--stat=200",
+        "--format=",
+        `${prev}..HEAD`,
+        "--",
+        "gen.txt",
+      );
+    try {
+      git("init", "-q", "-b", "main");
+      write("base.txt", "base-v1\n");
+      write("shared.txt", "shared-v1\n");
+      write("pr.txt", "pr-v1\n");
+      write("gen.txt", "gen-v1\n");
+      commit("init", "base.txt", "shared.txt", "pr.txt", "gen.txt");
+
+      // Advance main with a nested merge commit touching unrelated files and gen.txt.
+      git("checkout", "-q", "-b", "other-pr");
+      write("base.txt", "base-from-other-pr\n");
+      write("gen.txt", "gen-from-other-pr\n");
+      commit("other pr", "base.txt", "gen.txt");
+      git("checkout", "-q", "main");
+      git("merge", "-q", "--no-ff", "other-pr", "-m", "merge other pr");
+      const mainMergeSha = git("rev-parse", "HEAD").trim();
+
+      // Start the PR from the initial commit.
+      git("checkout", "-q", "-b", "pr", "HEAD~1");
+      write("pr.txt", "pr-v2\n");
+      const prev = commit("pr initial", "pr.txt");
+
+      // No merges since prev: rev-list returns empty even after a fix commit.
+      write("pr.txt", "pr-v2-fix\n");
+      commit("fix before merge", "pr.txt");
+      assert.equal(git("rev-list", "--first-parent", "--merges", `${prev}..HEAD`).trim(), "");
+
+      // Clean merge-only round from prev-before-merge: omits base changes completely.
+      git("reset", "-q", "--hard", prev);
+      git("merge", "-q", "--no-ff", "main", "-m", "merge main cleanly");
+      const cleanMergeSha = git("rev-parse", "HEAD").trim();
+      assert.deepEqual(
+        git("rev-list", "--first-parent", "--merges", `${prev}..HEAD`).trim().split("\n"),
+        [cleanMergeSha],
+      );
+      assert.ok(!git("rev-list", "--first-parent", "--merges", `${prev}..HEAD`).includes(mainMergeSha));
+      assert.equal(remergePatch(prev), "");
+      assert.equal(remergePatch(prev, true), "");
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // Clean merge + fix commit: only the PR fix appears; base.txt and base-only gen.txt are omitted.
+      write("pr.txt", "pr-v3-after-merge\n");
+      commit("fix after clean merge", "pr.txt");
+      const cleanPlusFix = remergePatch(prev, true);
+      assert.match(cleanPlusFix, /pr-v3-after-merge/);
+      assert.doesNotMatch(cleanPlusFix, /base-from-other-pr|gen-from-other-pr/);
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // Conflicted merge (shared.txt and gen.txt) + follow-up fix commit.
+      git("checkout", "-q", "main");
+      write("shared.txt", "shared-from-main\n");
+      write("gen.txt", "gen-from-main\n");
+      commit("main conflict changes", "shared.txt", "gen.txt");
+
+      git("checkout", "-q", "pr");
+      git("reset", "-q", "--hard", prev);
+      write("shared.txt", "shared-from-pr\n");
+      write("gen.txt", "gen-from-pr\n");
+      const prevConflict = commit("pr conflict side", "shared.txt", "gen.txt");
+
+      const mergeResult = spawnSync(
+        "git",
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "merge", "--no-ff", "main"],
+        { cwd: repo, encoding: "utf8" },
+      );
+      assert.equal(mergeResult.status, 1);
+      write("shared.txt", "shared-resolved\n");
+      write("gen.txt", "gen-resolved\n");
+      git("add", "shared.txt", "gen.txt");
+      git("commit", "-q", "--no-edit");
+
+      write("pr.txt", "pr-v4-after-conflict\n");
+      commit("fix after conflict", "pr.txt");
+
+      const unfiltered = remergePatch(prevConflict);
+      assert.match(unfiltered, /shared-resolved/);
+      assert.match(unfiltered, /gen-resolved/);
+      assert.match(unfiltered, /pr-v4-after-conflict/);
+      assert.doesNotMatch(unfiltered, /base-from-other-pr/);
+
+      const filtered = remergePatch(prevConflict, true);
+      assert.match(filtered, /shared-resolved/);
+      assert.match(filtered, /pr-v4-after-conflict/);
+      assert.doesNotMatch(filtered, /base-from-other-pr|gen-resolved|gen-from-main/);
+
+      const excludedStat = remergeExcludedStat(prevConflict);
+      assert.match(excludedStat, /gen\.txt/);
+      assert.doesNotMatch(excludedStat, /base\.txt|shared\.txt|pr\.txt/);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   const prFixture = (number: number, headRefOid: string): FakeGhPrState => ({
