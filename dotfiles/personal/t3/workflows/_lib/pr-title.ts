@@ -1,6 +1,6 @@
 import type { RepoPolicy } from "./config.ts";
 import { runCommand, runGit } from "./exec.ts";
-import { buildBunPathEnv } from "./worktree.ts";
+import { buildBunPathEnv, readPinnedBunVersion } from "./worktree.ts";
 
 const COMMITLINT_ARGS = ["--bun", "commitlint"];
 export const PR_TITLE_LINT_COMMAND = `printf '%s\\n' "$title" | bunx ${COMMITLINT_ARGS.join(" ")}`;
@@ -48,11 +48,12 @@ export function resolvePrTitle(
       );
     }
 
+    const bunEnv = buildBunPathEnv({}, readPinnedBunVersion(worktreePath));
     const lint = (title: string) =>
       Effect.gen(function* () {
         const res = yield* runCommand("bunx", COMMITLINT_ARGS, {
           cwd: worktreePath,
-          env: buildBunPathEnv(),
+          env: bunEnv,
           input: `${title}\n`,
           allowFailure: true,
         });
