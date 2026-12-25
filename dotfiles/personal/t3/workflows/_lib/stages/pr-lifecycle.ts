@@ -1109,6 +1109,23 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           for (let again = 1; ; again++) {
             const fix = yield* withCodingSlot(policy.id, runFixAgent(attemptInput));
             if (fix.outcome === "done" && fix.value.outcome === "fixed") return fix;
+            if (fix.outcome === "done") {
+              // Recorded before checking PR state or asking, so every needs_info attempt reaches retro
+              // even on stop, close, or a pre-v9 run. A replayed run without this step writes it once.
+              yield* step(
+                `note-${attemptInput.name}-needs-info`,
+                { returns: Schema.Void },
+                recordRunNote(policy.id, {
+                  runId: run.id,
+                  repo: policy.repo,
+                  stage: "fix",
+                  targetRef: `PR #${pr.number}`,
+                  outcome: `${attemptInput.name}-needs-info`,
+                  notes: fix.value.runNotes || fix.value.summary.slice(0, 400),
+                  fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
+                }),
+              );
+            }
             const question = fix.outcome === "done" ? fix.value.question || fix.value.summary : "";
             const next = yield* askInsteadOfStopping(`escalate-${attemptInput.name}`, problem, {
               detail: fix.outcome === "done" ? question : fix.reason,

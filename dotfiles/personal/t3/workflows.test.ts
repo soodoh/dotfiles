@@ -12409,6 +12409,192 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(notes.map((n) => [n.outcome, n.notes]), [["conflict-fix-1", "Merged."]]);
     });
 
+    const fixNotesOf = (saved: Map<string, unknown>) =>
+      [...saved]
+        .filter(([key]) => key.startsWith("run-notes/"))
+        .map(([, value]) => value as { stage: string; targetRef: string; outcome: string; notes: string; fixRounds: number })
+        .filter((note) => note.stage === "fix")
+        .map(({ outcome, targetRef, notes, fixRounds }) => ({ outcome, targetRef, notes, fixRounds }));
+
+    const needsInfo = (runNotes: string, summary = "Unsure.", question = "Keep A or B?") => ({
+      outcome: "done",
+      value: { outcome: "needs_info", branch: "", headSha: "", summary, question, runNotes },
+      thread: { threadId: "t-fix" },
+    });
+
+    it("keeps the Run Note of a needs_info fix attempt when the owner holds", async () => {
+      let saved = new Map<string, unknown>();
+      const run = await drive({
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: () => needsInfo("git merge hung once."),
+      });
+      assert.equal(run.asks.length, 1);
+      assert.equal(run.outcome, "conflict resolution failed on round 1");
+      assert.deepEqual(fixNotesOf(saved), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: "git merge hung once.", fixRounds: 1 },
+      ]);
+    });
+
+    it("keeps the Run Note of a needs_info fix attempt when the owner retries and the PR merges", async () => {
+      let saved = new Map<string, unknown>();
+      const run = await drive({
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: () => needsInfo("needed manual rebase."),
+        answer: (_name, state) => {
+          state.prs!["650"]!.mergeable = "MERGEABLE";
+          return { choice: "retry" };
+        },
+      });
+      assert.equal(run.outcome, "completed");
+      assert.deepEqual(fixNotesOf(saved), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: "needed manual rebase.", fixRounds: 1 },
+      ]);
+    });
+
+    it("records a separate Run Note for each needs_info attempt and the final fix, with unique journal names", async () => {
+      const journal = new Map<string, unknown>();
+      let saved = new Map<string, unknown>();
+      const replies = [
+        needsInfo("first friction"),
+        needsInfo("second friction"),
+        {
+          outcome: "done",
+          value: { outcome: "fixed", branch: "no-such-branch", headSha: "f".repeat(40), summary: "Merged.", runNotes: "third note" },
+          thread: { threadId: "t-fix" },
+        },
+      ];
+      await drive({
+        journal,
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: () => replies.shift()!,
+        answer: (name) =>
+          name === "escalate-fix-conflict-1" || name === "escalate-fix-conflict-1-again-1"
+            ? { choice: "grant_round" }
+            : undefined,
+      });
+      assert.deepEqual(fixNotesOf(saved), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: "first friction", fixRounds: 1 },
+        { outcome: "fix-conflict-1-again-1-needs-info", targetRef: "PR #650", notes: "second friction", fixRounds: 1 },
+        { outcome: "conflict-fix-1", targetRef: "PR #650", notes: "third note", fixRounds: 1 },
+      ]);
+      const bareNames = [...journal.keys()].map((key) => key.replace(/^(?:step(?:\.try)?|agent|ask):/, ""));
+      const duplicates = bareNames.filter((name, index) => bareNames.indexOf(name) !== index);
+      assert.deepEqual(duplicates, []);
+    });
+
+    it("keeps the Run Note of a needs_info attempt when the PR closed while the agent worked", async () => {
+      let saved = new Map<string, unknown>();
+      const run = await drive({
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: (_name, state) => {
+          state.prs!["650"]!.state = "CLOSED";
+          return needsInfo("closed mid-flight.");
+        },
+      });
+      assert.deepEqual(run.asks, []);
+      assert.deepEqual(fixNotesOf(saved), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: "closed mid-flight.", fixRounds: 1 },
+      ]);
+    });
+
+    it("keeps the Run Note of a needs_info attempt on a version 8 run without asking", async () => {
+      let saved = new Map<string, unknown>();
+      const run = await drive({
+        version: 8,
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: () => needsInfo("v8 friction."),
+      });
+      assert.deepEqual(run.asks, []);
+      assert.equal(run.outcome, "conflict resolution failed on round 1");
+      assert.deepEqual(fixNotesOf(saved), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: "v8 friction.", fixRounds: 1 },
+      ]);
+    });
+
+    it("falls back to the first 400 characters of summary when a needs_info attempt has empty runNotes", async () => {
+      let saved = new Map<string, unknown>();
+      const longSummary = "x".repeat(450);
+      await drive({
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: () => needsInfo("", longSummary),
+      });
+      assert.deepEqual(fixNotesOf(saved), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: longSummary.slice(0, 400), fixRounds: 1 },
+      ]);
+    });
+
+    it("replays a needs_info journal missing the note step by writing the note once without rerunning agents or asks", async () => {
+      const journal = new Map<string, unknown>();
+      await drive({
+        journal,
+        onFix: () => needsInfo("replayed friction."),
+      });
+      assert.ok(journal.has("step:note-fix-conflict-1-needs-info"), [...journal.keys()].join(", "));
+      assert.ok(journal.has("agent:fix-conflict-1"));
+      assert.ok(journal.has("ask:escalate-fix-conflict-1"));
+      journal.delete("step:note-fix-conflict-1-needs-info");
+
+      let firstReplayStore = new Map<string, unknown>();
+      const firstReplay = await drive({
+        journal,
+        arrange: (_state, storeMap) => {
+          firstReplayStore = storeMap;
+        },
+        onFix: () => {
+          throw new Error("replay must not start an agent");
+        },
+        answer: () => {
+          throw new Error("replay must not open an ask");
+        },
+      });
+      assert.deepEqual(firstReplay.fixes, []);
+      assert.deepEqual(firstReplay.asks, []);
+      assert.deepEqual(fixNotesOf(firstReplayStore), [
+        { outcome: "fix-conflict-1-needs-info", targetRef: "PR #650", notes: "replayed friction.", fixRounds: 1 },
+      ]);
+      assert.ok(journal.has("step:note-fix-conflict-1-needs-info"));
+
+      let secondReplayStore = new Map<string, unknown>();
+      const secondReplay = await drive({
+        journal,
+        arrange: (_state, storeMap) => {
+          secondReplayStore = storeMap;
+        },
+        onFix: () => {
+          throw new Error("second replay must not start an agent");
+        },
+        answer: () => {
+          throw new Error("second replay must not open an ask");
+        },
+      });
+      assert.deepEqual(secondReplay.fixes, []);
+      assert.deepEqual(secondReplay.asks, []);
+      assert.deepEqual(fixNotesOf(secondReplayStore), []);
+    });
+
+    it("records no fix Run Note when a fix attempt fails without a result", async () => {
+      let saved = new Map<string, unknown>();
+      await drive({
+        arrange: (_state, storeMap) => {
+          saved = storeMap;
+        },
+        onFix: gaveUp,
+      });
+      assert.deepEqual(fixNotesOf(saved), []);
+    });
+
     it("asks when the pre-publish guard refuses a fix", async () => {
       const run = await drive({
         onFix: refusedByGuard,
@@ -15100,6 +15286,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       readonly body?: string;
       readonly prBody?: string;
       readonly runNotes?: string;
+      readonly needsInfoRunNotes?: string;
       readonly author?: string;
       readonly failEdit?: boolean;
       readonly duringReview?: (pr: FakeGhPrState) => void;
@@ -15107,6 +15294,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
     }) => {
       const { trigger } = input;
       let fixed = false;
+      let askedInfo = false;
       let reviews = 0;
       let fixBrief = "";
       let reviewBrief = "";
@@ -15131,9 +15319,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
           onAsk: (name) => ({
             _tag: "Some",
             value:
-              name.startsWith("approve-merge-") && trigger === "owner" && !fixed
-                ? { choice: "fix", reason: "Handle signs." }
-                : { choice: "merge" },
+              name.startsWith("escalate-fix-")
+                ? { choice: "grant_round" }
+                : name.startsWith("approve-merge-") && trigger === "owner" && !fixed
+                  ? { choice: "fix", reason: "Handle signs." }
+                  : { choice: "merge" },
           }),
           onAgentTry: (name, agentOpts, readGh, writeGh) => {
             const thread = { threadId: `t-${name}` };
@@ -15156,6 +15346,21 @@ describe("t3 workflows PR review convergence and budgets", () => {
                     }
                   : { verdict: first && trigger === "owner" ? "human" : "pass", summary: "s", findings: [], runNotes: "" };
               return { outcome: "done", value, thread };
+            }
+            if (input.needsInfoRunNotes !== undefined && !askedInfo) {
+              askedInfo = true;
+              return {
+                outcome: "done",
+                value: {
+                  outcome: "needs_info",
+                  branch: "",
+                  headSha: "",
+                  summary: "Need clarification.",
+                  question: "Keep the sign?",
+                  runNotes: input.needsInfoRunNotes,
+                },
+                thread,
+              };
             }
             fixBrief = String(agentOpts.brief);
             fixed = true;
@@ -15240,6 +15445,29 @@ describe("t3 workflows PR review convergence and budgets", () => {
         const run = await runFixRound({ trigger, runNotes: "exec.test.ts timed out once." });
         assert.deepEqual(run.fixNotes, [
           { outcome: `${trigger}-fix-1`, targetRef: "PR #650", notes: "exec.test.ts timed out once.", fixRounds },
+        ]);
+      });
+
+      it(`records a ${trigger} needs_info attempt's run notes alongside the finished fix`, async () => {
+        const run = await runFixRound({
+          trigger,
+          needsInfoRunNotes: `${trigger} attempt blocked once.`,
+          runNotes: `${trigger} fix succeeded.`,
+        });
+        assert.equal(run.merged, true);
+        assert.deepEqual(run.fixNotes, [
+          {
+            outcome: `fix-${trigger}-1-needs-info`,
+            targetRef: "PR #650",
+            notes: `${trigger} attempt blocked once.`,
+            fixRounds,
+          },
+          {
+            outcome: `${trigger}-fix-1`,
+            targetRef: "PR #650",
+            notes: `${trigger} fix succeeded.`,
+            fixRounds,
+          },
         ]);
       });
     }
