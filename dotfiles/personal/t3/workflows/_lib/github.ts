@@ -2115,6 +2115,56 @@ function takeTailWithinBudget(
   return lastLine.length > maxChars ? lastLine.slice(lastLine.length - maxChars) : lastLine;
 }
 
+interface DiagnosticBlock {
+  readonly lines: ReadonlyArray<string>;
+  readonly chars: number;
+  readonly endIdx: number;
+  readonly stoppedByBudget: boolean;
+}
+
+function collectDiagnosticBlock(
+  lines: ReadonlyArray<string>,
+  start: number,
+  scanEndIdx: number,
+  lineLimit: number,
+  charLimit: number,
+  breakBeforeLaterHeader: boolean,
+): DiagnosticBlock {
+  const blockLines: string[] = [];
+  let blockChars = 0;
+  let i = start;
+  let stoppedByBudget = false;
+  for (; i < scanEndIdx; i++) {
+    const line = lines[i] ?? "";
+    if (i > start && NON_FAILURE_TEST_LINE.test(line)) break;
+    if (blockLines.length >= lineLimit) {
+      stoppedByBudget = true;
+      break;
+    }
+    if (
+      breakBeforeLaterHeader &&
+      i > start &&
+      isDiagnosticLine(line) &&
+      blockLines.length >= lineLimit - 3
+    ) {
+      break;
+    }
+    const added = line.length + (blockLines.length > 0 ? 1 : 0);
+    if (blockChars + added > charLimit) {
+      stoppedByBudget = true;
+      if (blockLines.length === 0) {
+        blockLines.push(line.slice(0, charLimit));
+        blockChars = blockLines[0]?.length ?? 0;
+        i++;
+      }
+      break;
+    }
+    blockLines.push(line);
+    blockChars += added;
+  }
+  return { lines: blockLines, chars: blockChars, endIdx: i, stoppedByBudget };
+}
+
 export function extractFailedJobLogExcerpt(
   rawLog: string,
   maxLines = 35,
@@ -2196,47 +2246,62 @@ export function extractFailedJobLogExcerpt(
     const remainingLines = diagMaxLines - usedDiagLines - sepLines;
     if (remainingChars <= 0 || remainingLines <= 0) break;
 
-    const hasLaterSeparateMatch = matchIndices.some((idx) => idx >= start + remainingLines);
-    const reserveForNext = hasLaterSeparateMatch && blocks.length < maxBlocks - 1;
-    const blockCharLimit = reserveForNext
-      ? Math.max(1, Math.floor(remainingChars / 2))
-      : remainingChars;
-    const blockLineLimit = reserveForNext
-      ? Math.max(1, Math.min(remainingLines, Math.max(6, Math.floor(remainingLines / 2))))
-      : remainingLines;
+    const fullBlock = collectDiagnosticBlock(
+      cleanedLines,
+      start,
+      endIdx - 1,
+      remainingLines,
+      remainingChars,
+      false,
+    );
 
-    const blockLines: string[] = [];
-    let blockChars = 0;
-    let i = start;
-    for (; i < endIdx - 1 && blockLines.length < blockLineLimit; i++) {
-      const line = cleanedLines[i] ?? "";
-      if (i > start && NON_FAILURE_TEST_LINE.test(line)) break;
-      if (
-        reserveForNext &&
-        i > start &&
-        isDiagnosticLine(line) &&
-        blockLines.length >= blockLineLimit - 3
-      ) {
-        break;
-      }
-      const added = line.length + (blockLines.length > 0 ? 1 : 0);
-      if (blockChars + added > blockCharLimit) {
-        if (blockLines.length === 0) {
-          blockLines.push(line.slice(0, blockCharLimit));
-          blockChars = blockLines[0]?.length ?? 0;
-          i++;
-        }
-        break;
-      }
-      blockLines.push(line);
-      blockChars += added;
+    let chosenBlock = fullBlock;
+    if (
+      blocks.length < maxBlocks - 1 &&
+      remainingLines >= 3 &&
+      remainingChars > separator.length + 1
+    ) {
+      const reservedCharLimit = Math.max(
+        1,
+        Math.min(remainingChars - separator.length - 1, Math.floor(remainingChars / 2)),
+      );
+      const reservedLineLimit = Math.max(
+        1,
+        Math.min(remainingLines - 2, Math.max(6, Math.floor(remainingLines / 2))),
+      );
+      const reservedBlock = collectDiagnosticBlock(
+        cleanedLines,
+        start,
+        endIdx - 1,
+        reservedLineLimit,
+        reservedCharLimit,
+        true,
+      );
+      const tailStartAfterFull = findTailStartWithinBudget(
+        cleanedLines,
+        endIdx,
+        maxLines - (usedDiagLines + sepLines + fullBlock.lines.length) - 1,
+        maxChars - (usedDiagChars + sepChars + fullBlock.chars) - separator.length,
+      );
+      const hasLaterSeparateMatch = matchIndices.some(
+        (idx) =>
+          idx > start &&
+          idx < tailStartAfterFull &&
+          (idx >= fullBlock.endIdx ||
+            (fullBlock.stoppedByBudget &&
+              fullBlock.endIdx - idx <= 3 &&
+              (reservedBlock.endIdx < idx ||
+                (reservedBlock.endIdx === start + 1 &&
+                  reservedBlock.chars < (cleanedLines[start]?.length ?? 0))))),
+      );
+      if (hasLaterSeparateMatch) chosenBlock = reservedBlock;
     }
 
-    if (blockLines.length === 0) continue;
-    blocks.push(blockLines.join("\n"));
-    usedDiagLines += sepLines + blockLines.length;
-    usedDiagChars += sepChars + blockChars;
-    cursor = i;
+    if (chosenBlock.lines.length === 0) continue;
+    blocks.push(chosenBlock.lines.join("\n"));
+    usedDiagLines += sepLines + chosenBlock.lines.length;
+    usedDiagChars += sepChars + chosenBlock.chars;
+    cursor = chosenBlock.endIdx;
   }
 
   const diagText = blocks.join(separator);

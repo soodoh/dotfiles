@@ -1337,7 +1337,7 @@ describe("t3 workflows config & guardrails", () => {
     assert.match(deadZoneExcerpt, /dead zone assertion detail/);
   });
 
-  it("does not halve the first diagnostic block for a nearby match absorbed inside it", () => {
+  it("does not halve the first diagnostic block for absorbed matches or post-Summary tail FAIL lines", () => {
     const rawLog = [
       "        FAIL [   0.193s] ( 1/520) suite::long_assertion",
       "  stderr ───",
@@ -1345,6 +1345,7 @@ describe("t3 workflows config & guardrails", () => {
       ...Array.from({ length: 10 }, (_, i) => `    assertion detail line ${i}`),
       ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 2}/520) suite::ok_${i}`),
       "     Summary [  10.000s] 520 tests run: 519 passed, 1 failed",
+      "        FAIL [   0.193s] ( 1/520) suite::long_assertion",
       "##[error]Process completed with exit code 100.",
     ].join("\n");
 
@@ -1352,6 +1353,123 @@ describe("t3 workflows config & guardrails", () => {
     assert.ok(excerpt.length <= 2500);
     assert.match(excerpt, /assertion detail line 0/);
     assert.match(excerpt, /assertion detail line 9/);
+    assert.match(excerpt, /Summary \[\s+10\.000s\] 520 tests run: 519 passed, 1 failed/);
+  });
+
+  it("reserves budget for a second diagnostic within remainingLines across line-edge, char-budget, and PASS splits", () => {
+    const passTail = Array.from(
+      { length: 550 },
+      (_, i) =>
+        `        PASS [   0.042s] (${489 + i}/2287) stead-daemon::suite pass_test_${i}`,
+    );
+
+    // (1) Line-budget edge: 13..15 short stdout lines place `panicked at` within 3 lines of diagMaxLines.
+    for (const stdoutCount of [13, 14, 15]) {
+      const lineEdgeLog = [
+        "        FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+        "  stdout ───",
+        ...Array.from({ length: stdoutCount }, (_, i) => `    stdout line ${i}`),
+        "  stderr ───",
+        "    thread 'test_claude_session' (1220272) panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+        "    assertion `left == right` failed",
+        "      left: false",
+        "     right: true",
+        ...passTail,
+        "     Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+        "##[error]Process completed with exit code 100.",
+      ].join("\n");
+
+      const excerpt = extractFailedJobLogExcerpt(lineEdgeLog);
+      assert.ok(excerpt.length <= 2500, `stdoutCount=${stdoutCount}: len=${excerpt.length}`);
+      assert.ok(excerpt.split("\n").length <= 35, `stdoutCount=${stdoutCount}: lines=${excerpt.split("\n").length}`);
+      assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+      assert.match(excerpt, /thread 'test_claude_session' \(1220272\) panicked at/);
+      assert.match(excerpt, /assertion `left == right` failed/);
+      assert.match(excerpt, /left: false/);
+      assert.match(excerpt, /right: true/);
+    }
+
+    // (2) Char-budget exhaustion before `panicked at` (8x200-char stdout lines) and right after it (6x200-char stdout lines).
+    for (const stdoutCount of [6, 8]) {
+      const charBudgetLog = [
+        "        FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+        "  stdout ───",
+        ...Array.from({ length: stdoutCount }, (_, i) => `    ${String(i).padStart(2, "0")}_${"x".repeat(193)}`),
+        "  stderr ───",
+        "    thread 'test_claude_session' (1220272) panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+        "    assertion `left == right` failed",
+        "      left: false",
+        "     right: true",
+        ...passTail,
+        "     Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+        "##[error]Process completed with exit code 100.",
+      ].join("\n");
+
+      const excerpt = extractFailedJobLogExcerpt(charBudgetLog);
+      assert.ok(excerpt.length <= 2500, `char stdoutCount=${stdoutCount}: len=${excerpt.length}`);
+      assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+      assert.match(excerpt, /thread 'test_claude_session' \(1220272\) panicked at/);
+      assert.match(excerpt, /assertion `left == right` failed/);
+      assert.match(excerpt, /left: false/);
+      assert.match(excerpt, /right: true/);
+    }
+
+    // (3) Intervening PASS line before a second failure within remainingLines (both char-heavy and line-heavy Test 1).
+    const passSplitCharLog = [
+      "        FAIL [   0.100s] ( 1/503) suite::first_fail",
+      ...Array.from({ length: 7 }, (_, i) => `    ${String(i).padStart(2, "0")}_${"y".repeat(198)}`),
+      "        PASS [   0.010s] ( 2/503) suite::between_ok",
+      "        FAIL [   0.200s] ( 3/503) suite::second_fail",
+      "    thread 'second_fail' (99) panicked at src/second.rs:42:5:",
+      "    second assertion detail",
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 4}/503) suite::tail_ok_${i}`),
+      "     Summary [  10.000s] 503 tests run: 501 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const passSplitCharExcerpt = extractFailedJobLogExcerpt(passSplitCharLog);
+    assert.ok(passSplitCharExcerpt.length <= 2500);
+    assert.match(passSplitCharExcerpt, /suite::first_fail/);
+    assert.match(passSplitCharExcerpt, /suite::second_fail/);
+    assert.match(passSplitCharExcerpt, /panicked at src\/second\.rs:42:5:/);
+    assert.match(passSplitCharExcerpt, /second assertion detail/);
+
+    const passSplitLineLog = [
+      "        FAIL [   0.100s] ( 1/503) suite::first_line_fail",
+      ...Array.from({ length: 16 }, (_, i) => `    first stdout line ${i}`),
+      "        PASS [   0.010s] ( 2/503) suite::between_ok",
+      "        FAIL [   0.200s] ( 3/503) suite::second_line_fail",
+      "    thread 'second_line_fail' (100) panicked at src/second_line.rs:17:3:",
+      "    second line assertion detail",
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 4}/503) suite::tail_ok_${i}`),
+      "     Summary [  10.000s] 503 tests run: 501 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const passSplitLineExcerpt = extractFailedJobLogExcerpt(passSplitLineLog);
+    assert.ok(passSplitLineExcerpt.length <= 2500);
+    assert.match(passSplitLineExcerpt, /suite::first_line_fail/);
+    assert.match(passSplitLineExcerpt, /suite::second_line_fail/);
+    assert.match(passSplitLineExcerpt, /panicked at src\/second_line\.rs:17:3:/);
+    assert.match(passSplitLineExcerpt, /second line assertion detail/);
+
+    // Absorbed panic with long assertion lines should NOT halve Block 0 when splitting cannot save space before the panic.
+    const absorbedLongLinesLog = [
+      "        FAIL [   0.193s] ( 1/501) suite::long_lines",
+      "  stderr ───",
+      "    thread 'long_lines' panicked at src/long.rs:9:1:",
+      `    first_long_assertion_${"a".repeat(580)}`,
+      `    second_long_assertion_${"b".repeat(580)}`,
+      `    third_long_assertion_${"c".repeat(580)}`,
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 2}/501) suite::ok_${i}`),
+      "     Summary [  10.000s] 501 tests run: 500 passed, 1 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const absorbedLongExcerpt = extractFailedJobLogExcerpt(absorbedLongLinesLog);
+    assert.ok(absorbedLongExcerpt.length <= 2500);
+    assert.match(absorbedLongExcerpt, /first_long_assertion_/);
+    assert.match(absorbedLongExcerpt, /second_long_assertion_/);
   });
 
   describe("failed job logs while sibling jobs are still running", () => {
