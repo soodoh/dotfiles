@@ -10,3 +10,6 @@
 [dotfiles]
 # The headless home-lab server runs T3 Workflows independently of sleeping laptops.
 "~/.t3/userdata/settings.json/platform" = { source = "dotfiles/linux/t3/settings.json", merge = true }
+# Unattended agents run there, so YNAB is read-only. Claude and Pi read the unset variable;
+# agy needs the value, because a merge never removes a "false" applied earlier.
+"~/.gemini/config/mcp_config.json/platform" = { source = "dotfiles/linux/antigravity/mcp_config.json", merge = true }

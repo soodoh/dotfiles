@@ -5,7 +5,7 @@
       "command": "ynab-mcp-server",
       "env": {
         "YNAB_API_TOKEN": "${YNAB_API_TOKEN}",
-        "YNAB_READ_ONLY": "false",
+        "YNAB_READ_ONLY": "${YNAB_READ_ONLY:-true}",
         "YNAB_HIDE_STAR_LINE": "true"
       }
     }
