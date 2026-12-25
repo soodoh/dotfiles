@@ -875,6 +875,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             brief: input.brief,
             returns: FixOutcomeSchema,
             timeout: "45 minutes",
+            longChecks: true,
             retryInterrupted,
           };
           // A thread keeps its provider, so one on a route since switched off is not continued.
