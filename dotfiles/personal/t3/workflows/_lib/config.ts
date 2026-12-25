@@ -556,7 +556,20 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test", "bun run build"],
-    extraElevatedPaths: ["tooling/config/src/visual-helpers.ts"],
+    visualTesting: {
+      compareCommands: ["bun run test:visual"],
+      updateHint: "bun run test:visual --update <filter>",
+      referencePaths: ["packages/ui/tests/", "apps/e2e/tests/"],
+    },
+    extraElevatedPaths: [
+      "tooling/config/scripts/visual-test.ts",
+      "tooling/config/src/visual-image.ts",
+      "tooling/config/src/visual-runner.ts",
+      "tooling/config/src/playwright.ts",
+      "tooling/config/src/visual-helpers.ts",
+      "packages/ui/playwright.visual.config.ts",
+      "apps/e2e/playwright.visual.config.ts",
+    ],
     trivialFiles: ["bun.lock", "skills-lock.json"],
   },
   {

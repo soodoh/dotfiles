@@ -476,16 +476,31 @@ describe("t3 workflows config & guardrails", () => {
     assert.deepEqual(
       findElevatedPaths(
         [
+          "tooling/config/scripts/visual-test.ts",
+          "tooling/config/src/visual-image.ts",
+          "tooling/config/src/visual-runner.ts",
+          "tooling/config/src/playwright.ts",
           "tooling/config/src/visual-helpers.ts",
           "tooling/config/src/visual-helpers.test.ts",
+          "packages/ui/playwright.visual.config.ts",
+          "apps/e2e/playwright.visual.config.ts",
           "apps/e2e/scripts/start-test-server.ts",
           "packages/ui/playwright/gallery/main.tsx",
+          "packages/ui/tests/active-review.visual.spec.ts-snapshots/home.png",
           "apps/e2e/tests/active-review.visual.spec.ts",
           "apps/e2e/tests/active-review.visual.spec.ts-snapshots/home.png",
         ],
         getRepoPolicy("openstudy")!,
       ),
-      ["tooling/config/src/visual-helpers.ts"],
+      [
+        "tooling/config/scripts/visual-test.ts",
+        "tooling/config/src/visual-image.ts",
+        "tooling/config/src/visual-runner.ts",
+        "tooling/config/src/playwright.ts",
+        "tooling/config/src/visual-helpers.ts",
+        "packages/ui/playwright.visual.config.ts",
+        "apps/e2e/playwright.visual.config.ts",
+      ],
     );
 
     // Everything that steers the reviewer needs a risk assessment in every repo: its skill, the
@@ -1251,6 +1266,7 @@ process.exitCode = reply.exitCode;
   it("wires visual-baseline guidance into implement, fix, and review briefs across repos", () => {
     const openfit = getRepoPolicy("openfit")!;
     const openbudget = getRepoPolicy("openbudget")!;
+    const openstudy = getRepoPolicy("openstudy")!;
     const sampleIssue = {
       number: 144,
       title: "Dashboard Records list",
@@ -1291,6 +1307,17 @@ process.exitCode = reply.exitCode;
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh components`/);
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh app`/);
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
+      // Server-only work must not pay for the container run.
+      assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
+    }
+
+    const openstudyImpl = buildImplementBrief(openstudy, sampleIssue);
+    const openstudyFixes = (["ci", "review", "conflict"] as const).map((trigger) =>
+      buildFixBrief(openstudy, samplePr, trigger, "details"),
+    );
+    for (const brief of [openstudyImpl, ...openstudyFixes]) {
+      assert.match(brief, /bun run test:visual`/);
+      assert.match(brief, /bun run test:visual --update <filter>`/);
       // Server-only work must not pay for the container run.
       assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
     }
@@ -4741,7 +4768,30 @@ describe("test-slot.sh", () => {
     const previous = process.env.T3_DOTFILES_PROJECT;
     process.env.T3_DOTFILES_PROJECT = fileURLToPath(new URL("../../..", import.meta.url));
     try {
-      for (const id of ["openfit", "openbudget"]) {
+      const cases = [
+        {
+          id: "openfit",
+          pattern: /`([^`\n]*visual-test\.sh [^`\n]*)`/g,
+          count: 3,
+          label: "components, app and --update",
+          triggers: ["ci"] as const,
+        },
+        {
+          id: "openbudget",
+          pattern: /`([^`\n]*visual-test\.sh [^`\n]*)`/g,
+          count: 3,
+          label: "components, app and --update",
+          triggers: ["ci"] as const,
+        },
+        {
+          id: "openstudy",
+          pattern: /`([^`\n]*bun run test:visual[^`\n]*)`/g,
+          count: 2,
+          label: "compare and --update",
+          triggers: ["ci", "review", "conflict"] as const,
+        },
+      ];
+      for (const { id, pattern, count, label, triggers } of cases) {
         const policy = getRepoPolicy(id)!;
         const target = {
           number: 1,
@@ -4763,9 +4813,13 @@ describe("test-slot.sh", () => {
           baseRefName: "main",
           mergeable: "MERGEABLE",
         };
-        for (const brief of [buildImplementBrief(policy, target), buildFixBrief(policy, pr, "ci", "details")]) {
-          const commands = [...brief.matchAll(/`([^`\n]*visual-test\.sh [^`\n]*)`/g)].map((match) => match[1]!);
-          assert.equal(commands.length, 3, "components, app and --update");
+        const briefs = [
+          buildImplementBrief(policy, target),
+          ...triggers.map((trigger) => buildFixBrief(policy, pr, trigger, "details")),
+        ];
+        for (const brief of briefs) {
+          const commands = [...brief.matchAll(pattern)].map((match) => match[1]!);
+          assert.equal(commands.length, count, label);
           for (const command of commands) assert.match(command, /^\S+\/test-slot\.sh /);
         }
       }
