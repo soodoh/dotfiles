@@ -1,4 +1,5 @@
 import {
+  canHoldTickets,
   getRepoPolicy,
   isTrustedIssueAuthor,
   needsAutoTriage,
@@ -237,10 +238,12 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
                   parentSpec,
                   initialIssue.number,
                 ).map((i) => ({ number: i.number, title: i.title }));
-          const openPrs = (yield* listOpenPrs(policy.repo, 100)).map((p) => ({
-            number: p.number,
-            title: p.title,
-          }));
+          const openPrs = (yield* listOpenPrs(policy.repo, 100))
+            .filter((p) => canHoldTickets(p, policy))
+            .map((p) => ({
+              number: p.number,
+              title: p.title,
+            }));
           return { siblings, openPrs, parentSpec };
         }),
       );

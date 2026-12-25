@@ -15765,6 +15765,124 @@ describe("t3 workflows issue-path retries and routing", () => {
     );
   });
 
+  it("offers triage's duplicate check only PRs that can hold tickets", async () => {
+    const repo = "soodoh/openbudget";
+    const prIn = (
+      number: number,
+      title: string,
+      author: string,
+      isCrossRepository: boolean,
+      headRefName: string,
+    ): FakeGhPrState => ({
+      number,
+      title,
+      body: "",
+      url: `https://github.com/${repo}/pull/${number}`,
+      state: "OPEN",
+      headRefName,
+      headRefOid: `sha-${number}`,
+      baseRefName: "main",
+      author,
+      isCrossRepository,
+    });
+    const openPrsSection = (brief: string) =>
+      brief.split("\nOpen PRs:\n")[1]?.split("\n\n### ")[0] ?? "";
+    const prs = Object.fromEntries(
+      [
+        prIn(601, "Stranger fork copy", "outsider", true, "patch-1"),
+        prIn(602, "Stranger branch copy", "outsider", false, "feature/copy"),
+        prIn(603, "Renovate fork copy", "app/renovate", true, "renovate/copy"),
+        prIn(604, "Trusted author PR", "soodoh", false, "t3/trusted-pr"),
+        prIn(605, "Same-repo Renovate PR", "app/renovate", false, "renovate/dep-bump"),
+      ].map((pr) => [String(pr.number), pr]),
+    );
+    const flaggedByIssue: Record<number, number[]> = {
+      96: [601, 602, 603],
+      97: [604],
+      98: [605],
+    };
+    const briefs = new Map<number, string>();
+    const issueComments = (readGh: () => FakeGhState, issueNumber: number) =>
+      readGh().comments.filter((c) => c.issueNumber === issueNumber);
+
+    await withFakeWorkflowHarness(
+      ghState(
+        [
+          issueIn(repo, 96, ["needs-triage"]),
+          issueIn(repo, 97, ["needs-triage"]),
+          issueIn(repo, 98, ["needs-triage"]),
+        ],
+        { prs },
+      ),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          const title = String(agentOpts.title);
+          const issueNumber = Number(/#(\d+):/.exec(title)?.[1]);
+          briefs.set(issueNumber, String(agentOpts.brief));
+          return {
+            outcome: "done",
+            thread: { threadId: `t-triage-${issueNumber}` },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: flaggedByIssue[issueNumber] ?? [],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Triaged.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, startedRuns, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+
+        // Flagging only PRs that cannot hold tickets leaves #96 ready-for-agent and starts implement.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 96 })).outcome, "completed");
+        const offeredFor96 = openPrsSection(briefs.get(96) ?? "");
+        for (const excluded of ["#601", "#602", "#603"]) {
+          assert.equal(offeredFor96.includes(excluded), false, `expected ${excluded} omitted from Open PRs`);
+        }
+        assert.match(offeredFor96, /- #604: Trusted author PR/);
+        assert.match(offeredFor96, /- #605: Same-repo Renovate PR/);
+        assert.equal(readGh().issues["96"]!.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["96"]!.labels.includes("needs-info"), false);
+        assert.equal(
+          issueComments(readGh, 96).some((c) => c.body.includes("**Held:**")),
+          false,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [96],
+        );
+
+        // Trusted author's PR and same-repo Renovate PR stay offered and still hold the ticket.
+        for (const [issueNumber, prNumber] of [
+          [97, 604],
+          [98, 605],
+        ] as const) {
+          assert.equal(
+            (await runWorkflow(triage, { repo, issueNumber })).outcome,
+            "completed",
+          );
+          assert.equal(readGh().issues[String(issueNumber)]!.labels.includes("needs-info"), true);
+          assert.equal(
+            readGh().issues[String(issueNumber)]!.labels.includes("ready-for-agent"),
+            false,
+          );
+          assert.match(
+            issueComments(readGh, issueNumber).map((c) => c.body).join("\n"),
+            new RegExp(`\\*\\*Held:\\*\\* likely duplicate of #${prNumber}`),
+          );
+        }
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [96],
+        );
+      },
+    );
+  });
+
   it("gives implement the owner's issue decisions and ends a no-output run silently only when GitHub shows the issue done", async () => {
     const repo = "soodoh/openbudget";
     const briefs = new Map<number, string>();
