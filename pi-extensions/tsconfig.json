@@ -1,4 +1,4 @@
 {
 	"extends": "./tsconfig.base.json",
-	"include": ["packages/**/*.ts", "vitest.config.ts"]
+	"include": ["packages/**/*.ts", "pi-vim.test.ts", "vitest.config.ts"]
 }

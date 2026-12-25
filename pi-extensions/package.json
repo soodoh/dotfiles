@@ -55,10 +55,10 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.11",
-		"@earendil-works/pi-agent-core": "1.10.0",
-		"@earendil-works/pi-ai": "1.10.0",
-		"@earendil-works/pi-coding-agent": "1.10.0",
-		"@earendil-works/pi-tui": "1.10.0",
+		"@earendil-works/pi-agent-core": "1.11.0",
+		"@earendil-works/pi-ai": "1.11.0",
+		"@earendil-works/pi-coding-agent": "1.11.0",
+		"@earendil-works/pi-tui": "1.11.0",
 		"@types/node": "^26.6.12",
 		"@types/proper-lockfile": "4.1.4",
 		"@vitest/coverage-v8": "^5.1.2",
@@ -71,5 +71,8 @@
 		"pi-web-access",
 		"@juicesharp/rpiv-ask-user-question",
 		"pi-subagents"
-	]
+	],
+	"patchedDependencies": {
+		"pi-vim@0.16.0": "patches/pi-vim@0.16.0.patch"
+	}
 }
