@@ -640,16 +640,122 @@ describe("t3 workflows config & guardrails", () => {
         "TOKEN: '${{ ''}}'' && toJSON(secrets || github) && ''${{'' }}'",
         "TOKEN: '${{ ''}}'' && secrets && ''${{'' }}'",
         "env: { TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' }",
+        'a"b: \'${{ \'\'}}\'\' && SECRETS.DEPLOY_KEY }}\'',
+        "a{0}: '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'",
+        "a[0]: '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'",
+        "a 'b': '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'",
+        "a${{ 'x' }}: '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'",
+        'a"b: \'${{ \'\'}}\'\' && join(secrets, \'\',\'\') }}\'',
+        "a{0}: '${{ ''}}'' && toJSON(secrets || github) }}'",
+        "a[0]: '${{ ''}}'' && secrets }}'",
+        'a"b: { k: \'${{ \'\'}}\'\' && SECRETS.DEPLOY_KEY }}\' }',
+        "a${{ 'x' }}: ['${{ ''}}'' && SECRETS.DEPLOY_KEY }}']",
+        "'${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}': x",
+        "'${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}':x",
+        "'${{ ''}}'' && join(secrets, '','') && ''${{'' }}': x",
+        "'${{ ''}}'' && toJSON(secrets || github) && ''${{'' }}': x",
+        "'${{ ''}}'' && secrets && ''${{'' }}': x",
+        "env: { '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}': x }",
+        "env: { '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}':x }",
+        "env: { '${{ ''}}'' && join(secrets, '','') && ''${{'' }}': x }",
+        "env: { '${{ ''}}'' && toJSON(secrets || github) && ''${{'' }}': x }",
+        "env: { '${{ ''}}'' && secrets && ''${{'' }}': x }",
         '"secrets": inherit',
         "'secrets': inherit",
       ]) {
+        const withRef = `${secretFreePrWorkflow}\n        ${reference}`;
         assert.deepEqual(
-          floor(`${secretFreePrWorkflow}\n        ${reference}`, workflowDiff(".github/workflows/ci.yml", [`+        ${reference}`])),
+          floor(withRef, workflowDiff(".github/workflows/ci.yml", [`+        ${reference}`])),
           [
             ".github/workflows/ci.yml: references secrets",
             ".github/workflows/ci.yml: diff changes a line that references secrets",
           ],
           reference,
+        );
+        assert.deepEqual(
+          floor(secretFreePrWorkflow, lintStepDiff, false, withRef),
+          [".github/workflows/ci.yml: references secrets"],
+          `base: ${reference}`,
+        );
+      }
+
+      // Single-quoted scalars on a single changed diff line inside a multiline flow collection.
+      for (const [label, wholeFile, diffLine] of [
+        [
+          "multiline flow mapping value ending in comma",
+          "      - env: {\n          TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',\n        }",
+          "          TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',",
+        ],
+        [
+          "multiline flow mapping value ending in }",
+          "      - env: {\n          TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' }",
+          "          TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' }",
+        ],
+        [
+          "multiline flow mapping value ending in ]",
+          "      - env: [{\n          TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}'}]",
+          "          TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' ]",
+        ],
+        [
+          "multiline flow sequence item ending in comma",
+          "      - items: [\n          '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',\n        ]",
+          "          '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',",
+        ],
+        [
+          "multiline flow sequence item ending in ]",
+          "      - items: [\n          '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' ]",
+          "          '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' ]",
+        ],
+        [
+          "multiline flow sequence item ending in }",
+          "      - items: {\n          '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' }",
+          "          '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' }",
+        ],
+        [
+          "multiline flow mapping with two items on one changed diff line",
+          "      - env: {\n          A: 'ok', TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',\n        }",
+          "          A: 'ok', TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',",
+        ],
+        [
+          "multiline flow sequence with two items on one changed diff line",
+          "      - items: [\n          'ok', '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',\n        ]",
+          "          'ok', '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',",
+        ],
+        [
+          "multiline flow sequence of objects on one changed diff line",
+          "      - items: [\n          { A: 1 }, { TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' },\n        ]",
+          "          { A: 1 }, { TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}' },",
+        ],
+        [
+          "multiline flow mapping with plain first item and single-quoted secret on one changed diff line",
+          "      - env: {\n          A: 1, TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',\n        }",
+          "          A: 1, TOKEN: '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',",
+        ],
+        [
+          "multiline flow mapping with plain first item and single-quoted key on one changed diff line",
+          "      - env: {\n          A: 1, '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}': x,\n        }",
+          "          A: 1, '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}': x,",
+        ],
+        [
+          "multiline flow sequence with plain first item and single-quoted secret on one changed diff line",
+          "      - items: [\n          foo, '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',\n        ]",
+          "          foo, '${{ (''}}'' && SECRETS.DEPLOY_KEY) || ''${{'' }}',",
+        ],
+      ] as const) {
+        const withFlow = `${secretFreePrWorkflow}\n${wholeFile}`;
+        const singleLineDiff = workflowDiff(".github/workflows/ci.yml", [`+${diffLine}`]);
+        assert.deepEqual(
+          floor(withFlow, singleLineDiff),
+          [
+            ".github/workflows/ci.yml: references secrets",
+            ".github/workflows/ci.yml: diff changes a line that references secrets",
+          ],
+          `head+diff: ${label}`,
+        );
+        assert.deepEqual(
+          floor(secretFreePrWorkflow, lintStepDiff, false, withFlow),
+          [".github/workflows/ci.yml: references secrets"],
+          `base: ${label}`,
         );
       }
 
@@ -670,10 +776,21 @@ describe("t3 workflows config & guardrails", () => {
         ["multiline YAML single-quoted scalar with ':' before inner ${{ and join(secrets)", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && join(secrets, '','') }}'"],
         ["multiline YAML single-quoted scalar with ':' before inner ${{ and toJSON(secrets || github)", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && toJSON(secrets || github) }}'"],
         ["multiline YAML single-quoted scalar with ':' before inner ${{ and standalone secrets", "      - env:\n          TOKEN: '${{ ''}} prefix:\n            ${{ }}'' && secrets }}'"],
+        ["plain block key with double quote and wrapped single-quoted value", '      - env:\n          a"b:\n            \'${{ \'\'}}\'\' && SECRETS.DEPLOY_KEY }}\''],
+        ["plain block key with { and wrapped single-quoted value", "      - env:\n          a{0}:\n            '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'"],
+        ["plain block key with [ and wrapped single-quoted value", "      - env:\n          a[0]:\n            '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'"],
+        ["plain block key with space+quote and wrapped single-quoted value", "      - env:\n          a 'b':\n            '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'"],
+        ["plain block key with ${{ and wrapped single-quoted value", "      - env:\n          a${{ 'x' }}:\n            '${{ ''}}'' && SECRETS.DEPLOY_KEY }}'"],
       ] as const) {
         assert.ok(
           floor(`${secretFreePrWorkflow}\n${extra}`).includes(".github/workflows/ci.yml: references secrets"),
           label,
+        );
+        assert.ok(
+          floor(secretFreePrWorkflow, lintStepDiff, false, `${secretFreePrWorkflow}\n${extra}`).includes(
+            ".github/workflows/ci.yml: references secrets",
+          ),
+          `base: ${label}`,
         );
       }
 
@@ -697,6 +814,34 @@ describe("t3 workflows config & guardrails", () => {
         "      - if: '${{ contains(github.event.label.name, ''secrets'') }}'\n      - name: Check secrets, tokens and keys",
         "      - run: |\n          echo '${{ github.ref != '' }}'\n          # Check secrets, tokens and keys\n          if [ \"$A\" = '' ]; then echo '{\"a\": {\"b\": 1}}'; fi",
         "      - if: ${{ github.ref != '' }}\n      - run: echo ${{ hashFiles('settings/secrets.rs') }}\n      - name: Check secrets, tokens and keys\n      - run: if [ \"$A\" = '' ]; then echo '{\"a\": {\"b\": 1}}'; fi",
+        // Colon inside a string literal must not expose 'secrets' or '/secrets' in the same expression.
+        "      - if: ${{ contains(github.event.label.name, 'area:secrets') }}",
+        "      - if: ${{ startsWith(github.event.pull_request.title, 'fix: secrets') }}",
+        "      - if: ${{ startsWith(github.event.pull_request.title, 'fix:') && contains(github.event.label.name, 'secrets') }}",
+        "      - if: ${{ contains(github.event.pull_request.body, 'https://github.com/org/repo/settings/secrets') }}",
+        '      - run: echo "${{ format(\'https://example.com/{0}\', \'secrets\') }}"',
+        "      - if: '${{ contains(github.event.label.name, ''area:secrets'') }}'",
+        "      - if: '${{ startsWith(github.event.pull_request.title, ''fix: secrets'') }}'",
+        "      - if: '${{ startsWith(github.event.pull_request.title, ''fix:'') && contains(github.event.label.name, ''secrets'') }}'",
+        "      - if: '${{ contains(github.event.pull_request.body, ''https://github.com/org/repo/settings/secrets'') }}'",
+        "      - run: 'echo \"${{ format(''https://example.com/{0}'', ''secrets'') }}\"'",
+        // Folded multiline expression strings with 'secrets' stay stripped.
+        "      - if: ${{ contains(github.event.pull_request.body, 'do not leak\n          secrets here') }}",
+        "      - if: ${{ 'hello\n          world' != '' && contains(github.event.label.name, 'secrets') }}",
+        "      - if: ${{ 'hello\n          world' != '' && contains(github.event.label.name, 'settings/secrets.rs') }}",
+        "      - if: '${{ contains(github.event.pull_request.body, ''do not leak\n          secrets here'') }}'",
+        // Colon or newline before literal '${{' inside a closed string must not leak to EOF.
+        "      - if: ${{ contains(github.event.issue.body, 'example: ${{') }}\n      - name: Check secrets, tokens and keys",
+        "      - if: ${{ contains(github.event.issue.body, 'example: ${{') }}\n      - crates/stead-daemon/src/settings/secrets.rs",
+        "      - if: ${{ contains(github.event.issue.body, 'line1\n          ${{') }}\n      - name: Check secrets, tokens and keys",
+        "      - if: ${{ contains(github.event.issue.body, 'line1\n          ${{') }}\n      - crates/stead-daemon/src/settings/secrets.rs",
+        "      - if: ${{ contains(github.event.issue.body, 'line1\n          ${{') }}\n      - name: Check secrets, tokens and keys\n      - run: echo ${{ github.ref }}",
+        // Colon before a later literal '${{' in a second string of the same expression.
+        "      - if: ${{ startsWith(github.event.pull_request.title, 'fix:') && contains(github.event.issue.body, '${{') }}\n      - name: Check secrets, tokens and keys",
+        "      - if: ${{ startsWith(github.event.pull_request.title, 'fix:') && contains(github.event.issue.body, '${{') }}\n      - crates/stead-daemon/src/settings/secrets.rs",
+        // Benign single-quoted mapping keys containing `'secrets'` string literals stay silent.
+        "      - env:\n          '${{ contains(github.event.label.name, ''secrets'') }}': x",
+        "      - env: { '${{ contains(github.event.label.name, ''secrets'') }}': x }",
       ]) {
         const withBenign = `${secretFreePrWorkflow}\n${benign}`;
         const benignDiff = workflowDiff(
@@ -795,6 +940,21 @@ describe("t3 workflows config & guardrails", () => {
           '      env: { "${{ isn\'t": x, OTHER: "${{ \'a ${{ \' && secrets.DEPLOY_KEY }}" } # \' }}',
           ".github/workflows/ci.yml: references secrets",
         ],
+        [
+          "unclosed block double-quoted key expression with apostrophe before quoted ${{ and secrets",
+          '      env:\n        "${{ isn\'t": x\n        OTHER: ${{ \'a ${{ \' && secrets.DEPLOY_KEY }} # \' }}',
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before secrets: inherit and echo '}}'",
+          "      # ${{ isn't\n      secrets: inherit\n      - run: echo '}}'",
+          ".github/workflows/ci.yml: references secrets",
+        ],
+        [
+          "unclosed comment expression with apostrophe before quoted text and SECRETS on the same line",
+          "      # ${{ isn't\n      - run: echo 'ok' && echo ${{ SECRETS.DEPLOY_KEY }}\n      - run: echo '}}'",
+          ".github/workflows/ci.yml: references secrets",
+        ],
       ] as const) {
         assert.ok(
           floor(`${secretFreePrWorkflow}\n${snippet}`).includes(expected),
@@ -820,6 +980,14 @@ describe("t3 workflows config & guardrails", () => {
         [
           "unclosed comment expression with apostrophe before multiline quoted }} and ${{ before github.token",
           "      # ${{ isn't\n      GH_TOKEN: ${{ 'a }}\n        ${{ ' && github.token }} # ' }}",
+        ],
+        [
+          "unclosed comment expression with apostrophe before quoted }} and github['token']",
+          "      # ${{ isn't\n      GH_TOKEN: ${{ 'a }} ' && github['token'] }}",
+        ],
+        [
+          "unclosed comment expression with apostrophe before quoted text and GITHUB_TOKEN",
+          "      # ${{ isn't\n      - run: echo 'ok' && echo $GITHUB_TOKEN && echo '}}'",
         ],
       ] as const) {
         assert.ok(
@@ -895,6 +1063,34 @@ describe("t3 workflows config & guardrails", () => {
           [],
           `${tokenRef} with read-only permissions`,
         );
+      }
+      for (const [label, extra] of [
+        ["plain block key with double quote and github[''token'']", '        env:\n          a"b: \'${{ \'\'}}\'\' && github[\'\'token\'\'] }}\''],
+        ["plain block key with { and github[''token'']", "        env:\n          a{0}: '${{ ''}}'' && github[''token''] }}'"],
+        ["plain block key with [ and github[''token'']", "        env:\n          a[0]: '${{ ''}}'' && github[''token''] }}'"],
+        ["plain block key with space+quote and github[''token'']", "        env:\n          a 'b': '${{ ''}}'' && github[''token''] }}'"],
+        ["plain block key with ${{ and multiline github.token", "        env:\n          a${{ 'x' }}: '${{ ''}}'' && github\n            .token }}'"],
+        ["block single-quoted mapping key with github[''token'']", "        env:\n          '${{ (''}}'' && github[''token'']) || ''${{'' }}': x"],
+        ["flow single-quoted mapping key with github[''token'']", "        env: { '${{ (''}}'' && github[''token'']) || ''${{'' }}': x }"],
+        ["multiline flow mapping value with github[''token'']", "        env: {\n          GH_TOKEN: '${{ (''}}'' && github[''token'']) || ''${{'' }}',\n        }"],
+      ] as const) {
+        assert.deepEqual(
+          floor(`${writeWorkflow}\n${extra}`),
+          [
+            ".github/workflows/ci.yml: grants write permissions",
+            ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
+          ],
+          `head: ${label}`,
+        );
+        assert.deepEqual(
+          floor(secretFreePrWorkflow, lintStepDiff, false, `${writeWorkflow}\n${extra}`),
+          [
+            ".github/workflows/ci.yml: grants write permissions",
+            ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
+          ],
+          `base: ${label}`,
+        );
+        assert.deepEqual(floor(`${secretFreePrWorkflow}\n${extra}`), [], `read-only: ${label}`);
       }
       assert.deepEqual(
         floor(`${writeWorkflow}\n        if: \${{ contains(github.event.label.name, 'github["token"]') }}`),

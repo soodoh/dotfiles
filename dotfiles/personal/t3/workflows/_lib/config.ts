@@ -936,9 +936,44 @@ function nextLineStart(text: string, i: number): number {
   return nl === -1 ? text.length : nl + 1;
 }
 
-function isLineCommentOrEol(text: string, i: number): boolean {
+function hasTrailingFlowDelimiter(text: string, lineEnd: number): boolean {
+  let i = lineEnd - 1;
+  while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === "\r")) i -= 1;
+  if (i < 0) return false;
+  const ch = text[i]!;
+  if (ch === "," || ch === "]") return true;
+  return ch === "}" && text[i - 1] !== "}";
+}
+
+function findPlainFlowComma(text: string, start: number, lineEnd: number): number {
+  for (let i = start; i < lineEnd; i += 1) {
+    const ch = text[i]!;
+    if (ch === "'" || ch === '"' || ch === "\r") return -1;
+    if (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{") return -1;
+    if (ch === "#" && (i === start || text[i - 1] === " " || text[i - 1] === "\t")) return -1;
+    if (ch === ",") return i;
+  }
+  return -1;
+}
+
+function isQuotedScalarTerminator(text: string, i: number): boolean {
   const cur = skipHorizontalWs(text, i);
-  return cur >= text.length || text[cur] === "\n" || text[cur] === "\r" || text[cur] === "#";
+  if (cur >= text.length) return true;
+  const ch = text[cur]!;
+  return ch === "\n" || ch === "\r" || ch === "#" || ch === "," || ch === "}" || ch === "]";
+}
+
+function isFlowScalarTerminator(text: string, i: number): boolean {
+  let cur = i;
+  while (
+    cur < text.length &&
+    (text[cur] === " " || text[cur] === "\t" || text[cur] === "\r" || text[cur] === "\n")
+  ) {
+    cur += 1;
+  }
+  if (cur >= text.length) return true;
+  const ch = text[cur]!;
+  return ch === "#" || ch === "," || ch === "}" || ch === "]" || ch === ":";
 }
 
 function scanYamlSingleQuotedEnd(text: string, start: number): { end: number; closed: boolean } {
@@ -956,7 +991,7 @@ function scanYamlSingleQuotedEnd(text: string, start: number): { end: number; cl
   return { end: text.length, closed: false };
 }
 
-function scanYamlDoubleQuotedEnd(text: string, start: number): number {
+function scanYamlDoubleQuotedEnd(text: string, start: number): { end: number; closed: boolean } {
   let i = start + 1;
   while (i < text.length) {
     const ch = text[i]!;
@@ -964,18 +999,16 @@ function scanYamlDoubleQuotedEnd(text: string, start: number): number {
       i += 2;
       continue;
     }
-    if (ch === '"') return i + 1;
+    if (ch === '"') return { end: i + 1, closed: true };
     i += 1;
   }
-  return text.length;
+  return { end: text.length, closed: false };
 }
 
 function findPlainBlockKeyColon(text: string, start: number, lineEnd: number): number {
   for (let i = start; i < lineEnd; i += 1) {
     const ch = text[i]!;
-    if (ch === '"' || ch === "{" || ch === "[" || ch === "\r") return -1;
-    if (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{") return -1;
-    if (ch === "'" && (i === start || text[i - 1] === " " || text[i - 1] === "\t")) return -1;
+    if (ch === "\r") return -1;
     if (ch === "#" && (i === start || text[i - 1] === " " || text[i - 1] === "\t")) return -1;
     if (ch === ":") {
       const next = text[i + 1];
@@ -990,10 +1023,10 @@ function findPlainBlockKeyColon(text: string, start: number, lineEnd: number): n
 /**
  * Scans a single expression stream linearly (no backtracking) for `${{ ... }}` expressions.
  * Starts clean (`outActive = true, inActive = false`), stripping string literals (preserving
- * bracket-indexed `'token'`). Once `:` appears outside a string or `\n`/`:` appears inside a
- * string, switches to a 2-boolean subset state `(outActive, inActive)` that tracks both the
- * literal-string and fresh-expression hypotheses in lockstep without post-hoc gap scanning,
- * terminating fail-closed only when both hypotheses close (or at EOF).
+ * bracket-indexed `'token'`). Enters a 2-boolean subset state `(outActive, inActive)` only when
+ * `:` appears outside a string or `${{` appears after a newline inside an open string literal,
+ * recording expression text only while `outActive` is true (plus bracket-indexed `'token'`) so
+ * closed multiline literals cannot leak subsequent YAML steps into `expressions`.
  */
 function scanExpressionStream(
   text: string,
@@ -1023,38 +1056,78 @@ function scanExpressionStream(
     let inBracketString = false;
     let lastNonWs = "";
     let stripped = "";
+    let firstNewlineInString = -1;
+    let ambiguousExpr = "";
+    let ambiguousOutsideStart = bodyStart;
+    let ambiguousLastNonWs = "";
+    let ambiguousBracketStrStart = -1;
     let closed = false;
     let aborted = false;
+
+    const emitAmbiguousOutside = (endPos: number, appendTrailingPlaceholder: boolean) => {
+      const slice = text.slice(ambiguousOutsideStart, endPos);
+      const trailing = appendTrailingPlaceholder ? ` ${EXPRESSION_PLACEHOLDER}` : "";
+      outsideParts.push(`${EXPRESSION_PLACEHOLDER} ${slice}${trailing}`);
+    };
 
     while (i < text.length) {
       const ch = text[i]!;
       if (ambiguous) {
         if (ch === "'") {
           if (text[i + 1] === "'") {
+            if (outActive) {
+              ambiguousExpr += "''";
+              ambiguousLastNonWs = "'";
+            }
+            ambiguousBracketStrStart = -1;
             i += 2;
             continue;
           }
           const prevOut: boolean = outActive;
           outActive = inActive;
           inActive = prevOut;
+          if (!prevOut && outActive) {
+            if (ambiguousBracketStrStart !== -1) {
+              const literal = text.slice(ambiguousBracketStrStart, i);
+              if (/^token$/i.test(literal)) ambiguousExpr += literal;
+              ambiguousBracketStrStart = -1;
+            }
+            ambiguousExpr += "'";
+            ambiguousLastNonWs = "'";
+          } else if (prevOut && !outActive) {
+            ambiguousExpr += "'";
+            ambiguousBracketStrStart = ambiguousLastNonWs === "[" ? i + 1 : -1;
+          } else {
+            ambiguousExpr += "'";
+            ambiguousLastNonWs = "'";
+            ambiguousBracketStrStart = -1;
+          }
           i += 1;
           continue;
         }
         if (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{") {
           if (!inActive) {
-            emitFailClosed(text.slice(bodyStart, i));
+            expressions.push(ambiguousExpr);
+            emitAmbiguousOutside(i, false);
             pos = i;
             aborted = true;
             break;
           }
           outActive = true;
+          ambiguousExpr += " ";
+          ambiguousLastNonWs = "";
+          ambiguousBracketStrStart = -1;
           i += 3;
           continue;
         }
         if (outActive && ch === "}" && text[i + 1] === "}") {
           outActive = false;
+          ambiguousExpr += " ";
+          ambiguousLastNonWs = "";
+          ambiguousBracketStrStart = -1;
           if (!inActive) {
-            emitFailClosed(text.slice(bodyStart, i));
+            expressions.push(ambiguousExpr);
+            emitAmbiguousOutside(i, true);
             pos = i + 2;
             closed = true;
             break;
@@ -1062,17 +1135,35 @@ function scanExpressionStream(
           i += 2;
           continue;
         }
+        if (outActive) {
+          ambiguousExpr += ch;
+          if (!/\s/.test(ch)) ambiguousLastNonWs = ch;
+        }
         i += 1;
         continue;
       }
 
       if (inActive) {
-        // A newline or `:` inside an open string literal may be either YAML folding / a literal
-        // colon or an unclosed comment/key like `# ${{ isn't` / `"${{ isn't":`: switch to the
-        // 2-boolean subset state so nested `${{` tracks both hypotheses in lockstep.
-        if (ch === "\n" || ch === ":") {
-          ambiguous = true;
+        if (ch === "\n") {
+          if (firstNewlineInString === -1) firstNewlineInString = i;
           i += 1;
+          continue;
+        }
+        // Only enter the 2-boolean subset state when `${{` appears after a newline inside an
+        // open string literal, distinguishing folded strings from unclosed `# ${{ isn't` lines.
+        if (
+          firstNewlineInString !== -1 &&
+          ch === "$" &&
+          text[i + 1] === "{" &&
+          text[i + 2] === "{"
+        ) {
+          ambiguous = true;
+          outActive = true;
+          ambiguousExpr = `${stripped} `;
+          ambiguousOutsideStart = firstNewlineInString;
+          ambiguousLastNonWs = "";
+          ambiguousBracketStrStart = -1;
+          i += 3;
           continue;
         }
         if (ch === "'") {
@@ -1114,14 +1205,24 @@ function scanExpressionStream(
       }
       if (ch === "}" && text[i + 1] === "}") {
         expressions.push(stripped);
-        outsideParts.push(EXPRESSION_PLACEHOLDER);
+        if (firstNewlineInString !== -1) {
+          outsideParts.push(
+            `${EXPRESSION_PLACEHOLDER}${text.slice(firstNewlineInString, i)}\n${EXPRESSION_PLACEHOLDER}`,
+          );
+        } else {
+          outsideParts.push(EXPRESSION_PLACEHOLDER);
+        }
         pos = i + 2;
         closed = true;
         break;
       }
       if (ch === ":") {
-        // Expressions have no `:` operator: switch to ambiguous mode so every exit fails closed.
+        // Expressions have no `:` operator: switch to ambiguous mode so outside YAML is preserved.
         ambiguous = true;
+        ambiguousExpr = `${stripped}:`;
+        ambiguousOutsideStart = bodyStart;
+        ambiguousLastNonWs = ":";
+        ambiguousBracketStrStart = -1;
         i += 1;
         continue;
       }
@@ -1133,7 +1234,12 @@ function scanExpressionStream(
     if (!closed && !aborted) {
       // Unclosed expressions fail closed: scan the remainder both as expression text and as YAML
       // so an unclosed `${{ '` cannot hide a later `'secrets':` or token reference.
-      emitFailClosed(text.slice(bodyStart));
+      if (ambiguous) {
+        expressions.push(ambiguousExpr);
+        emitAmbiguousOutside(text.length, false);
+      } else {
+        emitFailClosed(text.slice(bodyStart));
+      }
       break;
     }
   }
@@ -1141,8 +1247,9 @@ function scanExpressionStream(
 
 /**
  * Scans `text` in O(n) linear time (no backtracking) for GitHub Actions `${{ ... }}` expressions.
- * First extracts YAML single-quoted scalars outside `|`/`>` block scalars, `#` comments, and
- * `"..."` scalars, unescaping `''` -> `'` before scanning any scalar that contains `${{`. Then
+ * First isolates YAML single-quoted scalars (unescaping `''` -> `'`) and closed double-quoted
+ * scalars outside `|`/`>` block scalars and `#` comments whenever they contain `${{` (covering
+ * block/flow keys, values, sequences, and single changed diff lines from flow collections). Then
  * scans the remaining text stream with `scanExpressionStream`.
  */
 function scanWorkflowExpressions(text: string): {
@@ -1153,7 +1260,7 @@ function scanWorkflowExpressions(text: string): {
     return { outside: text, expressions: [] };
   }
   const expressions: string[] = [];
-  if (!text.includes("'")) {
+  if (!text.includes("'") && !text.includes('"')) {
     const outsideParts: string[] = [];
     scanExpressionStream(text, expressions, outsideParts);
     return { outside: outsideParts.join(""), expressions };
@@ -1176,54 +1283,82 @@ function scanWorkflowExpressions(text: string): {
     outerParts.push(closed ? `'${EXPRESSION_PLACEHOLDER}'` : `'${EXPRESSION_PLACEHOLDER}`);
   };
 
+  const emitDoubleQuotedScalar = (scalarStart: number, end: number) => {
+    const raw = text.slice(scalarStart, end);
+    if (!raw.includes("${{")) {
+      outerParts.push(raw);
+      return;
+    }
+    const inner = text.slice(scalarStart + 1, end - 1);
+    const subOutside: string[] = [];
+    scanExpressionStream(inner, expressions, subOutside);
+    scalarOutsideParts.push(`"${subOutside.join("")}"`);
+    outerParts.push(`"${EXPRESSION_PLACEHOLDER}"`);
+  };
+
   let pos = 0;
   let blockParentIndent: number | null = null;
-  let pendingValue = false;
-  let pendingValueIndent = 0;
+  let pendingValueIndent: number | null = null;
 
-  const consumeFlow = (startPos: number): number => {
+  const consumeFlow = (startPos: number, singleLine = false): number => {
+    let limit = singleLine ? lineEndOf(text, startPos) : text.length;
     let cur = startPos;
     let chunkStart = startPos;
     let flowDepth = 0;
     let expectFlowValue = true;
-    let justClosedFlowQuoted = false;
+    let justClosedFlowJsonKey = false;
 
-    while (cur < text.length) {
+    while (cur < limit) {
       const ch = text[cur]!;
       if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
         cur += 1;
         continue;
       }
-      if (ch === "#" && (cur === 0 || text[cur - 1] === " " || text[cur - 1] === "\t" || text[cur - 1] === "\n" || text[cur - 1] === "\r")) {
-        cur = lineEndOf(text, cur);
+      if (
+        ch === "#" &&
+        (cur === 0 ||
+          text[cur - 1] === " " ||
+          text[cur - 1] === "\t" ||
+          text[cur - 1] === "\n" ||
+          text[cur - 1] === "\r")
+      ) {
+        cur = Math.min(lineEndOf(text, cur), limit);
         continue;
       }
       if ((ch === "{" || ch === "[") && expectFlowValue) {
         flowDepth += 1;
         expectFlowValue = true;
-        justClosedFlowQuoted = false;
+        justClosedFlowJsonKey = false;
         cur += 1;
         continue;
       }
       if (ch === "}" || ch === "]") {
         flowDepth -= 1;
         expectFlowValue = false;
-        justClosedFlowQuoted = false;
+        justClosedFlowJsonKey = true;
         cur += 1;
-        if (flowDepth <= 0) break;
+        if (flowDepth <= 0) {
+          flowDepth = 0;
+          const after = skipHorizontalWs(text, cur);
+          const afterCh = text[after];
+          if (afterCh !== "," && afterCh !== "}" && afterCh !== "]") {
+            break;
+          }
+          limit = lineEndOf(text, cur);
+        }
         continue;
       }
       if (ch === ",") {
         expectFlowValue = true;
-        justClosedFlowQuoted = false;
+        justClosedFlowJsonKey = false;
         cur += 1;
         continue;
       }
       if (ch === ":") {
         const next = text[cur + 1];
         if (
-          justClosedFlowQuoted ||
-          cur + 1 >= text.length ||
+          justClosedFlowJsonKey ||
+          cur + 1 >= limit ||
           next === " " ||
           next === "\t" ||
           next === "\r" ||
@@ -1235,34 +1370,38 @@ function scanWorkflowExpressions(text: string): {
           next === "]"
         ) {
           expectFlowValue = true;
-          justClosedFlowQuoted = false;
+          justClosedFlowJsonKey = false;
           cur += 1;
           continue;
         }
       }
       if (ch === '"' && expectFlowValue) {
-        cur = scanYamlDoubleQuotedEnd(text, cur);
-        expectFlowValue = false;
-        justClosedFlowQuoted = true;
-        continue;
+        const { end, closed } = scanYamlDoubleQuotedEnd(text, cur);
+        if (closed && isFlowScalarTerminator(text, end)) {
+          outerParts.push(text.slice(chunkStart, cur));
+          emitDoubleQuotedScalar(cur, end);
+          chunkStart = end;
+          cur = end;
+          expectFlowValue = false;
+          justClosedFlowJsonKey = true;
+          continue;
+        }
       }
       if (ch === "'" && expectFlowValue) {
         const { end, closed } = scanYamlSingleQuotedEnd(text, cur);
-        const afterWs = skipHorizontalWs(text, end);
-        const isKey = closed && text[afterWs] === ":";
-        if (!isKey) {
+        if (!closed || isFlowScalarTerminator(text, end)) {
           outerParts.push(text.slice(chunkStart, cur));
           emitSingleQuotedScalar(cur, end, closed);
           chunkStart = end;
+          cur = end;
+          expectFlowValue = false;
+          justClosedFlowJsonKey = true;
+          continue;
         }
-        cur = end;
-        expectFlowValue = false;
-        justClosedFlowQuoted = true;
-        continue;
       }
       cur += 1;
       expectFlowValue = false;
-      justClosedFlowQuoted = false;
+      justClosedFlowJsonKey = false;
     }
 
     const endLineNext = nextLineStart(text, cur);
@@ -1270,57 +1409,87 @@ function scanWorkflowExpressions(text: string): {
     return endLineNext;
   };
 
+  const finishQuotedScalarLine = (
+    scalarStart: number,
+    end: number,
+    closed: boolean,
+    isSingle: boolean,
+  ): void => {
+    outerParts.push(text.slice(pos, scalarStart));
+    if (isSingle) {
+      emitSingleQuotedScalar(scalarStart, end, closed);
+    } else {
+      emitDoubleQuotedScalar(scalarStart, end);
+    }
+    const after = skipHorizontalWs(text, end);
+    const afterCh = text[after];
+    if (closed && (afterCh === "," || afterCh === "}" || afterCh === "]")) {
+      pos = consumeFlow(end, true);
+    } else {
+      const endLineNext = nextLineStart(text, end);
+      outerParts.push(text.slice(end, endLineNext));
+      pos = endLineNext;
+    }
+    pendingValueIndent = null;
+  };
+
   const consumeBlockValue = (
     valStart: number,
     valLineEnd: number,
     ownerIndent: number,
-    fromKeyOrDash: boolean,
+    allowBlockScalar: boolean,
+    allowPlainFlowTail = false,
   ): void => {
     const v = skipHorizontalWs(text, valStart);
     const valNextLine = valLineEnd < text.length ? valLineEnd + 1 : text.length;
     if (v >= valLineEnd || text[v] === "\r" || text[v] === "#") {
       outerParts.push(text.slice(pos, valNextLine));
       pos = valNextLine;
-      pendingValue = true;
       pendingValueIndent = ownerIndent;
       return;
     }
-    if (fromKeyOrDash && BLOCK_SCALAR_HEADER_PATTERN.test(text.slice(v, valLineEnd).replace(/\r$/, ""))) {
+    if (
+      allowBlockScalar &&
+      BLOCK_SCALAR_HEADER_PATTERN.test(text.slice(v, valLineEnd).replace(/\r$/, ""))
+    ) {
       outerParts.push(text.slice(pos, valNextLine));
       pos = valNextLine;
       blockParentIndent = ownerIndent;
-      pendingValue = false;
+      pendingValueIndent = null;
       return;
     }
     if (text[v] === "{" || text[v] === "[") {
       outerParts.push(text.slice(pos, v));
       pos = consumeFlow(v);
-      pendingValue = false;
+      pendingValueIndent = null;
       return;
     }
     if (text[v] === "'") {
       const { end, closed } = scanYamlSingleQuotedEnd(text, v);
-      if (!closed || isLineCommentOrEol(text, end)) {
-        outerParts.push(text.slice(pos, v));
-        emitSingleQuotedScalar(v, end, closed);
-        const endLineNext = nextLineStart(text, end);
-        outerParts.push(text.slice(end, endLineNext));
-        pos = endLineNext;
-        pendingValue = false;
+      if (!closed || isQuotedScalarTerminator(text, end)) {
+        finishQuotedScalarLine(v, end, closed, true);
         return;
       }
     }
     if (text[v] === '"') {
-      const end = scanYamlDoubleQuotedEnd(text, v);
-      const endLineNext = nextLineStart(text, end);
-      outerParts.push(text.slice(pos, endLineNext));
-      pos = endLineNext;
-      pendingValue = false;
-      return;
+      const { end, closed } = scanYamlDoubleQuotedEnd(text, v);
+      if (closed && isQuotedScalarTerminator(text, end)) {
+        finishQuotedScalarLine(v, end, true, false);
+        return;
+      }
+    }
+    if (allowPlainFlowTail && hasTrailingFlowDelimiter(text, valLineEnd)) {
+      const commaIdx = findPlainFlowComma(text, v, valLineEnd);
+      if (commaIdx !== -1) {
+        outerParts.push(text.slice(pos, commaIdx));
+        pos = consumeFlow(commaIdx, true);
+        pendingValueIndent = null;
+        return;
+      }
     }
     outerParts.push(text.slice(pos, valNextLine));
     pos = valNextLine;
-    pendingValue = false;
+    pendingValueIndent = null;
   };
 
   while (pos < text.length) {
@@ -1366,74 +1535,77 @@ function scanWorkflowExpressions(text: string): {
     if (cur >= lineEnd || text[cur] === "\r" || text[cur] === "#") {
       outerParts.push(text.slice(pos, nextLine));
       pos = nextLine;
-      pendingValue = true;
-      pendingValueIndent = lastDashIndent!;
+      pendingValueIndent = lastDashIndent;
       continue;
     }
 
     const itemStart = cur;
     const itemIndent = itemStart - lineStart;
     const afterDash = lastDashIndent !== null;
-    const ownerIndent = lastDashIndent ?? (pendingValue ? pendingValueIndent : itemIndent);
+    const ownerIndent = lastDashIndent ?? pendingValueIndent ?? itemIndent;
+    const singleLineFlowTail = lineStart === 0 && lineEnd === text.length && !afterDash;
 
     if (text[itemStart] === "'") {
       const { end, closed } = scanYamlSingleQuotedEnd(text, itemStart);
       const afterKey = skipHorizontalWs(text, end);
-      const keyLineEnd = lineEndOf(text, afterKey);
-      const afterColon = text[afterKey + 1];
-      const isQuotedKey =
-        closed &&
-        text[afterKey] === ":" &&
-        (afterKey + 1 >= keyLineEnd ||
-          afterColon === " " ||
-          afterColon === "\t" ||
-          afterColon === "\r" ||
-          afterColon === "'" ||
-          afterColon === '"' ||
-          afterColon === "{" ||
-          afterColon === "[");
-      if (isQuotedKey) {
-        consumeBlockValue(afterKey + 1, keyLineEnd, itemIndent, true);
-      } else if (afterDash || pendingValue || (lineStart === 0 && (!closed || isLineCommentOrEol(text, end)))) {
-        consumeBlockValue(itemStart, lineEnd, ownerIndent, afterDash || pendingValue);
+      if (closed && text[afterKey] === ":") {
+        outerParts.push(text.slice(pos, itemStart));
+        emitSingleQuotedScalar(itemStart, end, true);
+        pos = end;
+        consumeBlockValue(afterKey + 1, lineEndOf(text, afterKey), itemIndent, true, singleLineFlowTail);
+      } else if (
+        (!closed || isQuotedScalarTerminator(text, end)) &&
+        (afterDash || pendingValueIndent !== null || lineStart === 0)
+      ) {
+        finishQuotedScalarLine(itemStart, end, closed, true);
       } else {
         outerParts.push(text.slice(pos, nextLine));
         pos = nextLine;
-        pendingValue = false;
+        pendingValueIndent = null;
       }
       continue;
     }
 
     if (text[itemStart] === '"') {
-      const end = scanYamlDoubleQuotedEnd(text, itemStart);
+      const { end, closed } = scanYamlDoubleQuotedEnd(text, itemStart);
       const afterKey = skipHorizontalWs(text, end);
-      const keyLineEnd = lineEndOf(text, afterKey);
-      if (end > itemStart + 1 && text[end - 1] === '"' && text[afterKey] === ":") {
-        consumeBlockValue(afterKey + 1, keyLineEnd, itemIndent, true);
+      if (closed && text[afterKey] === ":") {
+        outerParts.push(text.slice(pos, itemStart));
+        emitDoubleQuotedScalar(itemStart, end);
+        pos = end;
+        consumeBlockValue(afterKey + 1, lineEndOf(text, afterKey), itemIndent, true, singleLineFlowTail);
+      } else if (
+        closed &&
+        isQuotedScalarTerminator(text, end) &&
+        (afterDash || pendingValueIndent !== null || lineStart === 0)
+      ) {
+        finishQuotedScalarLine(itemStart, end, true, false);
       } else {
-        consumeBlockValue(itemStart, lineEnd, ownerIndent, afterDash || pendingValue);
+        outerParts.push(text.slice(pos, nextLine));
+        pos = nextLine;
+        pendingValueIndent = null;
       }
       continue;
     }
 
     if (text[itemStart] === "{" || text[itemStart] === "[") {
-      consumeBlockValue(itemStart, lineEnd, ownerIndent, true);
-      continue;
-    }
-
-    if (
-      (afterDash || pendingValue) &&
-      BLOCK_SCALAR_HEADER_PATTERN.test(text.slice(itemStart, lineEnd).replace(/\r$/, ""))
-    ) {
-      consumeBlockValue(itemStart, lineEnd, ownerIndent, true);
+      outerParts.push(text.slice(pos, itemStart));
+      pos = consumeFlow(itemStart);
+      pendingValueIndent = null;
       continue;
     }
 
     const colonAt = findPlainBlockKeyColon(text, itemStart, lineEnd);
     if (colonAt !== -1) {
-      consumeBlockValue(colonAt + 1, lineEnd, itemIndent, true);
+      consumeBlockValue(colonAt + 1, lineEnd, itemIndent, true, singleLineFlowTail);
     } else {
-      consumeBlockValue(itemStart, lineEnd, ownerIndent, false);
+      consumeBlockValue(
+        itemStart,
+        lineEnd,
+        ownerIndent,
+        afterDash || pendingValueIndent !== null,
+        singleLineFlowTail,
+      );
     }
   }
 
