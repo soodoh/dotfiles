@@ -906,7 +906,7 @@ const SECRETS_EXPRESSION_PATTERN = /(?<![\w-])secrets(?![\w-])/i;
 
 /** The job token (`github.token`, `github['token']`, `GITHUB_TOKEN`): privileged unless permissions are read-only. */
 const WORKFLOW_TOKEN_DOT_PATTERN = /(?<![\w-])github\s*\.\s*token(?![\w-])/i;
-const WORKFLOW_TOKEN_BRACKET_PATTERN = /(?<![\w-])github\s*\[\s*(?:'token'|"token")\s*\](?![\w-])/i;
+const WORKFLOW_TOKEN_BRACKET_PATTERN = /(?<![\w-])github\s*\[\s*(?:'token'|''token''|"token")\s*\](?![\w-])/i;
 const WORKFLOW_TOKEN_ENV_PATTERN = /\bGITHUB_TOKEN\b/;
 
 /**
@@ -932,6 +932,13 @@ function scanWorkflowExpressions(text: string): {
   const expressions: string[] = [];
   let outside = "";
   let pos = 0;
+  let carryAmbiguous = false;
+  let carryDoubleQuote = false;
+
+  const emitFailClosed = (segment: string) => {
+    expressions.push(segment);
+    outside += `${EXPRESSION_PLACEHOLDER} ${segment}`;
+  };
 
   while (pos < text.length) {
     const start = text.indexOf("${{", pos);
@@ -947,34 +954,23 @@ function scanWorkflowExpressions(text: string): {
     let inBracketString = false;
     let lastNonWs = "";
     let sawColon = false;
+    let ambiguous: boolean = carryAmbiguous;
+    let sawDoubleSingleQuote: boolean = carryDoubleQuote;
+    carryAmbiguous = false;
+    carryDoubleQuote = false;
     let stripped = "";
     let closed = false;
     let aborted = false;
 
     while (i < text.length) {
       const ch = text[i]!;
-      // Another `${{` before `}}` (even inside a quote) means the earlier open was ambiguous
-      // (e.g. `# ${{` in a YAML comment): fail closed on the span and restart cleanly at it.
-      if (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{") {
-        const segment = text.slice(bodyStart, i);
-        expressions.push(segment);
-        outside += `${EXPRESSION_PLACEHOLDER} ${segment}`;
-        pos = i;
-        aborted = true;
-        break;
-      }
       if (inString) {
-        if (ch === "\n") {
-          // A newline inside an open expression string is ambiguous (e.g. `# ${{ isn't`):
-          // fail closed on the rest of this line and resume normal scanning on the next line.
-          const segment = text.slice(bodyStart, i);
-          expressions.push(segment);
-          outside += `${EXPRESSION_PLACEHOLDER} ${segment}\n`;
-          pos = i + 1;
-          aborted = true;
-          break;
-        }
-        if (ch === "'") {
+        // A newline or `${{` inside an open string literal may be either valid YAML folding /
+        // literal `'${{'` or an unclosed comment like `# ${{ isn't`: keep quote state in sync
+        // and mark the span ambiguous so every exit path fails closed on raw text.
+        if (ch === "\n" || (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{")) {
+          ambiguous = true;
+        } else if (ch === "'") {
           if (text[i + 1] === "'") {
             i += 2;
             continue;
@@ -992,7 +988,17 @@ function scanWorkflowExpressions(text: string): {
         i += 1;
         continue;
       }
+      // Another `${{` outside a string before `}}` means the earlier open was ambiguous
+      // (e.g. `# ${{` in a YAML comment): fail closed on the span and restart cleanly at it.
+      if (ch === "$" && text[i + 1] === "{" && text[i + 2] === "{") {
+        emitFailClosed(text.slice(bodyStart, i));
+        carryDoubleQuote = sawDoubleSingleQuote;
+        pos = i;
+        aborted = true;
+        break;
+      }
       if (ch === "'") {
+        if (text[i + 1] === "'") sawDoubleSingleQuote = true;
         inString = true;
         strStart = i + 1;
         inBracketString = lastNonWs === "[";
@@ -1001,12 +1007,10 @@ function scanWorkflowExpressions(text: string): {
         continue;
       }
       if (ch === "}" && text[i + 1] === "}") {
-        if (sawColon) {
-          // Expressions have no `:` operator, so a `:` outside strings means this span contains
-          // YAML (e.g. `# ${{` closed by a later `}}`): fail closed on the raw text.
-          const raw = text.slice(bodyStart, i);
-          expressions.push(raw);
-          outside += `${EXPRESSION_PLACEHOLDER} ${raw}`;
+        if (sawColon || ambiguous) {
+          // Expressions have no `:` operator and ambiguous spans saw `\n` or `${{` inside a
+          // string: fail closed on the raw text across both expression and outside scans.
+          emitFailClosed(text.slice(bodyStart, i));
         } else {
           expressions.push(stripped);
           outside += EXPRESSION_PLACEHOLDER;
@@ -1021,12 +1025,33 @@ function scanWorkflowExpressions(text: string): {
       i += 1;
     }
 
-    if (!closed && !aborted) {
+    if (closed) {
+      // A YAML single-quoted scalar doubles `'` to `''`, which exits `inString` early before
+      // a `}}` inside a string literal (e.g. `'${{ format(''{{{0}}}'', join(secrets, '','')) }}'`).
+      // An ambiguous span may also have closed early on an inner `}}`. Scan the disjoint gap up
+      // to the next `${{` (or EOF) when a later `}}` indicates the expression continued past it.
+      if (ambiguous || sawDoubleSingleQuote) {
+        const nextOpen = text.indexOf("${{", pos);
+        const gapEnd = nextOpen === -1 ? text.length : nextOpen;
+        const gap = text.slice(pos, gapEnd);
+        const lastClose = gap.lastIndexOf("}}");
+        if (lastClose !== -1) {
+          const doubleQuoteAt = gap.indexOf("''");
+          if (ambiguous || (doubleQuoteAt !== -1 && doubleQuoteAt < lastClose)) {
+            expressions.push(gap.slice(0, lastClose));
+          }
+        }
+        if (nextOpen !== -1) {
+          if (sawDoubleSingleQuote && (!gap.includes("\n") || !gap.includes(":"))) {
+            carryDoubleQuote = true;
+          }
+          if (ambiguous && !gap.includes("\n")) carryAmbiguous = true;
+        }
+      }
+    } else if (!aborted) {
       // Unclosed expressions fail closed: scan the remainder both as expression text and as YAML
       // so an unclosed `${{ '` cannot hide a later `'secrets':` or token reference.
-      const tail = text.slice(bodyStart);
-      expressions.push(tail);
-      outside += `${EXPRESSION_PLACEHOLDER} ${tail}`;
+      emitFailClosed(text.slice(bodyStart));
       break;
     }
   }
