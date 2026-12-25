@@ -862,23 +862,178 @@ export function isPrivilegedCiFile(filePath: string): boolean {
 }
 
 /**
- * Constructs that give a GitHub workflow credentials or privilege. Matched on raw lines (YAML
- * comments included: `${{ }}` expressions are interpolated even inside shell comments in `run:`).
+ * Constructs that give a GitHub workflow credentials or privilege outside `${{ ... }}` expressions
+ * (expressions are scanned separately by `scanWorkflowExpressions` so quoted expression strings do
+ * not match). YAML comments are included because `${{ }}` is interpolated inside shell comments in
+ * `run:`.
  */
 const PRIVILEGED_WORKFLOW_PATTERNS: ReadonlyArray<{ readonly label: string; readonly pattern: RegExp }> = [
-  // `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block, `toJSON(secrets)`. Not after
-  // a `/`: expressions have no such operator, so `settings/secrets.rs` is a file path.
-  { label: "references secrets", pattern: /(?<!\/)\bsecrets\s*(?:\.|\[|:|\))/ },
-  { label: "grants write permissions", pattern: /:\s*write\b|\bwrite-all\b/ },
+  // Outside `${{ }}`: `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block,
+  // quoted `"secrets":` / `'secrets':`, or `toJSON(secrets)`. Not after a `/`: expressions have
+  // no such operator, so `settings/secrets.rs` is a file path. Case-sensitive so prose such as
+  // `# Secrets: rotate quarterly` stays silent.
+  {
+    label: "references secrets",
+    pattern: /(?<!\/)\bsecrets\s*(?:\.|\[|:|\))|(?<![\w-])(?:"secrets"|'secrets')\s*:/,
+  },
+  { label: "grants write permissions", pattern: /:\s*(?:"write"|'write'|write\b)|\bwrite-all\b/ },
   {
     label: "uses a privileged trigger (pull_request_target or workflow_run)",
     pattern: /\b(?:pull_request_target|workflow_run)\b/,
   },
-  { label: "uses a deployment environment", pattern: /^\s*(?:-\s*)?environment\s*:/ },
+  {
+    label: "uses a deployment environment",
+    pattern: /(?:^\s*(?:-\s*)?|[{,]\s*)(?:"environment"|'environment'|environment)\s*:/,
+  },
 ];
 
-/** The job token (`github.token`, `GITHUB_TOKEN`): privileged whenever permissions are not read-only. */
-const WORKFLOW_TOKEN_PATTERN = /\bgithub\.token\b|\bGITHUB_TOKEN\b/;
+/** Matches a mapping key whose scalar value may wrap onto the next non-comment line. */
+const KEY_WITH_PENDING_VALUE_PATTERN = /:\s*(?:#.*)?$/;
+const WRAPPED_WRITE_VALUE_PATTERN = /^\s*(?:"write"|'write'|write\b)(?:\s*[,}]|\s*$|\s+#)/;
+
+/** Inside `${{ }}`, any case-insensitive use of the `secrets` context identifier counts. */
+const SECRETS_EXPRESSION_PATTERN = /(?<![\w-])secrets(?![\w-])/i;
+
+/** The job token (`github.token`, `github['token']`, `GITHUB_TOKEN`): privileged unless permissions are read-only. */
+const WORKFLOW_TOKEN_DOT_PATTERN = /(?<![\w-])github\s*\.\s*token(?![\w-])/i;
+const WORKFLOW_TOKEN_BRACKET_PATTERN = /(?<![\w-])github\s*\[\s*(?:'token'|"token")\s*\](?![\w-])/i;
+const WORKFLOW_TOKEN_ENV_PATTERN = /\bGITHUB_TOKEN\b/;
+
+/** Placeholder left in `outside` where a `${{ ... }}` expression stood so `key: ${{ x }}` does not look like a pending key value. */
+const EXPRESSION_PLACEHOLDER = "__EXPR__";
+
+const TOP_LEVEL_PERMISSIONS_KEY_PATTERN = /^(?:"permissions"|'permissions'|permissions)\s*:/;
+const PERMISSIONS_KEY_PATTERN = /^\s*(?:"permissions"|'permissions'|permissions)\s*:/;
+
+interface ScannedExpression {
+  /** Raw text after `${{`, up to the closing `}}` (or EOF if unclosed). */
+  readonly raw: string;
+  /** Same text with closed single-quoted expression strings replaced by `''`, or `null` if unclosed. */
+  readonly stripped: string | null;
+}
+
+/**
+ * Scans `text` in a single linear pass (no backtracking) for GitHub Actions `${{ ... }}`
+ * expressions. An expression ends at the first `}}` outside a single-quoted expression string
+ * (`''` escapes a quote). Returns the text outside expressions alongside each scanned body.
+ */
+function scanWorkflowExpressions(text: string): {
+  readonly outside: string;
+  readonly expressions: ReadonlyArray<ScannedExpression>;
+} {
+  const expressions: ScannedExpression[] = [];
+  let outside = "";
+  let pos = 0;
+
+  while (pos < text.length) {
+    const start = text.indexOf("${{", pos);
+    if (start === -1) {
+      outside += text.slice(pos);
+      break;
+    }
+    outside += text.slice(pos, start);
+    const bodyStart = start + 3;
+    let i = bodyStart;
+    let inString = false;
+    let strStart = -1;
+    let inBracketString = false;
+    let lastNonWs = "";
+    let stripped = "";
+    let closed = false;
+
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (inString) {
+        if (ch === "'") {
+          if (text[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          // Preserve a literal `'token'` inside bracket indexing so `github['token']` matches
+          // without exposing arbitrary string literals like `'github["token"]'`.
+          if (inBracketString) {
+            const literal = text.slice(strStart, i);
+            if (/^token$/i.test(literal)) stripped += literal;
+          }
+          inString = false;
+          stripped += "'";
+          lastNonWs = "'";
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inString = true;
+        strStart = i + 1;
+        inBracketString = lastNonWs === "[";
+        stripped += "'";
+        i += 1;
+        continue;
+      }
+      if (ch === "}" && text[i + 1] === "}") {
+        expressions.push({ raw: text.slice(bodyStart, i), stripped });
+        outside += EXPRESSION_PLACEHOLDER;
+        pos = i + 2;
+        closed = true;
+        break;
+      }
+      stripped += ch;
+      if (!/\s/.test(ch)) lastNonWs = ch;
+      i += 1;
+    }
+
+    if (!closed) {
+      // Unclosed expressions fail closed: scan the remainder both as expression text and as YAML
+      // so an unclosed `${{ '` cannot hide a later `environment:`, `permissions:`, or `write`.
+      const tail = text.slice(bodyStart);
+      expressions.push({ raw: tail, stripped: null });
+      outside += `${EXPRESSION_PLACEHOLDER}${tail}`;
+      break;
+    }
+  }
+
+  return { outside, expressions };
+}
+
+function usesWorkflowToken(text: string): boolean {
+  return (
+    WORKFLOW_TOKEN_DOT_PATTERN.test(text) ||
+    WORKFLOW_TOKEN_BRACKET_PATTERN.test(text) ||
+    WORKFLOW_TOKEN_ENV_PATTERN.test(text)
+  );
+}
+
+function scanPrivilegedLabels(text: string): {
+  readonly labels: Set<string>;
+  readonly usesToken: boolean;
+} {
+  const { outside, expressions } = scanWorkflowExpressions(text);
+  const labels = new Set<string>();
+  let usesToken = false;
+
+  for (const expr of expressions) {
+    const target = expr.stripped ?? expr.raw;
+    if (SECRETS_EXPRESSION_PATTERN.test(target)) labels.add("references secrets");
+    if (usesWorkflowToken(target)) usesToken = true;
+  }
+
+  let prevKeyColon = false;
+  for (const line of outside.split("\n")) {
+    for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
+      if (pattern.test(line)) labels.add(label);
+    }
+    if (usesWorkflowToken(line)) usesToken = true;
+    const trimmed = line.trim();
+    if (trimmed !== "" && !trimmed.startsWith("#")) {
+      if (prevKeyColon && WRAPPED_WRITE_VALUE_PATTERN.test(line)) {
+        labels.add("grants write permissions");
+      }
+      prevKeyColon = KEY_WITH_PENDING_VALUE_PATTERN.test(line);
+    }
+  }
+
+  return { labels, usesToken };
+}
 
 function indentOf(line: string): number {
   return line.length - line.trimStart().length;
@@ -892,7 +1047,7 @@ function indentOf(line: string): number {
  */
 export function workflowInheritsDefaultPermissions(content: string): boolean {
   const lines = content.split("\n").filter((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
-  if (lines.some((l) => /^permissions\s*:/.test(l))) return false;
+  if (lines.some((l) => TOP_LEVEL_PERMISSIONS_KEY_PATTERN.test(l))) return false;
   const jobsAt = lines.findIndex((l) => /^jobs\s*:\s*$/.test(l));
   if (jobsAt === -1) return true;
   let jobIndent = -1;
@@ -911,7 +1066,7 @@ export function workflowInheritsDefaultPermissions(content: string): boolean {
     }
     if (!current || indent < jobIndent) return true;
     if (current.propIndent === -1) current.propIndent = indent;
-    if (indent === current.propIndent && /^\s*permissions\s*:/.test(line)) current.declared = true;
+    if (indent === current.propIndent && PERMISSIONS_KEY_PATTERN.test(line)) current.declared = true;
   }
   return jobs === 0 || undeclared();
 }
@@ -925,14 +1080,7 @@ function isDependencyPinLine(line: string): boolean {
 }
 
 function privilegedContentReasons(content: string, workflow: boolean): ReadonlyArray<string> {
-  const reasons = new Set<string>();
-  let usesToken = false;
-  for (const line of content.split("\n")) {
-    for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
-      if (pattern.test(line)) reasons.add(label);
-    }
-    if (WORKFLOW_TOKEN_PATTERN.test(line)) usesToken = true;
-  }
+  const { labels: reasons, usesToken } = scanPrivilegedLabels(content);
   const inherits = workflow && workflowInheritsDefaultPermissions(content);
   if (inherits) reasons.add("permissions not declared (inherits the repository default token)");
   if (usesToken && (inherits || reasons.has("grants write permissions"))) {
@@ -1026,10 +1174,10 @@ export function findMergeHardFloorReasons(input: {
       for (const reason of privilegedContentReasons(snapshot.baseContent, workflow)) fileReasons.add(reason);
     }
     for (const line of changed) {
-      for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
-        if (pattern.test(line)) fileReasons.add(`diff changes a line that ${label}`);
+      for (const label of scanPrivilegedLabels(line).labels) {
+        fileReasons.add(`diff changes a line that ${label}`);
       }
-      if (/^\s*permissions\s*:/.test(line)) fileReasons.add("diff changes a permissions block");
+      if (PERMISSIONS_KEY_PATTERN.test(line)) fileReasons.add("diff changes a permissions block");
     }
     for (const reason of fileReasons) reasons.push(`${filePath}: ${reason}`);
   }

@@ -554,6 +554,54 @@ describe("t3 workflows config & guardrails", () => {
       );
     });
 
+    it("catches quoted or wrapped write permissions and quoted or flow-style deployment environments", () => {
+      for (const line of [
+        '  contents: "write"',
+        "  contents: 'write'",
+        "permissions: { contents: 'write' }",
+      ]) {
+        const content = line.startsWith("permissions:")
+          ? secretFreePrWorkflow.replace("permissions:\n  contents: read", line)
+          : secretFreePrWorkflow.replace("  contents: read", line);
+        const diff = workflowDiff(".github/workflows/ci.yml", [`+${line}`]);
+        assert.deepEqual(
+          floor(content, diff),
+          [
+            ".github/workflows/ci.yml: grants write permissions",
+            ".github/workflows/ci.yml: diff changes a line that grants write permissions",
+            ...(line.startsWith("permissions:") ? [".github/workflows/ci.yml: diff changes a permissions block"] : []),
+          ],
+          line,
+        );
+      }
+
+      const wrappedWrite = secretFreePrWorkflow.replace("  contents: read", "  contents:\n    write");
+      assert.deepEqual(
+        floor(wrappedWrite),
+        [".github/workflows/ci.yml: grants write permissions"],
+        "write on the line after its key",
+      );
+
+      for (const line of [
+        '    "environment": production',
+        "    'environment': production",
+        "  deploy: { runs-on: ubuntu-latest, environment: production, steps: [] }",
+      ]) {
+        const content = line.startsWith("  deploy:")
+          ? `${secretFreePrWorkflow}\n${line}`
+          : secretFreePrWorkflow.replace("    runs-on: ubuntu-latest", `    runs-on: ubuntu-latest\n${line}`);
+        const diff = workflowDiff(".github/workflows/ci.yml", [`+${line}`]);
+        assert.deepEqual(
+          floor(content, diff),
+          [
+            ".github/workflows/ci.yml: uses a deployment environment",
+            ".github/workflows/ci.yml: diff changes a line that uses a deployment environment",
+          ],
+          line,
+        );
+      }
+    });
+
     it("tells a file path with `secrets.` in it apart from a secrets reference", () => {
       // stead #576: an `os_paths` entry, already on the base and repeated in the diff.
       const pathLine = "      - crates/stead-daemon/src/settings/secrets.rs";
@@ -572,6 +620,15 @@ describe("t3 workflows config & guardrails", () => {
         "TOKEN: ${{ github.token||secrets.X }}",
         "if: secrets.X != ''",
         "run: deploy settings/secrets.rs ${{ secrets.X }}",
+        "TOKEN: ${{ SECRETS.X }}",
+        "TOKEN: ${{ Secrets.X }}",
+        "TOKEN: ${{ Secrets['X'] }}",
+        "ALL: ${{ toJSON(secrets || github) }}",
+        "ALL: ${{ join(secrets, ',') }}",
+        "TOKEN: ${{ secrets }}",
+        "MSG: ${{ format('{{{0}}}', join(secrets, ',')) }}",
+        '"secrets": inherit',
+        "'secrets': inherit",
       ]) {
         assert.deepEqual(
           floor(`${secretFreePrWorkflow}\n        ${reference}`, workflowDiff(".github/workflows/ci.yml", [`+        ${reference}`])),
@@ -582,6 +639,49 @@ describe("t3 workflows config & guardrails", () => {
           reference,
         );
       }
+
+      // Multiline expressions and flow-style jobs with quoted `secrets`.
+      for (const [label, extra] of [
+        ["secrets alone on a line", "      - env:\n          TOKEN: ${{\n            secrets\n          }}"],
+        ["secrets followed by .X on the next line", "      - env:\n          TOKEN: ${{\n            secrets\n            .X\n          }}"],
+        ["quoted secrets inside a flow-style job", '  release: { runs-on: ubuntu-latest, "secrets": inherit, steps: [] }'],
+      ] as const) {
+        assert.ok(
+          floor(`${secretFreePrWorkflow}\n${extra}`).includes(".github/workflows/ci.yml: references secrets"),
+          label,
+        );
+      }
+
+      // Negative cases: paths, string literals, and prose after a closed expression stay silent
+      // in head, base, and diff.
+      for (const benign of [
+        "      - crates/stead-daemon/src/settings/secrets.rs",
+        "      - run: echo ${{ hashFiles('settings/secrets.rs') }}",
+        "      - run: echo ${{ hashFiles('config/secrets/**') }}",
+        "      - if: ${{ contains(github.event.label.name, 'secrets') }}",
+        "      - run: echo ${{ github.ref }}\n      - name: Check secrets, tokens and keys",
+        "      # Secrets: rotate quarterly",
+        "      - name: Audit Secrets: phase 2",
+      ]) {
+        const withBenign = `${secretFreePrWorkflow}\n${benign}`;
+        const benignDiff = workflowDiff(
+          ".github/workflows/ci.yml",
+          benign.split("\n").map((line) => `+${line}`),
+        );
+        assert.deepEqual(floor(withBenign, benignDiff, false, withBenign), [], benign);
+      }
+
+      // Unclosed `${{` followed by many quotes must finish quickly without backtracking, and still
+      // cannot hide privileged YAML lines that follow it.
+      const pathological = `${secretFreePrWorkflow}\n      - run: echo \${{ ${"'".repeat(10_000)}`;
+      const startMs = Date.now();
+      assert.deepEqual(floor(pathological, lintStepDiff, false, pathological), []);
+      assert.ok(Date.now() - startMs < 1000, "guard took >= 1s on unclosed expression with 10,000 quotes");
+      assert.ok(
+        floor(`${secretFreePrWorkflow}\n      - run: echo \${{ '\n    environment: production`).includes(
+          ".github/workflows/ci.yml: uses a deployment environment",
+        ),
+      );
     });
 
     it("asks a human when a workflow leaves its token permissions to the repository default", () => {
@@ -600,6 +700,58 @@ describe("t3 workflows config & guardrails", () => {
       assert.deepEqual(floor(perJob), []);
       const secondJobUndeclared = `${perJob}\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs`;
       assert.match(floor(secondJobUndeclared).join("\n"), /permissions not declared/);
+
+      // Quoted `permissions` keys behave like unquoted ones at top level and per job.
+      const topQuotedRead = secretFreePrWorkflow.replace("permissions:", '"permissions":');
+      assert.deepEqual(floor(topQuotedRead), []);
+      const perJobQuotedRead = secretFreePrWorkflow
+        .replace("permissions:\n  contents: read\n", "")
+        .replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    'permissions':\n      contents: read");
+      assert.deepEqual(floor(perJobQuotedRead), []);
+      const secondJobStillUndeclared = `${perJobQuotedRead}\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs`;
+      assert.match(floor(secondJobStillUndeclared).join("\n"), /permissions not declared/);
+      const topQuotedWrite = secretFreePrWorkflow.replace(
+        "permissions:\n  contents: read",
+        '"permissions": { contents: "write" }',
+      );
+      assert.deepEqual(floor(topQuotedWrite), [".github/workflows/ci.yml: grants write permissions"]);
+      assert.deepEqual(
+        floor(topQuotedRead, workflowDiff(".github/workflows/ci.yml", ['+"permissions":'])),
+        [".github/workflows/ci.yml: diff changes a permissions block"],
+      );
+
+      // Job token forms in expressions: flagged with write permissions, silent with read-only.
+      const writeWorkflow = secretFreePrWorkflow.replace("contents: read", "contents: write");
+      for (const tokenRef of [
+        "${{ GITHUB.TOKEN }}",
+        "${{ github . token }}",
+        "${{ github['token'] }}",
+        '${{ github["token"] }}',
+      ]) {
+        assert.deepEqual(
+          floor(`${writeWorkflow}\n        env:\n          GH_TOKEN: ${tokenRef}`),
+          [
+            ".github/workflows/ci.yml: grants write permissions",
+            ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
+          ],
+          tokenRef,
+        );
+        assert.deepEqual(
+          floor(`${secretFreePrWorkflow}\n        env:\n          GH_TOKEN: ${tokenRef}`),
+          [],
+          `${tokenRef} with read-only permissions`,
+        );
+      }
+      assert.deepEqual(
+        floor(`${writeWorkflow}\n        if: \${{ contains(github.event.label.name, 'github["token"]') }}`),
+        [".github/workflows/ci.yml: grants write permissions"],
+        "string literal mentioning github token stays silent",
+      );
+      assert.deepEqual(
+        floor(`${secretFreePrWorkflow}\n        FOO: \${{ github.ref }}\n        write`),
+        [],
+        "expression value does not make the following line a wrapped write permission",
+      );
     });
 
     it("asks a human when the base branch made the touched workflow privileged after the PR branched", () => {
@@ -609,6 +761,14 @@ describe("t3 workflows config & guardrails", () => {
       );
       assert.deepEqual(floor(secretFreePrWorkflow, lintStepDiff, false, secretFreePrWorkflow), []);
       assert.match(floor(secretFreePrWorkflow, lintStepDiff, false, baseWithSecret).join("\n"), /references secrets/);
+      const baseWithMixedCaseSecret = secretFreePrWorkflow.replace(
+        "    runs-on: ubuntu-latest",
+        "    runs-on: ubuntu-latest\n    env:\n      TOKEN: ${{ Secrets['DEPLOY_KEY'] }}",
+      );
+      assert.match(
+        floor(secretFreePrWorkflow, lintStepDiff, false, baseWithMixedCaseSecret).join("\n"),
+        /references secrets/,
+      );
     });
 
     it("scans local actions that workflow jobs run", () => {
@@ -626,6 +786,19 @@ describe("t3 workflows config & guardrails", () => {
         renovatePinBumpEligible: false,
       });
       assert.match(reasons.join("\n"), /action\.yml: references secrets/);
+      const upperCaseReasons = findMergeHardFloorReasons({
+        changedFiles: [actionPath],
+        unifiedDiff: workflowDiff(actionPath, ["+    - run: echo hi"]),
+        workflowFiles: [
+          {
+            path: actionPath,
+            content: "runs:\n  using: composite\n  steps:\n    - run: echo ${{ SECRETS.NPM_TOKEN }}\n    - run: echo hi\n",
+            deleted: false,
+          },
+        ],
+        renovatePinBumpEligible: false,
+      });
+      assert.match(upperCaseReasons.join("\n"), /action\.yml: references secrets/);
     });
 
     it("asks a human when the diff drops a permissions block or the post-change content is unreadable", () => {
