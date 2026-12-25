@@ -328,8 +328,10 @@ update install the native Herdr pane-state and Moshi notification hooks into
 
 **MCP access**
 
-- Both profiles reuse the Context7 key from mise. Personal also uses the pinned,
-  write-enabled YNAB server; all three harnesses share the write workflow in
+- Both profiles reuse the Context7 key from mise. Personal also uses the pinned YNAB
+  server, which only reads unless `YNAB_READ_ONLY` is `false`. The macOS-only
+  `dotfiles/personal/mise-credentials.toml` sets that, so agents on the Linux server
+  can't change YNAB. On macOS all three harnesses share the write workflow in
   `dotfiles/personal/agents/ynab.md` without harness-level `ask` prompts.
 - MCP servers ship in plugins loaded through `CLAUDE_CODE_PLUGIN_DIRS`: Context7 in
   `dotfiles/common/claude/plugin/.mcp.json`, the rest in each profile plugin's
@@ -412,9 +414,11 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   workflow). Work hides Glean's `code_search` and Mixpanel's mutation tools with
   `disabledTools` (which applies in both TUI and `-p` mode).
 - **MCP servers** merge from `dotfiles/common/antigravity/mcp_config.json`
-  (Context7, through its stdio server so the key comes from the environment) and
-  the profile's `mcp_config.json` into `~/.gemini/config/mcp_config.json`, which
-  T3 Code also symlinks into each Antigravity instance. agy
+  (Context7, through its stdio server so the key comes from the environment),
+  the Linux platform layer `dotfiles/linux/antigravity/mcp_config.json` (wired from
+  `mise.linux.toml` to enforce `YNAB_READ_ONLY="true"`), and the profile's
+  `mcp_config.json` into `~/.gemini/config/mcp_config.json`, which T3 Code also
+  symlinks into each Antigravity instance. agy
   does not expand `${VAR}`; stdio servers inherit agy's environment, shell-wrapped
   servers expand their own env vars (Azure, Grafana, Azure DevOps), and
   `mcp-remote` bridges Krew (`--no-oauth` + `Krew-Require-Approval: false`), direct

@@ -123,6 +123,8 @@ struct UsageRow: Decodable {
 
 struct UsageAccount: Decodable {
   var id: String
+  /// Another quota pool of the previous entry's account, not a new account.
+  var continuesAccount: Bool?
   var compact: UsageCompact
   var popup: [UsageRow]
 }
@@ -150,6 +152,8 @@ struct UsageBarEntry {
   /// Glyph drawn in the item's label; empty for accounts grouped under a shared provider icon.
   var icon: String
   var separator: UsageSeparator
+  /// Blank space before the item, setting apart quota pools of one account.
+  var gap = 0
   var kind: Kind
 }
 
@@ -183,7 +187,8 @@ struct UsageSnapshot: Decodable {
       let items = accounts.enumerated().map { accountIndex, account in
         UsageBarEntry(
           itemId: "\(provider.id)__\(account.id)", providerId: provider.id, icon: "",
-          separator: accountIndex == 0 ? .none : .account,
+          separator: accountIndex == 0 || account.continuesAccount == true ? .none : .account,
+          gap: accountIndex > 0 && account.continuesAccount == true ? Usage.poolGap : 0,
           kind: .account(compact: account.compact, popup: account.popup))
       }
       return [header] + items
@@ -526,6 +531,7 @@ enum Usage {
   static let accountSeparator = "│"
   static let separatorPadding = (left: 10, right: 15)
   static let accountSeparatorPadding = (left: 4, right: 10)
+  static let poolGap = 10
   static let groupIconGap = FractionGeometry.gap
   static let overlays = ["top", "bottom", "suffix"]
 }

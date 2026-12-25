@@ -8,6 +8,7 @@ from pathlib import Path
 COMMON = Path(__file__).resolve().parent
 ROOT = COMMON.parents[2]
 PROFILES = ("personal", "work")
+LINUX_MCP = ROOT / "dotfiles/linux/antigravity/mcp_config.json"
 
 
 def load(path):
@@ -66,14 +67,18 @@ class AgyMcpTests(unittest.TestCase):
         # agy passes env, headers, and args literally ("${HOME}" stays as typed);
         # only a shell command or mcp-remote's --header / --static-oauth-client-info
         # flags can expand variables from the inherited environment.
-        for profile in PROFILES:
-            for name, server in servers(profile).items():
+        layers = [
+            *((profile, servers(profile)) for profile in PROFILES),
+            ("linux", load(LINUX_MCP)["mcpServers"]),
+        ]
+        for layer, layer_servers in layers:
+            for name, server in layer_servers.items():
                 literal = [
                     *server.get("env", {}).values(),
                     *server.get("headers", {}).values(),
                     *non_expanding_args(server),
                 ]
-                with self.subTest(profile=profile, server=name):
+                with self.subTest(layer=layer, server=name):
                     self.assertFalse([value for value in literal if "$" in value])
 
     def test_work_workspace_servers_match_claude_and_pi(self):
