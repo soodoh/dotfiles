@@ -1,6 +1,6 @@
 # Itemized Online Orders (e.g., Amazon)
 
-Read when `review_unapproved` contains unreviewed itemized retailer charges or refunds. Check `finance-review-profile.md` for household accounts and local order rollup paths.
+Read when `ynab_get_transactions` (`type: "unapproved"`) contains unreviewed itemized retailer charges or refunds. Check `finance-review-profile.md` for household accounts and local order rollup paths.
 
 ## 1. Inspect Order History in the Browser
 

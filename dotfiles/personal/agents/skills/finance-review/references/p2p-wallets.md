@@ -1,11 +1,11 @@
 # Peer-to-Peer Wallets (e.g., Venmo)
 
-Read when `review_unapproved` includes P2P wallet transactions or unmatched bank-funded wallet outflows. Check `finance-review-profile.md` for wallet and common funding checking account names.
+Read when `ynab_get_transactions` (`type: "unapproved"`) includes P2P wallet transactions or unmatched bank-funded wallet outflows. Check `finance-review-profile.md` for wallet and common funding checking account names.
 
 ## 1. Normalize Payees
 
 - Format every person payee consistently as `First Last` (Title Case; no usernames, handles, quotes, or embedded memos).
-- Call `search_payees` first and reuse the existing normalized payee ID so duplicate payees are not created.
+- Call `ynab_list_payees` first and reuse the existing normalized payee ID so duplicate payees are not created.
 - For non-person organizations/businesses, use the clean organization name without appended notes.
 
 ## 2. Preserve & Audit Memos
@@ -24,7 +24,6 @@ When a wallet payment is funded from a linked bank account rather than an existi
 
 1. **Keep the expense row inside the wallet account** with the normalized `First Last` payee, confirmed memo, and real category.
 2. **Represent the funding checking-account row as a Transfer** from checking to the wallet account for the exact amount:
-   - When creating via `create_transaction(s)`, pass `transferToAccountId` or `transferToAccountName`.
-   - When updating an existing checking import via `update_transaction(s)`, set `payeeId` to the destination wallet account's `transfer_payee_id` from `list_accounts` (never a free-text `Transfer : ...` payee name).
+   - Whether creating via `ynab_create_transaction` or updating an existing checking import via `ynab_update_transaction` / `ynab_bulk_update_transactions`, set `payeeId` to the destination wallet account's `transfer_payee_id` from `ynab_list_accounts` (never a free-text `Transfer : ...` payee name).
 3. Convert or deduplicate any raw checking-account wallet outflow import so the bank import is not duplicated.
 4. Verify the resulting wallet account balance matches the real wallet balance (zeroing out when the wallet holds `$0`).

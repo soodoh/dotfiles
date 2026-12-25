@@ -41,11 +41,11 @@ Before saving any downloaded statement, notice, export, or tax form:
 
 For each checked bank, credit card, or wallet account:
 
-1. Compare the upstream portal's **cleared/posted balance** and recent posted transactions against YNAB (`get_account`, `audit_account_reconciliation`, `get_transactions`).
+1. Compare the upstream portal's **cleared/posted balance** and recent posted transactions against YNAB (`ynab_list_accounts`, `ynab_reconcile_account` in its default dry-run mode, `ynab_get_transactions`).
 2. Check for:
    - **Duplicates**: same date/amount/merchant imported twice (common around manual entries, transfers, or broken bank links).
    - **Missing transactions**: posted upstream charges, interest credits, cash-back redemptions, fees, or payments absent from YNAB.
    - **Cleared status mismatches**: transactions already posted upstream still marked `uncleared` in YNAB, or pending upstream items marked `cleared`.
-3. Preview and apply fixes (`create_transactions`, `update_transactions`, `delete_transaction`) with explicit user confirmation.
+3. Present and apply fixes (`ynab_create_transaction`, `ynab_bulk_update_transactions`, `ynab_update_transaction`, `ynab_delete_transaction`) with explicit user confirmation.
 4. Verify YNAB's cleared balance equals the upstream posted balance (and working balance accurately reflects pending items).
 5. Note accounts ready for the user to click **Reconcile** in the YNAB web UI (the YNAB API cannot set account reconciliation timestamps directly).
