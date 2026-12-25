@@ -82,6 +82,7 @@ import {
   buildTriageBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  implementTicketContentKey,
   MAX_LINKED_COMMENTS,
   MAX_LINKED_ISSUE_COMMENTS_CHARS,
   skillPath,
@@ -15215,6 +15216,74 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.doesNotMatch(requirements, /Early note|Late note/);
       assert.match(background, /Early note\.[\s\S]*Late note\./);
       assert.doesNotMatch(context, /Forged note/);
+    });
+
+    it("keeps ~34k characters of handoff comments intact in buildImplementBrief while enforcing referenced and brief limits", () => {
+      const openbudget = getRepoPolicy("openbudget")!;
+      const makeHandoff = (index: number, noteBody: string) => ({
+        id: `h${index}`,
+        author: "soodoh",
+        body: `### Handoff from PR #${600 + index}\n\n- **review:** ${noteBody}`,
+        createdAt: `2026-12-20T${String(index).padStart(2, "0")}:00:00Z`,
+        url: `https://github.com/${repo}/issues/177#h${index}`,
+      });
+      // 11 handoff comments totaling ~34k rendered characters (above the old 12k cap, below 40k).
+      const handoffs = Array.from({ length: 11 }, (_, idx) =>
+        makeHandoff(idx, `Handoff ${idx} start. ${"x".repeat(3_000)} Handoff ${idx} end.`),
+      );
+      const issue = {
+        ...ticket(177),
+        comments: [
+          ...handoffs,
+          {
+            id: "brief",
+            author: "soodoh",
+            body: "## Agent Brief\n\nImplement the downstream milestone.",
+            createdAt: "2026-12-21T00:00:00Z",
+            url: `https://github.com/${repo}/issues/177#brief`,
+          },
+        ],
+      };
+
+      const linkedContext = formatLinkedIssueContext(openbudget, issue);
+      const totalHandoffChars = handoffs.reduce((sum, c) => sum + c.body.length, 0);
+      assert.ok(totalHandoffChars >= 31_000 && totalHandoffChars <= 35_000, `got ${totalHandoffChars}`);
+
+      const brief = buildImplementBrief(openbudget, issue, { linkedIssueContext: linkedContext });
+      assert.doesNotMatch(brief, /Earlier issue comments omitted/);
+      for (let idx = 0; idx < handoffs.length; idx++) {
+        assert.match(brief, new RegExp(`Handoff ${idx} start\\.`));
+        assert.match(brief, new RegExp(`Handoff ${idx} end\\.`));
+      }
+
+      // Editing the oldest handoff comment inside the retained range must change implementTicketContentKey.
+      const baseKey = implementTicketContentKey(openbudget, issue, "");
+      const editedIssue = {
+        ...issue,
+        comments: issue.comments.map((c, idx) =>
+          idx === 0 ? makeHandoff(0, `Handoff 0 start. ${"y".repeat(3_000)} Handoff 0 end.`) : c,
+        ),
+      };
+      assert.notEqual(formatLinkedIssueContext(openbudget, editedIssue), linkedContext);
+      assert.notEqual(implementTicketContentKey(openbudget, editedIssue, ""), baseKey);
+
+      // Referenced-only issues remain capped at MAX_REFERENCED_ISSUE_CHARS (10,000).
+      const referenced = formatLinkedIssueContext(openbudget, issue, { referenced: true });
+      assert.ok(referenced.length <= 10_000, `${referenced.length} characters`);
+
+      // Oversized implement briefs remain capped at MAX_BRIEF_CHARS (110,000) via fitIssueContext.
+      const oversizedContext = [
+        linkedContext,
+        formatLinkedIssueContext(openbudget, {
+          ...ticket(178),
+          body: "b".repeat(120_000),
+          comments: [],
+        }),
+      ].join("\n\n");
+      const oversizedBrief = buildImplementBrief(openbudget, issue, { linkedIssueContext: oversizedContext });
+      assert.ok(oversizedBrief.length <= 110_000, `${oversizedBrief.length} characters`);
+      assert.match(oversizedBrief, /cut to fit this brief/);
+      assert.match(oversizedBrief, /Handoff 0 start\./);
     });
   });
 
