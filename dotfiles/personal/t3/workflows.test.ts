@@ -84,6 +84,7 @@ import {
   MAX_LINKED_COMMENTS,
   MAX_LINKED_ISSUE_COMMENTS_CHARS,
   skillPath,
+  withStaleBunNotice,
   WORKFLOW_COMMENT_PREFIXES,
 } from "./workflows/_lib/prompts.ts";
 import {
@@ -2972,6 +2973,17 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  it("instructs agents with a stale Bun on PATH to export MISE_BUN_VERSION alongside the shims-first PATH", () => {
+    assert.equal(withStaleBunNotice("base brief", undefined), "base brief");
+    const notice = withStaleBunNotice("base brief", { pinned: "1.4.5", actual: "1.5.0" });
+    assert.match(
+      notice,
+      /`export MISE_BUN_VERSION=1\.4\.5 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/,
+    );
+    assert.match(notice, /1\.5\.0/);
+    assert.ok(notice.endsWith("\n\nbase brief"));
+  });
+
   function assertSkillReferences(policy: RepoPolicy) {
     const briefs = [
       buildTriageBrief(policy, issue, true),
@@ -5113,6 +5125,55 @@ describe("t3 workflows writable worktree provisioning", () => {
     assert.ok(withoutShims.indexOf(shims) < withoutShims.indexOf(stale));
   });
 
+  it("pins MISE_BUN_VERSION when the requested Bun version is installed under mise, honoring MISE_DATA_DIR and HOME", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aw-bun-env-"));
+    const prevMiseDataDir = process.env.MISE_DATA_DIR;
+    delete process.env.MISE_DATA_DIR;
+    try {
+      const home = path.join(tmpRoot, "home");
+      const customDataDir = path.join(tmpRoot, "custom-mise");
+      const shims = path.join(home, ".local", "share", "mise", "shims");
+      const stale = path.join(home, ".local", "share", "mise", "installs", "bun", "1.5.0", "bin");
+      fs.mkdirSync(path.join(home, ".local", "share", "mise", "installs", "bun", "1.4.5"), {
+        recursive: true,
+      });
+
+      const installed = buildBunPathEnv({ HOME: home, PATH: stale }, "1.4.5");
+      assert.equal(installed.MISE_BUN_VERSION, "1.4.5");
+      const entries = installed.PATH!.split(path.delimiter);
+      assert.ok(entries.indexOf(shims) < entries.indexOf(stale), installed.PATH);
+
+      const missing = buildBunPathEnv({ HOME: home, PATH: stale }, "9.9.9");
+      assert.equal("MISE_BUN_VERSION" in missing, false);
+
+      const missingInCustom = buildBunPathEnv(
+        { HOME: home, MISE_DATA_DIR: customDataDir, PATH: stale },
+        "1.4.5",
+      );
+      assert.equal("MISE_BUN_VERSION" in missingInCustom, false);
+
+      fs.mkdirSync(path.join(customDataDir, "installs", "bun", "1.4.5"), { recursive: true });
+      const installedInCustom = buildBunPathEnv(
+        { HOME: home, MISE_DATA_DIR: customDataDir, PATH: stale },
+        "1.4.5",
+      );
+      assert.equal(installedInCustom.MISE_BUN_VERSION, "1.4.5");
+
+      const overridesStale = buildBunPathEnv(
+        { HOME: home, MISE_BUN_VERSION: "1.5.0", PATH: stale },
+        "1.4.5",
+      );
+      assert.equal(overridesStale.MISE_BUN_VERSION, "1.4.5");
+    } finally {
+      if (prevMiseDataDir === undefined) {
+        delete process.env.MISE_DATA_DIR;
+      } else {
+        process.env.MISE_DATA_DIR = prevMiseDataDir;
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it("runs the mise-selected Bun despite a stale server PATH, and reports the stale one", async () => {
     await withTempGitFixture("openbudget", async ({
       tmpRoot,
@@ -5165,6 +5226,92 @@ describe("t3 workflows writable worktree provisioning", () => {
       assert.equal(current.staleBun, undefined);
       await removeWritableWorktreeAsync(projectDir, current, env);
     });
+  });
+
+  it("passes MISE_BUN_VERSION to bun install only when the repo's pinned Bun is installed under mise", async () => {
+    const prevMiseBunVersion = process.env.MISE_BUN_VERSION;
+    const prevMiseDataDir = process.env.MISE_DATA_DIR;
+    delete process.env.MISE_BUN_VERSION;
+    delete process.env.MISE_DATA_DIR;
+    try {
+      await withTempGitFixture("openbudget", async ({
+        tmpRoot,
+        originDir,
+        seedDir,
+        projectDir,
+        t3HomeDir,
+        runQuiet,
+      }) => {
+        await writeOfflineBunWorkspaceFixture(seedDir, runQuiet, "bun@1.4.5+sha512.abc");
+        runQuiet("git", ["-C", seedDir, "add", "."]);
+        runQuiet("git", ["-C", seedDir, "commit", "-m", "feat: pin bun 1.4.5"]);
+        runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+        runQuiet("git", ["clone", originDir, projectDir]);
+
+        const realBun = runQuiet("bun", ["-e", "process.stdout.write(process.execPath)"]);
+        const home = path.join(tmpRoot, "home");
+        const miseDataDir = path.join(home, ".local", "share", "mise");
+        const staleBin = path.join(miseDataDir, "installs", "bun", "1.5.0", "bin");
+        const pinnedDir = path.join(miseDataDir, "installs", "bun", "1.4.5");
+        const shims = path.join(home, ".local", "share", "mise", "shims");
+        const recordFile = path.join(tmpRoot, "recorded-mise-bun-version");
+
+        fs.mkdirSync(staleBin, { recursive: true });
+        fs.writeFileSync(
+          path.join(staleBin, "bun"),
+          '#!/bin/sh\n[ "$1" = --version ] && { echo 1.5.0; exit 0; }\necho "stale bun ran" >&2; exit 1\n',
+          { mode: 0o755 },
+        );
+        fs.mkdirSync(shims, { recursive: true });
+        fs.writeFileSync(
+          path.join(shims, "bun"),
+          `#!/bin/sh\nprintf '%s' "\${MISE_BUN_VERSION-<unset>}" > "${recordFile}"\nexec "${realBun}" "$@"\n`,
+          { mode: 0o755 },
+        );
+
+        const env = {
+          HOME: home,
+          T3CODE_HOME: t3HomeDir,
+          PATH: [staleBin, process.env.PATH, shims].join(path.delimiter),
+        };
+
+        fs.mkdirSync(pinnedDir, { recursive: true });
+        const withPinned = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          env,
+        });
+        assert.equal(withPinned.bunInstalled, true);
+        assert.deepEqual(withPinned.staleBun, { pinned: "1.4.5", actual: "1.5.0" });
+        assert.equal(fs.readFileSync(recordFile, "utf8"), "1.4.5");
+        await removeWritableWorktreeAsync(projectDir, withPinned, env);
+
+        fs.rmSync(pinnedDir, { recursive: true, force: true });
+        fs.rmSync(recordFile, { force: true });
+        const withoutPinned = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          env,
+        });
+        assert.equal(withoutPinned.bunInstalled, true);
+        assert.deepEqual(withoutPinned.staleBun, { pinned: "1.4.5", actual: "1.5.0" });
+        assert.equal(fs.readFileSync(recordFile, "utf8"), "<unset>");
+        await removeWritableWorktreeAsync(projectDir, withoutPinned, env);
+      });
+    } finally {
+      if (prevMiseBunVersion === undefined) {
+        delete process.env.MISE_BUN_VERSION;
+      } else {
+        process.env.MISE_BUN_VERSION = prevMiseBunVersion;
+      }
+      if (prevMiseDataDir === undefined) {
+        delete process.env.MISE_DATA_DIR;
+      } else {
+        process.env.MISE_DATA_DIR = prevMiseDataDir;
+      }
+    }
   });
 
   it("keeps a failed attempt's work on its branch while freeing the worktree", async () => {
@@ -5905,7 +6052,10 @@ describe("t3 workflows writable worktree provisioning", () => {
         );
         assert.equal(fallbackRes.outcome, "done");
         for (const brief of agentBriefs) {
-          assert.match(brief, /pins 9\.9\.9\..*`export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/s);
+          assert.match(
+            brief,
+            /pins 9\.9\.9\..*`export MISE_BUN_VERSION=9\.9\.9 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/s,
+          );
           assert.match(brief, /implement$/);
         }
         assert.deepEqual(events, [
@@ -16412,6 +16562,110 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         );
       },
     );
+  });
+
+  it("runs commitlint with MISE_BUN_VERSION only when the repo's pinned Bun is installed under mise", async () => {
+    const repo = "soodoh/openbudget";
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aw-pr-title-bun-"));
+    const miseDataDir = path.join(tmpRoot, "mise");
+    const pinnedDir = path.join(miseDataDir, "installs", "bun", "1.4.5");
+    const binDir = path.join(tmpRoot, "bin");
+    const recordFile = path.join(tmpRoot, "recorded-mise-bun-version");
+    const prevPath = process.env.PATH;
+    const prevMiseDataDir = process.env.MISE_DATA_DIR;
+    const prevMiseBunVersion = process.env.MISE_BUN_VERSION;
+
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, "bunx"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv.slice(2).join(" ") !== "--bun commitlint") process.exit(127);
+fs.writeFileSync(${JSON.stringify(recordFile)}, process.env.MISE_BUN_VERSION ?? "<unset>");
+`,
+      { mode: 0o755 },
+    );
+
+    process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ""}`;
+    process.env.MISE_DATA_DIR = miseDataDir;
+    delete process.env.MISE_BUN_VERSION;
+
+    try {
+      await withFakeWorkflowHarness(
+        ghState([
+          listed(issueIn(repo, 107, ["ready-for-agent"])),
+          listed(issueIn(repo, 108, ["ready-for-agent"])),
+        ]),
+        {
+          onAgentTry: (_name, opts) => {
+            const { worktreePath, branch } = opts.workspace as {
+              worktreePath: string;
+              branch: string;
+            };
+            const git = (...args: string[]) =>
+              execFileSync(
+                "git",
+                [
+                  "-C",
+                  worktreePath,
+                  "-c",
+                  "user.name=Test",
+                  "-c",
+                  "user.email=test@example.com",
+                  ...args,
+                ],
+                { encoding: "utf8" },
+              ).trim();
+            fs.writeFileSync(path.join(worktreePath, "commitlint.config.ts"), "export default {};\n");
+            fs.writeFileSync(
+              path.join(worktreePath, "package.json"),
+              JSON.stringify({ name: "fixture", packageManager: "bun@1.4.5+sha512.abc" }),
+            );
+            git("add", "-A");
+            git("commit", "-q", "-m", "feat(fx): add pinned manifest");
+            return {
+              outcome: "done",
+              thread: { threadId: "t-bun-pin" },
+              value: {
+                outcome: "implemented",
+                branch,
+                headSha: git("rev-parse", "HEAD"),
+                prTitle: "feat(fx): add rates",
+                summary: "Done.",
+                runNotes: "",
+              },
+            };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+
+          fs.mkdirSync(pinnedDir, { recursive: true });
+          const withPinned = await runWorkflow(implement, { repo, issueNumber: 107 });
+          assert.equal(withPinned.outcome, "completed");
+          assert.equal(fs.readFileSync(recordFile, "utf8"), "1.4.5");
+
+          fs.rmSync(pinnedDir, { recursive: true, force: true });
+          fs.rmSync(recordFile, { force: true });
+          const withoutPinned = await runWorkflow(implement, { repo, issueNumber: 108 });
+          assert.equal(withoutPinned.outcome, "completed");
+          assert.equal(fs.readFileSync(recordFile, "utf8"), "<unset>");
+        },
+      );
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevMiseDataDir === undefined) {
+        delete process.env.MISE_DATA_DIR;
+      } else {
+        process.env.MISE_DATA_DIR = prevMiseDataDir;
+      }
+      if (prevMiseBunVersion === undefined) {
+        delete process.env.MISE_BUN_VERSION;
+      } else {
+        process.env.MISE_BUN_VERSION = prevMiseBunVersion;
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   describe("Run Notes for implement runs that stop without a PR", () => {

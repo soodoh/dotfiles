@@ -107,10 +107,21 @@ export function resolveT3WorktreesRootDir(env: Record<string, string | undefined
   return defaultRoot;
 }
 
+function resolveMiseDataDir(env: Record<string, string | undefined>): string {
+  const home = resolveHomeDir(env);
+  return (
+    env.MISE_DATA_DIR?.trim() ||
+    process.env.MISE_DATA_DIR?.trim() ||
+    path.join(home, ".local", "share", "mise")
+  );
+}
+
 export function buildBunPathEnv(
   overrides: Record<string, string | undefined> = {},
+  pinnedBun?: string,
 ): Record<string, string | undefined> {
   const home = resolveHomeDir(overrides);
+  const miseDataDir = resolveMiseDataDir(overrides);
   const currentPath = overrides.PATH ?? process.env.PATH ?? "";
   const entries = currentPath.split(path.delimiter).filter((entry) => entry.length > 0);
   // A long-running server keeps the versioned install dirs of its start time on PATH; the shims
@@ -132,26 +143,36 @@ export function buildBunPathEnv(
       entries.push(dir);
     }
   }
+  const hasPinnedBun =
+    pinnedBun !== undefined &&
+    pinnedBun.length > 0 &&
+    fs.existsSync(path.join(miseDataDir, "installs", "bun", pinnedBun));
   return {
     ...overrides,
     PATH: [...new Set(entries)].join(path.delimiter),
+    ...(hasPinnedBun ? { MISE_BUN_VERSION: pinnedBun } : {}),
   };
+}
+
+export function readPinnedBunVersion(worktreePath: string): string | undefined {
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(worktreePath, "package.json"), "utf8"),
+    ) as { readonly packageManager?: unknown };
+    return typeof manifest.packageManager === "string"
+      ? /^bun@([^+]+)/.exec(manifest.packageManager)?.[1]
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Agent shells get the server's PATH as is, so this asks without `buildBunPathEnv`. */
 async function findStaleBunAsync(
   worktreePath: string,
   env?: Record<string, string | undefined>,
+  pinned = readPinnedBunVersion(worktreePath),
 ): Promise<StaleBun | undefined> {
-  let pinned: string | undefined;
-  try {
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(worktreePath, "package.json"), "utf8"),
-    ) as { readonly packageManager?: unknown };
-    pinned = /^bun@([^+]+)/.exec(String(manifest.packageManager))?.[1];
-  } catch {
-    return undefined;
-  }
   if (!pinned) return undefined;
   const res = await runCommandAsync("bun", ["--version"], {
     cwd: worktreePath,
@@ -328,7 +349,8 @@ export async function provisionWritableWorktreeAsync(
       allowFailure: true,
     });
 
-    const staleBun = await findStaleBunAsync(canonicalWorktreePath, input.env);
+    const pinnedBun = readPinnedBunVersion(canonicalWorktreePath);
+    const staleBun = await findStaleBunAsync(canonicalWorktreePath, input.env, pinnedBun);
     const provisioned = {
       worktreePath: canonicalWorktreePath,
       branch,
@@ -344,7 +366,7 @@ export async function provisionWritableWorktreeAsync(
 
     const installRes = await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
       cwd: canonicalWorktreePath,
-      env: buildBunPathEnv(input.env),
+      env: buildBunPathEnv(input.env, pinnedBun),
       timeoutMs: 180_000,
       allowFailure: true,
     });
