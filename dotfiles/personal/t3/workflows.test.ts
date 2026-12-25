@@ -1247,6 +1247,113 @@ describe("t3 workflows config & guardrails", () => {
     assert.match(excerpt, /##\[error\]Process completed with exit code 100\./);
   });
 
+  it("retains Rust 1.91+ thread-id panic headers separated from FAIL by >19 stdout lines", () => {
+    const passLines = Array.from(
+      { length: 550 },
+      (_, i) =>
+        `Test (macos-latest)\tRun nextest\t2026-12-25T00:02:00.000Z         PASS [   0.042s] (${489 + i}/2287) stead-daemon::suite pass_test_${i}`,
+    );
+    const rawLog = [
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.000Z         FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.010Z   stdout ───",
+      ...Array.from(
+        { length: 25 },
+        (_, i) => `Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug stdout line ${i}`,
+      ),
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.030Z   stderr ───",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.031Z     thread 'test_claude_session' (1220272) panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.032Z     assertion `left == right` failed",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.033Z       left: false",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.034Z      right: true",
+      ...passLines,
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.010Z      Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.100Z ##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500, `expected <= 2500 chars, got ${excerpt.length}`);
+    assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+    assert.match(
+      excerpt,
+      /thread 'test_claude_session' \(1220272\) panicked at crates\/stead-daemon\/tests\/common\/claude\.rs:215:9:/,
+    );
+    assert.match(excerpt, /left: false/);
+    assert.match(excerpt, /right: true/);
+  });
+
+  it("keeps diagnostic lines crossing the tail boundary and scans past earlierEndIdx", () => {
+    const denyBoundaryLog = [
+      "setup line 0",
+      "error[rejected]: failed to satisfy license requirements",
+      "  ┌─ Cargo.toml:1:1",
+      '  = license "BSL-1.0" is not allowed',
+      "  ├── xxhash-rust v0.8.21",
+      ...Array.from({ length: 30 }, (_, i) => `  │   ├── dep_${i} v0.1.0`),
+      "bans ok, licenses FAILED, sources ok",
+      "##[error]Process completed with exit code 4.",
+    ].join("\n");
+    const denyExcerpt = extractFailedJobLogExcerpt(denyBoundaryLog);
+    assert.ok(denyExcerpt.length <= 2500);
+    assert.match(denyExcerpt, /error\[rejected\]: failed to satisfy license requirements/);
+    assert.match(denyExcerpt, /Cargo\.toml:1:1/);
+    assert.match(denyExcerpt, /BSL-1\.0/);
+    assert.match(denyExcerpt, /xxhash-rust v0\.8\.21/);
+
+    const nextestBoundaryLog = [
+      "setup line 0",
+      "setup line 1",
+      "        FAIL [   0.193s] ( 1/35) suite::test_boundary",
+      "  stderr ───",
+      "    thread 'test_boundary' panicked at src/lib.rs:10:5:",
+      "    assertion failed: ready",
+      ...Array.from({ length: 30 }, (_, i) => `        PASS [   0.010s] (${i + 2}/35) suite::ok_${i}`),
+      "     Summary [   1.000s] 35 tests run: 34 passed, 1 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+    const nextestExcerpt = extractFailedJobLogExcerpt(nextestBoundaryLog);
+    assert.ok(nextestExcerpt.length <= 2500);
+    assert.match(nextestExcerpt, /FAIL \[\s+0\.193s\] \( 1\/35\) suite::test_boundary/);
+    assert.match(nextestExcerpt, /panicked at src\/lib\.rs:10:5:/);
+    assert.match(nextestExcerpt, /assertion failed: ready/);
+
+    const deadZoneLog = [
+      "setup 0",
+      "setup 1",
+      "        FAIL [   0.100s] ( 1/55) suite::first_fail",
+      "    first failure detail",
+      "        PASS [   0.010s] ( 2/55) suite::ok_2",
+      ...Array.from({ length: 22 }, (_, i) => `        PASS [   0.010s] (${i + 3}/55) suite::ok_${i + 3}`),
+      "        FAIL [   0.200s] (25/55) suite::dead_zone_fail",
+      "    thread 'dead_zone_fail' (42) panicked at src/dz.rs:8:1:",
+      "    dead zone assertion detail",
+      ...Array.from({ length: 28 }, (_, i) => `        PASS [   0.010s] (${i + 26}/55) suite::tail_ok_${i}`),
+      "     Summary [   2.000s] 55 tests run: 53 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+    const deadZoneExcerpt = extractFailedJobLogExcerpt(deadZoneLog);
+    assert.ok(deadZoneExcerpt.length <= 2500);
+    assert.match(deadZoneExcerpt, /first_fail/);
+    assert.match(deadZoneExcerpt, /dead_zone_fail/);
+    assert.match(deadZoneExcerpt, /dead zone assertion detail/);
+  });
+
+  it("does not halve the first diagnostic block for a nearby match absorbed inside it", () => {
+    const rawLog = [
+      "        FAIL [   0.193s] ( 1/520) suite::long_assertion",
+      "  stderr ───",
+      "    thread 'long_assertion' panicked at src/main.rs:12:3:",
+      ...Array.from({ length: 10 }, (_, i) => `    assertion detail line ${i}`),
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 2}/520) suite::ok_${i}`),
+      "     Summary [  10.000s] 520 tests run: 519 passed, 1 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500);
+    assert.match(excerpt, /assertion detail line 0/);
+    assert.match(excerpt, /assertion detail line 9/);
+  });
+
   describe("failed job logs while sibling jobs are still running", () => {
     // The jobs API returns the whole job log: no job/step columns, and post-job cleanup included.
     const rawApiLog = [

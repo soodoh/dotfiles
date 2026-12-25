@@ -2078,7 +2078,7 @@ export function rerunFailedChecks(
 
 const NON_FAILURE_TEST_LINE = /^\s*(?:PASS|SKIP|IGNORED)\s+\[/;
 const DIAGNOSTIC_HEADER_LINE =
-  /^\s*error\[[^\]]+\]:|^\s*FAIL(?:\s|:|$)|^\s*(?:thread\s+'.+'\s+)?panicked at\b|^\s*(?:E\s+|raise\s+)?AssertionError\b|\.\.\.\s+FAILED$/;
+  /^\s*error\[[^\]]+\]:|^\s*FAIL(?:\s|:|$)|^\s*(?:thread\s+'.+'\s+(?:\([^)]+\)\s+)?)?panicked at\b|^\s*(?:E\s+|raise\s+)?AssertionError\b|\.\.\.\s+FAILED$/;
 
 function isDiagnosticLine(line: string): boolean {
   return !NON_FAILURE_TEST_LINE.test(line) && DIAGNOSTIC_HEADER_LINE.test(line);
@@ -2156,11 +2156,19 @@ export function extractFailedJobLogExcerpt(
     findTailStartWithinBudget(cleanedLines, endIdx, maxLines, maxChars),
     endIdx - 1,
   );
-  const matchIndices: number[] = [];
+  let hasEarlierDiagnostic = false;
   for (let i = 0; i < earlierEndIdx; i++) {
+    if (isDiagnosticLine(cleanedLines[i] ?? "")) {
+      hasEarlierDiagnostic = true;
+      break;
+    }
+  }
+  if (!hasEarlierDiagnostic) return defaultTail;
+
+  const matchIndices: number[] = [];
+  for (let i = 0; i < endIdx - 1; i++) {
     if (isDiagnosticLine(cleanedLines[i] ?? "")) matchIndices.push(i);
   }
-  if (matchIndices.length === 0) return defaultTail;
 
   const diagMaxChars = Math.floor((maxChars - separator.length) * 0.6);
   const diagMaxLines = Math.max(1, Math.min(maxLines - 2, Math.floor(maxLines * 0.55)));
@@ -2172,6 +2180,15 @@ export function extractFailedJobLogExcerpt(
 
   for (const start of matchIndices) {
     if (start < cursor || blocks.length >= maxBlocks) continue;
+    if (blocks.length > 0) {
+      const tailStartWithSep = findTailStartWithinBudget(
+        cleanedLines,
+        endIdx,
+        maxLines - usedDiagLines - 1,
+        maxChars - usedDiagChars - separator.length,
+      );
+      if (start >= tailStartWithSep) break;
+    }
 
     const sepChars = blocks.length > 0 ? separator.length : 0;
     const sepLines = blocks.length > 0 ? 1 : 0;
@@ -2179,8 +2196,8 @@ export function extractFailedJobLogExcerpt(
     const remainingLines = diagMaxLines - usedDiagLines - sepLines;
     if (remainingChars <= 0 || remainingLines <= 0) break;
 
-    const hasLaterMatch = matchIndices.some((idx) => idx > start);
-    const reserveForNext = hasLaterMatch && blocks.length < maxBlocks - 1;
+    const hasLaterSeparateMatch = matchIndices.some((idx) => idx >= start + remainingLines);
+    const reserveForNext = hasLaterSeparateMatch && blocks.length < maxBlocks - 1;
     const blockCharLimit = reserveForNext
       ? Math.max(1, Math.floor(remainingChars / 2))
       : remainingChars;
@@ -2191,7 +2208,7 @@ export function extractFailedJobLogExcerpt(
     const blockLines: string[] = [];
     let blockChars = 0;
     let i = start;
-    for (; i < earlierEndIdx && blockLines.length < blockLineLimit; i++) {
+    for (; i < endIdx - 1 && blockLines.length < blockLineLimit; i++) {
       const line = cleanedLines[i] ?? "";
       if (i > start && NON_FAILURE_TEST_LINE.test(line)) break;
       if (
@@ -2223,6 +2240,17 @@ export function extractFailedJobLogExcerpt(
   }
 
   const diagText = blocks.join(separator);
+  const noSepTailStart = findTailStartWithinBudget(
+    cleanedLines,
+    endIdx,
+    maxLines - usedDiagLines,
+    maxChars - diagText.length - 1,
+  );
+  if (cursor >= noSepTailStart) {
+    return cursor < endIdx
+      ? `${diagText}\n${cleanedLines.slice(cursor, endIdx).join("\n")}`
+      : diagText;
+  }
   const tailBudgetChars = maxChars - diagText.length - separator.length;
   const tailBudgetLines = Math.max(1, maxLines - usedDiagLines - 1);
   const tailSnippet = takeTailWithinBudget(cleanedLines, endIdx, tailBudgetLines, tailBudgetChars);
