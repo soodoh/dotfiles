@@ -419,7 +419,7 @@ Return a corrected \`prTitle\` that passes \`${PR_TITLE_LINT_COMMAND}\` in your 
 export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
 const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 /** Separate from the owner-comment budget, so neither crowds out the other. */
-const MAX_HANDOFF_COMMENTS_CHARS = 12_000;
+const MAX_HANDOFF_COMMENTS_CHARS = 40_000;
 /** An issue the PR only refers to is background, and it can be a spec of 100,000 characters. */
 export const MAX_REFERENCED_ISSUE_CHARS = 10_000;
 /** T3 refuses to start a thread whose first message is over 120,000 characters; this leaves it a margin. */
