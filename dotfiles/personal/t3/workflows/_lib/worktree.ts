@@ -25,6 +25,8 @@ export interface ProvisionWritableWorktreeInput extends WritableWorktreeSpec {
 export interface StaleBun {
   readonly pinned: string;
   readonly actual: string;
+  /** False when `<miseDataDir>/installs/bun/<pinned>` is absent locally; omitted on legacy journals. */
+  readonly pinnedInstalled?: boolean;
 }
 
 export interface ProvisionedWorktree extends WorktreeBinding {
@@ -107,8 +109,26 @@ export function resolveT3WorktreesRootDir(env: Record<string, string | undefined
   return defaultRoot;
 }
 
+function resolveMiseDataDir(env: Record<string, string | undefined>): string {
+  const home = resolveHomeDir(env);
+  return (
+    env.MISE_DATA_DIR?.trim() ||
+    process.env.MISE_DATA_DIR?.trim() ||
+    path.join(home, ".local", "share", "mise")
+  );
+}
+
+function isPinnedBunInstalled(
+  env: Record<string, string | undefined>,
+  pinnedBun: string | undefined,
+): boolean {
+  if (!pinnedBun) return false;
+  return fs.existsSync(path.join(resolveMiseDataDir(env), "installs", "bun", pinnedBun));
+}
+
 export function buildBunPathEnv(
   overrides: Record<string, string | undefined> = {},
+  pinnedBun?: string,
 ): Record<string, string | undefined> {
   const home = resolveHomeDir(overrides);
   const currentPath = overrides.PATH ?? process.env.PATH ?? "";
@@ -132,26 +152,33 @@ export function buildBunPathEnv(
       entries.push(dir);
     }
   }
+  const hasPinnedBun = isPinnedBunInstalled(overrides, pinnedBun);
   return {
     ...overrides,
     PATH: [...new Set(entries)].join(path.delimiter),
+    ...(hasPinnedBun ? { MISE_BUN_VERSION: pinnedBun } : {}),
   };
+}
+
+export function readPinnedBunVersion(worktreePath: string): string | undefined {
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(worktreePath, "package.json"), "utf8"),
+    ) as { readonly packageManager?: unknown };
+    return typeof manifest.packageManager === "string"
+      ? /^bun@(\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)(?:\+|$)/.exec(manifest.packageManager)?.[1]
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Agent shells get the server's PATH as is, so this asks without `buildBunPathEnv`. */
 async function findStaleBunAsync(
   worktreePath: string,
-  env?: Record<string, string | undefined>,
+  env: Record<string, string | undefined> | undefined,
+  pinned: string | undefined,
 ): Promise<StaleBun | undefined> {
-  let pinned: string | undefined;
-  try {
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(worktreePath, "package.json"), "utf8"),
-    ) as { readonly packageManager?: unknown };
-    pinned = /^bun@([^+]+)/.exec(String(manifest.packageManager))?.[1];
-  } catch {
-    return undefined;
-  }
   if (!pinned) return undefined;
   const res = await runCommandAsync("bun", ["--version"], {
     cwd: worktreePath,
@@ -159,7 +186,8 @@ async function findStaleBunAsync(
     allowFailure: true,
   });
   const actual = res.stdout.trim();
-  return res.exitCode === 0 && actual !== pinned ? { pinned, actual } : undefined;
+  if (res.exitCode !== 0 || actual === pinned) return undefined;
+  return { pinned, actual, pinnedInstalled: isPinnedBunInstalled(env ?? {}, pinned) };
 }
 
 export async function removeWritableWorktreeAsync(
@@ -328,7 +356,8 @@ export async function provisionWritableWorktreeAsync(
       allowFailure: true,
     });
 
-    const staleBun = await findStaleBunAsync(canonicalWorktreePath, input.env);
+    const pinnedBun = readPinnedBunVersion(canonicalWorktreePath);
+    const staleBun = await findStaleBunAsync(canonicalWorktreePath, input.env, pinnedBun);
     const provisioned = {
       worktreePath: canonicalWorktreePath,
       branch,
@@ -344,7 +373,7 @@ export async function provisionWritableWorktreeAsync(
 
     const installRes = await runCommandAsync("bun", ["install", "--frozen-lockfile"], {
       cwd: canonicalWorktreePath,
-      env: buildBunPathEnv(input.env),
+      env: buildBunPathEnv(input.env, pinnedBun),
       timeoutMs: 180_000,
       allowFailure: true,
     });
@@ -393,7 +422,13 @@ export function ProvisionedWorktreeSchema() {
     branch: Schema.String,
     baseCommit: Schema.String,
     bunInstalled: Schema.Boolean,
-    staleBun: Schema.optional(Schema.Struct({ pinned: Schema.String, actual: Schema.String })),
+    staleBun: Schema.optional(
+      Schema.Struct({
+        pinned: Schema.String,
+        actual: Schema.String,
+        pinnedInstalled: Schema.optional(Schema.Boolean),
+      }),
+    ),
   });
 }
 
