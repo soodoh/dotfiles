@@ -2981,6 +2981,44 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // `test-slot.sh` can wait up to 5 minutes and full checks like `mise run check` can take 10–15 minutes (#705).
+  it("gives implement and fix agents a 20-minute timeout and background-completion guidance for test-slot.sh checks", () => {
+    for (const policy of MANAGED_REPOS) {
+      const implement = buildImplementBrief(policy, issue);
+      const fixes = (["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+        buildFixBrief(policy, pr, trigger, "details"),
+      );
+      const briefs = [implement, ...fixes];
+      const rules = new Set(briefs.map((brief) => lineWith(brief, "Start every full test suite")));
+      assert.equal(rules.size, 1, policy.id);
+      const [rule] = rules;
+      for (const part of [/20-minute timeout/, /background task/, /completion wakeup/]) {
+        assert.match(rule ?? "", part, policy.id);
+      }
+      assert.doesNotMatch(rule ?? "", /10-minute timeout/i, policy.id);
+
+      const implVerify = lineWith(implement, "run all verification checks") ?? "";
+      assert.match(implVerify, /to completion/, policy.id);
+      assert.doesNotMatch(implVerify, /in the foreground/i, policy.id);
+      assert.match(implVerify, /background task/, policy.id);
+
+      for (const brief of fixes) {
+        const fixVerify = lineWith(brief, "verify locally") ?? "";
+        assert.match(fixVerify, /to completion/, policy.id);
+        assert.doesNotMatch(fixVerify, /in the foreground/i, policy.id);
+        assert.match(fixVerify, /background task/, policy.id);
+      }
+
+      if (policy.visualTesting) {
+        for (const brief of [implement, ...fixes.slice(0, 3)]) {
+          const visualVerify = lineWith(brief, "run the visual compare checks") ?? "";
+          assert.match(visualVerify, /to completion/, policy.id);
+          assert.doesNotMatch(visualVerify, /in the foreground/i, policy.id);
+        }
+      }
+    }
+  });
+
   // Triage and review worktrees are not installed, and the main checkout can hold another version (#622).
   it("tells only triage and review agents how to read a dependency's source without installing", () => {
     const noteIn = (brief: string) => lineWith(brief, "npm pack");
