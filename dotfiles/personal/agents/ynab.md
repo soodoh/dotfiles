@@ -1,3 +1,3 @@
 ## YNAB
 
-For each YNAB mutation, call `preview_write_tool` and present the exact changes. Wait for human approval and use the single-use preview token for that write. If the token expires or the proposal changes, make a new preview and get fresh approval.
+Before calling any YNAB write tool, present a concise summary or table of the exact proposed changes and wait for explicit human approval. If the proposal changes, present the updated changes and get fresh approval before applying them.
