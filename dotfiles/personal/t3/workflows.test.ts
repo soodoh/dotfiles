@@ -1747,6 +1747,69 @@ process.exit(2);
     assert.doesNotMatch(noBaseScript, runsHeadScript);
   });
 
+  it("wires openfit reviewRubricPaths into elevated-path matching and review briefs", () => {
+    const openfit = getRepoPolicy("openfit")!;
+    assert.deepEqual(openfit.reviewRubricPaths, [
+      "docs/agents/",
+      ".agents/skills/domain-modeling/",
+      "apps/openfit/docs/vitest-browser-mode.md",
+      "apps/openfit/docs/visual-testing.md",
+      "apps/openfit/docs/production-e2e.md",
+    ]);
+    const rubricFiles = [
+      "docs/agents/domain.md",
+      ".agents/skills/domain-modeling/SKILL.md",
+      "apps/openfit/docs/vitest-browser-mode.md",
+      "apps/openfit/docs/visual-testing.md",
+      "apps/openfit/docs/production-e2e.md",
+    ];
+    const ordinaryDocs = [
+      "docs/self-hosting.md",
+      "apps/openfit/docs/tempo-dashboard.md",
+    ];
+    assert.deepEqual(
+      findElevatedPaths([...rubricFiles, ...ordinaryDocs], openfit),
+      rubricFiles,
+    );
+
+    const pr = {
+      number: 360,
+      title: "docs: update domain guidance",
+      body: "",
+      url: "https://github.com/soodoh/openfit/pull/360",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/360",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const dir = "/wt/review-pr-360-abc-r1-base-rubric";
+    const brief = buildReviewBrief(openfit, pr, ordinaryDocs, "", false, pr.headRefOid, {
+      baseRubric: { dir, files: [...rubricFiles, ...ordinaryDocs] },
+    });
+    const rubricSection = brief.slice(
+      brief.indexOf("### Review Rubric"),
+      brief.indexOf("### Sub-agent Review Inputs"),
+    );
+    for (const file of rubricFiles) {
+      assert.ok(rubricSection.includes(`${dir}/${file}`), file);
+    }
+    for (const doc of ordinaryDocs) {
+      assert.ok(!rubricSection.includes(`${dir}/${doc}`), doc);
+    }
+
+    // Without materialized copies, the reviewer is still pointed at the base rubric paths.
+    const fallback = buildReviewBrief(openfit, pr, [], "", false);
+    for (const entry of openfit.reviewRubricPaths!) {
+      assert.ok(fallback.includes(`\`${entry}\``), entry);
+    }
+  });
+
   it("wires openstudy reviewRubricPaths into elevated-path matching and review briefs", () => {
     const openstudy = getRepoPolicy("openstudy")!;
     assert.deepEqual(openstudy.reviewRubricPaths, [

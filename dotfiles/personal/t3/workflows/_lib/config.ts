@@ -490,6 +490,13 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "apps/openfit/e2e/visual/visual-fixture.ts",
     ],
     trivialFiles: ["bun.lock", "skills-lock.json"],
+    reviewRubricPaths: [
+      "docs/agents/",
+      ".agents/skills/domain-modeling/",
+      "apps/openfit/docs/vitest-browser-mode.md",
+      "apps/openfit/docs/visual-testing.md",
+      "apps/openfit/docs/production-e2e.md",
+    ],
   },
   {
     id: "openbudget",
