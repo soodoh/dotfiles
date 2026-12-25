@@ -1703,7 +1703,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 conflictOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-conflict-${round}`);
               }
               const conflictDetails =
-                `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}${advisorySection ? `\n\n${advisorySection}` : ""}`;
+                `Merge \`origin/${pr.baseRefName}\` into the current worktree branch (for PR head \`${pr.headRefName}\`), resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}${advisorySection ? `\n\n${advisorySection}` : ""}`;
               const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
               const fixPr = yield* loadFixPr(`conflict-${round}`);
               const conflictFix = yield* runFixOrAsk(

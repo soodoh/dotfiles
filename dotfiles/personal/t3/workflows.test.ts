@@ -3023,6 +3023,32 @@ describe("t3 workflow prompt skill references", () => {
   };
   const lineWith = (brief: string, text: string) => brief.split("\n").find((line) => line.includes(text));
 
+  // Fresh fix worktrees check out a local t3/pr-* branch because pr.headRefName may be checked out elsewhere (#703).
+  it("tells fix agents to commit on the current worktree branch and explains it pushes to origin/<head>", () => {
+    for (const policy of MANAGED_REPOS) {
+      for (const trigger of ["ci", "review", "conflict", "owner"] as const) {
+        const brief = buildFixBrief(policy, pr, trigger, "details");
+        const label = `${policy.id}/${trigger}`;
+        assert.doesNotMatch(brief, /Commit fixes locally on `t3\/x` ONLY/, label);
+        assert.match(brief, /for PR head `t3\/x` on the current worktree branch/, label);
+
+        const commitLine = lineWith(brief, "commit fixes locally") ?? "";
+        for (const part of [
+          /Stay on and commit fixes locally on the current worktree branch ONLY/,
+          /`t3\/pr-\*` branch/,
+          /`t3\/x` may be checked out in another worktree/,
+          /pushes your returned `branch` \(`git branch --show-current`\) to `origin\/t3\/x`/,
+        ]) {
+          assert.match(commitLine, part, label);
+        }
+
+        const fetchLine = lineWith(brief, "Start from the current PR head") ?? "";
+        assert.match(fetchLine, /`git fetch origin t3\/x` then `git merge --ff-only FETCH_HEAD`/, label);
+        assert.match(fetchLine, /`git fetch origin main`/, label);
+      }
+    }
+  });
+
   // `tdd` waits for the user to confirm test seams, and an unattended implement run has none (#567).
   it("tells the implement agent how to choose test seams without a user", () => {
     for (const policy of MANAGED_REPOS) {
@@ -13172,6 +13198,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
       const old = await drive({ version: 8, onFix: gaveUp });
       assert.deepEqual(old.asks, []);
       assert.equal(old.outcome, "conflict resolution failed on round 1");
+    });
+
+    it("tells the conflict-fix agent to merge origin/main into the current worktree branch", async () => {
+      const run = await drive({ onFix: gaveUp });
+      const brief = run.fixes[0]!.brief;
+      assert.match(brief, /Merge `origin\/main` into the current worktree branch \(for PR head `t3\/issue-1-work`\)/);
     });
 
     it("gives a fresh fix agent every earlier question with the owner's answer", async () => {

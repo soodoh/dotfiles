@@ -1382,10 +1382,10 @@ function renderFixBrief(
   return `${UNATTENDED_PREAMBLE}
 
 ## Stage: Fix (${trigger}) for ${policy.repo}#${pr.number}
-Resolve the specific \`${trigger}\` issue on branch \`${pr.headRefName}\` in this worktree.
+Resolve the specific \`${trigger}\` issue for PR head \`${pr.headRefName}\` on the current worktree branch.
 
 ### Critical Publishing Contract
-- Commit fixes locally on \`${pr.headRefName}\` ONLY. **NEVER run \`git push\` or merge the PR yourself.** The workflow runs pre-publish guards and pushes after you finish.
+- Stay on and commit fixes locally on the current worktree branch ONLY (fresh fix worktrees check out a local \`t3/pr-*\` branch at \`origin/${pr.headRefName}\` because \`${pr.headRefName}\` may be checked out in another worktree). **NEVER run \`git push\` or merge the PR yourself.** The workflow runs pre-publish guards and pushes your returned \`branch\` (\`git branch --show-current\`) to \`origin/${pr.headRefName}\` after you finish.
 - Start from the current PR head before changing anything: \`git fetch origin ${pr.headRefName}\` then \`git merge --ff-only FETCH_HEAD\` (a reused worktree may be behind). If that fails, stop and say so. Also run \`git fetch origin ${pr.baseRefName}\` afterwards so \`origin/${pr.baseRefName}\` is current.
 - Add new commits on top of the PR head. To bring in \`${pr.baseRefName}\` changes, run \`git merge origin/${pr.baseRefName}\`; don't rebase, amend, or squash commits that are already on the PR.
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
