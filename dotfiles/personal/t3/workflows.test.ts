@@ -1628,6 +1628,71 @@ process.exitCode = reply.exitCode;
     assert.doesNotMatch(noBaseScript, runsHeadScript);
   });
 
+  it("wires openstudy reviewRubricPaths into elevated-path matching and review briefs", () => {
+    const openstudy = getRepoPolicy("openstudy")!;
+    assert.deepEqual(openstudy.reviewRubricPaths, [
+      "docs/agents/",
+      "docs/web-runtime.md",
+      "docs/web-runtime/",
+    ]);
+    assert.deepEqual(
+      findElevatedPaths(
+        [
+          "docs/agents/workflow.md",
+          "docs/web-runtime.md",
+          "docs/web-runtime/app-api.md",
+          "docs/self-hosting.md",
+        ],
+        openstudy,
+      ),
+      [
+        "docs/agents/workflow.md",
+        "docs/web-runtime.md",
+        "docs/web-runtime/app-api.md",
+      ],
+    );
+
+    const pr = {
+      number: 321,
+      title: "docs: update runtime guidance",
+      body: "",
+      url: "https://github.com/soodoh/openstudy/pull/321",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/321",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const dir = "/wt/review-pr-321-abc-r1-base-rubric";
+    const rubricFiles = [
+      "docs/agents/workflow.md",
+      "docs/web-runtime.md",
+      "docs/web-runtime/app-api.md",
+    ];
+    const brief = buildReviewBrief(openstudy, pr, ["docs/self-hosting.md"], "", false, pr.headRefOid, {
+      baseRubric: { dir, files: [...rubricFiles, "docs/self-hosting.md"] },
+    });
+    const rubricSection = brief.slice(
+      brief.indexOf("### Review Rubric"),
+      brief.indexOf("### Sub-agent Review Inputs"),
+    );
+    for (const file of rubricFiles) {
+      assert.ok(rubricSection.includes(`${dir}/${file}`), file);
+    }
+    assert.ok(!rubricSection.includes(`${dir}/docs/self-hosting.md`));
+
+    // Without materialized copies, the reviewer is still pointed at the base rubric paths.
+    const fallback = buildReviewBrief(openstudy, pr, [], "", false);
+    for (const entry of openstudy.reviewRubricPaths!) {
+      assert.ok(fallback.includes(`\`${entry}\``), entry);
+    }
+  });
+
   it("asks the reviewer for an explicit risk assessment only when the PR touches Elevated-Review Paths", () => {
     const dotfiles = getDotfilesRepoPolicy();
     const pr = {
