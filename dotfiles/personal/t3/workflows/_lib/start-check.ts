@@ -24,6 +24,7 @@ import {
   createLabelIfMissing,
   extractWorkflowPrIssueNumbers,
   type GhPrSummary,
+  type IssueRelations,
   listOpenPrs,
   prLinksIssue,
   tryCreateIssueComment,
@@ -210,6 +211,35 @@ export function oldestFirst<T extends { readonly number: number }>(
   issues: ReadonlyArray<T>,
 ): ReadonlyArray<T> {
   return [...issues].sort((a, b) => a.number - b.number);
+}
+
+/**
+ * The order in which to start tickets: first the one that the most others wait for, directly or through
+ * another ticket, because everything behind it stands still until it merges. Ties go oldest first.
+ * `relations` covers the ready tickets of the pass; one missing from it counts as waited for by none.
+ */
+export function mostAwaitedFirst<T extends { readonly number: number }>(
+  issues: ReadonlyArray<T>,
+  relations: ReadonlyMap<number, Pick<IssueRelations, "openBlockers">>,
+): ReadonlyArray<T> {
+  const waitingFor = new Map<number, number[]>();
+  for (const [number, { openBlockers }] of relations) {
+    for (const blocker of openBlockers) {
+      waitingFor.set(blocker, [...(waitingFor.get(blocker) ?? []), number]);
+    }
+  }
+  const countAwaiting = (number: number): number => {
+    const seen = new Set([number]);
+    // A Set's iteration also visits what is added on the way. It guards against a cycle of blockers.
+    for (const next of seen) {
+      for (const dependent of waitingFor.get(next) ?? []) seen.add(dependent);
+    }
+    return seen.size - 1;
+  };
+  const awaiting = new Map(issues.map(({ number }) => [number, countAwaiting(number)]));
+  return [...issues].sort(
+    (a, b) => (awaiting.get(b.number) ?? 0) - (awaiting.get(a.number) ?? 0) || a.number - b.number,
+  );
 }
 
 /**

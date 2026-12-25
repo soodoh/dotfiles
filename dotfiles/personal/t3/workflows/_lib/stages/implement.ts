@@ -45,6 +45,7 @@ import {
   voided,
   type WorkflowRegistry,
   withCodingSlot,
+  withNewTicketSlot,
 } from "./shared.ts";
 import { estimatePlannedFiles } from "./estimate-files.ts";
 import { isHeldByMilestoneGate, loadDispatchGates } from "./to-tickets.ts";
@@ -100,9 +101,10 @@ export function buildImplementPrBody(policy: RepoPolicy, input: {
 /**
  * Version 2 adds the file-overlap check. A run journaled on version 1 may already have an agent at
  * work, so it must not be held. Version 3 first estimates the files of a ticket that lists none,
- * claiming the ticket meanwhile, and makes one overlap check at a time in a repo.
+ * claiming the ticket meanwhile, and makes one overlap check at a time in a repo. Version 4 leaves coding
+ * slots free for PR fixes.
  */
-export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 = 3) {
+export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 = 4) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
   const ImplementOutcomeSchema = Schema.Struct({
@@ -307,7 +309,7 @@ export function registerImplementWorkflow(registry: WorkflowRegistry, version: 1
       const tier = tierOfLabels(candidate.labels);
 
       // Cap heavy work per repo and in total; see REPO_WORK_LIMIT.
-      const implAttempt = yield* withCodingSlot(
+      const implAttempt = yield* (version >= 4 ? withNewTicketSlot : withCodingSlot)(
         policy.id,
         runAgentWithFallback({
           name: "implement-agent",

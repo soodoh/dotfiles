@@ -26,6 +26,7 @@ import {
   type GhIssueWithComments,
   type GhPrSummary,
   type IssueCommentLink,
+  isPendingCheck,
   type ReviewCiCheck,
   type ReviewParentSpecs,
 } from "./github.ts";
@@ -804,10 +805,13 @@ function buildCiChecksSection(headSha: string, checks: ReadonlyArray<ReviewCiChe
   const lines = checks.map(
     (c) => `- ${c.name}: ${c.state}${c.bucket ? ` (${c.bucket})` : ""}${c.link ? ` (${c.link})` : ""}`,
   );
+  const intro = checks.some(isPendingCheck)
+    ? "Where CI stood on the reviewed head when this review started. Some checks still run: do not wait for them, and do not raise a finding that one is unfinished or might fail. The workflow waits for every check before it merges and sends a failed one to its own fix."
+    : "CI already ran these checks on the reviewed head.";
   return `
 
 ### CI Checks (head ${headSha.slice(0, 12)})
-CI already ran these checks on the reviewed head. A passing check settles claims about whether its command succeeds: do not re-run it or doubt it, and do not raise a finding that it would fail. Only a failed or missing check leaves that open.
+${intro} A passing check settles claims about whether its command succeeds: do not re-run it or doubt it, and do not raise a finding that it would fail. Only a failed or missing check leaves that open.
 ${lines.join("\n")}`;
 }
 
