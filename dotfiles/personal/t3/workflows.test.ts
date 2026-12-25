@@ -3356,6 +3356,21 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Repos without prior rejected enhancements have no .out-of-scope/ directory yet (#732).
+  it("tells triage agents to treat an absent .out-of-scope directory as expected", () => {
+    for (const policy of MANAGED_REPOS) {
+      const brief = buildTriageBrief(policy, issue, true);
+      const line = lineWith(brief, "docs/agents/") ?? "";
+      for (const part of [
+        /read `\.out-of-scope\/\*\.md` when that directory exists/i,
+        /absence as expected \(no rejected enhancements recorded yet\)/,
+        /proceed silently/,
+      ]) {
+        assert.match(line, part, policy.id);
+      }
+    }
+  });
+
   // Implementers read the path limit as "leave it alone" and skipped edits AGENTS.md asked for (#665).
   it("counts an edit that AGENTS.md requires as part of the ticket, also on an Elevated-Review Path", () => {
     for (const policy of MANAGED_REPOS) {
