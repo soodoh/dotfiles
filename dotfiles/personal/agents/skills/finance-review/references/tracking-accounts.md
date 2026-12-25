@@ -11,11 +11,11 @@ Read when an open `on_budget: false` tracking/investment account has a newly due
 For each open tracking account in scope:
 
 1. Read the latest statement ending value (or current upstream portfolio valuation if mid-month and no newer statement exists yet) and compare it to the YNAB account's current `balance`.
-2. Inspect the account's recent YNAB transaction history (`get_transactions`) to match its convention:
-   - If the account records explicit statement contributions/interest separately (per `finance-review-profile.md` or historical rows), preview and log any missing contribution transactions first (reusing the matching historical payee/memo format).
+2. Inspect the account's recent YNAB transaction history (`ynab_get_transactions` by `accountId`) to match its convention:
+   - If the account records explicit statement contributions/interest separately (per `finance-review-profile.md` or historical rows), present, confirm, and log any missing contribution transactions first (reusing the matching historical payee/memo format).
 3. Compute `delta = upstream_value - current_ynab_balance_after_contributions`.
-4. If `delta != 0`, preview, confirm, and create a cleared, approved adjustment transaction:
-   - `payeeName`: `Market Value Adjustment` (reuse existing payee ID via `search_payees`)
+4. If `delta != 0`, present, confirm, and create a cleared, approved adjustment transaction via `ynab_create_transaction`:
+   - `payeeId` / `payeeName`: `Market Value Adjustment` (reuse existing payee ID via `ynab_list_payees`)
    - `date`: statement ending date (or today's date for a mid-month valuation check)
    - `amount`: `delta` (positive for gains, negative for losses)
    - `cleared`: `cleared`, `approved`: `true`

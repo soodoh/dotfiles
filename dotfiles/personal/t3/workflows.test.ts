@@ -60,6 +60,7 @@ import {
   findSupersedingMergedPr,
   findTicketWithSameTitle,
   getFailedChecksSummary,
+  getHeadChecks,
   inspectPrDiff,
   isCoreDumpPath,
   cargoLockComesFromParents,
@@ -457,7 +458,13 @@ describe("t3 workflows config & guardrails", () => {
     // dotfiles: the files that wire workflow source and harness settings into the workstation,
     // and the code the write-token repository-updates workflow runs, are elevated too.
     const dotfiles = getDotfilesRepoPolicy();
-    for (const wiring of ["mise.personal.toml", "mise.linux.toml", "mise.lock.py", "dotfiles/linux/t3/settings.json"]) {
+    for (const wiring of [
+      "mise.personal.toml",
+      "mise.linux.toml",
+      "mise.lock.py",
+      "dotfiles/linux/t3/settings.json",
+      "dotfiles/linux/antigravity/mcp_config.json",
+    ]) {
       assert.ok(isElevatedPath(wiring, dotfiles), wiring);
     }
     // stead: a re-recorded protocol or harness fixture changes what the tests prove, so the
@@ -552,6 +559,86 @@ describe("t3 workflows config & guardrails", () => {
       );
     });
 
+    it("catches quoted or wrapped write permissions and quoted or flow-style deployment environments", () => {
+      for (const line of [
+        "  contents: write",
+        '  contents: "write"',
+        "  contents: 'write'",
+        "permissions: write-all",
+        'permissions: "write-all"',
+        "permissions: { contents: 'write' }",
+        'permissions: { contents: "write" }',
+      ]) {
+        const content = line.startsWith("permissions:")
+          ? secretFreePrWorkflow.replace("permissions:\n  contents: read", line)
+          : secretFreePrWorkflow.replace("  contents: read", line);
+        const diff = workflowDiff(".github/workflows/ci.yml", [`+${line}`]);
+        assert.deepEqual(
+          floor(content, diff),
+          [
+            ".github/workflows/ci.yml: grants write permissions",
+            ".github/workflows/ci.yml: diff changes a line that grants write permissions",
+            ...(line.startsWith("permissions:") ? [".github/workflows/ci.yml: diff changes a permissions block"] : []),
+          ],
+          line,
+        );
+      }
+
+      for (const [label, wrapped] of [
+        ["plain write on the next line", "  contents:\n    write"],
+        ["double-quoted write on the next line", '  contents:\n    "write"'],
+        ["single-quoted write on the next line", "  contents:\n    'write'"],
+        ["write after comment line", "  contents: # grant write\n    # comment\n    write"],
+        ["write in folded block scalar", "  contents: >-\n    write"],
+      ] as const) {
+        const wrappedWrite = secretFreePrWorkflow.replace("  contents: read", wrapped);
+        assert.deepEqual(floor(wrappedWrite), [".github/workflows/ci.yml: grants write permissions"], label);
+        assert.deepEqual(
+          floor(secretFreePrWorkflow, lintStepDiff, false, wrappedWrite),
+          [".github/workflows/ci.yml: grants write permissions"],
+          `base: ${label}`,
+        );
+      }
+
+      for (const line of [
+        "    environment: production",
+        "  - environment: production",
+        '    "environment": production',
+        "    'environment': production",
+        "  deploy: { runs-on: ubuntu-latest, environment: production, steps: [] }",
+        '  deploy: { runs-on: ubuntu-latest, "environment": production, steps: [] }',
+        "  deploy: { runs-on: ubuntu-latest, 'environment': production, steps: [] }",
+      ]) {
+        const content = line.startsWith("  deploy:")
+          ? `${secretFreePrWorkflow}\n${line}`
+          : secretFreePrWorkflow.replace("    runs-on: ubuntu-latest", `    runs-on: ubuntu-latest\n${line}`);
+        const diff = workflowDiff(".github/workflows/ci.yml", [`+${line}`]);
+        assert.deepEqual(
+          floor(content, diff),
+          [
+            ".github/workflows/ci.yml: uses a deployment environment",
+            ".github/workflows/ci.yml: diff changes a line that uses a deployment environment",
+          ],
+          line,
+        );
+      }
+
+      for (const line of ["  pull_request_target:", "  workflow_run:", 'on: ["pull_request_target"]']) {
+        const content = line.startsWith("on:")
+          ? secretFreePrWorkflow.replace("on:\n  pull_request:", line)
+          : secretFreePrWorkflow.replace("  pull_request:", line);
+        const diff = workflowDiff(".github/workflows/ci.yml", [`+${line}`]);
+        assert.deepEqual(
+          floor(content, diff),
+          [
+            ".github/workflows/ci.yml: uses a privileged trigger (pull_request_target or workflow_run)",
+            ".github/workflows/ci.yml: diff changes a line that uses a privileged trigger (pull_request_target or workflow_run)",
+          ],
+          line,
+        );
+      }
+    });
+
     it("tells a file path with `secrets.` in it apart from a secrets reference", () => {
       // stead #576: an `os_paths` entry, already on the base and repeated in the diff.
       const pathLine = "      - crates/stead-daemon/src/settings/secrets.rs";
@@ -559,6 +646,7 @@ describe("t3 workflows config & guardrails", () => {
       const pathDiff = workflowDiff(".github/workflows/ci.yml", [`-${pathLine}`, `+${pathLine}`]);
       assert.deepEqual(floor(withPath, pathDiff, false, withPath), []);
 
+      // Every single-line secrets form caught on main plus the alternate forms from #667.
       for (const reference of [
         "TOKEN: ${{ secrets.X }}",
         "TOKEN: ${{secrets.X}}",
@@ -570,16 +658,77 @@ describe("t3 workflows config & guardrails", () => {
         "TOKEN: ${{ github.token||secrets.X }}",
         "if: secrets.X != ''",
         "run: deploy settings/secrets.rs ${{ secrets.X }}",
+        "run: ./scan-secrets.sh",
+        "run: cat secrets.json",
+        "# secrets: keep rotated",
+        "TOKEN: ${{ SECRETS.X }}",
+        "TOKEN: ${{ Secrets.X }}",
+        "TOKEN: ${{ Secrets['X'] }}",
+        "ALL: ${{ toJSON(secrets || github) }}",
+        "ALL: ${{ join(secrets, ',') }}",
+        "TOKEN: ${{ secrets }}",
+        "MSG: ${{ format('{{{0}}}', join(secrets, ',')) }}",
+        '"secrets": inherit',
+        "'secrets': inherit",
+        'release: { runs-on: ubuntu-latest, "secrets": inherit, steps: [] }',
       ]) {
+        const withRef = `${secretFreePrWorkflow}\n        ${reference}`;
         assert.deepEqual(
-          floor(`${secretFreePrWorkflow}\n        ${reference}`, workflowDiff(".github/workflows/ci.yml", [`+        ${reference}`])),
+          floor(withRef, workflowDiff(".github/workflows/ci.yml", [`+        ${reference}`])),
           [
             ".github/workflows/ci.yml: references secrets",
             ".github/workflows/ci.yml: diff changes a line that references secrets",
           ],
           reference,
         );
+        assert.deepEqual(
+          floor(secretFreePrWorkflow, lintStepDiff, false, withRef),
+          [".github/workflows/ci.yml: references secrets"],
+          `base: ${reference}`,
+        );
       }
+
+      // Multiline expressions: whole-file match on head and base.
+      for (const [label, extra] of [
+        ["secrets alone on a line", "      - env:\n          TOKEN: ${{\n            secrets\n          }}"],
+        ["secrets followed by .X on the next line", "      - env:\n          TOKEN: ${{\n            secrets\n            .X\n          }}"],
+      ] as const) {
+        assert.ok(
+          floor(`${secretFreePrWorkflow}\n${extra}`).includes(".github/workflows/ci.yml: references secrets"),
+          label,
+        );
+        assert.ok(
+          floor(secretFreePrWorkflow, lintStepDiff, false, `${secretFreePrWorkflow}\n${extra}`).includes(
+            ".github/workflows/ci.yml: references secrets",
+          ),
+          `base: ${label}`,
+        );
+      }
+
+      // File paths (`/` directly before `secrets`) and longer names stay silent in head, base, and diff.
+      for (const benign of [
+        "      - crates/stead-daemon/src/settings/secrets.rs",
+        "      - run: echo ${{ hashFiles('settings/secrets.rs') }}",
+        "      - run: echo ${{ hashFiles('config/secrets/**') }}",
+        "      - run: cat path/to/secrets",
+        "      - name: Configure my_secrets",
+        "      - run: aws secretsmanager get-secret-value",
+        "      - env:\n          AWS_SECRETS_MANAGER: enabled",
+        "      - run: echo $secrets_dir",
+      ]) {
+        const withBenign = `${secretFreePrWorkflow}\n${benign}`;
+        const benignDiff = workflowDiff(
+          ".github/workflows/ci.yml",
+          benign.split("\n").map((line) => `+${line}`),
+        );
+        assert.deepEqual(floor(withBenign, benignDiff, false, withBenign), [], benign);
+      }
+
+      // Unclosed `${{` followed by many quotes must finish quickly without backtracking.
+      const pathological = `${secretFreePrWorkflow}\n      - run: echo \${{ ${"'".repeat(10_000)}`;
+      const startMs = Date.now();
+      assert.deepEqual(floor(pathological, lintStepDiff, false, pathological), []);
+      assert.ok(Date.now() - startMs < 1000, "guard took >= 1s on unclosed expression with 10,000 quotes");
     });
 
     it("asks a human when a workflow leaves its token permissions to the repository default", () => {
@@ -598,6 +747,62 @@ describe("t3 workflows config & guardrails", () => {
       assert.deepEqual(floor(perJob), []);
       const secondJobUndeclared = `${perJob}\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs`;
       assert.match(floor(secondJobUndeclared).join("\n"), /permissions not declared/);
+
+      // Quoted `permissions` keys behave like unquoted ones at top level and per job.
+      const topQuotedRead = secretFreePrWorkflow.replace("permissions:", '"permissions":');
+      assert.deepEqual(floor(topQuotedRead), []);
+      const topSingleQuotedRead = secretFreePrWorkflow.replace("permissions:", "'permissions':");
+      assert.deepEqual(floor(topSingleQuotedRead), []);
+      const perJobQuotedRead = secretFreePrWorkflow
+        .replace("permissions:\n  contents: read\n", "")
+        .replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    'permissions':\n      contents: read");
+      assert.deepEqual(floor(perJobQuotedRead), []);
+      const secondJobStillUndeclared = `${perJobQuotedRead}\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs`;
+      assert.match(floor(secondJobStillUndeclared).join("\n"), /permissions not declared/);
+      const topQuotedWrite = secretFreePrWorkflow.replace(
+        "permissions:\n  contents: read",
+        '"permissions": { contents: "write" }',
+      );
+      assert.deepEqual(floor(topQuotedWrite), [".github/workflows/ci.yml: grants write permissions"]);
+      for (const permDiffLine of ['+"permissions":', "+'permissions':", "+permissions:"]) {
+        assert.deepEqual(
+          floor(topQuotedRead, workflowDiff(".github/workflows/ci.yml", [permDiffLine])),
+          [".github/workflows/ci.yml: diff changes a permissions block"],
+          permDiffLine,
+        );
+      }
+
+      // Job token forms: flagged with write permissions, silent with read-only.
+      const writeWorkflow = secretFreePrWorkflow.replace("contents: read", "contents: write");
+      for (const tokenRef of [
+        "${{ github.token }}",
+        "$GITHUB_TOKEN",
+        "${{ GITHUB.TOKEN }}",
+        "${{ github . token }}",
+        "${{ github['token'] }}",
+        '${{ github["token"] }}',
+        "'${{ github[''token''] }}'",
+        "${{ github\n            .token }}",
+      ]) {
+        assert.deepEqual(
+          floor(`${writeWorkflow}\n        env:\n          GH_TOKEN: ${tokenRef}`),
+          [
+            ".github/workflows/ci.yml: grants write permissions",
+            ".github/workflows/ci.yml: uses the job token with write or undeclared permissions",
+          ],
+          tokenRef,
+        );
+        assert.deepEqual(
+          floor(`${secretFreePrWorkflow}\n        env:\n          GH_TOKEN: ${tokenRef}`),
+          [],
+          `${tokenRef} with read-only permissions`,
+        );
+      }
+      assert.deepEqual(
+        floor(`${secretFreePrWorkflow}\n        FOO: \${{ github.ref }}\n        write`),
+        [],
+        "expression value does not make the following line a wrapped write permission",
+      );
     });
 
     it("asks a human when the base branch made the touched workflow privileged after the PR branched", () => {
@@ -607,6 +812,14 @@ describe("t3 workflows config & guardrails", () => {
       );
       assert.deepEqual(floor(secretFreePrWorkflow, lintStepDiff, false, secretFreePrWorkflow), []);
       assert.match(floor(secretFreePrWorkflow, lintStepDiff, false, baseWithSecret).join("\n"), /references secrets/);
+      const baseWithMixedCaseSecret = secretFreePrWorkflow.replace(
+        "    runs-on: ubuntu-latest",
+        "    runs-on: ubuntu-latest\n    env:\n      TOKEN: ${{ Secrets['DEPLOY_KEY'] }}",
+      );
+      assert.match(
+        floor(secretFreePrWorkflow, lintStepDiff, false, baseWithMixedCaseSecret).join("\n"),
+        /references secrets/,
+      );
     });
 
     it("scans local actions that workflow jobs run", () => {
@@ -624,6 +837,19 @@ describe("t3 workflows config & guardrails", () => {
         renovatePinBumpEligible: false,
       });
       assert.match(reasons.join("\n"), /action\.yml: references secrets/);
+      const upperCaseReasons = findMergeHardFloorReasons({
+        changedFiles: [actionPath],
+        unifiedDiff: workflowDiff(actionPath, ["+    - run: echo hi"]),
+        workflowFiles: [
+          {
+            path: actionPath,
+            content: "runs:\n  using: composite\n  steps:\n    - run: echo ${{ SECRETS.NPM_TOKEN }}\n    - run: echo hi\n",
+            deleted: false,
+          },
+        ],
+        renovatePinBumpEligible: false,
+      });
+      assert.match(upperCaseReasons.join("\n"), /action\.yml: references secrets/);
     });
 
     it("asks a human when the diff drops a permissions block or the post-change content is unreadable", () => {
@@ -932,7 +1158,7 @@ process.exitCode = reply.exitCode;
       );
       process.env.PATH = `${tmpDir}${path.delimiter}${previousPath ?? ""}`;
       try {
-        return await runRealEffect(() => getFailedChecksSummary("soodoh/openfit", 154));
+        return await runRealEffect(() => getFailedChecksSummary({ repo: "soodoh/openfit" }, 154));
       } finally {
         process.env.PATH = previousPath;
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2454,14 +2680,18 @@ describe("to-tickets milestone gating", () => {
     assert.equal(openPreviousMilestoneGate("M5 Switch-off", index), 101);
     assert.equal(openPreviousMilestoneGate(undefined, index), null);
 
-    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton" }, index), false);
-    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver" }, index), true);
-    assert.equal(isHeldByMilestoneGate({}, index), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton", labels: [] }, index), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver", labels: [] }, index), true);
+    assert.equal(
+      isHeldByMilestoneGate({ milestone: "M3 Remote daily driver", labels: ["start-early"] }, index),
+      false,
+    );
+    assert.equal(isHeldByMilestoneGate({ labels: [] }, index), false);
     // A repo without milestone gates never holds anything.
-    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver" }, undefined), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M3 Remote daily driver", labels: [] }, undefined), false);
     // When GitHub can't be read, every ticket with a milestone waits rather than skip a gate.
-    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton" }, "unknown"), true);
-    assert.equal(isHeldByMilestoneGate({}, "unknown"), false);
+    assert.equal(isHeldByMilestoneGate({ milestone: "M1 Walking skeleton", labels: [] }, "unknown"), true);
+    assert.equal(isHeldByMilestoneGate({ labels: [] }, "unknown"), false);
   });
 
   it("refuses a breakdown that would skip or deadlock on the gates", () => {
@@ -2626,6 +2856,22 @@ describe("t3 workflow prompt skill references", () => {
         ),
       ];
       for (const brief of installed) assert.equal(noteIn(brief), undefined, policy.id);
+    }
+  });
+
+  // Implementers read the path limit as "leave it alone" and skipped edits AGENTS.md asked for (#665).
+  it("counts an edit that AGENTS.md requires as part of the ticket, also on an Elevated-Review Path", () => {
+    for (const policy of MANAGED_REPOS) {
+      for (const brief of [buildImplementBrief(policy, issue), buildFixBrief(policy, pr, "ci", "details")]) {
+        const rule = lineWith(brief, "Changes to Elevated-Review Paths") ?? "";
+        for (const part of [
+          /reviewer's explicit risk assessment/,
+          /keep them to what the ticket or dependency update requires/,
+          /includes any edit .*`AGENTS\.md` requires because of the ticket/,
+        ]) {
+          assert.match(rule, part, policy.id);
+        }
+      }
     }
   });
 
@@ -3311,8 +3557,9 @@ describe("t3 workflows routing & usage caps", () => {
     ];
     const agyFull = agyReadings.map((r) => ({ ...r, status: "exhausted" as const, usedPercent: 100, resetAtMs: weekEnd }));
 
-    // At 90% of the week new work moves away, or waits until the reserve is released.
-    const reserved = claude({ usedPercent: 92 });
+    // Below 95% is still open; at 95% of the week new work moves away, or waits until the reserve is released.
+    assert.equal(claude({ usedPercent: 94 }).reserved, undefined);
+    const reserved = claude({ usedPercent: 96 });
     assert.equal(check([reserved, ...agyReadings]).primary?.instanceId, "antigravity");
     const waiting = check([reserved, ...agyFull]);
     assert.equal(waiting.primary, null);
@@ -3328,10 +3575,10 @@ describe("t3 workflows routing & usage caps", () => {
 
     // An expiring reset, or the week's end, lifts the limit and puts the pool first.
     for (const reading of [
-      claude({ usedPercent: 95 }, { items: [banked] }),
+      claude({ usedPercent: 96 }, { items: [banked] }),
       // An aged answer still counts while the latest read fails.
-      claude({ usedPercent: 95 }, { items: [banked], problem: "HTTP 429" }),
-      claude({ usedPercent: 95, resetAt: nowMs + 11 * hour }),
+      claude({ usedPercent: 96 }, { items: [banked], problem: "HTTP 429" }),
+      claude({ usedPercent: 96, resetAt: nowMs + 11 * hour }),
     ]) {
       assert.equal(check([reading, ...agyReadings]).primary?.instanceId, "claudeAgent");
     }
@@ -3353,7 +3600,7 @@ describe("t3 workflows routing & usage caps", () => {
       { items: [{ ...banked, clears: ["five_hour"] }] },
       { items: [{ ...banked, paused: true }] },
     ]) {
-      const reading = claude({ usedPercent: 92 }, resets);
+      const reading = claude({ usedPercent: 96 }, resets);
       assert.equal(reading.reserved, true, JSON.stringify(resets));
       assert.equal(reading.prefer, undefined, JSON.stringify(resets));
     }
@@ -3385,8 +3632,8 @@ describe("t3 workflows routing & usage caps", () => {
         nowMs,
         "anthropic",
       )!;
-    assert.equal(accounts(92, 20).reserved, undefined);
-    assert.equal(accounts(92, 100).reserved, true);
+    assert.equal(accounts(96, 20).reserved, undefined);
+    assert.equal(accounts(96, 100).reserved, true);
 
     // agy: only the weekly bucket has a reserve.
     const agy = (fiveHour: number, weekly: number) =>
@@ -3414,6 +3661,198 @@ describe("t3 workflows routing & usage caps", () => {
     // Full with a reset to spend: check again within minutes, not at the week's end.
     const aboutToReset = check([claude({ usedPercent: 100 }, { items: [banked] }), ...agyFull]);
     assert.equal(aboutToReset.waitMs, 15 * 60_000);
+  });
+
+  it("paces subscriptions by required weekly burn rate and respects 5-hour session headroom", () => {
+    const nowMs = Date.parse("2026-12-24T23:40:00Z");
+    const hour = 60 * 60_000;
+
+    const claudeSnap = (weeklyUsed: number, hoursLeft: number) =>
+      parseAiUsageSnapshot(
+        JSON.stringify({
+          generatedAt: nowMs,
+          providers: [
+            {
+              id: "anthropic",
+              auth: "ok",
+              accounts: [
+                {
+                  windows: [
+                    {
+                      id: "seven_day",
+                      kind: "weekly",
+                      usedPercent: weeklyUsed,
+                      resetAt: nowMs + hoursLeft * hour,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        nowMs,
+        "anthropic",
+      )!;
+
+    const agyPools = (input: {
+      geminiWeekly: number;
+      geminiHoursLeft: number | null;
+      gemini5h?: number;
+      claudeWeekly: number;
+      claudeHoursLeft: number | null;
+      claude5h?: number;
+    }): ProviderUsageReading[] => {
+      const raw = JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-weekly",
+                    window: "weekly",
+                    remaining_fraction: 1 - input.geminiWeekly / 100,
+                    reset_time:
+                      input.geminiHoursLeft !== null
+                        ? new Date(nowMs + input.geminiHoursLeft * hour).toISOString()
+                        : 0,
+                  },
+                  {
+                    id: "gemini-5h",
+                    window: "5h",
+                    remaining_fraction: 1 - (input.gemini5h ?? 0) / 100,
+                    reset_time: new Date(nowMs + 3 * hour).toISOString(),
+                  },
+                ],
+              },
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  {
+                    id: "claude-weekly",
+                    window: "weekly",
+                    remaining_fraction: 1 - input.claudeWeekly / 100,
+                    reset_time:
+                      input.claudeHoursLeft !== null
+                        ? new Date(nowMs + input.claudeHoursLeft * hour).toISOString()
+                        : 0,
+                  },
+                  {
+                    id: "claude-5h",
+                    window: "5h",
+                    remaining_fraction: 1 - (input.claude5h ?? 0) / 100,
+                    reset_time: new Date(nowMs + 3 * hour).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      return [
+        parseAgyUsageJson(raw, nowMs, "antigravity"),
+        parseAgyUsageJson(raw, nowMs, "antigravity-claude"),
+      ];
+    };
+
+    const pickAll = (readings: ProviderUsageReading[]) => {
+      const models = new Set<string>();
+      for (let i = 0; i < 48; i++) {
+        const res = evaluateRouteAvailability("strong", readings, `seed-${i}`, nowMs);
+        models.add(`${res.primary?.instanceId}/${res.primary?.model}`);
+      }
+      return [...models].sort();
+    };
+
+    // Staggered resets: Gemini (89% / 28h = 3.18%/hr) beats agy Claude (68% / 31h = 2.19%/hr)
+    // and Claude Ultra (99% / 82h = 1.21%/hr) even though Claude Ultra has the lowest raw usage.
+    const initial = [
+      claudeSnap(1, 82),
+      ...agyPools({
+        geminiWeekly: 11,
+        geminiHoursLeft: 28,
+        gemini5h: 13,
+        claudeWeekly: 32,
+        claudeHoursLeft: 31,
+        claude5h: 0,
+      }),
+    ];
+    assert.deepEqual(pickAll(initial), ["antigravity/gemini-4-neon-xhigh"]);
+    // Fallback crosses provider instances so an agy outage still fails over to Claude.
+    const first = evaluateRouteAvailability("strong", initial, "seed-0", nowMs);
+    assert.equal(first.fallback?.instanceId, "claudeAgent");
+
+    // Once Gemini burns to 38% (62% / 27h = 2.30%/hr), it matches agy Claude (68% / 30h = 2.27%/hr)
+    // within the balance band; both agy pools share traffic while Claude Ultra (1.22%/hr) waits.
+    const caughtUp = [
+      claudeSnap(1, 81),
+      ...agyPools({
+        geminiWeekly: 38,
+        geminiHoursLeft: 27,
+        gemini5h: 55, // moderate 5h spike must not distort weekly pacing
+        claudeWeekly: 32,
+        claudeHoursLeft: 30,
+        claude5h: 10,
+      }),
+    ];
+    assert.deepEqual(pickAll(caughtUp), [
+      "antigravity/claude-opus-5-5-high",
+      "antigravity/gemini-4-neon-xhigh",
+    ]);
+
+    // When Gemini nears its 5-hour cap (>= 90%), fresh turns move to agy Claude instead of
+    // slamming into Gemini's 5-hour wall, while still keeping Claude Ultra saved.
+    const sessionHot = [
+      claudeSnap(1, 81),
+      ...agyPools({
+        geminiWeekly: 11,
+        geminiHoursLeft: 28,
+        gemini5h: 92,
+        claudeWeekly: 32,
+        claudeHoursLeft: 31,
+        claude5h: 20,
+      }),
+    ];
+    assert.deepEqual(pickAll(sessionHot), ["antigravity/claude-opus-5-5-high"]);
+
+    // After agy resets back to 0% / 7d (0.60%/hr), Claude Ultra (90% / 50h = 1.80%/hr) takes over.
+    const afterAgyReset = [
+      claudeSnap(10, 50),
+      ...agyPools({
+        geminiWeekly: 0,
+        geminiHoursLeft: 168,
+        claudeWeekly: 0,
+        claudeHoursLeft: null, // untouched bucket also defaults to 7d horizon
+      }),
+    ];
+    assert.deepEqual(pickAll(afterAgyReset), ["claudeAgent/claude-opus-5-6"]);
+
+    // Inside the last 12h (week_ends_soon), a pool finishes its final 5% ahead of normal pools,
+    // and between two week_ends_soon pools the higher required burn rate goes first.
+    const endingSoon = [
+      claudeSnap(95, 10), // 0.50%/hr, week_ends_soon
+      ...agyPools({
+        geminiWeekly: 20,
+        geminiHoursLeft: 24, // 3.33%/hr, normal
+        claudeWeekly: 60,
+        claudeHoursLeft: 10, // 4.00%/hr, week_ends_soon
+      }),
+    ];
+    assert.deepEqual(pickAll(endingSoon), ["antigravity/claude-opus-5-5-high"]);
+
+    const onlyClaudeEnding = [
+      claudeSnap(95, 10), // week_ends_soon, cap lifted from 95% -> 100%
+      ...agyPools({
+        geminiWeekly: 20,
+        geminiHoursLeft: 24,
+        claudeWeekly: 20,
+        claudeHoursLeft: 24,
+      }),
+    ];
+    assert.deepEqual(pickAll(onlyClaudeEnding), ["claudeAgent/claude-opus-5-6"]);
   });
 
   it("extracts blocking window reset times and schedules quota sleeps across 5-hour resets", () => {
@@ -5994,6 +6433,8 @@ interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
   prs?: Record<string, FakeGhPrState>;
+  /** Milestone titles returned by `api repos/<repo>/milestones`. */
+  milestones?: string[];
   /** `gh issue list` returns the newest issue first, as real `gh` does. */
   listNewestFirst?: boolean;
   staleListLabels?: Record<string, string[]>;
@@ -6012,6 +6453,8 @@ interface FakeGhState {
   prChecks?: Record<string, Array<{ name: string; state: string; bucket: string; link?: string }>>;
   /** Actions job ids GitHub abandoned without a runner. */
   abandonedJobs?: string[];
+  /** Workflow runs that finished; any other run reads as still going. */
+  completedRuns?: string[];
   /** Unfinished Actions jobs by id, as GitHub's REST API returns them; a null one's lookup fails. */
   actionsJobs?: Record<string, { status: string; runner_name: string | null; created_at: string } | null>;
   /** Workflow runs `gh run rerun` was called on. */
@@ -6183,6 +6626,7 @@ if (args[0] === "issue" && args[1] === "view") {
 if (args[0] === "issue" && args[1] === "list") {
   const repo = getFlagValues("-R")[0] || "";
   const labelFilter = getFlagValues("--label")[0] || null;
+  const searchFilter = getFlagValues("--search")[0] || null;
   const stateFilter = (getFlagValues("--state")[0] || "open").toUpperCase();
   const list = Object.values(state.issues)
     .filter((iss) => !repo || iss.url.includes("/" + repo + "/"))
@@ -6197,6 +6641,7 @@ if (args[0] === "issue" && args[1] === "list") {
     })
     .filter((iss) => stateFilter === "ALL" || iss.state === stateFilter)
     .filter((iss) => !labelFilter || iss.labels.includes(labelFilter))
+    .filter((iss) => !searchFilter || iss.title.toLowerCase().includes(searchFilter.replace(/ in:title$/i, "").toLowerCase()))
     .sort((a, b) => (state.listNewestFirst ? b.number - a.number : 0))
     .map(toRawIssue);
   save();
@@ -6427,6 +6872,13 @@ if (args[0] === "api" && (args[1] || "").includes("/check-runs/")) {
   process.exit(0);
 }
 
+if (args[0] === "api" && (args[1] || "").includes("/actions/runs/")) {
+  save();
+  const runId = args[1].split("/").pop();
+  process.stdout.write(((state.completedRuns || []).includes(runId) ? "completed" : "in_progress") + "\\n");
+  process.exit(0);
+}
+
 if (args[0] === "api" && (args[1] || "").includes("/actions/jobs/")) {
   const jobId = args[1].split("/").pop();
   save();
@@ -6500,6 +6952,11 @@ if (args[0] === "api" && args[1] === "graphql") {
     data: {
       repository: {
         issue: {
+          blocking: {
+            nodes: Object.entries(state.relations)
+              .filter(([n, r]) => state.issues[n] && r.openBlockers.includes(Number(num)))
+              .map(([n]) => ({ number: Number(n), title: state.issues[n].title, state: state.issues[n].state })),
+          },
           blockedBy: {
             nodes: rel.openBlockers.map((n) => ({ number: n, state: "OPEN" })),
           },
@@ -6560,6 +7017,11 @@ if (oneComment) {
 
 if (args[0] === "api") {
   const endpoint = args.find((a) => a.startsWith("repos/")) || "";
+  if (/^repos\\/[^/]+\\/[^/]+\\/milestones(?:\\?|$)/.test(endpoint)) {
+    save();
+    process.stdout.write(JSON.stringify(state.milestones || []));
+    process.exit(0);
+  }
   // The REST issue list reads the issues themselves, so it never lags like \`issue list --label\`.
   const listMatch = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(endpoint);
   if (listMatch) {
@@ -10805,6 +11267,121 @@ describe("t3 workflows PR review convergence and budgets", () => {
       });
     }
 
+    describe("a job without a runner in a repo whose gate check decides", () => {
+      const passedGate = job("CI gate", 91, "SUCCESS", "pass");
+      const linux = (state: string, bucket: string) => job("Test (ubuntu-latest)", 87, state, bucket);
+      /** Runs PR #650 with macOS abandoned. Each sleep moves on to the next of `checks`. */
+      const drive = async (...checks: Array<NonNullable<FakeGhState["prChecks"]>[string]>) => {
+        const policy = getRepoPolicy("openbudget")! as { gateCheck?: string };
+        const agents: string[] = [];
+        const briefs: string[] = [];
+        policy.gateCheck = "CI gate";
+        try {
+          return await withFakeWorkflowHarness(
+            { ...emptyGh({}), abandonedJobs: ["88"], completedRuns: ["99"], clearRefusalOnRerun: true },
+            {
+              // T3 reads only the required checks, and the gate is the one that is required.
+              onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+              onSleep: (_name, readGh, writeGh) => {
+                if (checks.length > 1) checks.shift();
+                setChecks(readGh, writeGh, checks[0]!);
+              },
+              onAgentTry: (name, agentOpts) => {
+                agents.push(name);
+                briefs.push(String(agentOpts.brief));
+                return {
+                  outcome: "done",
+                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              },
+              onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+            },
+            async ({ readGh, writeGh, runWorkflow }) => {
+              prRepo(readGh, writeGh).publishPrHead();
+              setChecks(readGh, writeGh, checks[0]!);
+              const result = await runWorkflow(
+                registerPrLifecycleWorkflow({}),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+              );
+              assert.equal(result.outcome, "completed");
+              assert.equal(readGh().prs!["650"]!.state, "MERGED");
+              return { agents, briefs, reruns: readGh().rerunRuns ?? [], stepsLeft: checks.length };
+            },
+          );
+        } finally {
+          delete policy.gateCheck;
+        }
+      };
+
+      it("merges without a re-run or a CI fix once the gate passes", async () => {
+        const run = await drive([abandoned, linux("SUCCESS", "pass"), passedGate]);
+        assert.deepEqual(run.reruns, []);
+        assert.equal(run.agents.length, 1);
+        assert.match(run.agents[0]!, /^review/);
+        assert.match(run.briefs[0]!, /- Test \(macos-latest\): SKIPPED \(no runner available\)/);
+      });
+
+      it("waits for the gate, which registers only after the other jobs finish", async () => {
+        const run = await drive(
+          [abandoned, linux("IN_PROGRESS", "pending")],
+          [abandoned, linux("SUCCESS", "pass")],
+          [abandoned, linux("SUCCESS", "pass"), passedGate],
+        );
+        assert.equal(run.stepsLeft, 1);
+        assert.deepEqual(run.reruns, []);
+        assert.equal(run.agents.length, 1);
+      });
+
+      for (const [state, bucket] of [
+        ["FAILURE", "fail"],
+        ["SKIPPED", "skipping"],
+      ] as const) {
+        it(`re-runs the job when the gate ends ${state}`, async () => {
+          const run = await drive([abandoned, job("CI gate", 91, state, bucket)]);
+          assert.deepEqual(run.reruns, ["77"]);
+        });
+      }
+
+      // A second workflow, such as a PR title lint, runs without the gate.
+      const titleJob = {
+        ...job("PR title", 88, "CANCELLED", "cancel"),
+        link: "https://github.com/soodoh/openbudget/actions/runs/99/job/88",
+      };
+
+      it("re-runs a job of a completed run that has no gate", async () => {
+        const run = await drive([titleJob, linux("SUCCESS", "pass"), passedGate]);
+        assert.deepEqual(run.reruns, ["99"]);
+      });
+
+      it("leaves a waived job out of the failed checks handed to a CI fix", async () => {
+        const policy = { repo: "soodoh/openbudget", gateCheck: "CI gate" };
+        const failed = job("Lint", 89, "FAILURE", "fail");
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), abandonedJobs: ["88"], prChecks: { "650": [abandoned, failed, passedGate] } },
+          {},
+          async () => {
+            const summary = await runRealEffect(() => getFailedChecksSummary(policy, 650));
+            assert.match(summary, /- Lint: FAILURE/);
+            assert.doesNotMatch(summary, /macos/);
+          },
+        );
+      });
+
+      it("keeps a macOS job that ran and failed as a failed check", async () => {
+        const policy = { repo: "soodoh/openbudget", gateCheck: "CI gate" };
+        const failed = job("Test (macos-latest)", 89, "FAILURE", "fail");
+        await withFakeWorkflowHarness(
+          { ...emptyGh({}), abandonedJobs: ["88"], prChecks: { "650": [failed, passedGate] } },
+          {},
+          async () => {
+            assert.deepEqual(await runRealEffect(() => getHeadChecks(policy, 650)), [failed, passedGate]);
+          },
+        );
+      });
+    });
+
     describe("a check GitHub leaves unfinished after it has a conclusion", () => {
       /**
        * Runs PR #650 while its `Vendored Skills` job ends after a minute. GitHub then leaves the first
@@ -13122,6 +13699,180 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    describe("reservations by a held ticket that others wait for", () => {
+      /** #85 waits for #80, which PR #600 holds. #70 is older than #80 and shares only src/b.ts with it. */
+      const reserved = (extra: FakeGhIssueState[] = []) => {
+        const state = gh(
+          [
+            ticket(70, ["src/b.ts"], { labels: [] }),
+            ticket(80, ["src/a.ts", "src/b.ts"]),
+            ticket(85, ["src/z.ts"]),
+            ...extra,
+          ],
+          [openPr(600, 60, ["src/a.ts"])],
+        );
+        state.relations["85"] = { openBlockers: [80], subIssueCount: 0 };
+        return state;
+      };
+      const change = (ctx: Harness, edit: (state: FakeGhState) => void) => {
+        const state = ctx.readGh();
+        edit(state);
+        ctx.writeGh(state);
+      };
+      const makeReady = (ctx: Harness, issueNumber: number) =>
+        change(ctx, (state) => state.issues[String(issueNumber)]!.labels.push("ready-for-agent"));
+
+      it("holds an older ticket that nothing waits for, until the held ticket is out of the way", async () => {
+        await withFakeWorkflowHarness(
+          reserved(),
+          { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+          async (ctx) => {
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+            makeReady(ctx, 70);
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+            assert.match(holdComments(ctx.readGh(), 70)[0]!.body, /#80, which goes first .* `src\/b\.ts`/);
+            const own = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 70 });
+            assert.ok(own.outcome === "skipped");
+            assert.match(own.reason, /held by file overlap with ticket #80/);
+
+            // The held ticket itself does not wait for the one it holds.
+            change(ctx, (state) => (state.prs!["600"]!.state = "CLOSED"));
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [80]);
+          },
+        );
+      });
+
+      const released: Record<string, (state: FakeGhState) => void> = {
+        "the owner lets the other ticket start anyway": (state) =>
+          state.issues["70"]!.labels.push("start-anyway"),
+        "something waits for the other ticket too": (state) =>
+          (state.relations["86"] = { openBlockers: [70], subIssueCount: 0 }),
+        "nothing waits for the held ticket any more": (state) => (state.issues["85"]!.state = "CLOSED"),
+        "only a milestone gate waits for the held ticket": (state) =>
+          (state.issues["85"]!.title = "M2 accepted: local daily driver"),
+        "the held ticket is paused": (state) => (state.issues["80"]!.labels = ["ready-for-human"]),
+        "the held ticket is closed": (state) => (state.issues["80"]!.state = "CLOSED"),
+        "the held ticket got a blocker": (state) =>
+          (state.relations["80"] = { openBlockers: [60], subIssueCount: 0 }),
+        "the held ticket has sub-issues": (state) =>
+          (state.relations["80"] = { openBlockers: [], subIssueCount: 1 }),
+        "the held ticket is a spec": (state) => state.issues["80"]!.labels.push("spec"),
+        "the held ticket is split": (state) => state.issues["80"]!.labels.push("spec:split"),
+        "the held ticket's author is untrusted": (state) => (state.issues["80"]!.author = "outsider"),
+        "the held ticket has a stale agent-working label": (state) =>
+          state.issues["80"]!.labels.push("agent-working"),
+        "the held ticket has a stale agent-waiting label": (state) =>
+          state.issues["80"]!.labels.push("agent-waiting"),
+        "a trusted fork PR links the held ticket on other files": (state) =>
+          (state.prs!["601"] = forkPr(601, {
+            author: "soodoh",
+            body: "Closes #80",
+            headRefName: "fork/fix-80",
+            files: ["src/other.ts"],
+          })),
+      };
+      for (const [name, edit] of Object.entries(released)) {
+        it(`does not hold the other ticket when ${name}`, async () => {
+          await withFakeWorkflowHarness(reserved([ticket(86, ["src/y.ts"], { labels: [] })]), {}, async (ctx) => {
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+            makeReady(ctx, 70);
+            change(ctx, edit);
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx).filter((n) => n === 70), [70]);
+          });
+        });
+      }
+
+      it("does not hold the other ticket when the held ticket's last run failed before the overlap check", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        await withFakeWorkflowHarness(
+          state,
+          { existingRuns: [implementRun(80, { status: "failed", detail: "HTTP 502" })] },
+          async (ctx) => {
+            ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), [70]);
+          },
+        );
+      });
+
+      it("keeps holding the other ticket when the held ticket's last run only waited on overlap", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        await withFakeWorkflowHarness(
+          state,
+          {
+            existingRuns: [
+              implementRun(80, {
+                status: "skipped",
+                detail: "issue #80 is held by file overlap with PR #600",
+              }),
+            ],
+          },
+          async (ctx) => {
+            ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+            await poll(ctx);
+            assert.deepEqual(takeStarted(ctx), []);
+          },
+        );
+      });
+
+      it("does not hold the other ticket when the held ticket is behind an open milestone gate, unless it has start-early", async () => {
+        const steadRepo = "soodoh/stead";
+        const steadTicket = (
+          number: number,
+          files: string[],
+          extra: Partial<FakeGhIssueState> = {},
+        ): FakeGhIssueState => ({
+          ...ticket(number, files, extra),
+          url: `https://github.com/${steadRepo}/issues/${number}`,
+        });
+        const makeState = (extraLabels: string[] = []): FakeGhState => {
+          const state = gh(
+            [
+              steadTicket(70, ["src/b.ts"], { milestone: "M1 Walking skeleton" }),
+              steadTicket(80, ["src/a.ts", "src/b.ts"], {
+                milestone: "M2 Local daily driver",
+                labels: ["ready-for-agent", ...extraLabels],
+              }),
+              steadTicket(85, ["src/z.ts"], { labels: [] }),
+              steadTicket(90, [], { title: "M1 accepted: walking skeleton", labels: [] }),
+            ],
+            [
+              {
+                ...openPr(600, 60, ["src/a.ts"]),
+                url: `https://github.com/${steadRepo}/pull/600`,
+              },
+            ],
+          );
+          state.milestones = ["M1 Walking skeleton", "M2 Local daily driver"];
+          state.relations["85"] = { openBlockers: [80], subIssueCount: 0 };
+          return state;
+        };
+        const pollStead = ({ runWorkflow }: Pick<Harness, "runWorkflow">) =>
+          withOnlyRepoEnabled("stead", () =>
+            runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
+          );
+
+        await withFakeWorkflowHarness(makeState(), {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${steadRepo}#80`, { commentId: 1, body: "held" });
+          await pollStead(ctx);
+          assert.deepEqual(takeStarted(ctx), [70]);
+        });
+
+        await withFakeWorkflowHarness(makeState(["start-early"]), {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${steadRepo}#80`, { commentId: 1, body: "held" });
+          await pollStead(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+        });
+      });
+    });
+
     describe("tickets with no planned files", () => {
       /** Answers the estimate with `estimate`; `implement` fails, so a run that reaches it stops. */
       const agents = (estimate: (brief: string) => unknown) => {
@@ -13209,6 +13960,27 @@ describe("t3 workflows PR review convergence and budgets", () => {
           );
         });
       }
+
+      it("starts a ticket the owner lets start early, although its milestone gate is open", async () => {
+        const gate = ticket(10, [], {
+          title: "M1 accepted: walking skeleton",
+          url: "https://github.com/soodoh/stead/issues/10",
+          labels: ["ready-for-human"],
+        });
+        const early = ticket(81, ["src/a.ts"], {
+          milestone: "M2 Reports",
+          labels: ["ready-for-agent", "start-early"],
+        });
+        await withFakeWorkflowHarness(
+          gh([gate, early]),
+          { onAgentTry: () => ({ outcome: "failed", reason: "reached the agent" }) },
+          async ({ runWorkflow }) => {
+            const ran = await runWorkflow(implement(), { repo: "soodoh/stead", issueNumber: 81 });
+            assert.ok(ran.outcome === "stopped");
+            assert.match(ran.reason, /reached the agent/);
+          },
+        );
+      });
 
       it("does not estimate a ticket that is blocked or held by a milestone gate", async () => {
         const fake = agents(() => estimated("src/a.ts"));

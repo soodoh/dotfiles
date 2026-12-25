@@ -1,0 +1,76 @@
+diff --git a/index.ts b/index.ts
+index d5fa9a08a0b2802151a46f03bff68645e1cab060..4a07240a60277661bcf1fddc2077c916c912a7ee 100644
+--- a/index.ts
++++ b/index.ts
+@@ -249,9 +249,23 @@ type ModalEditorInternals = {
+   undoStack?: { readonly length: number; pop(): unknown; stack: unknown[] };
+   lastWidth?: number;
+   scrollOffset?: number;
++  getVisualLayout?: (width: number) => { rows: VisualLayoutLine[] };
+   buildVisualLineMap?: (width: number) => VisualLayoutLine[];
+ };
+ 
++function getEditorVisualLineMap(
++  editor: ModalEditorInternals,
++  width: number,
++): VisualLayoutLine[] | undefined {
++  if (typeof editor.getVisualLayout === "function") {
++    return editor.getVisualLayout(width)?.rows;
++  }
++  if (typeof editor.buildVisualLineMap === "function") {
++    return editor.buildVisualLineMap(width);
++  }
++  return undefined;
++}
++
+ type CustomEditorConstructorArgs = ConstructorParameters<typeof CustomEditor>;
+ 
+ type ModalEditorOptions = {
+@@ -3206,10 +3220,11 @@ export class ModalEditor extends CustomEditor {
+       }));
+     } else {
+       try {
+-        if (typeof editor.buildVisualLineMap !== "function") {
++        const map = getEditorVisualLineMap(editor, this.displayLineWidth);
++        if (!Array.isArray(map)) {
+           throw new Error("Wrapped-line map unavailable");
+         }
+-        rows = editor.buildVisualLineMap(this.displayLineWidth);
++        rows = map;
+       } catch {
+         this.notifyFn("Pi display-line layout unavailable; motion cancelled.");
+         this.cancelRepeatableCommand();
+@@ -4629,20 +4644,20 @@ export class ModalEditor extends CustomEditor {
+       editor.lastWidth < 1 ||
+       typeof editor.scrollOffset !== "number" ||
+       !Number.isInteger(editor.scrollOffset) ||
+-      editor.scrollOffset < 0 ||
+-      typeof editor.buildVisualLineMap !== "function"
++      editor.scrollOffset < 0
+     ) {
+       return;
+     }
+ 
+     let layoutLines: VisualLayoutLine[];
+     try {
+-      layoutLines = editor.buildVisualLineMap(editor.lastWidth);
++      const map = getEditorVisualLineMap(editor, editor.lastWidth);
++      if (!Array.isArray(map)) return;
++      layoutLines = map;
+     } catch {
+       // Optional paint must not break editing if the private host API changes.
+       return;
+     }
+-    if (!Array.isArray(layoutLines)) return;
+     // Mirror of the host editor's own render heuristic (30% of terminal rows,
+     // minimum 5); pi-tui recomputes it per render, so we must too.
+     const maxVisibleLines = Math.max(
+@@ -4726,7 +4741,7 @@ export class ModalEditor extends CustomEditor {
+     if (this.isShowingAutocomplete()) {
+       const editor = this as unknown as ModalEditorInternals;
+       try {
+-        const rows = editor.buildVisualLineMap?.(layoutWidth ?? 1);
++        const rows = getEditorVisualLineMap(editor, layoutWidth ?? 1);
+         if (Array.isArray(rows))
+           visible = Math.min(visible, rows.length - (editor.scrollOffset ?? 0));
+       } catch {

@@ -25,6 +25,11 @@ export interface RepoPolicy {
   readonly renovateUsesExemption: boolean;
   readonly trustedOperators: ReadonlyArray<string>;
   readonly verificationChecks: ReadonlyArray<string>;
+  /**
+   * CI check that decides whether an Actions job that never got a runner blocks a PR. While it passes,
+   * such a job in its workflow run counts as skipped. Without one, the job is re-run.
+   */
+  readonly gateCheck?: string;
   readonly visualTesting?: VisualTestingConfig;
   /**
    * Repo-specific Elevated-Review Paths on top of the defaults: literal files, or directory
@@ -40,8 +45,9 @@ export interface RepoPolicy {
    * Opt-in milestone gating for `to-tickets`. Each drafted ticket names its `M<n>` milestone; on
    * approval the ticket gets the GitHub milestone whose title starts with `M<n>`. While the
    * `M<n-1> accepted` gate issue is open, the dispatcher (and `to-tickets`' own queueing) holds
-   * every `M<n>` ticket, which keeps later-milestone work out of the frontier until the owner closes
-   * the gate. Gates are not `blocked_by` edges: GitHub caps an issue at 100 blocking relations.
+   * every `M<n>` ticket unless the owner adds `start-early`, which keeps later-milestone work out
+   * of the frontier until the owner closes the gate. Gates are not `blocked_by` edges: GitHub caps
+   * an issue at 100 blocking relations.
    */
   readonly milestoneGates?: boolean;
   /** Repo-relative directory holding the vendored skill catalog. Defaults to `.agents/skills`. */
@@ -157,8 +163,10 @@ export const WORKFLOW_LABELS = {
   tierSmall: "tier:small",
   /** Triage's agent run failed; the dispatcher retries with backoff before a human is asked. */
   triageFailed: "triage-failed",
-  /** The owner lets a ticket start although its planned files overlap with work in progress. */
+  /** The owner lets a ticket start despite overlapping work or a ticket that goes first. */
   startAnyway: "start-anyway",
+  /** The owner lets a ticket start although the previous milestone's gate is still open. */
+  startEarly: "start-early",
   /** PR auto-merged after the reviewer risk-assessed changes to Elevated-Review Paths. */
   autoMergedElevated: "auto-merged:elevated",
 } as const;
@@ -547,6 +555,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["mise run check"],
+    gateCheck: "CI gate",
     extraElevatedPaths: ["fixtures/protocol/", "crates/stead-harness/fixtures/"],
     trivialFiles: [
       "Cargo.lock",
@@ -603,6 +612,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "dotfiles/common/antigravity/",
       "dotfiles/personal/antigravity/",
       "dotfiles/work/antigravity/",
+      "dotfiles/linux/antigravity/",
       "docker/",
     ],
     trivialFiles: [
@@ -852,24 +862,50 @@ export function isPrivilegedCiFile(filePath: string): boolean {
   return isGithubWorkflowFile(filePath) || isGithubActionFile(filePath);
 }
 
+const PRIVILEGED_LABELS = {
+  secrets: "references secrets",
+  write: "grants write permissions",
+  trigger: "uses a privileged trigger (pull_request_target or workflow_run)",
+  environment: "uses a deployment environment",
+} as const;
+
 /**
- * Constructs that give a GitHub workflow credentials or privilege. Matched on raw lines (YAML
- * comments included: `${{ }}` expressions are interpolated even inside shell comments in `run:`).
+ * Constructs that give a GitHub workflow credentials or privilege. Matched on raw text (YAML
+ * comments included: `${{ }}` expressions are interpolated even inside shell comments in `run:`,
+ * and the guard prefers asking the owner over parsing YAML or expression structure).
  */
 const PRIVILEGED_WORKFLOW_PATTERNS: ReadonlyArray<{ readonly label: string; readonly pattern: RegExp }> = [
-  // `secrets.X`, `secrets['X']`, `secrets: inherit` / a `secrets:` block, `toJSON(secrets)`. Not after
-  // a `/`: expressions have no such operator, so `settings/secrets.rs` is a file path.
-  { label: "references secrets", pattern: /(?<!\/)\bsecrets\s*(?:\.|\[|:|\))/ },
-  { label: "grants write permissions", pattern: /:\s*write\b|\bwrite-all\b/ },
+  // Any standalone `secrets` word in any case (`secrets.X`, `SECRETS['X']`, `toJSON(secrets ||
+  // github)`, `join(secrets, ',')`, `"secrets": inherit`, or `secrets` on its own line). Not
+  // directly after `/` (`settings/secrets.rs`, `config/secrets/**`) and not inside a longer word
+  // (`my_secrets`, `secretsmanager`).
+  { label: PRIVILEGED_LABELS.secrets, pattern: /(?<!\/)\bsecrets\b/i },
+  { label: PRIVILEGED_LABELS.write, pattern: /:\s*(?:"write"|'write'|write\b)|\bwrite-all\b/ },
   {
-    label: "uses a privileged trigger (pull_request_target or workflow_run)",
+    label: PRIVILEGED_LABELS.trigger,
     pattern: /\b(?:pull_request_target|workflow_run)\b/,
   },
-  { label: "uses a deployment environment", pattern: /^\s*(?:-\s*)?environment\s*:/ },
+  {
+    label: PRIVILEGED_LABELS.environment,
+    pattern: /(?:^\s*(?:-\s*)?|[{,]\s*)(?:"environment"|'environment'|environment)\s*:/,
+  },
 ];
 
-/** The job token (`github.token`, `GITHUB_TOKEN`): privileged whenever permissions are not read-only. */
-const WORKFLOW_TOKEN_PATTERN = /\bgithub\.token\b|\bGITHUB_TOKEN\b/;
+/** Matches a mapping key whose scalar value may wrap onto the next non-comment line. */
+const KEY_WITH_PENDING_VALUE_PATTERN = /:\s*(?:[|>](?:[1-9][+-]?|[+-][1-9]?)?)?\s*(?:#.*)?$/;
+const WRAPPED_WRITE_VALUE_PATTERN = /^\s*(?:"write"|'write'|write\b)(?:\s*[,}]|\s*$|\s+#)/;
+
+/** The job token (`github.token`, `github['token']`, `GITHUB_TOKEN`): privileged unless permissions are read-only. */
+const WORKFLOW_TOKEN_PATTERN = /\bgithub\s*(?:\.\s*token\b|\[\s*(?:'token'|''token''|"token")\s*\])/i;
+const WORKFLOW_TOKEN_ENV_PATTERN = /\bGITHUB_TOKEN\b/;
+
+const TOP_LEVEL_PERMISSIONS_KEY_PATTERN = /^(?:"permissions"|'permissions'|permissions)\s*:/;
+const PERMISSIONS_KEY_PATTERN = /^\s*(?:"permissions"|'permissions'|permissions)\s*:/;
+const DIFF_PERMISSIONS_KEY_PATTERN = /(?:^\s*|[{,]\s*)(?:"permissions"|'permissions'|permissions)\s*:/;
+
+function usesWorkflowToken(content: string): boolean {
+  return WORKFLOW_TOKEN_PATTERN.test(content) || WORKFLOW_TOKEN_ENV_PATTERN.test(content);
+}
 
 function indentOf(line: string): number {
   return line.length - line.trimStart().length;
@@ -882,8 +918,8 @@ function indentOf(line: string): number {
  * undeclared, so the check fails closed.
  */
 export function workflowInheritsDefaultPermissions(content: string): boolean {
-  const lines = content.split("\n").filter((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
-  if (lines.some((l) => /^permissions\s*:/.test(l))) return false;
+  const lines = content.split(/\r?\n/).filter((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
+  if (lines.some((l) => TOP_LEVEL_PERMISSIONS_KEY_PATTERN.test(l))) return false;
   const jobsAt = lines.findIndex((l) => /^jobs\s*:\s*$/.test(l));
   if (jobsAt === -1) return true;
   let jobIndent = -1;
@@ -902,7 +938,7 @@ export function workflowInheritsDefaultPermissions(content: string): boolean {
     }
     if (!current || indent < jobIndent) return true;
     if (current.propIndent === -1) current.propIndent = indent;
-    if (indent === current.propIndent && /^\s*permissions\s*:/.test(line)) current.declared = true;
+    if (indent === current.propIndent && PERMISSIONS_KEY_PATTERN.test(line)) current.declared = true;
   }
   return jobs === 0 || undeclared();
 }
@@ -917,16 +953,22 @@ function isDependencyPinLine(line: string): boolean {
 
 function privilegedContentReasons(content: string, workflow: boolean): ReadonlyArray<string> {
   const reasons = new Set<string>();
-  let usesToken = false;
-  for (const line of content.split("\n")) {
+  let prevKeyColon = false;
+  for (const line of content.split(/\r?\n/)) {
     for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
       if (pattern.test(line)) reasons.add(label);
     }
-    if (WORKFLOW_TOKEN_PATTERN.test(line)) usesToken = true;
+    const trimmed = line.trim();
+    if (trimmed !== "" && !trimmed.startsWith("#")) {
+      if (prevKeyColon && WRAPPED_WRITE_VALUE_PATTERN.test(line)) {
+        reasons.add(PRIVILEGED_LABELS.write);
+      }
+      prevKeyColon = KEY_WITH_PENDING_VALUE_PATTERN.test(line);
+    }
   }
   const inherits = workflow && workflowInheritsDefaultPermissions(content);
   if (inherits) reasons.add("permissions not declared (inherits the repository default token)");
-  if (usesToken && (inherits || reasons.has("grants write permissions"))) {
+  if (usesWorkflowToken(content) && (inherits || reasons.has(PRIVILEGED_LABELS.write))) {
     reasons.add("uses the job token with write or undeclared permissions");
   }
   return [...reasons];
@@ -1020,7 +1062,7 @@ export function findMergeHardFloorReasons(input: {
       for (const { label, pattern } of PRIVILEGED_WORKFLOW_PATTERNS) {
         if (pattern.test(line)) fileReasons.add(`diff changes a line that ${label}`);
       }
-      if (/^\s*permissions\s*:/.test(line)) fileReasons.add("diff changes a permissions block");
+      if (DIFF_PERMISSIONS_KEY_PATTERN.test(line)) fileReasons.add("diff changes a permissions block");
     }
     for (const reason of fileReasons) reasons.push(`${filePath}: ${reason}`);
   }

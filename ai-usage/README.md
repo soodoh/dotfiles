@@ -76,8 +76,10 @@ from the macOS Keychain):
 - **Personal** (`oauth-personal`): stages a private copy of the instance's
   `antigravity-oauth-token` (or falls back to the default `agy` Keychain login
   when no T3 Code token exists on a single-account personal workstation) and
-  runs `agy usage --json`. Each quota group is a separate pool: the one nearest
-  its limit is shown in the bar, the rest in the popover.
+  runs `agy usage --json`. Each quota group is a separate pool with its own
+  limits and reset times, so each gets its own bar entry: Gemini on the left,
+  then Claude/GPT. Both open the account's popover, which lists every pool. The
+  statusline and quota gate follow the pool nearest its limit.
 
 ## Configuration
 
@@ -155,7 +157,9 @@ Each account of a provider gets its own Sketchybar item (`accounts[]` in the
 snapshot) with its own compact layout—so a 5-hour + weekly account keeps its
 stacked numbers beside a weekly-only or signed-out account—and clicking an
 account opens a popover showing only that account's details and **Use reset**
-row. CLIProxyAPI rotates requests across accounts, so the provider-level statusline
+row. An account with several quota pools (personal Antigravity) gets one item per
+pool, sharing that popover and separated by a plain gap rather than the `│`
+between accounts. CLIProxyAPI rotates requests across accounts, so the provider-level statusline
 summary and quota gate (`usedPercent`) still follow the account with the most
 headroom.
 
@@ -217,7 +221,8 @@ multiple routable accounts comma-separated; `!` when no account can be billed,
 a trailing ` !` when stale), `briefParts` (the same text in parts; `dim` marks the
 weekly % for statuslines to draw faint), `compact` and `popup` (provider-level
 fallback for setup/error/empty-account states and `status`, or the single
-account's view), and `accounts` (per-account `{ id, compact, popup }` entries
+account's view), and `accounts` (`{ id, compact, popup }` entries, one per account or per quota pool,
+with `continuesAccount` on an account's later pools,
 rendered individually by Sketchybar; compact text is one-line or a
 5-hour/weekly `fraction` with per-line levels, each line with its time to reset
 as `73% (2h)` over `26% (3d)`, and a `↻n` suffix; popup rows include optional

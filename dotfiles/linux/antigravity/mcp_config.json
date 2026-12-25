@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "ynab": {
+      "env": {
+        "YNAB_READ_ONLY": "true"
+      }
+    }
+  }
+}
