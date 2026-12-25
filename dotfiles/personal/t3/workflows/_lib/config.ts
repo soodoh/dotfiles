@@ -485,6 +485,9 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "apps/openfit/scripts/visual-test.sh",
       "apps/openfit/playwright.visual.config.ts",
       "apps/openfit/vitest.visual.config.ts",
+      "apps/openfit/visual-browser-options.mjs",
+      "apps/openfit/visual/components/setup.ts",
+      "apps/openfit/e2e/visual/visual-fixture.ts",
     ],
     trivialFiles: ["bun.lock", "skills-lock.json"],
   },
@@ -553,7 +556,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test", "bun run build"],
-    extraElevatedPaths: [],
+    extraElevatedPaths: ["tooling/config/src/visual-helpers.ts"],
     trivialFiles: ["bun.lock", "skills-lock.json"],
   },
   {

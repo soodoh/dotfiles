@@ -400,16 +400,23 @@ describe("t3 workflows config & guardrails", () => {
       ),
       [".github/workflows/ci.yml", "CODEOWNERS", "apps/web/AGENTS.md"],
     );
-    // Visual screenshot baselines are ordinary review; visual-harness configs/images need a risk assessment.
+    // Visual screenshot baselines and specs are ordinary review; visual-harness configs/images/helpers need a risk assessment.
     assert.deepEqual(
       findElevatedPaths(
         [
           "apps/openfit/visual/components/__screenshots__/signal.visual.tsx/signal-progress-dark-390.png",
           "apps/openfit/e2e/visual/__screenshots__/chromium-desktop-1280/home.spec.ts/home-dashboard-dark.png",
+          "apps/openfit/src/test/hide-vite-error-overlay.ts",
+          "apps/openfit/visual/components/contrast.ts",
+          "apps/openfit/visual/components/button.visual.tsx",
+          "apps/openfit/e2e/visual/home.spec.ts",
           "apps/openfit/scripts/Dockerfile.visual",
           "apps/openfit/scripts/visual-test.sh",
           "apps/openfit/playwright.visual.config.ts",
           "apps/openfit/vitest.visual.config.ts",
+          "apps/openfit/visual-browser-options.mjs",
+          "apps/openfit/visual/components/setup.ts",
+          "apps/openfit/e2e/visual/visual-fixture.ts",
         ],
         openfit,
       ),
@@ -418,6 +425,9 @@ describe("t3 workflows config & guardrails", () => {
         "apps/openfit/scripts/visual-test.sh",
         "apps/openfit/playwright.visual.config.ts",
         "apps/openfit/vitest.visual.config.ts",
+        "apps/openfit/visual-browser-options.mjs",
+        "apps/openfit/visual/components/setup.ts",
+        "apps/openfit/e2e/visual/visual-fixture.ts",
       ],
     );
     assert.deepEqual(
@@ -460,6 +470,20 @@ describe("t3 workflows config & guardrails", () => {
         "apps/web/e2e/helpers/visual.ts",
         "apps/web/e2e/helpers/full-page-capture.ts",
       ],
+    );
+    assert.deepEqual(
+      findElevatedPaths(
+        [
+          "tooling/config/src/visual-helpers.ts",
+          "tooling/config/src/visual-helpers.test.ts",
+          "apps/e2e/scripts/start-test-server.ts",
+          "packages/ui/playwright/gallery/main.tsx",
+          "apps/e2e/tests/active-review.visual.spec.ts",
+          "apps/e2e/tests/active-review.visual.spec.ts-snapshots/home.png",
+        ],
+        getRepoPolicy("openstudy")!,
+      ),
+      ["tooling/config/src/visual-helpers.ts"],
     );
 
     // Everything that steers the reviewer needs a risk assessment in every repo: its skill, the
