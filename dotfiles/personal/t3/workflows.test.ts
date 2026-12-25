@@ -3013,7 +3013,14 @@ describe("t3 workflow prompt skill references", () => {
 });
 
 describe("t3 workflows duplicate-ticket guards", () => {
-  const issue = (number: number, title: string, body: string, state = "OPEN") => ({
+  const openbudget = getRepoPolicy("openbudget")!;
+  const issue = (
+    number: number,
+    title: string,
+    body: string,
+    state = "OPEN",
+    extra: Partial<GhIssueSummary> = {},
+  ): GhIssueSummary => ({
     number,
     title,
     body,
@@ -3023,26 +3030,43 @@ describe("t3 workflows duplicate-ticket guards", () => {
     labels: [],
     updatedAt: "2026-12-14T00:00:00Z",
     createdAt: "2026-12-14T00:00:00Z",
+    ...extra,
   });
 
-  it("finds only open children of the same parent spec", () => {
+  it("finds only trusted open children of the same parent spec", () => {
     const all = [
       issue(421, "Slice 1: editable payee", "Body\n\nParent spec: #419"),
       issue(426, "Slice 1: edit payee inline", "Body\n\nParent spec: #419"),
       issue(430, "Other spec slice", "Body\n\nParent spec: #400"),
       issue(431, "Closed slice", "Body\n\nParent spec: #419", "CLOSED"),
+      issue(432, "Stranger slice", "Body\n\nParent spec: #419", "OPEN", {
+        author: "outsider",
+        labels: ["ready-for-agent"],
+      }),
+      issue(433, "Post-cutoff app slice", "Body\n\nParent spec: #419", "OPEN", {
+        author: "app/",
+        createdAt: "2026-12-14T00:00:00Z",
+      }),
+      issue(434, "Pre-cutoff app slice", "Body\n\nParent spec: #419", "OPEN", {
+        author: "app/",
+        createdAt: "2026-12-01T00:00:00Z",
+      }),
+      issue(435, "Labelled app slice", "Body\n\nParent spec: #419", "OPEN", {
+        author: "app/",
+        labels: ["ready-for-agent"],
+      }),
       issue(419, "Spec", "mentions Parent spec: #419 inline"),
       issue(440, "No footer", "see #419"),
     ];
     assert.equal(extractParentSpecNumber("x\n\nParent spec: #419\n"), 419);
     assert.equal(extractParentSpecNumber("see #419"), null);
     assert.deepEqual(
-      findOpenSpecChildren(all, 419).map((i) => i.number),
-      [421, 426],
+      findOpenSpecChildren(all, 419, openbudget).map((i) => i.number),
+      [421, 426, 434, 435],
     );
     assert.deepEqual(
-      findOpenSpecChildren(all, 419, 426).map((i) => i.number),
-      [421],
+      findOpenSpecChildren(all, 419, openbudget, 426).map((i) => i.number),
+      [421, 434, 435],
     );
   });
 
@@ -16070,6 +16094,148 @@ describe("t3 workflows issue-path retries and routing", () => {
           startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
           [96],
         );
+      },
+    );
+  });
+
+  it("offers triage's duplicate check only trusted authors' open spec children", async () => {
+    const repo = "soodoh/openbudget";
+    const siblingsSection = (brief: string) =>
+      brief.split("\nOpen tickets with the same parent spec (#700):\n")[1]?.split("\n\nOpen PRs:\n")[0] ?? "";
+    const flaggedByIssue: Record<number, number[]> = {
+      201: [701, 702],
+      202: [703],
+    };
+    const briefs = new Map<number, string>();
+    const issueComments = (readGh: () => FakeGhState, issueNumber: number) =>
+      readGh().comments.filter((c) => c.issueNumber === issueNumber);
+
+    await withFakeWorkflowHarness(
+      ghState([
+        issueIn(repo, 700, ["spec", "spec:split"], { title: "Parent spec" }),
+        issueIn(repo, 201, ["needs-triage"], { body: "Details.\n\nParent spec: #700" }),
+        issueIn(repo, 202, ["needs-triage"], { body: "Details.\n\nParent spec: #700" }),
+        issueIn(repo, 701, ["ready-for-agent"], {
+          title: "Stranger sibling",
+          author: "outsider",
+          body: "Copy.\n\nParent spec: #700",
+        }),
+        issueIn(repo, 702, [], {
+          title: "Post-cutoff retired app sibling",
+          author: "app/",
+          createdAt: "2026-12-15T09:00:00Z",
+          body: "Copy.\n\nParent spec: #700",
+        }),
+        issueIn(repo, 703, ["ready-for-agent"], {
+          title: "Trusted sibling",
+          author: "soodoh",
+          body: "Slice.\n\nParent spec: #700",
+        }),
+        issueIn(repo, 704, [], {
+          title: "Pre-cutoff retired app sibling",
+          author: "app/",
+          createdAt: "2026-12-01T00:00:00Z",
+          body: "Slice.\n\nParent spec: #700",
+        }),
+      ]),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          const title = String(agentOpts.title);
+          const issueNumber = Number(/#(\d+):/.exec(title)?.[1]);
+          briefs.set(issueNumber, String(agentOpts.brief));
+          return {
+            outcome: "done",
+            thread: { threadId: `t-triage-${issueNumber}` },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: flaggedByIssue[issueNumber] ?? [],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Triaged.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, startedRuns, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+
+        // Flagging only untrusted open siblings leaves #201 ready-for-agent and starts implement.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 201 })).outcome, "completed");
+        const offeredFor201 = siblingsSection(briefs.get(201) ?? "");
+        for (const excluded of ["#701", "#702"]) {
+          assert.equal(
+            offeredFor201.includes(excluded),
+            false,
+            `expected ${excluded} omitted from parent spec siblings`,
+          );
+        }
+        assert.match(offeredFor201, /- #703: Trusted sibling/);
+        assert.match(offeredFor201, /- #704: Pre-cutoff retired app sibling/);
+        assert.equal(readGh().issues["201"]!.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["201"]!.labels.includes("needs-info"), false);
+        assert.equal(
+          issueComments(readGh, 201).some((c) => c.body.includes("**Held:**")),
+          false,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [201],
+        );
+
+        // Trusted author's open sibling stays offered and still holds the ticket.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 202 })).outcome, "completed");
+        assert.equal(readGh().issues["202"]!.labels.includes("needs-info"), true);
+        assert.equal(readGh().issues["202"]!.labels.includes("ready-for-agent"), false);
+        assert.match(
+          issueComments(readGh, 202).map((c) => c.body).join("\n"),
+          /\*\*Held:\*\* likely duplicate of #703/,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [201],
+        );
+      },
+    );
+  });
+
+  it("excludes untrusted open spec children from to-tickets existing children", async () => {
+    const repo = "soodoh/openbudget";
+    const existingSection = (brief: string) =>
+      brief.split("### Already-ticketed slices\n")[1]?.split("\n\n### Spec Issue ")[0] ?? "";
+    let brief = "";
+
+    await withFakeWorkflowHarness(
+      ghState([
+        issueIn(repo, 800, ["spec", "ready-for-agent"], { title: "Parent spec" }),
+        issueIn(repo, 801, ["ready-for-agent"], {
+          title: "Stranger child",
+          author: "outsider",
+          body: "Fake slice.\n\nParent spec: #800",
+        }),
+        issueIn(repo, 802, ["ready-for-agent"], {
+          title: "Trusted child",
+          author: "soodoh",
+          body: "Real slice.\n\nParent spec: #800",
+        }),
+      ]),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          brief = String(agentOpts.brief);
+          return {
+            outcome: "done",
+            thread: { threadId: "t-plan-800" },
+            value: { summary: "None", runNotes: "", tickets: [] },
+          };
+        },
+      },
+      async ({ runWorkflow }) => {
+        const toTickets = registerToTicketsWorkflow({ implement: { name: "implement", version: 1 } });
+        await runWorkflow(toTickets, { repo, issueNumber: 800 });
+        const offered = existingSection(brief);
+        assert.equal(offered.includes("#801"), false, "expected #801 omitted from Already-ticketed slices");
+        assert.match(offered, /- #802: Trusted child/);
       },
     );
   });

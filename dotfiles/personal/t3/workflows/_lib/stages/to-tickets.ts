@@ -5,6 +5,7 @@ import {
   getRepoPolicy,
   isTrustedIssueAuthor,
   MAX_AUTO_TICKETS,
+  type RepoPolicy,
   tierLabelFor,
   WORKFLOW_LABELS,
 } from "../config.ts";
@@ -105,10 +106,11 @@ export function extractParentSpecNumber(body: string): number | null {
   return inline.length > 0 ? (inline[inline.length - 1] ?? null) : null;
 }
 
-/** Open tickets already created for a spec (children carry its `Parent spec: #N` reference). */
+/** Open tickets already created by trusted authors for a spec (children carry its `Parent spec: #N` reference). */
 export function findOpenSpecChildren(
   issues: ReadonlyArray<GhIssueSummary>,
   specNumber: number,
+  policy: RepoPolicy,
   excludeNumber?: number,
 ): ReadonlyArray<GhIssueSummary> {
   return issues.filter(
@@ -116,6 +118,7 @@ export function findOpenSpecChildren(
       i.state === "OPEN" &&
       i.number !== excludeNumber &&
       i.number !== specNumber &&
+      isTrustedIssueAuthor(i, policy) &&
       extractParentSpecNumber(i.body) === specNumber,
   );
 }
@@ -548,7 +551,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
         { returns: Schema.Array(ExistingChildSchema) },
         Effect.gen(function* () {
           const open = yield* listOpenIssues(policy.repo, undefined, 200);
-          return findOpenSpecChildren(open, issue.number).map((i) => ({
+          return findOpenSpecChildren(open, issue.number, policy).map((i) => ({
             number: i.number,
             title: i.title,
           }));
