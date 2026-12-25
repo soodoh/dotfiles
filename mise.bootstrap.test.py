@@ -1681,38 +1681,32 @@ class MiseConfigurationTests(unittest.TestCase):
 
     def test_worker_dockerfile_disables_playwright_browser_gc(self) -> None:
         environment: dict[str, str] = {}
-        logical_lines: list[str] = []
         current = ""
         continuing = False
         for raw_line in (ROOT / "docker/Dockerfile").read_text().splitlines():
             stripped = raw_line.lstrip()
             if not stripped or stripped.startswith("#"):
                 continue
-            trailing_backslashes = len(raw_line) - len(raw_line.rstrip("\\"))
-            has_continuation = trailing_backslashes % 2 == 1
+            has_continuation = (len(raw_line) - len(raw_line.rstrip("\\"))) % 2 == 1
             fragment = raw_line[:-1] if has_continuation else raw_line
             current = f"{current}{fragment}" if continuing else fragment
             continuing = has_continuation
-            if not continuing:
-                logical_lines.append(current)
-                current = ""
-        self.assertFalse(continuing, "unterminated line continuation in docker/Dockerfile")
-        for line in logical_lines:
-            parts = line.split(None, 1)
-            if not parts or parts[0].upper() != "ENV":
+            if continuing:
                 continue
-            self.assertEqual(len(parts), 2, f"ENV instruction missing key and value: {line!r}")
-            rest = parts[1]
-            tokens = shlex.split(rest, comments=False)
-            self.assertTrue(tokens, f"ENV instruction missing key and value: {line!r}")
-            if "=" in tokens[0]:
-                for token in tokens:
-                    key, sep, value = token.partition("=")
-                    self.assertTrue(sep and key, f"malformed ENV assignment: {token!r}")
-                    environment[key] = value
-            else:
-                key, value = rest.split(None, 1)
+            line, current = current, ""
+            parts = line.split(None, 1)
+            if parts[0].upper() == "FROM":
+                environment.clear()
+                continue
+            self.assertNotIn("=", parts[0], f"broken ENV continuation: {line!r}")
+            if parts[0].upper() != "ENV":
+                continue
+            self.assertEqual(len(parts), 2, f"ENV instruction missing assignment: {line!r}")
+            for token in shlex.split(parts[1], comments=False):
+                key, sep, value = token.partition("=")
+                self.assertTrue(sep and key, f"malformed ENV assignment: {token!r}")
                 environment[key] = value
+        self.assertFalse(continuing, "unterminated line continuation in docker/Dockerfile")
         # Shared ms-playwright cache across repos must not GC another repo's revisions.
         self.assertEqual(environment.get("PLAYWRIGHT_SKIP_BROWSER_GC"), "1")
 
