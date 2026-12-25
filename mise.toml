@@ -1,5 +1,6 @@
 # Compatibility floor; raise only when configuration requires newer features or fixes.
-min_version = "2026.10.23"
+# 2026.12.2 added native post-quantum age (mlkem768x25519 / age1pq1) support.
+min_version = "2026.12.2"
 
 [settings]
 experimental = true

@@ -32,7 +32,7 @@ These local skills do not need entries in the upstream `.skill-lock.json` files.
 
 ```bash
 mkdir -p ~/.config/mise
-pbpaste > ~/.config/mise/age.text
+pbpaste > ~/.config/mise/age.txt
 chmod 600 ~/.config/mise/age.txt
 ```
 

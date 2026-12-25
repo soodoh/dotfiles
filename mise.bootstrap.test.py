@@ -1182,10 +1182,10 @@ class MiseConfigurationTests(unittest.TestCase):
                 self.assertFalse((home / other_file).exists())
 
                 identity = home / ".config/mise/age.txt"
-                # mise's Rust age 0.12 crate only reads classic X25519 identities;
-                # age 1.4.0+ defaults age-keygen to post-quantum hybrid keys.
+                # age 1.4.0+ defaults age-keygen to post-quantum hybrid keys (mlkem768x25519),
+                # which mise >= 2026.12.2 decrypts natively.
                 subprocess.run(
-                    [keygen, "-pq=false", "-o", str(identity)],
+                    [keygen, "-o", str(identity)],
                     capture_output=True,
                     check=True,
                 )
