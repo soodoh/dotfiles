@@ -556,6 +556,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
     verificationChecks: ["bun run lint", "bun run typecheck", "bun run test", "bun run build"],
+    gateCheck: "CI gate",
     visualTesting: {
       compareCommands: ["bun run test:visual"],
       updateHint: "bun run test:visual --update <filter>",
