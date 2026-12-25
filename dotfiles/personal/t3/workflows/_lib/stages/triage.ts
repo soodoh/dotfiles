@@ -236,6 +236,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
               : findOpenSpecChildren(
                   yield* listOpenIssues(policy.repo, undefined, 200),
                   parentSpec,
+                  policy,
                   initialIssue.number,
                 ).map((i) => ({ number: i.number, title: i.title }));
           const openPrs = (yield* listOpenPrs(policy.repo, 100))
