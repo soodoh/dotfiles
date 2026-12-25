@@ -495,6 +495,29 @@ describe("Antigravity quota", () => {
 		]);
 	});
 
+	test("keeps Gemini first when the Claude/GPT pool is nearer its limit", () => {
+		const group = (name: string, remainingFraction: number) => ({
+			name,
+			buckets: [{ id: name, window: "weekly", remainingFraction }],
+		});
+		const windows = parseAntigravityQuota({
+			groups: [
+				group("Claude and GPT models", 0.25),
+				group("Gemini Models", 0.75),
+			],
+		});
+		expect(
+			windows.map(({ pool, usedPercent, scoped }) => [
+				pool,
+				usedPercent,
+				scoped ?? false,
+			]),
+		).toEqual([
+			["Gemini", 25, true],
+			["Claude/GPT", 75, false],
+		]);
+	});
+
 	test("parses `agy usage --json` output and omits Unix-epoch untouched reset times", () => {
 		const windows = parseAntigravityQuota({
 			status: "SUCCESS",

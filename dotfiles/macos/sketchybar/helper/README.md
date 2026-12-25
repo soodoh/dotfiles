@@ -49,7 +49,8 @@ The helper draws what the snapshot says:
   when signed out or unconfigured), with middot (`·`) separators between
   provider groups. Multi-account providers render one shared non-clickable
   provider icon (`ai_usage.<provider>.icon`) followed by each account's own
-  clickable item separated by `│`.
+  clickable item separated by `│`. Quota pools of one account
+  (`continuesAccount`) are separate items with only a gap between them.
   Accounts reporting both a 5-hour and a weekly window show a stacked fraction
   (5-hour % used over weekly % used, each with its time to reset, as `73% (2h)`
   over `26% (3d)`, left-aligned and colored by level, then `↻n` resets).
