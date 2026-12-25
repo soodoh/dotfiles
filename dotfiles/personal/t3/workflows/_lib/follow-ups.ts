@@ -4,8 +4,8 @@
  * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
  *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
  * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue. A review
- *   drops one that another open issue has come to cover since it was reported, or that the PR has
- *   since fixed, and rewrites the body of one the PR has fixed in part.
+ *   drops one that another open issue has come to cover since it was reported, or that the PR or
+ *   `origin/<base>` has since fixed, and rewrites the body of one fixed in part.
  */
 import { isTrustedOperator, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
 import {
@@ -37,7 +37,7 @@ export interface CoveredNewIssue {
   readonly issueNumber: number;
 }
 
-/** A recorded new issue the PR has since fixed: in part with a `body`, which replaces the recorded one. */
+/** A recorded new issue the PR or `origin/<base>` has since fixed: in part with a `body`, which replaces the recorded one. */
 export interface RevisedNewIssue {
   readonly title: string;
   readonly body?: string;
@@ -306,7 +306,7 @@ export function listRecordedNewIssues(
 
 /**
  * The recorded new issues with their bodies, as one document for a review to check them against the
- * PR head, or `null` when none are recorded. Must be called inside a `step`.
+ * PR head and `origin/<base>`, or `null` when none are recorded. Must be called inside a `step`.
  */
 export function formatRecordedNewIssues(
   policy: RepoPolicy,
