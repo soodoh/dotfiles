@@ -213,7 +213,7 @@ ${DEPENDENCY_SOURCE_NOTE}
 ### Duplicate check (required before \`ready-for-agent\`)
 Compare this issue's title and acceptance criteria against the open tickets and open PRs below (open the bodies with \`gh issue view\` / \`gh pr view\` when titles are not enough). If any of them describes the same behaviour or slice, list its number in \`likelyDuplicateOf\` (otherwise return \`[]\`) and name it in \`summary\` with the reason. The workflow will then apply \`needs-info\` instead of releasing this ticket, so do not also pick \`ready-for-agent\`.
 
-Open tickets with the same parent spec${overlap.parentSpec === null ? " (this issue has no parent spec)" : ` (#${overlap.parentSpec})`}:
+Open tickets${overlap.parentSpec === null ? " (this issue has no parent spec)" : ` with the same parent spec (#${overlap.parentSpec})`}:
 ${formatTicketList(overlap.siblings)}
 
 Open PRs:
