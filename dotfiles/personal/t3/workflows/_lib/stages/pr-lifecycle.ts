@@ -73,6 +73,7 @@ import {
   pushAndCreatePr,
   recordedIssuesFileFor,
   rerunAbandonedChecks,
+  rerunFailedChecks,
   type ReviewCiCheck,
   type ReviewParentSpecs,
   tryGetIssueRelations,
@@ -371,6 +372,11 @@ export function loadLinkedIssuesForReview(
  * and re-checks of a failing standing with no failed check.
  */
 export const MAX_STALLED_CHECK_RETRIES = 2;
+/**
+ * Automatic failed-check reruns (after a clean base merge over a prior passing review) and
+ * agent-requested `rerun_ci` reruns share this per-head-SHA cap.
+ */
+const MAX_FLAKE_RERUNS_PER_HEAD = 1;
 /** Extra rounds per run for checks that start between the settle gate and the merge. */
 const MAX_PENDING_MERGE_ROUNDS = 2;
 /** Automatic branch updates per PR when its base moved; beyond them the owner is asked. */
@@ -475,11 +481,17 @@ function writeRecordedNewIssuesForReview(
  * at most twice per head, that GitHub leaves unfinished after it has a conclusion. Version 13 keeps a
  * passing review when the PR only took in its base since, with no conflict outside Cargo.lock and no
  * package there that neither side had. Version 14 reviews a trusted author's PR while its checks still
- * run, and waits for them after the review. Earlier versions stay registered until their runs finish: T3
+ * run, and waits for them after the review. Version 15 passes linked issue context and owner PR
+ * comments to CI fixes, automatically re-runs failed checks once per head after a clean base merge
+ * over a prior passing review, and accepts a bounded `rerun_ci` outcome from CI fixes for unrelated
+ * flakes. Earlier versions stay registered until their runs finish: T3
  * replays a run from the top, so a check read its journal never recorded would run live, and could start
  * a fix agent ahead of the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 = 14) {
+export function registerPrLifecycleWorkflow(
+  registry: WorkflowRegistry,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 = 15,
+) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
@@ -493,6 +505,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const mayRerunStuckJobs = version >= 12;
   const carryBaseMerges = version >= 13;
   const reviewWhileChecksRun = version >= 14;
+  const handleCiFlakes = version >= 15;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -659,7 +672,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   });
 
   const FixOutcomeSchema = Schema.Struct({
-    outcome: Schema.Literals(["fixed", "needs_info"]),
+    outcome: Schema.Literals(["fixed", "needs_info", "rerun_ci"]),
     branch: Schema.String,
     headSha: Schema.String,
     summary: Schema.String,
@@ -691,6 +704,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
   /** Re-runs of stuck jobs spent on one head. */
   const StuckRerunsSchema = Schema.Struct({
+    headSha: Schema.String,
+    reruns: Schema.Number,
+  });
+
+  /** Flake re-runs of failed checks spent on one head. */
+  const FlakeRerunsSchema = Schema.Struct({
     headSha: Schema.String,
     reruns: Schema.Number,
   });
@@ -980,6 +999,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         round: number,
         attempt: number,
         fix: { readonly runNotes: string; readonly summary: string },
+        outcomeOverride?: string,
       ) =>
         step(
           `note-${kind}-fix-${round}`,
@@ -989,7 +1009,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             repo: policy.repo,
             stage: "fix",
             targetRef: `PR #${pr.number}`,
-            outcome: `${kind}-fix-${attempt}`,
+            outcome: outcomeOverride ?? `${kind}-fix-${attempt}`,
             notes: fix.runNotes || fix.summary.slice(0, 400),
             fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
           }),
@@ -1020,6 +1040,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       const baseUpdatesKey = `pr-base-updates/${policy.id}/${pr.number}`;
       const turnGiveUpsKey = `pr-turn-give-ups/${policy.id}/${pr.number}`;
       const stuckRerunsKey = `pr-stuck-reruns/${policy.id}/${pr.number}`;
+      const flakeRerunsKey = `pr-flake-reruns/${policy.id}/${pr.number}`;
 
       yield* step(
         "claim-active-sha-initial",
@@ -1106,12 +1127,23 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
        * Runs a fix agent in a coding slot, and asks the owner when it fails or needs an answer. Returns
        * the finished fix, or undefined when the owner wants the PR checked again instead.
        */
-      const runFixOrAsk = (input: Parameters<typeof runFixAgent>[0], problem: string) =>
+      const runFixOrAsk = (
+        input: Parameters<typeof runFixAgent>[0],
+        problem: string,
+        options?: { readonly allowRerunCi?: boolean },
+      ) =>
         Effect.gen(function* () {
           let attemptInput = input;
           for (let again = 1; ; again++) {
             const fix = yield* withCodingSlot(policy.id, runFixAgent(attemptInput));
-            if (fix.outcome === "done" && fix.value.outcome === "fixed") return fix;
+            if (
+              fix.outcome === "done" &&
+              (fix.value.outcome === "fixed" ||
+                (options?.allowRerunCi && fix.value.outcome === "rerun_ci"))
+            ) {
+              return fix;
+            }
+            const rejectedRerun = fix.outcome === "done" && fix.value.outcome === "rerun_ci";
             if (fix.outcome === "done") {
               // Recorded before checking PR state or asking, so every needs_info attempt reaches retro
               // even on stop, close, or a pre-v9 run. A replayed run without this step writes it once.
@@ -1123,13 +1155,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   repo: policy.repo,
                   stage: "fix",
                   targetRef: `PR #${pr.number}`,
-                  outcome: `${attemptInput.name}-needs-info`,
+                  outcome: `${attemptInput.name}-${rejectedRerun ? "rerun-ci-rejected" : "needs-info"}`,
                   notes: fix.value.runNotes || fix.value.summary.slice(0, 400),
                   fixRounds: ciFixesUsed + reviewFixesUsed + conflictFixesUsed,
                 }),
               );
             }
-            const question = fix.outcome === "done" ? fix.value.question || fix.value.summary : "";
+            const question =
+              fix.outcome === "done"
+                ? rejectedRerun
+                  ? `Agent requested rerun_ci, which is not allowed here (${options?.allowRerunCi === false ? "rerun budget already used for this head" : "not a CI fix"}): ${fix.value.summary}`
+                  : fix.value.question || fix.value.summary
+                : "";
             const next = yield* askInsteadOfStopping(`escalate-${attemptInput.name}`, problem, {
               detail: fix.outcome === "done" ? question : fix.reason,
               again: "Run the fix agent again, with your note if you add one",
@@ -1442,6 +1479,79 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         });
 
       /**
+       * Whether `headSha` only merged `origin/${pr.baseRefName}` cleanly since the last passing
+       * review recorded in `passStoreKey` (never an operator override, never across bases, and
+       * never when a later review stands in between).
+       */
+      const hasOnlyMergedBaseSincePass = (headSha: string) =>
+        Effect.gen(function* () {
+          const prev = yield* store.entry(passStoreKey, LastPassSchema).get;
+          if (Option.isNone(prev) || prev.value.overridden) return false;
+          // Against another base the same head is another change.
+          if (prev.value.baseRefName !== pr.baseRefName) return false;
+          if (prev.value.headSha === headSha) return false;
+          const reviews = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
+          const latestReviewSha = Option.isSome(reviews) ? reviews.value.reviewedSha : undefined;
+          return yield* onlyMergedBaseSince(
+            policy,
+            pr,
+            { headSha: prev.value.headSha, latestReviewSha },
+            headSha,
+          );
+        });
+
+      /**
+       * Re-runs failed Actions runs on the current PR head once for a flake, waiting for in-progress
+       * sibling jobs when GitHub refuses while a workflow run is still going. Records the spent
+       * re-run against `pr.headRefOid` atomically with a successful re-run.
+       */
+      const rerunFlakeChecks = (label: string) =>
+        Effect.gen(function* () {
+          for (let poll = 0; poll < CHECKS_SETTLE_POLLS; poll++) {
+            const rerun = yield* step(
+              `rerun-failed-checks-${label}-${poll}`,
+              {
+                returns: Schema.Struct({
+                  pending: Schema.Number,
+                  rerunRunIds: Schema.Array(Schema.String),
+                  refused: Schema.Number,
+                }),
+              },
+              Effect.gen(function* () {
+                const entry = store.entry(flakeRerunsKey, FlakeRerunsSchema);
+                const saved = yield* entry.get;
+                const used =
+                  Option.isSome(saved) && saved.value.headSha === pr.headRefOid
+                    ? saved.value.reruns
+                    : 0;
+                if (used >= MAX_FLAKE_RERUNS_PER_HEAD) {
+                  return { pending: 0, rerunRunIds: [], refused: 0 };
+                }
+                const res = yield* rerunFailedChecks(policy, pr.number);
+                if (res.rerunRunIds.length > 0) {
+                  yield* entry.set({ headSha: pr.headRefOid, reruns: used + 1 });
+                }
+                return res;
+              }),
+            );
+            if (rerun.rerunRunIds.length > 0) {
+              yield* step(
+                `rerun-failed-registration-${label}-${poll}`,
+                { returns: Schema.Void },
+                waitForChecksRegistration(),
+              );
+              return "reran" as const;
+            }
+            if (rerun.refused > 0 && rerun.pending > 0 && poll + 1 < CHECKS_SETTLE_POLLS) {
+              yield* sleep(`rerun-failed-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
+              continue;
+            }
+            return poll > 0 && rerun.refused === 0 ? ("cleared" as const) : ("none" as const);
+          }
+          return "none" as const;
+        });
+
+      /**
        * The wait's standing can read failing while no check on the head has failed, as just after a
        * re-run, and a CI fix would have nothing to repair. Settles again until a failed check is
        * listed or the standing catches up. `mismatch` says what was read instead when neither
@@ -1505,6 +1615,8 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       let pendingMergeRounds = 0;
       // The owner's note on a granted CI round, held until a CI fix uses it.
       let ciOperatorNote = "";
+      // Once a CI fix triggered a rerun in this run, settle those checks before starting a review.
+      let hadCiRerun = false;
 
       /** What the last `human` review asked the owner. The ledger does not keep it for a later round. */
       let lastHumanDecision:
@@ -1643,8 +1755,25 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
          * 1-3. Waits for the head's checks and deals with a conflict or a failed check. "next-round" means
          * the round is over: a fix was pushed, or the owner asked for another look.
          */
-        const passChecks = () =>
+        const passChecks = (carriedCleanBaseMerge = false) =>
           Effect.gen(function* () {
+            const escalateUnconfirmedFailure = (detail: string) =>
+              Effect.gen(function* () {
+                const problem = `reads as failing, but ${detail}`;
+                const decision = yield* ask(`escalate-ci-unconfirmed-${round}`, {
+                  kind: "escalate",
+                  title: `CI on ${policy.id}#${pr.number} ${problem}`,
+                  choices: buildEscalationChoices("ci", false),
+                  links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+                  timeout: "7 days",
+                });
+                if (Option.isSome(decision) && decision.value.choice === "retry") {
+                  maxTotalLoops++;
+                  return "next-round" as const;
+                }
+                return yield* stop(`CI on PR #${pr.number} ${problem}; handed off to human`);
+              });
+
             let headChecks = yield* settleChecks(`${round}`, true);
             if (settleGates) {
               const maxReruns = MAX_STALLED_CHECK_RETRIES + extraReruns;
@@ -1764,21 +1893,52 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
             // 3. Handle failing CI checks.
             if (mismatch) {
-              const problem = `reads as failing, but ${mismatch}`;
-              const decision = yield* ask(`escalate-ci-unconfirmed-${round}`, {
-                kind: "escalate",
-                title: `CI on ${policy.id}#${pr.number} ${problem}`,
-                choices: buildEscalationChoices("ci", false),
-                links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
-                timeout: "7 days",
-              });
-              if (Option.isSome(decision) && decision.value.choice === "retry") {
-                maxTotalLoops++;
-                return "next-round" as const;
-              }
-              return yield* stop(`CI on PR #${pr.number} ${problem}; handed off to human`);
+              return yield* escalateUnconfirmedFailure(mismatch);
             }
             if (standing.checks === "failing" || checksAssessment === "failing") {
+              // After a clean base merge over a prior passing review, auto-rerun failed checks
+              // at most once per head SHA before spending a CI-fix agent round.
+              if (handleCiFlakes && (trustedAuthor || renovateAuthor)) {
+                const eligible = yield* step.try(
+                  `check-auto-rerun-clean-base-${round}`,
+                  { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+                  Effect.gen(function* () {
+                    const saved = yield* store.entry(flakeRerunsKey, FlakeRerunsSchema).get;
+                    if (
+                      Option.isSome(saved) &&
+                      saved.value.headSha === pr.headRefOid &&
+                      saved.value.reruns >= MAX_FLAKE_RERUNS_PER_HEAD
+                    ) {
+                      return false;
+                    }
+                    return carriedCleanBaseMerge || (yield* hasOnlyMergedBaseSincePass(pr.headRefOid));
+                  }),
+                );
+                if (eligible.outcome === "done" && eligible.value) {
+                  const autoRerun = yield* rerunFlakeChecks(`auto-${round}`);
+                  if (autoRerun !== "none") {
+                    let rerunSettled = yield* settleChecks(`auto-flake-${round}`, false);
+                    rerunSettled = yield* recoverAbandonedChecks(`auto-flake-${round}`, rerunSettled);
+                    const reconfirmed = yield* confirmFailedCheck(`auto-flake-${round}`, rerunSettled);
+                    if (reconfirmed.standing.state !== "open") {
+                      return yield* stop(
+                        `PR #${pr.number} became ${reconfirmed.standing.state} while waiting for checks`,
+                      );
+                    }
+                    if (reconfirmed.standing.mergeability === "conflicting") {
+                      maxTotalLoops++;
+                      return "next-round" as const;
+                    }
+                    if (reconfirmed.mismatch) {
+                      return yield* escalateUnconfirmedFailure(reconfirmed.mismatch);
+                    }
+                    if (reconfirmed.standing.checks !== "failing" && reconfirmed.assessment !== "failing") {
+                      return "settled" as const;
+                    }
+                  }
+                }
+              }
+
               const ciDetails = yield* step(
                 `read-failed-checks-${round}`,
                 { returns: Schema.String },
@@ -1820,8 +1980,34 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
               ciFixesUsed++;
               yield* saveFixBudget(`save-fix-budget-ci-${round}`);
-              const ciFixDetails = ciOperatorNote ? `${ciDetails}\n\nOperator note: ${ciOperatorNote}` : ciDetails;
+              const flakeRerunsUsed = handleCiFlakes
+                ? yield* step(
+                    `load-flake-reruns-ci-${round}`,
+                    { returns: Schema.Number },
+                    Effect.gen(function* () {
+                      const saved = yield* store.entry(flakeRerunsKey, FlakeRerunsSchema).get;
+                      return Option.isSome(saved) && saved.value.headSha === pr.headRefOid
+                        ? saved.value.reruns
+                        : 0;
+                    }),
+                  )
+                : 0;
+              const canRerunCi = handleCiFlakes && flakeRerunsUsed < MAX_FLAKE_RERUNS_PER_HEAD;
+              const rerunBudgetNote =
+                handleCiFlakes && !canRerunCi
+                  ? "Note: failed checks were already rerun once on this head SHA; `rerun_ci` is no longer available for this head — either fix the failure in scope or return `needs_info`."
+                  : "";
+              const ciFixDetails = [
+                ciDetails,
+                ciOperatorNote ? `Operator note: ${ciOperatorNote}` : "",
+                rerunBudgetNote,
+              ]
+                .filter(Boolean)
+                .join("\n\n");
               ciOperatorNote = "";
+              const ciOwnerComments = handleCiFlakes
+                ? yield* loadOwnerPrComments(`load-owner-pr-comments-ci-${round}`)
+                : "";
               const recordedNewIssues = yield* loadRecordedNewIssues(`ci-${round}`);
               const fixPr = yield* loadFixPr(`ci-${round}`);
               const ciFix = yield* runFixOrAsk(
@@ -1831,13 +2017,38 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                   seed: `${policy.repo}#${pr.number}:ci:${round}`,
                   branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
                   title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
-                  brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, { recordedNewIssues }),
+                  brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, {
+                    ...(handleCiFlakes ? { linkedIssueContext, ownerPrComments: ciOwnerComments } : {}),
+                    recordedNewIssues,
+                  }),
                 },
                 `CI fix failed on round ${round}`,
+                handleCiFlakes ? { allowRerunCi: canRerunCi } : undefined,
               );
               if (!ciFix) return "next-round" as const;
               activeThread = ciFix.thread;
               activeThreadProvider = ciFix.provider ?? activeThreadProvider;
+              if (ciFix.value.outcome === "rerun_ci") {
+                yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value, "ci-rerun");
+                yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
+                const rerunResult = yield* rerunFlakeChecks(`ci-${round}`);
+                if (rerunResult === "none") {
+                  yield* askInsteadOfStopping(
+                    `escalate-ci-rerun-${round}`,
+                    `could not rerun failed CI checks on round ${round}`,
+                    {
+                      detail: ciFix.value.summary,
+                      retry: "Re-check CI on the PR",
+                    },
+                  );
+                  return "next-round" as const;
+                }
+                ciFixesUsed = Math.max(0, ciFixesUsed - 1);
+                yield* saveFixBudget(`save-fix-budget-ci-rerun-${round}`);
+                hadCiRerun = true;
+                maxTotalLoops++;
+                return "next-round" as const;
+              }
               yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value);
 
               const guard = yield* step(
@@ -1880,7 +2091,13 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         // The review and the checks each take many minutes, so they run side by side. Once CI has failed
         // on a PR its checks go first again: a review of a head that CI then rejects is wasted.
         let reviewsFirst = false;
-        if (reviewWhileChecksRun && trustedAuthor && ciFixesUsed === 0 && pr.mergeable !== "CONFLICTING") {
+        if (
+          reviewWhileChecksRun &&
+          trustedAuthor &&
+          ciFixesUsed === 0 &&
+          !hadCiRerun &&
+          pr.mergeable !== "CONFLICTING"
+        ) {
           const pushedHead = yield* step(
             `read-pushed-head-${round}`,
             { returns: Schema.NullOr(Schema.String) },
@@ -1924,20 +2141,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           const checked = yield* step.try(
             `check-base-merges-${round}`,
             { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
-            Effect.gen(function* () {
-              const prev = yield* store.entry(passStoreKey, LastPassSchema).get;
-              if (Option.isNone(prev) || prev.value.overridden) return false;
-              // Against another base the same head is another change.
-              if (prev.value.baseRefName !== pr.baseRefName) return false;
-              const reviews = yield* store.entry(reviewLedgerKey, ReviewLedgerSchema).get;
-              const latestReviewSha = Option.isSome(reviews) ? reviews.value.reviewedSha : undefined;
-              return yield* onlyMergedBaseSince(
-                policy,
-                pr,
-                { headSha: prev.value.headSha, latestReviewSha },
-                inspection.headSha,
-              );
-            }),
+            hasOnlyMergedBaseSincePass(inspection.headSha),
           );
           baseMergesCarry = checked.outcome === "done" && checked.value;
         }
@@ -2349,6 +2553,18 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
         }
 
+        // When checks were deferred behind a carried verbatim-patch review, record whether this head
+        // only cleanly merged the base before `save-pass-patch` advances `passStoreKey` to it.
+        let carriedCleanBaseMerge = baseMergesCarry;
+        if (handleCiFlakes && !checksPassed && samePatchPassed) {
+          const checked = yield* step.try(
+            `check-base-merges-before-checks-${round}`,
+            { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+            hasOnlyMergedBaseSincePass(inspection.headSha),
+          );
+          carriedCleanBaseMerge = checked.outcome === "done" && checked.value;
+        }
+
         // Record the passing patch-id for future carry-review; an operator override is marked so it
         // never counts as one.
         if (verdict === "pass" && inspection.patchId) {
@@ -2368,7 +2584,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
 
         // After the pass is saved, so a conflict fix that only takes in the base keeps it. Requested changes
         // don't get here: their fix is pushed at once, and the checks start over on it.
-        if (!checksPassed && (yield* passChecks()) === "next-round") continue;
+        if (!checksPassed && (yield* passChecks(carriedCleanBaseMerge)) === "next-round") continue;
 
         // 6. Deterministic Merge Gate: hard floor, elevated-path risk, manual policy, external PRs, or `human` verdict.
         const reasons = mergeGateReasons({
