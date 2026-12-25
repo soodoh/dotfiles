@@ -1355,8 +1355,29 @@ process.exitCode = reply.exitCode;
     assert.match(review, /Recurring row actions overflow at 390px/);
     assert.doesNotMatch(buildReviewBrief(openbudget, pr, ["a.png"], "", false), /Already recorded/);
 
-    // Only a review is asked whether a newer issue covers a recorded one, and only when one is recorded.
+    // Only a review is asked whether a newer issue covers a recorded one, or whether the PR or
+    // `origin/<base>` has already fixed it, and only when one is recorded.
     assert.match(review, /`coveredNewIssues` as `\{ title, issueNumber \}`/);
+    const revisedSection = (brief: string) => {
+      const start = brief.lastIndexOf("### Recorded Defects");
+      assert.notEqual(start, -1, "expected revised defects section");
+      return brief.slice(start, brief.indexOf("### PR #540", start));
+    };
+    const releaseReview = buildReviewBrief(
+      openbudget,
+      { ...pr, baseRefName: "release" },
+      ["a.png"],
+      "",
+      false,
+      pr.headRefOid,
+      reviewExtras,
+    );
+    assert.match(revisedSection(review), /PR head[^\n]*`origin\/main`/);
+    const releaseRevised = revisedSection(releaseReview);
+    assert.match(releaseRevised, /`revisedNewIssues` as `\{ title, body\? \}`/);
+    assert.match(releaseRevised, /PR head[^\n]*`origin\/release`/);
+    assert.match(releaseRevised, /Leave `body` out[^\n]*this PR or `origin\/release`/);
+    assert.doesNotMatch(releaseRevised, /origin\/main/);
     for (const brief of [
       buildReviewBrief(openbudget, pr, ["a.png"], "", false),
       buildFixBrief(openbudget, pr, "ci", "details", { recordedNewIssues }),

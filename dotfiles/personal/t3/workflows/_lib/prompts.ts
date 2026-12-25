@@ -79,15 +79,16 @@ An issue can be opened after a defect was recorded. Search open issues for each 
 }
 
 /**
- * For a review of a PR with recorded new issues: fix rounds since may have fixed them. `file` holds
- * the recorded bodies.
+ * For a review of a PR with recorded new issues: fix rounds since or commits on `origin/<base>`
+ * may have fixed them. `file` holds the recorded bodies.
  */
-function buildRevisedNewIssuesGuidance(file: string): string {
-  return `### Recorded Defects This PR Has Since Fixed
-A defect is filed as recorded, even after a later commit of this PR fixed all or part of it. \`${file}\` holds the body of each title listed under "Already recorded for this PR". Check each one against the PR head: its symptom, cause and steps.
-- Return each one that no longer matches in \`revisedNewIssues\` as \`{ title, body? }\`, with the title as listed. Leave \`body\` out only when nothing of the defect is left: the workflow then does not file it.
-- When part of it is left, give the whole new \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), which replaces the recorded one. The title stays, so say in the body what of it no longer happens.
-- Leave out each one that still matches, and leave \`revisedNewIssues\` out when all do.`;
+function buildRevisedNewIssuesGuidance(file: string, baseRefName: string): string {
+  const baseRef = `origin/${baseRefName}`;
+  return `### Recorded Defects Already Fixed on the PR or Base
+A defect is filed as recorded, even after a later commit of this PR or on \`${baseRef}\` fixed all or part of it. \`${file}\` holds the body of each title listed under "Already recorded for this PR". Check each one against both the PR head and \`${baseRef}\` (this worktree is at the PR head and may not include newer \`${baseRef}\` commits; inspect \`${baseRef}\` with \`git show ${baseRef}:<path>\` or \`git log HEAD..${baseRef} -- <path>\`): its symptom, cause and steps.
+- Return each one that no longer matches in \`revisedNewIssues\` as \`{ title, body? }\`, with the title as listed. Leave \`body\` out when this PR or \`${baseRef}\` has already fixed all of it (nothing of it remains after fixes on either branch): the workflow then does not file it.
+- When only part of it remains, give the whole new \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), which replaces the recorded one. The title stays, so say in the body what of it no longer happens.
+- Leave out each one that still matches on both, and leave \`revisedNewIssues\` out when all do.`;
 }
 
 /** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
@@ -1072,7 +1073,9 @@ function renderReviewBrief(
     keepsFollowUps && extras.recordedNewIssues?.length
       ? [
           buildCoveredNewIssuesGuidance(policy),
-          ...(extras.recordedIssuesFile ? [buildRevisedNewIssuesGuidance(extras.recordedIssuesFile)] : []),
+          ...(extras.recordedIssuesFile
+            ? [buildRevisedNewIssuesGuidance(extras.recordedIssuesFile, pr.baseRefName)]
+            : []),
         ]
           .map((section) => `\n${section}\n`)
           .join("")
