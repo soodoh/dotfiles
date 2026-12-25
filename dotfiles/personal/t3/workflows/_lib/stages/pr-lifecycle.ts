@@ -702,16 +702,16 @@ export function registerPrLifecycleWorkflow(
     overridden: Schema.optional(Schema.Boolean),
   });
 
-  /** Re-runs of stuck jobs spent on one head. */
-  const StuckRerunsSchema = Schema.Struct({
+  /** Re-runs (stuck jobs or flaky checks) spent on one head. */
+  const HeadRerunsSchema = Schema.Struct({
     headSha: Schema.String,
     reruns: Schema.Number,
   });
 
-  /** Flake re-runs of failed checks spent on one head. */
-  const FlakeRerunsSchema = Schema.Struct({
-    headSha: Schema.String,
-    reruns: Schema.Number,
+  const RerunChecksSchema = Schema.Struct({
+    pending: Schema.Number,
+    rerunRunIds: Schema.Array(Schema.String),
+    refused: Schema.Number,
   });
 
   const ActivePrShaSchema = Schema.Struct({
@@ -1127,10 +1127,12 @@ export function registerPrLifecycleWorkflow(
        * Runs a fix agent in a coding slot, and asks the owner when it fails or needs an answer. Returns
        * the finished fix, or undefined when the owner wants the PR checked again instead.
        */
+      type RerunCiPolicy = "allow" | "budget_spent" | "unsupported";
+
       const runFixOrAsk = (
         input: Parameters<typeof runFixAgent>[0],
         problem: string,
-        options?: { readonly allowRerunCi?: boolean },
+        rerunCiPolicy: RerunCiPolicy = "unsupported",
       ) =>
         Effect.gen(function* () {
           let attemptInput = input;
@@ -1139,7 +1141,7 @@ export function registerPrLifecycleWorkflow(
             if (
               fix.outcome === "done" &&
               (fix.value.outcome === "fixed" ||
-                (options?.allowRerunCi && fix.value.outcome === "rerun_ci"))
+                (rerunCiPolicy === "allow" && fix.value.outcome === "rerun_ci"))
             ) {
               return fix;
             }
@@ -1161,10 +1163,14 @@ export function registerPrLifecycleWorkflow(
                 }),
               );
             }
+            const rejectionReason =
+              rerunCiPolicy === "budget_spent"
+                ? "rerun budget already used for this head"
+                : "not allowed for this fix stage";
             const question =
               fix.outcome === "done"
                 ? rejectedRerun
-                  ? `Agent requested rerun_ci, which is not allowed here (${options?.allowRerunCi === false ? "rerun budget already used for this head" : "not a CI fix"}): ${fix.value.summary}`
+                  ? `Agent requested rerun_ci, which is not allowed here (${rejectionReason}): ${fix.value.summary}`
                   : fix.value.question || fix.value.summary
                 : "";
             const next = yield* askInsteadOfStopping(`escalate-${attemptInput.name}`, problem, {
@@ -1252,7 +1258,7 @@ export function registerPrLifecycleWorkflow(
             `rerun-stuck-${label}`,
             { returns: Schema.Boolean },
             Effect.gen(function* () {
-              const entry = store.entry(stuckRerunsKey, StuckRerunsSchema);
+              const entry = store.entry(stuckRerunsKey, HeadRerunsSchema);
               let rerun = false;
               for (const job of yield* findStuckJobs(policy.repo, checks)) {
                 const saved = yield* entry.get;
@@ -1442,13 +1448,7 @@ export function registerPrLifecycleWorkflow(
             if (!isCiFailing(settled, overridden)) break;
             const stalled = yield* step(
               `rerun-abandoned-${label}-${poll}`,
-              {
-                returns: Schema.Struct({
-                  pending: Schema.Number,
-                  rerunRunIds: Schema.Array(Schema.String),
-                  refused: Schema.Number,
-                }),
-              },
+              { returns: RerunChecksSchema },
               rerunAbandonedChecks(policy, pr.number),
             );
             if (stalled.rerunRunIds.length > 0) {
@@ -1500,55 +1500,59 @@ export function registerPrLifecycleWorkflow(
           );
         });
 
+      const readFlakeRerunsUsed = () =>
+        Effect.gen(function* () {
+          const saved = yield* store.entry(flakeRerunsKey, HeadRerunsSchema).get;
+          return Option.isSome(saved) && saved.value.headSha === pr.headRefOid
+            ? saved.value.reruns
+            : 0;
+        });
+
       /**
        * Re-runs failed Actions runs on the current PR head once for a flake, waiting for in-progress
-       * sibling jobs when GitHub refuses while a workflow run is still going. Records the spent
-       * re-run against `pr.headRefOid` atomically with a successful re-run.
+       * sibling jobs when GitHub refuses while a workflow run is still going (including when one
+       * workflow run reran and another run's sibling is still pending). Records the spent re-run
+       * against `pr.headRefOid` atomically with the first successful re-run in this pass. Returns
+       * true when any run was re-run or failures cleared while waiting for siblings.
        */
       const rerunFlakeChecks = (label: string) =>
         Effect.gen(function* () {
+          const rerunSoFar = new Set<string>();
           for (let poll = 0; poll < CHECKS_SETTLE_POLLS; poll++) {
+            const startedPass = rerunSoFar.size > 0;
+            const exclude = startedPass ? new Set(rerunSoFar) : undefined;
             const rerun = yield* step(
               `rerun-failed-checks-${label}-${poll}`,
-              {
-                returns: Schema.Struct({
-                  pending: Schema.Number,
-                  rerunRunIds: Schema.Array(Schema.String),
-                  refused: Schema.Number,
-                }),
-              },
+              { returns: RerunChecksSchema },
               Effect.gen(function* () {
-                const entry = store.entry(flakeRerunsKey, FlakeRerunsSchema);
-                const saved = yield* entry.get;
-                const used =
-                  Option.isSome(saved) && saved.value.headSha === pr.headRefOid
-                    ? saved.value.reruns
-                    : 0;
-                if (used >= MAX_FLAKE_RERUNS_PER_HEAD) {
+                const used = yield* readFlakeRerunsUsed();
+                if (!startedPass && used >= MAX_FLAKE_RERUNS_PER_HEAD) {
                   return { pending: 0, rerunRunIds: [], refused: 0 };
                 }
-                const res = yield* rerunFailedChecks(policy, pr.number);
-                if (res.rerunRunIds.length > 0) {
-                  yield* entry.set({ headSha: pr.headRefOid, reruns: used + 1 });
+                const res = yield* rerunFailedChecks(policy, pr.number, exclude);
+                if (res.rerunRunIds.length > 0 && !startedPass) {
+                  yield* store
+                    .entry(flakeRerunsKey, HeadRerunsSchema)
+                    .set({ headSha: pr.headRefOid, reruns: used + 1 });
                 }
                 return res;
               }),
             );
             if (rerun.rerunRunIds.length > 0) {
+              for (const runId of rerun.rerunRunIds) rerunSoFar.add(runId);
               yield* step(
                 `rerun-failed-registration-${label}-${poll}`,
                 { returns: Schema.Void },
                 waitForChecksRegistration(),
               );
-              return "reran" as const;
             }
             if (rerun.refused > 0 && rerun.pending > 0 && poll + 1 < CHECKS_SETTLE_POLLS) {
               yield* sleep(`rerun-failed-refused-sleep-${label}-${poll}`, CHECKS_SETTLE_SLEEP);
               continue;
             }
-            return poll > 0 && rerun.refused === 0 ? ("cleared" as const) : ("none" as const);
+            return rerunSoFar.size > 0 || (poll > 0 && rerun.refused === 0);
           }
-          return "none" as const;
+          return rerunSoFar.size > 0;
         });
 
       /**
@@ -1903,20 +1907,12 @@ export function registerPrLifecycleWorkflow(
                   `check-auto-rerun-clean-base-${round}`,
                   { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
                   Effect.gen(function* () {
-                    const saved = yield* store.entry(flakeRerunsKey, FlakeRerunsSchema).get;
-                    if (
-                      Option.isSome(saved) &&
-                      saved.value.headSha === pr.headRefOid &&
-                      saved.value.reruns >= MAX_FLAKE_RERUNS_PER_HEAD
-                    ) {
-                      return false;
-                    }
+                    if ((yield* readFlakeRerunsUsed()) >= MAX_FLAKE_RERUNS_PER_HEAD) return false;
                     return carriedCleanBaseMerge || (yield* hasOnlyMergedBaseSincePass(pr.headRefOid));
                   }),
                 );
                 if (eligible.outcome === "done" && eligible.value) {
-                  const autoRerun = yield* rerunFlakeChecks(`auto-${round}`);
-                  if (autoRerun !== "none") {
+                  if (yield* rerunFlakeChecks(`auto-${round}`)) {
                     let rerunSettled = yield* settleChecks(`auto-flake-${round}`, false);
                     rerunSettled = yield* recoverAbandonedChecks(`auto-flake-${round}`, rerunSettled);
                     const reconfirmed = yield* confirmFailedCheck(`auto-flake-${round}`, rerunSettled);
@@ -1984,12 +1980,7 @@ export function registerPrLifecycleWorkflow(
                 ? yield* step(
                     `load-flake-reruns-ci-${round}`,
                     { returns: Schema.Number },
-                    Effect.gen(function* () {
-                      const saved = yield* store.entry(flakeRerunsKey, FlakeRerunsSchema).get;
-                      return Option.isSome(saved) && saved.value.headSha === pr.headRefOid
-                        ? saved.value.reruns
-                        : 0;
-                    }),
+                    readFlakeRerunsUsed(),
                   )
                 : 0;
               const canRerunCi = handleCiFlakes && flakeRerunsUsed < MAX_FLAKE_RERUNS_PER_HEAD;
@@ -2018,12 +2009,14 @@ export function registerPrLifecycleWorkflow(
                   branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
                   title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
                   brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, {
-                    ...(handleCiFlakes ? { linkedIssueContext, ownerPrComments: ciOwnerComments } : {}),
+                    ...(handleCiFlakes
+                      ? { linkedIssueContext, ownerPrComments: ciOwnerComments }
+                      : { allowRerunCi: false }),
                     recordedNewIssues,
                   }),
                 },
                 `CI fix failed on round ${round}`,
-                handleCiFlakes ? { allowRerunCi: canRerunCi } : undefined,
+                handleCiFlakes ? (canRerunCi ? "allow" : "budget_spent") : "unsupported",
               );
               if (!ciFix) return "next-round" as const;
               activeThread = ciFix.thread;
@@ -2031,8 +2024,7 @@ export function registerPrLifecycleWorkflow(
               if (ciFix.value.outcome === "rerun_ci") {
                 yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value, "ci-rerun");
                 yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
-                const rerunResult = yield* rerunFlakeChecks(`ci-${round}`);
-                if (rerunResult === "none") {
+                if (!(yield* rerunFlakeChecks(`ci-${round}`))) {
                   yield* askInsteadOfStopping(
                     `escalate-ci-rerun-${round}`,
                     `could not rerun failed CI checks on round ${round}`,

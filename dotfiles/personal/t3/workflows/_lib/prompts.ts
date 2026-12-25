@@ -1365,6 +1365,8 @@ interface FixBriefContext {
   readonly recordedNewIssues?: ReadonlyArray<string>;
   /** Conflict fixes: ask for the PR's code to follow rules the merge brings in. */
   readonly followMergedRules?: boolean;
+  /** CI fixes: include the scope and `rerun_ci` flake contract (defaults to true; false on legacy pre-v15 replay). */
+  readonly allowRerunCi?: boolean;
 }
 
 export function buildFixBrief(
@@ -1407,7 +1409,7 @@ ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you re
 - Ensure zero merge-conflict markers remain and verify locally to completion before committing ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "ci" ? CI_FIX_SECTION(pr.baseRefName) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "ci" && context.allowRerunCi !== false ? CI_FIX_SECTION(pr.baseRefName) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 
