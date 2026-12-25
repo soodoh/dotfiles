@@ -1216,7 +1216,12 @@ describe("t3 workflows config & guardrails", () => {
       "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.010Z   stdout ───",
       ...Array.from(
         { length: 25 },
-        (_, i) => `Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug stdout line ${i}`,
+        (_, i) =>
+          i === 12
+            ? "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug log mentions panicked at wording"
+            : i === 14
+              ? "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug log mentions AssertionError wording"
+              : `Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug stdout line ${i}`,
       ),
       "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.030Z   stderr ───",
       "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.031Z     thread 'test_claude_session' panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",

@@ -2076,21 +2076,20 @@ export function rerunFailedChecks(
   return rerunMatchingFailedChecks(policy, prNumber, { excludeRunIds });
 }
 
-const DIAGNOSTIC_PASS_LINE = /^\s*(?:PASS|SKIP|IGNORED)\s+\[/;
+const NON_FAILURE_TEST_LINE = /^\s*(?:PASS|SKIP|IGNORED)\s+\[/;
 const DIAGNOSTIC_HEADER_LINE =
-  /^\s*error\[[^\]]+\]:|^\s*FAIL(?:\s|:|$)|\bpanicked at\b|\bAssertionError\b|\.\.\.\s+FAILED$/;
+  /^\s*error\[[^\]]+\]:|^\s*FAIL(?:\s|:|$)|^\s*(?:thread\s+'.+'\s+)?panicked at\b|^\s*(?:E\s+|raise\s+)?AssertionError\b|\.\.\.\s+FAILED$/;
 
 function isDiagnosticLine(line: string): boolean {
-  return !DIAGNOSTIC_PASS_LINE.test(line) && DIAGNOSTIC_HEADER_LINE.test(line);
+  return !NON_FAILURE_TEST_LINE.test(line) && DIAGNOSTIC_HEADER_LINE.test(line);
 }
 
-function takeTailWithinBudget(
+function findTailStartWithinBudget(
   lines: ReadonlyArray<string>,
   endIdx: number,
   maxLines: number,
   maxChars: number,
-): string {
-  if (maxChars <= 0 || maxLines <= 0 || endIdx <= 0) return "";
+): number {
   const minIdx = Math.max(0, endIdx - maxLines);
   let startIdx = endIdx;
   let usedChars = 0;
@@ -2100,6 +2099,17 @@ function takeTailWithinBudget(
     usedChars += added;
     startIdx = i;
   }
+  return startIdx;
+}
+
+function takeTailWithinBudget(
+  lines: ReadonlyArray<string>,
+  endIdx: number,
+  maxLines: number,
+  maxChars: number,
+): string {
+  if (maxChars <= 0 || maxLines <= 0 || endIdx <= 0) return "";
+  const startIdx = findTailStartWithinBudget(lines, endIdx, maxLines, maxChars);
   if (startIdx < endIdx) return lines.slice(startIdx, endIdx).join("\n");
   const lastLine = lines[endIdx - 1] ?? "";
   return lastLine.length > maxChars ? lastLine.slice(lastLine.length - maxChars) : lastLine;
@@ -2142,17 +2152,12 @@ export function extractFailedJobLogExcerpt(
   const separator = "\n...\n";
   if (maxLines < 3 || maxChars <= separator.length + 2) return defaultTail;
 
-  let effectiveTailStartIdx = endIdx;
-  let tailChars = 0;
-  for (let i = endIdx - 1; i >= tailStartIdx; i--) {
-    const added = (cleanedLines[i]?.length ?? 0) + (effectiveTailStartIdx < endIdx ? 1 : 0);
-    if (tailChars + added > maxChars) break;
-    tailChars += added;
-    effectiveTailStartIdx = i;
-  }
-
+  const earlierEndIdx = Math.min(
+    findTailStartWithinBudget(cleanedLines, endIdx, maxLines, maxChars),
+    endIdx - 1,
+  );
   const matchIndices: number[] = [];
-  for (let i = 0; i < effectiveTailStartIdx; i++) {
+  for (let i = 0; i < earlierEndIdx; i++) {
     if (isDiagnosticLine(cleanedLines[i] ?? "")) matchIndices.push(i);
   }
   if (matchIndices.length === 0) return defaultTail;
@@ -2168,9 +2173,9 @@ export function extractFailedJobLogExcerpt(
   for (const start of matchIndices) {
     if (start < cursor || blocks.length >= maxBlocks) continue;
 
-    const sepCost = blocks.length > 0 ? separator.length : 0;
+    const sepChars = blocks.length > 0 ? separator.length : 0;
     const sepLines = blocks.length > 0 ? 1 : 0;
-    const remainingChars = diagMaxChars - usedDiagChars - sepCost;
+    const remainingChars = diagMaxChars - usedDiagChars - sepChars;
     const remainingLines = diagMaxLines - usedDiagLines - sepLines;
     if (remainingChars <= 0 || remainingLines <= 0) break;
 
@@ -2186,9 +2191,9 @@ export function extractFailedJobLogExcerpt(
     const blockLines: string[] = [];
     let blockChars = 0;
     let i = start;
-    for (; i < effectiveTailStartIdx && blockLines.length < blockLineLimit; i++) {
+    for (; i < earlierEndIdx && blockLines.length < blockLineLimit; i++) {
       const line = cleanedLines[i] ?? "";
-      if (i > start && DIAGNOSTIC_PASS_LINE.test(line)) break;
+      if (i > start && NON_FAILURE_TEST_LINE.test(line)) break;
       if (
         reserveForNext &&
         i > start &&
@@ -2213,7 +2218,7 @@ export function extractFailedJobLogExcerpt(
     if (blockLines.length === 0) continue;
     blocks.push(blockLines.join("\n"));
     usedDiagLines += sepLines + blockLines.length;
-    usedDiagChars += sepCost + blockChars;
+    usedDiagChars += sepChars + blockChars;
     cursor = i;
   }
 
