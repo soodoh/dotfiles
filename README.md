@@ -328,8 +328,10 @@ update install the native Herdr pane-state and Moshi notification hooks into
 
 **MCP access**
 
-- Both profiles reuse the Context7 key from mise. Personal also uses the pinned,
-  write-enabled YNAB server; all three harnesses share the write workflow in
+- Both profiles reuse the Context7 key from mise. Personal also uses the pinned YNAB
+  server, which only reads unless `YNAB_READ_ONLY` is `false`. The macOS-only
+  `dotfiles/personal/mise-credentials.toml` sets that, so agents on the Linux server
+  can't change YNAB. On macOS all three harnesses share the write workflow in
   `dotfiles/personal/agents/ynab.md` without harness-level `ask` prompts.
 - MCP servers ship in plugins loaded through `CLAUDE_CODE_PLUGIN_DIRS`: Context7 in
   `dotfiles/common/claude/plugin/.mcp.json`, the rest in each profile plugin's

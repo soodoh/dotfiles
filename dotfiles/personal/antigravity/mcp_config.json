@@ -3,7 +3,6 @@
     "ynab": {
       "command": "ynab-mcp-server",
       "env": {
-        "YNAB_READ_ONLY": "false",
         "YNAB_HIDE_STAR_LINE": "true"
       }
     }
