@@ -1679,7 +1679,7 @@ class MiseConfigurationTests(unittest.TestCase):
             self.assertNotEqual(ahead.returncode, 0)
             self.assertEqual(int(link.lstat().st_mtime), 1000)
 
-    def test_worker_dockerfile_disables_playwright_browser_gc(self) -> None:
+    def _parse_worker_dockerfile_env(self) -> dict[str, str]:
         environment: dict[str, str] = {}
         current = ""
         continuing = False
@@ -1707,8 +1707,15 @@ class MiseConfigurationTests(unittest.TestCase):
                 self.assertTrue(sep and key, f"malformed ENV assignment: {token!r}")
                 environment[key] = value
         self.assertFalse(continuing, "unterminated line continuation in docker/Dockerfile")
+        return environment
+
+    def test_worker_dockerfile_disables_playwright_browser_gc(self) -> None:
         # Shared ms-playwright cache across repos must not GC another repo's revisions.
-        self.assertEqual(environment.get("PLAYWRIGHT_SKIP_BROWSER_GC"), "1")
+        self.assertEqual(self._parse_worker_dockerfile_env().get("PLAYWRIGHT_SKIP_BROWSER_GC"), "1")
+
+    def test_worker_dockerfile_sets_nextest_show_progress_counter(self) -> None:
+        # TERM=dumb PTYs suppress cargo nextest output under the default auto progress bar.
+        self.assertEqual(self._parse_worker_dockerfile_env().get("NEXTEST_SHOW_PROGRESS"), "counter")
 
 
 if __name__ == "__main__":
