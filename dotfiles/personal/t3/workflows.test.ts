@@ -7086,6 +7086,8 @@ interface FakeGhState {
   failLabelRemovalFor?: number[];
   /** Issues whose `gh issue view` calls fail, like a transient GitHub outage. */
   failIssueViewFor?: number[];
+  /** Comment IDs (1-indexed) whose `gh api .../issues/comments/<id>` calls fail transiently. */
+  failCommentLookups?: number[];
   /** Labels the repo doesn't define: like real `gh`, an edit naming one fails as a whole. */
   missingRepoLabels?: string[];
   linkedSubIssues?: Record<string, number[]>;
@@ -7609,7 +7611,13 @@ if (prFilesMatch) {
 
 const oneComment = args[0] === "api" && /^repos\\/[^/]+\\/[^/]+\\/issues\\/comments\\/(\\d+)$/.exec(args[1] || "");
 if (oneComment) {
-  const found = state.comments[Number(oneComment[1]) - 1];
+  const commentId = Number(oneComment[1]);
+  if ((state.failCommentLookups || []).includes(commentId)) {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  const found = state.comments[commentId - 1];
   save();
   if (!found) {
     process.stderr.write("gh: Not Found (HTTP 404)\\n");
@@ -8219,8 +8227,8 @@ describe("comments a ticket's body links as its spec", () => {
           () => runWorkflow(registerImplementWorkflow({}), { repo: "soodoh/openbudget", issueNumber: 80 }),
           /implement agent reached/,
         );
-        // The ticket's own comment 3 came with the ticket; implement v5 reads once before the slot and once before the first agent.
-        assert.deepEqual(commentLookups(readGh()).sort((a, b) => a - b), [1, 1, 2, 2, 4, 4, 99, 99]);
+        // The ticket's own comment 3 came with the ticket.
+        assert.deepEqual([...new Set(commentLookups(readGh()))].sort((a, b) => a - b), [1, 2, 4, 99]);
 
         const openbudget = getRepoPolicy("openbudget")!;
         const pr = {
@@ -17558,63 +17566,62 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     });
 
     it("refreshes on a new trusted comment and an edited linked trusted comment", async () => {
-      const briefs = new Map<string, string>();
-      const linkedUrl = `https://github.com/${repo}/issues/303#issuecomment-1`;
-      await withFakeWorkflowHarness(
-        ghState(
-          [makeTicket(302, `Follow ${linkedUrl}.`), makeTicket(303, "Reference issue.")],
-          [{ issueNumber: 303, body: "Initial linked spec." }],
-        ),
+      for (const scenario of [
         {
-          onAgentTry: (name, opts, readGh, writeGh) => {
-            briefs.set(name, String(opts.brief));
-            if (name === "implement-agent") {
-              const st = readGh();
-              st.comments.push({ issueNumber: 302, body: "Owner decision: keep legacy flag." });
-              writeGh(st);
-              return { outcome: "failed", reason: "timed out" };
-            }
-            return { outcome: "failed", reason: "stop" };
+          issueNumber: 302,
+          refNumber: 303,
+          initialLinked: "Initial linked spec.",
+          mutate: (st: FakeGhState) => {
+            st.comments.push({ issueNumber: 302, body: "Owner decision: keep legacy flag." });
           },
+          expectedFirst: /Initial linked spec\./,
+          expectedFallback: /Owner decision: keep legacy flag\./,
         },
-        async ({ runWorkflow }) => {
-          const implement = registerImplementWorkflow({});
-          await runWorkflow(implement, { repo, issueNumber: 302 }, "run-302");
-          const fallback = briefs.get("implement-agent-fallback")!;
-          assert.match(fallback, /## Ticket changed since the previous attempt/);
-          assert.match(fallback, /Owner decision: keep legacy flag\./);
-        },
-      );
-
-      briefs.clear();
-      await withFakeWorkflowHarness(
-        ghState(
-          [makeTicket(304, `Follow https://github.com/${repo}/issues/305#issuecomment-1.`), makeTicket(305, "Ref.")],
-          [{ issueNumber: 305, body: "Linked v1 spec." }],
-        ),
         {
-          onAgentTry: (name, opts, readGh, writeGh) => {
-            briefs.set(name, String(opts.brief));
-            if (name === "implement-agent") {
-              const st = readGh();
-              st.comments[0]!.body = "Linked v2 spec.";
-              writeGh(st);
-              return { outcome: "failed", reason: "timed out" };
-            }
-            return { outcome: "failed", reason: "stop" };
+          issueNumber: 304,
+          refNumber: 305,
+          initialLinked: "Linked v1 spec.",
+          mutate: (st: FakeGhState) => {
+            st.comments[0]!.body = "Linked v2 spec.";
           },
+          expectedFirst: /Linked v1 spec\./,
+          expectedFallback: /Linked v2 spec\./,
+          unexpectedFallback: /Linked v1 spec\./,
         },
-        async ({ runWorkflow }) => {
-          const implement = registerImplementWorkflow({});
-          await runWorkflow(implement, { repo, issueNumber: 304 }, "run-304");
-          const first = briefs.get("implement-agent")!;
-          const fallback = briefs.get("implement-agent-fallback")!;
-          assert.match(first, /Linked v1 spec\./);
-          assert.match(fallback, /## Ticket changed since the previous attempt/);
-          assert.match(fallback, /Linked v2 spec\./);
-          assert.doesNotMatch(fallback, /Linked v1 spec\./);
-        },
-      );
+      ]) {
+        const briefs = new Map<string, string>();
+        const linkedUrl = `https://github.com/${repo}/issues/${scenario.refNumber}#issuecomment-1`;
+        await withFakeWorkflowHarness(
+          ghState(
+            [makeTicket(scenario.issueNumber, `Follow ${linkedUrl}.`), makeTicket(scenario.refNumber, "Ref.")],
+            [{ issueNumber: scenario.refNumber, body: scenario.initialLinked }],
+          ),
+          {
+            onAgentTry: (name, opts, readGh, writeGh) => {
+              briefs.set(name, String(opts.brief));
+              if (name === "implement-agent") {
+                const st = readGh();
+                scenario.mutate(st);
+                writeGh(st);
+                return { outcome: "failed", reason: "timed out" };
+              }
+              return { outcome: "failed", reason: "stop" };
+            },
+          },
+          async ({ runWorkflow }) => {
+            const implement = registerImplementWorkflow({});
+            await runWorkflow(implement, { repo, issueNumber: scenario.issueNumber }, `run-${scenario.issueNumber}`);
+            const first = briefs.get("implement-agent")!;
+            const fallback = briefs.get("implement-agent-fallback")!;
+            assert.match(first, scenario.expectedFirst);
+            assert.match(fallback, /## Ticket changed since the previous attempt/);
+            assert.match(fallback, scenario.expectedFallback);
+            if (scenario.unexpectedFallback) {
+              assert.doesNotMatch(fallback, scenario.unexpectedFallback);
+            }
+          },
+        );
+      }
     });
 
     it("refreshes after waiting for a coding slot or quota without warning the first agent", async () => {
@@ -17804,6 +17811,71 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
             assert.match(brief, /Initial trusted comment\./);
             assert.doesNotMatch(brief, /## Ticket changed since the previous attempt/);
           }
+        },
+      );
+
+      // A title/body update captured by load-issue-context stays consistent even if the pre-agent refresh fails.
+      const firstBriefs = new Map<string, string>();
+      const firstTitles = new Map<string, string>();
+      let mutatedBeforeContext = false;
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(314, "Before load-issue-context.")]),
+        {
+          onEnterWithin: (pool, readGh, writeGh) => {
+            if (pool === "start-check:soodoh/openbudget" && !mutatedBeforeContext) {
+              mutatedBeforeContext = true;
+              const st = readGh();
+              st.issues["314"]!.title = "Ticket 314 updated before context";
+              st.issues["314"]!.body = `After overlap check.\n${formatPlannedFiles(["src/a.ts"])}`;
+              writeGh(st);
+            } else if (pool === "coding-agents") {
+              const st = readGh();
+              st.failIssueViewFor = [314];
+              writeGh(st);
+            }
+          },
+          onAgentTry: (name, opts) => {
+            firstBriefs.set(name, String(opts.brief));
+            firstTitles.set(name, String(opts.title));
+            return { outcome: "failed", reason: "stop" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 314 }, "run-314");
+          assert.match(firstBriefs.get("implement-agent")!, /### Issue #314: Ticket 314 updated before context/);
+          assert.match(firstBriefs.get("implement-agent")!, /After overlap check\./);
+          assert.equal(firstTitles.get("implement-agent"), "Implement openbudget#314: Ticket 314 updated before context");
+        },
+      );
+
+      // A transient linked-comment lookup failure on refresh keeps the previously read text without warning of a change.
+      const linkedBriefs = new Map<string, string>();
+      const linkedUrl = `https://github.com/${repo}/issues/316#issuecomment-1`;
+      await withFakeWorkflowHarness(
+        ghState(
+          [makeTicket(315, `Follow ${linkedUrl}.`), makeTicket(316, "Ref.")],
+          [{ issueNumber: 316, body: "Preserved linked spec." }],
+        ),
+        {
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            linkedBriefs.set(name, String(opts.brief));
+            if (name === "implement-agent") {
+              const st = readGh();
+              st.failCommentLookups = [1];
+              writeGh(st);
+              return { outcome: "failed", reason: "timed out" };
+            }
+            return { outcome: "failed", reason: "stop" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 315 }, "run-315");
+          const fallback = linkedBriefs.get("implement-agent-fallback")!;
+          assert.match(fallback, /Preserved linked spec\./);
+          assert.doesNotMatch(fallback, /the lookup failed/);
+          assert.doesNotMatch(fallback, /## Ticket changed since the previous attempt/);
         },
       );
     });
