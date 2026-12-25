@@ -1927,6 +1927,24 @@ process.exitCode = reply.exitCode;
     assert.equal(findMergeBlocker([titlePass]), null);
   });
 
+  it("configures openstudy gateCheck so PR title alone neither settles nor clears merge", () => {
+    const gateCheck = getRepoPolicy("openstudy")?.gateCheck;
+    assert.equal(gateCheck, "CI gate");
+
+    const titlePass = { name: "PR title", state: "SUCCESS", bucket: "pass" };
+    const gatePass = { name: "CI gate", state: "SUCCESS", bucket: "pass" };
+
+    assert.equal(assessHeadChecks("passing", [titlePass], true, [], gateCheck), "registering");
+    assert.equal(assessHeadChecks("passing", [titlePass], false, [], gateCheck), "pending");
+    assert.equal(assessHeadChecks("passing", [titlePass, gatePass], false, [], gateCheck), "settled");
+
+    assert.deepEqual(findMergeBlocker([titlePass], [], gateCheck), {
+      kind: "pending",
+      names: ["CI gate"],
+    });
+    assert.equal(findMergeBlocker([titlePass, gatePass], [], gateCheck), null);
+  });
+
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
     const openbudget = getRepoPolicy("openbudget")!;
     const samplePr = {
@@ -3043,6 +3061,48 @@ describe("t3 workflow prompt skill references", () => {
       assert.match(lineWith(reviewFix, "Never commit with a failing check") ?? "", /rerun rule/, policy.id);
       const renovateFix = buildFixBrief(policy, { ...pr, author: "app/renovate" }, "ci", "details");
       assert.match(lineWith(renovateFix, "Every check must pass") ?? "", /rerun rule/, policy.id);
+    }
+  });
+
+  // `test-slot.sh` can wait up to 5 minutes and full checks like `mise run check` can take 10–15 minutes (#705).
+  it("gives implement and fix agents a 20-minute timeout and background-completion guidance for test-slot.sh checks", () => {
+    const assertCompletionLine = (line: string, id: string, requireBackgroundTask: boolean) => {
+      assert.match(line, /to completion/, id);
+      assert.doesNotMatch(line, /in the foreground/i, id);
+      if (requireBackgroundTask) assert.match(line, /background task/, id);
+    };
+
+    for (const policy of MANAGED_REPOS) {
+      const implement = buildImplementBrief(policy, issue);
+      const fixEntries = (["ci", "review", "conflict", "owner"] as const).map(
+        (trigger) => [trigger, buildFixBrief(policy, pr, trigger, "details")] as const,
+      );
+      const briefs = [implement, ...fixEntries.map(([, brief]) => brief)];
+      const rules = new Set(briefs.map((brief) => lineWith(brief, "Start every full test suite")));
+      assert.equal(rules.size, 1, policy.id);
+      const [rule] = rules;
+      for (const part of [/20-minute timeout/, /background task/, /completion wakeup/]) {
+        assert.match(rule ?? "", part, policy.id);
+      }
+
+      for (const brief of briefs) {
+        assert.doesNotMatch(brief, /10-minute timeout/i, policy.id);
+      }
+
+      assertCompletionLine(lineWith(implement, "run all verification checks") ?? "", policy.id, true);
+      for (const [, brief] of fixEntries) {
+        assertCompletionLine(lineWith(brief, "verify locally") ?? "", policy.id, true);
+      }
+
+      if (policy.visualTesting) {
+        const visualBriefs = [
+          implement,
+          ...fixEntries.filter(([trigger]) => trigger !== "owner").map(([, brief]) => brief),
+        ];
+        for (const brief of visualBriefs) {
+          assertCompletionLine(lineWith(brief, "run the visual compare checks") ?? "", policy.id, false);
+        }
+      }
     }
   });
 
