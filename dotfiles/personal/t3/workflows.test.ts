@@ -1180,6 +1180,552 @@ describe("t3 workflows config & guardrails", () => {
     assert.equal(extractFailedJobLogExcerpt(noErrorLog), "assertion failed in home.spec.ts");
   });
 
+  it("retains cargo deny error[rejected] details ahead of 600+ trailing dependency tree lines", () => {
+    const treeLines = Array.from(
+      { length: 620 },
+      (_, i) => `Supply chain\tRun cargo deny\t2026-12-25T00:01:00.000Z   │   ├── icu_collections_${i} v1.5.0`,
+    );
+    const rawLog = [
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.000Z error[rejected]: failed to satisfy license requirements",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.001Z   ┌─ /home/runner/work/stead/stead/Cargo.toml:1:1",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.002Z   = license \"BSL-1.0\" is not allowed",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:00:59.003Z   ├── xxhash-rust v0.8.21",
+      ...treeLines,
+      "Supply chain\tRun cargo deny\t2026-12-25T00:01:05.000Z bans ok, licenses FAILED, sources ok",
+      "Supply chain\tRun cargo deny\t2026-12-25T00:01:05.100Z ##[error]Process completed with exit code 4.",
+      "Supply chain\tPost\t2026-12-25T00:01:06.000Z Post job cleanup.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500, `expected <= 2500 chars, got ${excerpt.length}`);
+    assert.match(excerpt, /error\[rejected\]: failed to satisfy license requirements/);
+    assert.match(excerpt, /BSL-1\.0/);
+    assert.match(excerpt, /xxhash-rust v0\.8\.21/);
+    assert.match(excerpt, /bans ok, licenses FAILED, sources ok/);
+    assert.match(excerpt, /##\[error\]Process completed with exit code 4\./);
+  });
+
+  it("retains cargo nextest FAIL and panicked at lines ahead of 500+ trailing PASS lines", () => {
+    const passLines = Array.from(
+      { length: 550 },
+      (_, i) =>
+        `Test (macos-latest)\tRun nextest\t2026-12-25T00:02:00.000Z         PASS [   0.042s] (${489 + i}/2287) stead-daemon::suite pass_test_${i}`,
+    );
+    const rawLog = [
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:58.000Z         PASS [   0.010s] ( 487/2287) stead-daemon::suite handles_panicked at_message",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.000Z         FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.010Z   stdout ───",
+      ...Array.from(
+        { length: 25 },
+        (_, i) =>
+          i === 12
+            ? "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug log mentions panicked at wording"
+            : i === 14
+              ? "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug log mentions AssertionError wording"
+              : `Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug stdout line ${i}`,
+      ),
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.030Z   stderr ───",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.031Z     thread 'test_claude_session' panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.032Z     assertion `left == right` failed",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.033Z       left: false",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.034Z      right: true",
+      ...passLines,
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.000Z ────────────",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.010Z      Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.100Z ##[error]Process completed with exit code 100.",
+      "Test (macos-latest)\tPost\t2026-12-25T00:02:31.000Z Post job cleanup.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500, `expected <= 2500 chars, got ${excerpt.length}`);
+    assert.doesNotMatch(excerpt, /handles_panicked at_message/);
+    assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+    assert.match(excerpt, /panicked at crates\/stead-daemon\/tests\/common\/claude\.rs:215:9:/);
+    assert.match(excerpt, /assertion `left == right` failed/);
+    assert.match(excerpt, /left: false/);
+    assert.match(excerpt, /right: true/);
+    assert.match(excerpt, /Summary \[\s+31\.200s\] 2287 tests run: 2286 passed, 1 failed, 0 skipped/);
+    assert.match(excerpt, /##\[error\]Process completed with exit code 100\./);
+  });
+
+  it("retains Rust 1.91+ thread-id panic headers separated from FAIL by >19 stdout lines", () => {
+    const passLines = Array.from(
+      { length: 550 },
+      (_, i) =>
+        `Test (macos-latest)\tRun nextest\t2026-12-25T00:02:00.000Z         PASS [   0.042s] (${489 + i}/2287) stead-daemon::suite pass_test_${i}`,
+    );
+    const rawLog = [
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.000Z         FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.010Z   stdout ───",
+      ...Array.from(
+        { length: 25 },
+        (_, i) => `Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.020Z     debug stdout line ${i}`,
+      ),
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.030Z   stderr ───",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.031Z     thread 'test_claude_session' (1220272) panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.032Z     assertion `left == right` failed",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.033Z       left: false",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:01:59.034Z      right: true",
+      ...passLines,
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.010Z      Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+      "Test (macos-latest)\tRun nextest\t2026-12-25T00:02:30.100Z ##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500, `expected <= 2500 chars, got ${excerpt.length}`);
+    assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+    assert.match(
+      excerpt,
+      /thread 'test_claude_session' \(1220272\) panicked at crates\/stead-daemon\/tests\/common\/claude\.rs:215:9:/,
+    );
+    assert.match(excerpt, /left: false/);
+    assert.match(excerpt, /right: true/);
+  });
+
+  it("keeps diagnostic lines crossing the tail boundary and scans past earlierEndIdx", () => {
+    const denyBoundaryLog = [
+      "setup line 0",
+      "error[rejected]: failed to satisfy license requirements",
+      "  ┌─ Cargo.toml:1:1",
+      '  = license "BSL-1.0" is not allowed',
+      "  ├── xxhash-rust v0.8.21",
+      ...Array.from({ length: 30 }, (_, i) => `  │   ├── dep_${i} v0.1.0`),
+      "bans ok, licenses FAILED, sources ok",
+      "##[error]Process completed with exit code 4.",
+    ].join("\n");
+    const denyExcerpt = extractFailedJobLogExcerpt(denyBoundaryLog);
+    assert.ok(denyExcerpt.length <= 2500);
+    assert.match(denyExcerpt, /error\[rejected\]: failed to satisfy license requirements/);
+    assert.match(denyExcerpt, /Cargo\.toml:1:1/);
+    assert.match(denyExcerpt, /BSL-1\.0/);
+    assert.match(denyExcerpt, /xxhash-rust v0\.8\.21/);
+
+    const nextestBoundaryLog = [
+      "setup line 0",
+      "setup line 1",
+      "        FAIL [   0.193s] ( 1/35) suite::test_boundary",
+      "  stderr ───",
+      "    thread 'test_boundary' panicked at src/lib.rs:10:5:",
+      "    assertion failed: ready",
+      ...Array.from({ length: 30 }, (_, i) => `        PASS [   0.010s] (${i + 2}/35) suite::ok_${i}`),
+      "     Summary [   1.000s] 35 tests run: 34 passed, 1 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+    const nextestExcerpt = extractFailedJobLogExcerpt(nextestBoundaryLog);
+    assert.ok(nextestExcerpt.length <= 2500);
+    assert.match(nextestExcerpt, /FAIL \[\s+0\.193s\] \( 1\/35\) suite::test_boundary/);
+    assert.match(nextestExcerpt, /panicked at src\/lib\.rs:10:5:/);
+    assert.match(nextestExcerpt, /assertion failed: ready/);
+
+    const deadZoneLog = [
+      "setup 0",
+      "setup 1",
+      "        FAIL [   0.100s] ( 1/55) suite::first_fail",
+      "    first failure detail",
+      "        PASS [   0.010s] ( 2/55) suite::ok_2",
+      ...Array.from({ length: 22 }, (_, i) => `        PASS [   0.010s] (${i + 3}/55) suite::ok_${i + 3}`),
+      "        FAIL [   0.200s] (25/55) suite::dead_zone_fail",
+      "    thread 'dead_zone_fail' (42) panicked at src/dz.rs:8:1:",
+      "    dead zone assertion detail",
+      ...Array.from({ length: 28 }, (_, i) => `        PASS [   0.010s] (${i + 26}/55) suite::tail_ok_${i}`),
+      "     Summary [   2.000s] 55 tests run: 53 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+    const deadZoneExcerpt = extractFailedJobLogExcerpt(deadZoneLog);
+    assert.ok(deadZoneExcerpt.length <= 2500);
+    assert.match(deadZoneExcerpt, /first_fail/);
+    assert.match(deadZoneExcerpt, /dead_zone_fail/);
+    assert.match(deadZoneExcerpt, /dead zone assertion detail/);
+  });
+
+  it("does not halve the first diagnostic block for absorbed matches or post-Summary tail FAIL lines", () => {
+    const rawLog = [
+      "        FAIL [   0.193s] ( 1/520) suite::long_assertion",
+      "  stderr ───",
+      "    thread 'long_assertion' panicked at src/main.rs:12:3:",
+      ...Array.from({ length: 10 }, (_, i) => `    assertion detail line ${i}`),
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 2}/520) suite::ok_${i}`),
+      "     Summary [  10.000s] 520 tests run: 519 passed, 1 failed",
+      "        FAIL [   0.193s] ( 1/520) suite::long_assertion",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const excerpt = extractFailedJobLogExcerpt(rawLog);
+    assert.ok(excerpt.length <= 2500);
+    assert.match(excerpt, /assertion detail line 0/);
+    assert.match(excerpt, /assertion detail line 9/);
+    assert.match(excerpt, /Summary \[\s+10\.000s\] 520 tests run: 519 passed, 1 failed/);
+  });
+
+  it("reserves budget for a second diagnostic within remainingLines across line-edge, char-budget, and PASS splits", () => {
+    const passTail = Array.from(
+      { length: 550 },
+      (_, i) =>
+        `        PASS [   0.042s] (${489 + i}/2287) stead-daemon::suite pass_test_${i}`,
+    );
+
+    // (1) Line-budget edge: 13..15 short stdout lines place `panicked at` within 3 lines of diagMaxLines.
+    for (const stdoutCount of [13, 14, 15]) {
+      const lineEdgeLog = [
+        "        FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+        "  stdout ───",
+        ...Array.from({ length: stdoutCount }, (_, i) => `    stdout line ${i}`),
+        "  stderr ───",
+        "    thread 'test_claude_session' (1220272) panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+        "    assertion `left == right` failed",
+        "      left: false",
+        "     right: true",
+        ...passTail,
+        "     Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+        "##[error]Process completed with exit code 100.",
+      ].join("\n");
+
+      const excerpt = extractFailedJobLogExcerpt(lineEdgeLog);
+      assert.ok(excerpt.length <= 2500, `stdoutCount=${stdoutCount}: len=${excerpt.length}`);
+      assert.ok(excerpt.split("\n").length <= 35, `stdoutCount=${stdoutCount}: lines=${excerpt.split("\n").length}`);
+      assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+      assert.match(excerpt, /thread 'test_claude_session' \(1220272\) panicked at/);
+      assert.match(excerpt, /assertion `left == right` failed/);
+      assert.match(excerpt, /left: false/);
+      assert.match(excerpt, /right: true/);
+    }
+
+    // (2) Char-budget exhaustion before `panicked at` (8x205-char stdout lines) and right after it (6x205-char stdout lines).
+    for (const stdoutCount of [6, 8]) {
+      const charBudgetLog = [
+        "        FAIL [   0.193s] ( 488/2287) stead-daemon::common test_claude_session",
+        "  stdout ───",
+        ...Array.from({ length: stdoutCount }, (_, i) => `    ${String(i).padStart(2, "0")}_${"x".repeat(198)}`),
+        "  stderr ───",
+        "    thread 'test_claude_session' (1220272) panicked at crates/stead-daemon/tests/common/claude.rs:215:9:",
+        "    assertion `left == right` failed",
+        "      left: false",
+        "     right: true",
+        ...passTail,
+        "     Summary [  31.200s] 2287 tests run: 2286 passed, 1 failed, 0 skipped",
+        "##[error]Process completed with exit code 100.",
+      ].join("\n");
+
+      const excerpt = extractFailedJobLogExcerpt(charBudgetLog);
+      assert.ok(excerpt.length <= 2500, `char stdoutCount=${stdoutCount}: len=${excerpt.length}`);
+      assert.match(excerpt, /FAIL \[\s+0\.193s\] \( 488\/2287\) stead-daemon::common test_claude_session/);
+      assert.match(excerpt, /\n\.\.\.\n[^\n]*thread 'test_claude_session' \(1220272\) panicked at/);
+      assert.match(excerpt, /assertion `left == right` failed/);
+      assert.match(excerpt, /left: false/);
+      assert.match(excerpt, /right: true/);
+    }
+
+    // (3) Intervening PASS line before a second failure within remainingLines (both char-heavy and line-heavy Test 1).
+    const passSplitCharLog = [
+      "        FAIL [   0.100s] ( 1/503) suite::first_fail",
+      ...Array.from({ length: 7 }, (_, i) => `    ${String(i).padStart(2, "0")}_${"y".repeat(198)}`),
+      "        PASS [   0.010s] ( 2/503) suite::between_ok",
+      "        FAIL [   0.200s] ( 3/503) suite::second_fail",
+      "    thread 'second_fail' (99) panicked at src/second.rs:42:5:",
+      "    second assertion detail",
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 4}/503) suite::tail_ok_${i}`),
+      "     Summary [  10.000s] 503 tests run: 501 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const passSplitCharExcerpt = extractFailedJobLogExcerpt(passSplitCharLog);
+    assert.ok(passSplitCharExcerpt.length <= 2500);
+    assert.match(passSplitCharExcerpt, /suite::first_fail/);
+    assert.match(passSplitCharExcerpt, /suite::second_fail/);
+    assert.match(passSplitCharExcerpt, /panicked at src\/second\.rs:42:5:/);
+    assert.match(passSplitCharExcerpt, /second assertion detail/);
+
+    const passSplitLineLog = [
+      "        FAIL [   0.100s] ( 1/503) suite::first_line_fail",
+      ...Array.from({ length: 16 }, (_, i) => `    first stdout line ${i}`),
+      "        PASS [   0.010s] ( 2/503) suite::between_ok",
+      "        FAIL [   0.200s] ( 3/503) suite::second_line_fail",
+      "    thread 'second_line_fail' (100) panicked at src/second_line.rs:17:3:",
+      "    second line assertion detail",
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 4}/503) suite::tail_ok_${i}`),
+      "     Summary [  10.000s] 503 tests run: 501 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const passSplitLineExcerpt = extractFailedJobLogExcerpt(passSplitLineLog);
+    assert.ok(passSplitLineExcerpt.length <= 2500);
+    assert.match(passSplitLineExcerpt, /suite::first_line_fail/);
+    assert.match(passSplitLineExcerpt, /suite::second_line_fail/);
+    assert.match(passSplitLineExcerpt, /panicked at src\/second_line\.rs:17:3:/);
+    assert.match(passSplitLineExcerpt, /second line assertion detail/);
+
+    // Absorbed panic with long assertion lines should NOT halve Block 0 when splitting cannot save space before the panic.
+    const absorbedLongLinesLog = [
+      "        FAIL [   0.193s] ( 1/501) suite::long_lines",
+      "  stderr ───",
+      "    thread 'long_lines' panicked at src/long.rs:9:1:",
+      `    first_long_assertion_${"a".repeat(580)}`,
+      `    second_long_assertion_${"b".repeat(580)}`,
+      `    third_long_assertion_${"c".repeat(580)}`,
+      ...Array.from({ length: 500 }, (_, i) => `        PASS [   0.010s] (${i + 2}/501) suite::ok_${i}`),
+      "     Summary [  10.000s] 501 tests run: 500 passed, 1 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+
+    const absorbedLongExcerpt = extractFailedJobLogExcerpt(absorbedLongLinesLog);
+    assert.ok(absorbedLongExcerpt.length <= 2500);
+    assert.match(absorbedLongExcerpt, /first_long_assertion_/);
+    assert.match(absorbedLongExcerpt, /second_long_assertion_/);
+  });
+
+  it("keeps already-fitting and contiguous diagnostic blocks unsplit without false ellipses across multi-failure nextest logs", () => {
+    const passTail = Array.from(
+      { length: 500 },
+      (_, i) => `        PASS [   0.010s] (${i + 10}/520) suite::tail_ok_${i}`,
+    );
+    const summaryTail = [
+      "     Summary [  10.000s] 520 tests run: 517 passed, 3 failed",
+      "##[error]Process completed with exit code 100.",
+    ];
+    const falseEllipsisRe = /stderr ───\n\.\.\.\n[^\n]*panicked at/;
+
+    // (1) Already-fitting Block 0 (9 lines <= reservedLineLimit=9) followed by Test 2 and Test 3.
+    const block0FittingLog = [
+      "        FAIL [   0.100s] ( 1/520) suite::test_1",
+      "  stdout ───",
+      "    stdout line 0",
+      "    stdout line 1",
+      "    stdout line 2",
+      "  stderr ───",
+      "    thread 'test_1' panicked at src/test1.rs:10:5:",
+      "    test_1 assertion line 0",
+      "    test_1 assertion line 1",
+      "        PASS [   0.010s] ( 2/520) suite::between_1",
+      "        FAIL [   0.100s] ( 3/520) suite::test_2",
+      "    thread 'test_2' panicked at src/test2.rs:20:5:",
+      "    test_2 assertion line 0",
+      "        PASS [   0.010s] ( 4/520) suite::between_2",
+      "        FAIL [   0.100s] ( 5/520) suite::test_3",
+      "    thread 'test_3' panicked at src/test3.rs:30:5:",
+      "    test_3 assertion line 0",
+      ...passTail,
+      ...summaryTail,
+    ].join("\n");
+    const block0FittingExcerpt = extractFailedJobLogExcerpt(block0FittingLog);
+    assert.ok(block0FittingExcerpt.length <= 2500);
+    assert.ok(block0FittingExcerpt.split("\n").length <= 35);
+    assert.doesNotMatch(block0FittingExcerpt, falseEllipsisRe);
+    assert.match(block0FittingExcerpt, /suite::test_1/);
+    assert.match(block0FittingExcerpt, /panicked at src\/test1\.rs:10:5:/);
+    assert.match(block0FittingExcerpt, /suite::test_2/);
+    assert.match(block0FittingExcerpt, /panicked at src\/test2\.rs:20:5:/);
+    assert.match(block0FittingExcerpt, /suite::test_3/);
+    assert.match(block0FittingExcerpt, /panicked at src\/test3\.rs:30:5:/);
+
+    // (2) 2-failure log where a 9-line Test 1 must not burn 2 block slots and starve Test 2's panic.
+    const twoFailureLog = [
+      "        FAIL [   0.100s] ( 1/520) suite::test_1",
+      "  stdout ───",
+      "    stdout line 0",
+      "    stdout line 1",
+      "    stdout line 2",
+      "  stderr ───",
+      "    thread 'test_1' panicked at src/test1.rs:10:5:",
+      "    test_1 assertion line 0",
+      "    test_1 assertion line 1",
+      "        PASS [   0.010s] ( 2/520) suite::between_1",
+      "        FAIL [   0.200s] ( 3/520) suite::test_2",
+      "  stdout ───",
+      ...Array.from({ length: 15 }, (_, i) => `    test_2 stdout line ${i}`),
+      "  stderr ───",
+      "    thread 'test_2' panicked at src/test2.rs:42:9:",
+      "    test_2 assertion failed",
+      "      left: false",
+      "     right: true",
+      ...passTail,
+      "     Summary [  10.000s] 520 tests run: 518 passed, 2 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+    const twoFailureExcerpt = extractFailedJobLogExcerpt(twoFailureLog);
+    assert.ok(twoFailureExcerpt.length <= 2500);
+    assert.ok(twoFailureExcerpt.split("\n").length <= 35);
+    assert.doesNotMatch(twoFailureExcerpt, falseEllipsisRe);
+    assert.match(twoFailureExcerpt, /suite::test_1/);
+    assert.match(twoFailureExcerpt, /panicked at src\/test1\.rs:10:5:/);
+    assert.match(twoFailureExcerpt, /suite::test_2/);
+    assert.match(twoFailureExcerpt, /panicked at src\/test2\.rs:42:9:/);
+    assert.match(twoFailureExcerpt, /test_2 assertion failed/);
+
+    // (3) Already-fitting Block 1 (7 lines <= reservedLineLimit=7) followed by Test 3.
+    const block1FittingLog = [
+      "        FAIL [   0.100s] ( 1/520) suite::test_1",
+      "  stderr ───",
+      "    thread 'test_1' panicked at src/test1.rs:10:5:",
+      "    test_1 assertion line 0",
+      "        PASS [   0.010s] ( 2/520) suite::between_1",
+      "        FAIL [   0.100s] ( 3/520) suite::test_2",
+      "  stdout ───",
+      "    test_2 stdout line 0",
+      "  stderr ───",
+      "    thread 'test_2' panicked at src/test2.rs:20:5:",
+      "    test_2 assertion line 0",
+      "    test_2 assertion line 1",
+      "        PASS [   0.010s] ( 4/520) suite::between_2",
+      "        FAIL [   0.100s] ( 5/520) suite::test_3",
+      "    thread 'test_3' panicked at src/test3.rs:30:5:",
+      "    test_3 assertion line 0",
+      ...passTail,
+      ...summaryTail,
+    ].join("\n");
+    const block1FittingExcerpt = extractFailedJobLogExcerpt(block1FittingLog);
+    assert.ok(block1FittingExcerpt.length <= 2500);
+    assert.ok(block1FittingExcerpt.split("\n").length <= 35);
+    assert.doesNotMatch(block1FittingExcerpt, falseEllipsisRe);
+    assert.match(block1FittingExcerpt, /suite::test_1/);
+    assert.match(block1FittingExcerpt, /panicked at src\/test1\.rs:10:5:/);
+    assert.match(block1FittingExcerpt, /suite::test_2/);
+    assert.match(block1FittingExcerpt, /panicked at src\/test2\.rs:20:5:/);
+    assert.match(block1FittingExcerpt, /suite::test_3/);
+    assert.match(block1FittingExcerpt, /panicked at src\/test3\.rs:30:5:/);
+
+    // (4a) Contiguous continuation when fullBlock exceeds reservedLineLimit and breakBeforeLaterHeader stops at k=6..8.
+    for (const stdoutCount of [3, 4, 5]) {
+      const contiguousBreakLog = [
+        "        FAIL [   0.100s] ( 1/520) suite::test_1",
+        "  stdout ───",
+        ...Array.from({ length: stdoutCount }, (_, i) => `    stdout line ${i}`),
+        "  stderr ───",
+        "    thread 'test_1' panicked at src/test1.rs:10:5:",
+        ...Array.from({ length: 5 }, (_, i) => `    test_1 assertion line ${i}`),
+        "        PASS [   0.010s] ( 2/520) suite::between_1",
+        "        FAIL [   0.100s] ( 3/520) suite::test_2",
+        "    thread 'test_2' panicked at src/test2.rs:20:5:",
+        "        PASS [   0.010s] ( 4/520) suite::between_2",
+        "        FAIL [   0.100s] ( 5/520) suite::test_3",
+        "    thread 'test_3' panicked at src/test3.rs:30:5:",
+        ...passTail,
+        ...summaryTail,
+      ].join("\n");
+      const excerpt = extractFailedJobLogExcerpt(contiguousBreakLog);
+      assert.ok(excerpt.length <= 2500, `stdoutCount=${stdoutCount}: len=${excerpt.length}`);
+      assert.ok(excerpt.split("\n").length <= 35, `stdoutCount=${stdoutCount}: lines=${excerpt.split("\n").length}`);
+      assert.doesNotMatch(excerpt, falseEllipsisRe, `stdoutCount=${stdoutCount}`);
+      assert.match(excerpt, /suite::test_1/, `stdoutCount=${stdoutCount}`);
+      assert.match(excerpt, /panicked at src\/test1\.rs:10:5:/, `stdoutCount=${stdoutCount}`);
+      assert.match(excerpt, /suite::test_2/, `stdoutCount=${stdoutCount}`);
+      assert.match(excerpt, /panicked at src\/test2\.rs:20:5:/, `stdoutCount=${stdoutCount}`);
+      assert.match(excerpt, /suite::test_3/, `stdoutCount=${stdoutCount}`);
+      if (stdoutCount <= 4) {
+        assert.match(excerpt, /panicked at src\/test3\.rs:30:5:/, `stdoutCount=${stdoutCount}`);
+      }
+    }
+
+    // (4b) Contiguous continuation when reservedLineLimit lands directly at k=9 (6 stdout lines).
+    const contiguousLineLimitLog = [
+      "        FAIL [   0.100s] ( 1/520) suite::test_1",
+      "  stdout ───",
+      ...Array.from({ length: 6 }, (_, i) => `    stdout line ${i}`),
+      "  stderr ───",
+      "    thread 'test_1' panicked at src/test1.rs:10:5:",
+      "    test_1 assertion line 0",
+      "    test_1 assertion line 1",
+      "    test_1 assertion line 2",
+      "        PASS [   0.010s] ( 2/520) suite::between_1",
+      "        FAIL [   0.100s] ( 3/520) suite::test_2",
+      "    thread 'test_2' panicked at src/test2.rs:20:5:",
+      "        PASS [   0.010s] ( 4/520) suite::between_2",
+      "        FAIL [   0.100s] ( 5/520) suite::test_3",
+      "    thread 'test_3' panicked at src/test3.rs:30:5:",
+      ...passTail,
+      ...summaryTail,
+    ].join("\n");
+    const contiguousLineLimitExcerpt = extractFailedJobLogExcerpt(contiguousLineLimitLog);
+    assert.ok(contiguousLineLimitExcerpt.length <= 2500);
+    assert.ok(contiguousLineLimitExcerpt.split("\n").length <= 35);
+    assert.doesNotMatch(contiguousLineLimitExcerpt, falseEllipsisRe);
+    assert.match(contiguousLineLimitExcerpt, /suite::test_1/);
+    assert.match(contiguousLineLimitExcerpt, /panicked at src\/test1\.rs:10:5:/);
+    assert.match(contiguousLineLimitExcerpt, /suite::test_2/);
+    assert.match(contiguousLineLimitExcerpt, /panicked at src\/test2\.rs:20:5:/);
+    assert.match(contiguousLineLimitExcerpt, /suite::test_3/);
+    assert.match(contiguousLineLimitExcerpt, /panicked at src\/test3\.rs:30:5:/);
+
+    // (4c) Contiguous continuation when reservedCharLimit lands directly at k=6 before panicked at.
+    const contiguousCharLimitLog = [
+      "        FAIL [   0.100s] ( 1/520) suite::test_1",
+      "  stdout ───",
+      ...Array.from({ length: 3 }, (_, i) => `    ${String(i).padStart(2, "0")}_${"z".repeat(205)}`),
+      "  stderr ───",
+      "    thread 'test_1' panicked at src/test1.rs:10:5:",
+      "    test_1 assertion line 0",
+      "    test_1 assertion line 1",
+      "        PASS [   0.010s] ( 2/520) suite::between_1",
+      "        FAIL [   0.100s] ( 3/520) suite::test_2",
+      "    thread 'test_2' panicked at src/test2.rs:20:5:",
+      "        PASS [   0.010s] ( 4/520) suite::between_2",
+      "        FAIL [   0.100s] ( 5/520) suite::test_3",
+      "    thread 'test_3' panicked at src/test3.rs:30:5:",
+      ...passTail,
+      ...summaryTail,
+    ].join("\n");
+    const contiguousCharLimitExcerpt = extractFailedJobLogExcerpt(contiguousCharLimitLog);
+    assert.ok(contiguousCharLimitExcerpt.length <= 2500);
+    assert.ok(contiguousCharLimitExcerpt.split("\n").length <= 35);
+    assert.doesNotMatch(contiguousCharLimitExcerpt, falseEllipsisRe);
+    assert.match(contiguousCharLimitExcerpt, /suite::test_1/);
+    assert.match(contiguousCharLimitExcerpt, /panicked at src\/test1\.rs:10:5:/);
+    assert.match(contiguousCharLimitExcerpt, /suite::test_2/);
+    assert.match(contiguousCharLimitExcerpt, /panicked at src\/test2\.rs:20:5:/);
+    assert.match(contiguousCharLimitExcerpt, /suite::test_3/);
+    assert.match(contiguousCharLimitExcerpt, /panicked at src\/test3\.rs:30:5:/);
+
+    // (5) Complete Block 1 with an internal panic (> reservedLineLimit) must not burn Block 2 and drop Test 3.
+    const block1InternalPanicLog = [
+      "        FAIL [   0.100s] ( 1/520) suite::test_1",
+      "  stderr ───",
+      "    thread 'test_1' panicked at src/test1.rs:10:5:",
+      "    test_1 assertion line 0",
+      "    test_1 assertion line 1",
+      "        PASS [   0.010s] ( 2/520) suite::between_1",
+      "        FAIL [   0.100s] ( 3/520) suite::test_2",
+      "  stdout ───",
+      "    test_2 stdout line 0",
+      "    test_2 stdout line 1",
+      "    test_2 stdout line 2",
+      "    test_2 stdout line 3",
+      "  stderr ───",
+      "    thread 'test_2' panicked at src/test2.rs:20:5:",
+      "    test_2 assertion line 0",
+      "        PASS [   0.010s] ( 4/520) suite::between_2",
+      "        FAIL [   0.100s] ( 5/520) suite::test_3",
+      "    thread 'test_3' panicked at src/test3.rs:30:5:",
+      "    test_3 assertion line 0",
+      ...passTail,
+      ...summaryTail,
+    ].join("\n");
+    const block1InternalPanicExcerpt = extractFailedJobLogExcerpt(block1InternalPanicLog);
+    assert.ok(block1InternalPanicExcerpt.length <= 2500);
+    assert.ok(block1InternalPanicExcerpt.split("\n").length <= 35);
+    assert.doesNotMatch(block1InternalPanicExcerpt, falseEllipsisRe);
+    assert.match(block1InternalPanicExcerpt, /suite::test_1/);
+    assert.match(block1InternalPanicExcerpt, /suite::test_2/);
+    assert.match(block1InternalPanicExcerpt, /panicked at src\/test2\.rs:20:5:/);
+    assert.match(block1InternalPanicExcerpt, /suite::test_3/);
+    assert.match(block1InternalPanicExcerpt, /panicked at src\/test3\.rs:30:5:/);
+
+    // Truncated single-line block MUST NOT be treated as contiguous with the next line (keeps "...").
+    const truncatedHeaderLog = [
+      `        FAIL [   0.100s] ( 1/520) suite::huge_header_${"h".repeat(1000)}`,
+      "    thread 'huge_header' panicked at src/huge.rs:10:5:",
+      `    assertion 1 ${"a".repeat(200)}`,
+      `    assertion 2 ${"b".repeat(200)}`,
+      "    assertion 3 final detail",
+      ...passTail,
+      "     Summary [  10.000s] 520 tests run: 519 passed, 1 failed",
+      "##[error]Process completed with exit code 100.",
+    ].join("\n");
+    const truncatedHeaderExcerpt = extractFailedJobLogExcerpt(truncatedHeaderLog);
+    assert.ok(truncatedHeaderExcerpt.length <= 2500);
+    assert.ok(truncatedHeaderExcerpt.split("\n").length <= 35);
+    assert.match(truncatedHeaderExcerpt, /suite::huge_header_h+\n\.\.\.\n\s+thread 'huge_header' panicked at/);
+    assert.match(truncatedHeaderExcerpt, /assertion 3 final detail/);
+  });
+
   describe("failed job logs while sibling jobs are still running", () => {
     // The jobs API returns the whole job log: no job/step columns, and post-job cleanup included.
     const rawApiLog = [
@@ -1244,6 +1790,7 @@ process.exitCode = reply.exitCode;
     ] as const) {
       it(`excerpts the jobs API log when gh run view ${label}`, async () => {
         const summary = await summarize(view, { exitCode: 0, stdout: rawApiLog });
+        assert.ok(summary.includes(`gh ${apiArgs}`), summary);
         assert.ok(
           summary.endsWith(
             "src/app.ts:3:7 error no-unused-vars\n##[error]Process completed with exit code 1.\n```",
@@ -1252,6 +1799,17 @@ process.exitCode = reply.exitCode;
         );
       });
     }
+
+    it("includes the --allow-escape-sequences fetch command even when gh run view returns a log", async () => {
+      const summary = await summarize({ exitCode: 0, stdout: rawApiLog }, refused);
+      assert.match(summary, /Lint \(job 222\)\nFull log: `gh api --allow-escape-sequences repos\/soodoh\/openfit\/actions\/jobs\/222\/logs`/);
+      assert.ok(
+        summary.endsWith(
+          "src/app.ts:3:7 error no-unused-vars\n##[error]Process completed with exit code 1.\n```",
+        ),
+        summary,
+      );
+    });
 
     it("says the log was unavailable and how to fetch it when both calls fail", async () => {
       // A failing `gh api` prints the error body on stdout.

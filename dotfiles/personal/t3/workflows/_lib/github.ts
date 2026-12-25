@@ -2076,6 +2076,112 @@ export function rerunFailedChecks(
   return rerunMatchingFailedChecks(policy, prNumber, { excludeRunIds });
 }
 
+const NON_FAILURE_TEST_LINE = /^\s*(?:PASS|SKIP|IGNORED)\s+\[/;
+const DIAGNOSTIC_HEADER_LINE =
+  /^\s*error\[[^\]]+\]:|^\s*FAIL(?:\s|:|$)|^\s*(?:thread\s+'.+'\s+(?:\([^)]+\)\s+)?)?panicked at\b|^\s*(?:E\s+|raise\s+)?AssertionError\b|\.\.\.\s+FAILED$/;
+const HEADER_TRUNCATION_WINDOW_LINES = 3;
+
+interface TextBudget {
+  readonly maxLines: number;
+  readonly maxChars: number;
+}
+
+function isDiagnosticLine(line: string): boolean {
+  return !NON_FAILURE_TEST_LINE.test(line) && DIAGNOSTIC_HEADER_LINE.test(line);
+}
+
+function findTailStartWithinBudget(
+  lines: ReadonlyArray<string>,
+  endIdx: number,
+  budget: TextBudget,
+): number {
+  const minIdx = Math.max(0, endIdx - budget.maxLines);
+  let startIdx = endIdx;
+  let usedChars = 0;
+  for (let i = endIdx - 1; i >= minIdx; i--) {
+    const added = (lines[i]?.length ?? 0) + (startIdx < endIdx ? 1 : 0);
+    if (usedChars + added > budget.maxChars) break;
+    usedChars += added;
+    startIdx = i;
+  }
+  return startIdx;
+}
+
+function takeTailWithinBudget(
+  lines: ReadonlyArray<string>,
+  endIdx: number,
+  budget: TextBudget,
+): string {
+  if (budget.maxChars <= 0 || budget.maxLines <= 0 || endIdx <= 0) return "";
+  const startIdx = findTailStartWithinBudget(lines, endIdx, budget);
+  if (startIdx < endIdx) return lines.slice(startIdx, endIdx).join("\n");
+  const lastLine = lines[endIdx - 1] ?? "";
+  return lastLine.length > budget.maxChars
+    ? lastLine.slice(lastLine.length - budget.maxChars)
+    : lastLine;
+}
+
+interface DiagnosticBlock {
+  readonly lines: ReadonlyArray<string>;
+  readonly chars: number;
+  readonly endIdx: number;
+  readonly stoppedByBudget: boolean;
+  readonly truncatedFirstLine: boolean;
+}
+
+interface CollectDiagnosticBlockOptions {
+  readonly lines: ReadonlyArray<string>;
+  readonly start: number;
+  readonly scanEndIdx: number;
+  readonly budget: TextBudget;
+  readonly breakBeforeLaterHeader: boolean;
+}
+
+function collectDiagnosticBlock(options: CollectDiagnosticBlockOptions): DiagnosticBlock {
+  const { lines, start, scanEndIdx, budget, breakBeforeLaterHeader } = options;
+  const blockLines: string[] = [];
+  let blockChars = 0;
+  let i = start;
+  let stoppedByBudget = false;
+  let truncatedFirstLine = false;
+  for (; i < scanEndIdx; i++) {
+    const line = lines[i] ?? "";
+    if (i > start && NON_FAILURE_TEST_LINE.test(line)) break;
+    if (blockLines.length >= budget.maxLines) {
+      stoppedByBudget = true;
+      break;
+    }
+    if (
+      breakBeforeLaterHeader &&
+      i > start &&
+      isDiagnosticLine(line) &&
+      blockLines.length >= budget.maxLines - HEADER_TRUNCATION_WINDOW_LINES
+    ) {
+      break;
+    }
+    const added = line.length + (blockLines.length > 0 ? 1 : 0);
+    if (blockChars + added > budget.maxChars) {
+      stoppedByBudget = true;
+      if (blockLines.length === 0) {
+        blockLines.push(line.slice(0, budget.maxChars));
+        blockChars = blockLines[0]?.length ?? 0;
+        truncatedFirstLine = true;
+        i++;
+      }
+      break;
+    }
+    blockLines.push(line);
+    blockChars += added;
+  }
+  return {
+    lines: blockLines,
+    chars: blockChars,
+    endIdx: i,
+    stoppedByBudget,
+    truncatedFirstLine,
+  };
+}
+
 export function extractFailedJobLogExcerpt(
   rawLog: string,
   maxLines = 35,
@@ -2106,9 +2212,176 @@ export function extractFailedJobLogExcerpt(
     if (postCleanupIdx > 0) endIdx = postCleanupIdx;
   }
 
-  const startIdx = Math.max(0, endIdx - maxLines);
-  const excerpt = cleanedLines.slice(startIdx, endIdx).join("\n");
-  return excerpt.length > maxChars ? excerpt.slice(excerpt.length - maxChars) : excerpt;
+  const tailStartIdx = Math.max(0, endIdx - maxLines);
+  const tailText = cleanedLines.slice(tailStartIdx, endIdx).join("\n");
+  const defaultTail = tailText.length > maxChars ? tailText.slice(tailText.length - maxChars) : tailText;
+
+  const separator = "\n...\n";
+  if (maxLines < 3 || maxChars <= separator.length + 2) return defaultTail;
+
+  const earlierEndIdx = Math.min(
+    findTailStartWithinBudget(cleanedLines, endIdx, { maxLines, maxChars }),
+    endIdx - 1,
+  );
+  let hasEarlierDiagnostic = false;
+  for (let i = 0; i < earlierEndIdx; i++) {
+    if (isDiagnosticLine(cleanedLines[i] ?? "")) {
+      hasEarlierDiagnostic = true;
+      break;
+    }
+  }
+  if (!hasEarlierDiagnostic) return defaultTail;
+
+  const matchIndices: number[] = [];
+  for (let i = 0; i < endIdx - 1; i++) {
+    if (isDiagnosticLine(cleanedLines[i] ?? "")) matchIndices.push(i);
+  }
+
+  const diagMaxChars = Math.floor((maxChars - separator.length) * 0.6);
+  const diagMaxLines = Math.max(1, Math.min(maxLines - 2, Math.floor(maxLines * 0.55)));
+  const maxBlocks = 3;
+  const blocks: string[] = [];
+  let usedDiagLines = 0;
+  let usedDiagChars = 0;
+  let cursor = 0;
+  let lastBlockTruncated = false;
+
+  for (const start of matchIndices) {
+    if (start < cursor) continue;
+    const isContiguous = blocks.length > 0 && start === cursor && !lastBlockTruncated;
+    const nextBlockCount = isContiguous ? blocks.length : blocks.length + 1;
+    if (nextBlockCount > maxBlocks) continue;
+
+    const sepLines = blocks.length === 0 || isContiguous ? 0 : 1;
+    const sepChars = blocks.length === 0 ? 0 : isContiguous ? 1 : separator.length;
+
+    if (blocks.length > 0) {
+      if (!lastBlockTruncated) {
+        const noSepTailStart = findTailStartWithinBudget(cleanedLines, endIdx, {
+          maxLines: maxLines - usedDiagLines,
+          maxChars: maxChars - usedDiagChars - 1,
+        });
+        if (cursor >= noSepTailStart) break;
+      }
+      if (!isContiguous) {
+        const tailStartWithSep = findTailStartWithinBudget(cleanedLines, endIdx, {
+          maxLines: maxLines - usedDiagLines - 1,
+          maxChars: maxChars - usedDiagChars - separator.length,
+        });
+        if (start >= tailStartWithSep) break;
+      }
+    }
+
+    const remainingChars = diagMaxChars - usedDiagChars - sepChars;
+    const remainingLines = diagMaxLines - usedDiagLines - sepLines;
+    if (remainingChars <= 0 || remainingLines <= 0) break;
+
+    const fullBlock = collectDiagnosticBlock({
+      lines: cleanedLines,
+      start,
+      scanEndIdx: endIdx - 1,
+      budget: { maxLines: remainingLines, maxChars: remainingChars },
+      breakBeforeLaterHeader: false,
+    });
+
+    let chosenBlock = fullBlock;
+    const canReserve =
+      nextBlockCount < maxBlocks &&
+      remainingLines >= 3 &&
+      remainingChars > separator.length + 1;
+    if (canReserve) {
+      const reservedBudget: TextBudget = {
+        maxLines: Math.max(
+          1,
+          Math.min(remainingLines - 2, Math.max(6, Math.floor(remainingLines / 2))),
+        ),
+        maxChars: Math.max(
+          1,
+          Math.min(remainingChars - separator.length - 1, Math.floor(remainingChars / 2)),
+        ),
+      };
+      const alreadyFitsReserved =
+        fullBlock.lines.length <= reservedBudget.maxLines &&
+        fullBlock.chars <= reservedBudget.maxChars;
+      if (!alreadyFitsReserved) {
+        const reservedBlock = collectDiagnosticBlock({
+          lines: cleanedLines,
+          start,
+          scanEndIdx: endIdx - 1,
+          budget: reservedBudget,
+          breakBeforeLaterHeader: true,
+        });
+        const hasUncoveredInternalMatch =
+          !fullBlock.stoppedByBudget &&
+          matchIndices.some(
+            (idx) =>
+              idx > start &&
+              idx < fullBlock.endIdx &&
+              (idx > reservedBlock.endIdx ||
+                (idx === reservedBlock.endIdx && reservedBlock.truncatedFirstLine)),
+          );
+        const fullLeavesRoomForLater =
+          remainingLines - fullBlock.lines.length - 1 >= 3 &&
+          remainingChars - fullBlock.chars - separator.length >=
+            Math.max(separator.length + 2, Math.floor(remainingChars / 4));
+        const canReservePastFullBlock =
+          !hasUncoveredInternalMatch ||
+          (nextBlockCount < maxBlocks - 1 && !fullLeavesRoomForLater);
+        if (canReservePastFullBlock) {
+          const noSepTailStartAfterFull = findTailStartWithinBudget(cleanedLines, endIdx, {
+            maxLines: maxLines - (usedDiagLines + sepLines + fullBlock.lines.length),
+            maxChars: maxChars - (usedDiagChars + sepChars + fullBlock.chars) - 1,
+          });
+          const tailStartAfterFull =
+            !fullBlock.truncatedFirstLine && fullBlock.endIdx >= noSepTailStartAfterFull
+              ? noSepTailStartAfterFull
+              : findTailStartWithinBudget(cleanedLines, endIdx, {
+                  maxLines: maxLines - (usedDiagLines + sepLines + fullBlock.lines.length) - 1,
+                  maxChars: maxChars - (usedDiagChars + sepChars + fullBlock.chars) - separator.length,
+                });
+          const shouldReserveForLaterMatch = matchIndices.some(
+            (idx) =>
+              idx > start &&
+              idx < tailStartAfterFull &&
+              (idx >= fullBlock.endIdx ||
+                (fullBlock.stoppedByBudget &&
+                  fullBlock.endIdx - idx <= HEADER_TRUNCATION_WINDOW_LINES &&
+                  (reservedBlock.endIdx < idx || reservedBlock.truncatedFirstLine))),
+          );
+          if (shouldReserveForLaterMatch) chosenBlock = reservedBlock;
+        }
+      }
+    }
+
+    if (chosenBlock.lines.length === 0) continue;
+    const blockText = chosenBlock.lines.join("\n");
+    if (isContiguous) {
+      blocks[blocks.length - 1] = `${blocks[blocks.length - 1]}\n${blockText}`;
+    } else {
+      blocks.push(blockText);
+    }
+    usedDiagLines += sepLines + chosenBlock.lines.length;
+    usedDiagChars += sepChars + chosenBlock.chars;
+    cursor = chosenBlock.endIdx;
+    lastBlockTruncated = chosenBlock.truncatedFirstLine;
+  }
+
+  const diagText = blocks.join(separator);
+  const noSepTailStart = findTailStartWithinBudget(cleanedLines, endIdx, {
+    maxLines: maxLines - usedDiagLines,
+    maxChars: maxChars - diagText.length - 1,
+  });
+  if (!lastBlockTruncated && cursor >= noSepTailStart) {
+    return cursor < endIdx
+      ? `${diagText}\n${cleanedLines.slice(cursor, endIdx).join("\n")}`
+      : diagText;
+  }
+  const tailBudget: TextBudget = {
+    maxLines: Math.max(1, maxLines - usedDiagLines - 1),
+    maxChars: maxChars - diagText.length - separator.length,
+  };
+  const tailSnippet = takeTailWithinBudget(cleanedLines, endIdx, tailBudget);
+  return `${diagText}${separator}${tailSnippet}`;
 }
 
 /** One check run from `gh pr checks --json name,state,bucket,link`. */
@@ -2433,9 +2706,10 @@ export function getFailedChecksSummary(
           logRes = yield* runGh(apiArgs, logOptions);
         }
         const excerpt = logRes.exitCode === 0 ? extractFailedJobLogExcerpt(logRes.stdout) : "";
+        const fetchCommand = `gh ${apiArgs.join(" ")}`;
         const body = excerpt
-          ? `\`\`\`\n${excerpt}\n\`\`\``
-          : `Log unavailable. Fetch it with \`gh ${apiArgs.join(" ")}\`.`;
+          ? `Full log: \`${fetchCommand}\`\n\`\`\`\n${excerpt}\n\`\`\``
+          : `Log unavailable. Fetch it with \`${fetchCommand}\`.`;
         excerpts.push(`#### ${check.name} (job ${jobId})\n${body}`);
       }
 
