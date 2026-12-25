@@ -589,6 +589,95 @@ describe("several accounts of one provider", () => {
 		});
 	});
 
+	test("quota pools of one account get their own bar entries and share its popover", () => {
+		const pool = (
+			name: string,
+			session: number,
+			weekly: number,
+			hours: number,
+			scoped: boolean,
+		): AccountData["windows"] => [
+			{
+				id: `${name}-5h`,
+				label: `${name} 5-hour`,
+				kind: "session",
+				usedPercent: session,
+				resetAt: NOW + hours * hour,
+				pool: name,
+				scoped,
+			},
+			{
+				id: `${name}-wk`,
+				label: `${name} Weekly`,
+				kind: "weekly",
+				usedPercent: weekly,
+				resetAt: NOW + 10 * hours * hour,
+				pool: name,
+				scoped,
+			},
+		];
+		const account: AccountData = {
+			id: "antigravity",
+			windows: [
+				...pool("Gemini", 10, 2, 1, true),
+				...pool("Claude/GPT", 0, 95, 2, false),
+			],
+		};
+		const build = (data: AccountData) =>
+			buildSnapshot({
+				config: {
+					providers: ["antigravity"],
+					refreshMinutes: 5,
+					settings: {},
+					warnings: [],
+				},
+				state: {
+					version: 1,
+					providers: {
+						antigravity: { fetchedAt: NOW, data: { accounts: [data] } },
+					},
+				},
+				availability: () => ({ ready: true }),
+				now: NOW,
+				timeZone: "UTC",
+			}).providers[0];
+		const view = build(account);
+		expect(view?.accounts.map(({ id, compact }) => [id, compact])).toEqual([
+			[
+				"antigravity-gemini",
+				{
+					kind: "fraction",
+					top: "10% (1h)",
+					topLevel: "ok",
+					bottom: "2% (10h)",
+					bottomLevel: "ok",
+					suffix: "",
+				},
+			],
+			[
+				"antigravity-claude-gpt",
+				{
+					kind: "fraction",
+					top: "0% (2h)",
+					topLevel: "ok",
+					bottom: "95% (20h)",
+					bottomLevel: "error",
+					suffix: "",
+				},
+			],
+		]);
+		expect(view?.accounts.map((entry) => entry.continuesAccount)).toEqual([
+			undefined,
+			true,
+		]);
+		expect(view?.accounts[0]?.popup).toEqual(view?.accounts[1]?.popup ?? []);
+		// The statusline and quota gate still follow the pool nearest its limit.
+		expect(view?.brief).toBe("0% 95%");
+		expect(view?.usedPercent).toBe(95);
+		// Signing in is per account, so it shows one lock rather than one per pool.
+		expect(build({ ...account, signIn: true })?.accounts).toHaveLength(1);
+	});
+
 	test("disabled accounts render dimmed, annotate their popover, and never count as headroom", () => {
 		const snapshot = buildSnapshot({
 			config: {

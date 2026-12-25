@@ -26,6 +26,11 @@ export type UsageWindow = {
 	resetAt?: number;
 	/** Model-scoped windows appear in the popover only, never in compact text. */
 	scoped?: boolean;
+	/**
+	 * Separate quota pool this window belongs to, when the account has several;
+	 * each pool gets its own bar entry, scoped or not.
+	 */
+	pool?: string;
 	/** Show time until reset beside the number (long billing periods and budgets). */
 	countdown?: boolean;
 };

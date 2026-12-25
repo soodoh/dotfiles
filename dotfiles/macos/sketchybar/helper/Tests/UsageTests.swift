@@ -536,6 +536,38 @@ final class UsageTests {
     try require(fake.items["ai_usage.antigravity"] != nil)
   }
 
+  func testQuotaPoolsAreSetApartFromAccounts() throws {
+    let fake = FakeBar()
+    try fake.ready()
+    func entry(_ id: String, continues: Bool = false) -> [String: Any] {
+      var entry: [String: Any] = [
+        "id": id, "popup": [],
+        "compact": [
+          "kind": "fraction", "top": "12% (2h)", "topLevel": "ok", "bottom": "3% (1d3h)",
+          "bottomLevel": "ok", "suffix": "",
+        ],
+      ]
+      if continues { entry["continuesAccount"] = true }
+      return entry
+    }
+    var fixture = providerFixture("antigravity")
+    fixture["accounts"] = [entry("a-gemini"), entry("a-claude", continues: true), entry("b")]
+    try fake.controller().render(snapshot([fixture]), now: testNow)
+    for prefix in ["", "notch."] {
+      let item = { (id: String) in fake.items["\(prefix)ai_usage.antigravity__\(id)"] }
+      // Only a different account gets the account separator.
+      try requireEqual(item("a-claude")?["icon.drawing"], "off")
+      try requireEqual(item("b")?["icon"], Usage.accountSeparator)
+      try requireEqual(item("b")?["icon.drawing"], "on")
+      let gap = try unwrap(Int(item("a-claude")?["padding_left"] ?? ""))
+      try requireGreater(gap, 0)
+      // Left-anchored numbers must start after the gap, not inside it.
+      if !prefix.isEmpty {
+        try requireEqual(item("a-claude.top")?["label.padding_left"], String(gap))
+      }
+    }
+  }
+
   func testCliSnapshotContract() throws {
     let repoRoot = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -643,6 +675,7 @@ final class UsageTests {
     ("popover actions arm and launch", testActionsArmResetsAndLaunchDetached),
     ("notch keeps stacking across shrink and scroll", testNotchKeepsStackingAcrossShrinkAndScroll),
     ("multi-account stacking and isolated popups", testMultiAccountItemsStackIndependentlyWithIsolatedPopups),
+    ("quota pools set apart from accounts", testQuotaPoolsAreSetApartFromAccounts),
     ("TS -> Swift snapshot contract", testCliSnapshotContract),
   ]
 }

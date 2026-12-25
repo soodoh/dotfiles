@@ -118,7 +118,7 @@ extension BarController {
         let separator = entry.separator
         let pad = separator.iconPadding
         let trailing = index == entries.count - 1 ? BarStyle.gutter : 0
-        let itemPaddingLeft = notch && index == 0 ? BarStyle.notchInset : 0
+        let itemPaddingLeft = notch && index == 0 ? BarStyle.notchInset : entry.gap
         wanted.insert(name)
         if !state.items.contains(name) {
           c.command("--clone", name, anchor)
@@ -378,8 +378,10 @@ func fitNotchUsage(
     cap > 0 && cap < lengths[index] ? cap : 0
   }
   func totalWidth(size: Int, caps: [Int]) -> Int {
-    groups.enumerated().reduce(0) { sum, pair in
+    groups.enumerated().reduce(0) { total, pair in
       let (index, group) = pair
+      // `available` already excludes the first item's inset.
+      let sum = total + (index == 0 ? 0 : group.item.geometry?.paddingLeft ?? 0)
       let cap = effectiveCap(caps[index], index: index)
       let (icon, padding) = separatorPart(group)
       if group.isProviderIcon {

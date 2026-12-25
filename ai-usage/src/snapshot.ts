@@ -48,10 +48,18 @@ export type Row = {
 	action?: RowAction;
 };
 
-/** One bar entry and popover for a single upstream account. */
+/**
+ * One bar entry and popover for a single upstream account, or for one quota
+ * pool of an account that has several (they share the account's popover).
+ */
 export type AccountView = {
-	/** Stable identifier within the provider (CLIProxyAPI auth index or "key"). */
+	/**
+	 * Stable identifier within the provider (CLIProxyAPI auth index or "key"),
+	 * suffixed with the pool when the account has several.
+	 */
 	id: string;
+	/** Another quota pool of the previous entry's account, not a new account. */
+	continuesAccount?: true;
 	compact: Compact;
 	popup: Row[];
 };
@@ -226,6 +234,31 @@ export function compactFor(
 		};
 	}
 	return { kind: "text", text: `?${staleMark}`, level: "dim" };
+}
+
+/** An account split into its quota pools, or whole when it has at most one. */
+function accountPools(
+	account: AccountData,
+): { id: string; data: AccountData }[] {
+	const names = new Set(account.windows.flatMap((window) => window.pool ?? []));
+	if (account.signIn || names.size < 2)
+		return [{ id: account.id, data: account }];
+	return [...names].map((name) => {
+		const slug = name
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.slice(0, 24);
+		return {
+			// Renderers accept ids of at most 64 characters.
+			id: `${account.id.slice(0, 63 - slug.length)}-${slug}`,
+			data: {
+				...account,
+				windows: account.windows
+					.filter((window) => window.pool === name)
+					.map((window) => ({ ...window, scoped: false })),
+			},
+		};
+	});
 }
 
 export type BriefPart = { text: string; dim?: boolean };
@@ -911,23 +944,27 @@ export function buildSnapshot(options: {
 		const briefParts = providerBriefParts(accounts, auth, f, stale);
 		const accountViews: AccountView[] =
 			availability.ready && !state?.auth && accounts?.length
-				? accounts.map((account) => {
+				? accounts.flatMap((account) => {
 						const observedAt = account.observedAt ?? state?.fetchedAt;
 						const accountStale =
 							observedAt !== undefined && options.now - observedAt > staleAfter;
-						return {
-							id: account.id,
-							compact: account.signIn
-								? { kind: "text", text: LOCK, level: "dim" }
-								: compactFor(
-										account,
-										"ok",
-										accountStale || account.warning !== undefined,
-										f,
-										account.disabled,
-									),
-							popup: accountPopupFor(id, account, state, accountStale, f),
-						};
+						const popup = accountPopupFor(id, account, state, accountStale, f);
+						return accountPools(account).map(
+							(pool, index): AccountView => ({
+								id: pool.id,
+								...(index > 0 ? { continuesAccount: true as const } : {}),
+								compact: account.signIn
+									? { kind: "text", text: LOCK, level: "dim" }
+									: compactFor(
+											pool.data,
+											"ok",
+											accountStale || account.warning !== undefined,
+											f,
+											account.disabled,
+										),
+								popup,
+							}),
+						);
 					})
 				: [];
 		return {
@@ -941,7 +978,7 @@ export function buildSnapshot(options: {
 			compact:
 				accountViews[0]?.compact ?? compactFor(undefined, auth, stale, f),
 			popup:
-				accountViews.length === 1 && accountViews[0]
+				accounts?.length === 1 && accountViews[0]
 					? accountViews[0].popup
 					: popupFor(id, state, availability, stale, f),
 			accounts: accountViews,

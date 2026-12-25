@@ -150,9 +150,10 @@ const KIND_ORDER: Record<WindowKind, number> = {
 
 /**
  * Quota groups from `agy usage --json` (or a bare `{ groups }` payload).
- * Each group is a separate pool (for example, Gemini vs Claude/GPT). The pool
- * nearest its limit is primary, since it will stop requests first; the others
- * appear in the popover.
+ * Each group is a separate pool (for example, Gemini vs Claude/GPT) with its
+ * own bar entry, Gemini first. The pool nearest its limit is primary (unscoped)
+ * for the single-number statusline and quota gate, since it will stop requests
+ * first.
  */
 export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 	const data =
@@ -202,15 +203,20 @@ export function parseAntigravityQuota(body: unknown): UsageWindow[] {
 		windows.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
 		return windows.length ? [{ name, windows }] : [];
 	});
-	const tightest = (windows: UsageWindow[]) =>
-		Math.max(...windows.map((window) => window.usedPercent));
-	pools.sort((a, b) => tightest(b.windows) - tightest(a.windows));
+	const isGemini = (name: string | undefined) => /gemini/i.test(name ?? "");
+	pools.sort((a, b) => Number(isGemini(b.name)) - Number(isGemini(a.name)));
+	const tightest = pools.map(({ windows }) =>
+		Math.max(...windows.map((window) => window.usedPercent)),
+	);
+	const primary = tightest.indexOf(Math.max(...tightest));
 	return pools.flatMap(({ name, windows }, index) => {
-		const prefix = pools.length > 1 && name ? shortGroupName(name) : undefined;
+		const several = pools.length > 1;
+		const prefix = several && name ? shortGroupName(name) : undefined;
 		return windows.map((window) => ({
 			...window,
 			label: prefix ? `${prefix} ${window.label}` : window.label,
-			...(index > 0 ? { scoped: true } : {}),
+			...(several ? { pool: prefix ?? `Pool ${index + 1}` } : {}),
+			...(index !== primary ? { scoped: true } : {}),
 		}));
 	});
 }
