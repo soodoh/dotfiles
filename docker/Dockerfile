@@ -59,6 +59,7 @@ ENV LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
     SHELL=/usr/bin/fish \
     TURBO_UI=false \
+    PLAYWRIGHT_SKIP_BROWSER_GC=1 \
     MISE_DATA_DIR=/home/dev/.local/share/mise \
     MISE_CONFIG_DIR=/home/dev/.config/mise \
     MISE_CACHE_DIR=/home/dev/.cache/mise \
