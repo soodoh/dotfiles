@@ -213,7 +213,7 @@ ${DEPENDENCY_SOURCE_NOTE}
 ### Duplicate check (required before \`ready-for-agent\`)
 Compare this issue's title and acceptance criteria against the open tickets and open PRs below (open the bodies with \`gh issue view\` / \`gh pr view\` when titles are not enough). If any of them describes the same behaviour or slice, list its number in \`likelyDuplicateOf\` (otherwise return \`[]\`) and name it in \`summary\` with the reason. The workflow will then apply \`needs-info\` instead of releasing this ticket, so do not also pick \`ready-for-agent\`.
 
-Open tickets with the same parent spec${overlap.parentSpec === null ? " (this issue has no parent spec)" : ` (#${overlap.parentSpec})`}:
+Open tickets${overlap.parentSpec === null ? " (this issue has no parent spec)" : ` with the same parent spec (#${overlap.parentSpec})`}:
 ${formatTicketList(overlap.siblings)}
 
 Open PRs:
@@ -419,7 +419,7 @@ Return a corrected \`prTitle\` that passes \`${PR_TITLE_LINT_COMMAND}\` in your 
 export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
 const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 /** Separate from the owner-comment budget, so neither crowds out the other. */
-const MAX_HANDOFF_COMMENTS_CHARS = 12_000;
+const MAX_HANDOFF_COMMENTS_CHARS = 40_000;
 /** An issue the PR only refers to is background, and it can be a spec of 100,000 characters. */
 export const MAX_REFERENCED_ISSUE_CHARS = 10_000;
 /** T3 refuses to start a thread whose first message is over 120,000 characters; this leaves it a margin. */
@@ -956,9 +956,13 @@ function buildReviewHistorySection(
   const ledger = history?.ledger;
   if (!history || !ledger || ledger.reviews === 0) return "";
   const prev = ledger.reviewedSha.slice(0, 12);
+  const noMergeDiff = `git diff ${prev} HEAD`;
+  const mergeDiff = `git log -p --first-parent --sparse --remerge-diff --format= ${prev}..HEAD`;
+  const noMergeStat = `git diff --stat=200 ${prev} HEAD`;
+  const mergeStat = `git log --first-parent --sparse --remerge-diff --stat=200 --format= ${prev}..HEAD`;
   const generatedNote = mayHaveDiffScript
     ? `
-- When the diff helper (see Sub-agent Review Inputs) prints \`EXCLUDED\`, keep those generated paths out of the interdiff too: add one \`':(exclude)<path>'\` per printed path to every command that writes \`interdiff.diff\`, both \`git diff … -- . ':(exclude)<path>'\` and \`git show --remerge-diff --format= <merge-sha> -- . ':(exclude)<path>'\`. Then list the excluded files that changed with \`git diff --stat=200 ${prev} HEAD -- '<path>'\` (for merge-only rounds, \`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'\`) in \`REVIEW_DIR/interdiff-excluded.txt\` for the sub-agents, so a hand-edited or unexpected snapshot is still noticed; the \`git diff\` form also lists generated files that only merged-in \`${base}\` changes touched. An empty filtered diff means a clean merge only when that list is empty too.`
+- When the diff helper (see Sub-agent Review Inputs) prints \`EXCLUDED\`, keep those generated paths out of the interdiff too: add one \`':(exclude)<path>'\` per printed path to whichever command writes \`interdiff.diff\`, either \`${noMergeDiff} -- . ':(exclude)<path>'\` (no merges) or \`${mergeDiff} -- . ':(exclude)<path>'\` (merges present). Then list the excluded files that changed in \`REVIEW_DIR/interdiff-excluded.txt\` for the sub-agents with \`${noMergeStat} -- '<path>'\` (no merges) or \`${mergeStat} -- '<path>'\` (merges present), so a hand-edited or unexpected snapshot is still noticed. An empty filtered diff means no PR-side file changes only when that list is empty too.`
     : "";
   return `
 
@@ -968,7 +972,7 @@ ${formatLedger(ledger)}
 
 - Verify each open blocking finding against the current head. Report it again with the same \`id\` only while it still applies; leave it out once it is fixed. A fixer's claim is evidence to check, not a fact: when you re-assert a finding the fixer disputed, answer its evidence in \`scenario\`.
 - Report every open advisory finding that still applies again with the same \`id\`, however many there are; leave one out only when it no longer applies.
-- Focus on the interdiff since \`${prev}\` (the fix commits) and the direct callers of code it changed. The interdiff is the change between the PR's diff at \`${prev}\` (\`git diff $(git merge-base origin/${base} ${prev}) ${prev}\`) and its diff now (\`git diff origin/${base}...HEAD\`); \`git diff ${prev} HEAD\` also works when you ignore hunks from merged-in \`${base}\` changes. Write it to \`REVIEW_DIR/interdiff.diff\` for the sub-agents. If every commit on the PR's own first-parent chain \`${prev}..HEAD\` is a merge of \`origin/${base}\` (check with \`git log --first-parent --no-merges ${prev}..HEAD\` returning nothing; without \`--first-parent\` the merged-in base commits are listed), write \`git show --remerge-diff --format= <merge-sha>\` for each SHA from \`git rev-list --first-parent --merges ${prev}..HEAD\` to \`REVIEW_DIR/interdiff.diff\` instead. It shows the conflict resolutions and any manual edits made in the merge; an empty diff means a clean merge. Focus the review on those hunks, and still check direct callers of base-changed code the PR uses. If \`${prev}\` is missing, run \`git fetch origin ${prev}\`; if it is still unavailable, review the full diff.${generatedNote}
+- Focus on the interdiff since \`${prev}\` (the PR's own changes since the last review) and the direct callers of code it changed. Check whether \`${prev}..HEAD\` contains any first-parent merge with \`git rev-list --first-parent --merges ${prev}..HEAD\` (without \`--first-parent\`, merged-in \`${base}\` merge commits are listed). If it returns nothing (no merges since \`${prev}\`), write \`${noMergeDiff}\` to \`REVIEW_DIR/interdiff.diff\`. If it returns one or more SHAs (merge-only or merge plus fix commits), write \`${mergeDiff}\` to \`REVIEW_DIR/interdiff.diff\` instead. That excludes unrelated \`origin/${base}\` changes and shows only conflict resolutions, manual merge edits, and the PR's own fix commits (newest-first per-commit hunks rather than a netted diff; omit \`--reverse\`, which hits a Git < 2.48 \`--remerge-diff\` bug); an empty diff means no PR-side file changes (such as a clean merge). Focus the review on those hunks, and still check direct callers of base-changed code the PR uses. If \`${prev}\` is missing, run \`git fetch origin ${prev}\`; if it is still unavailable, review the full diff.${generatedNote}
 - Code an earlier review already saw and this round left untouched gets a new finding only when it meets the blocking bar above; anything else about it is advisory.
 - Give new findings ids \`R${history.reviewNumber}-1\`, \`R${history.reviewNumber}-2\`, and so on.`;
 }

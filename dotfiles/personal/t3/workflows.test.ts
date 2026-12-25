@@ -82,6 +82,7 @@ import {
   buildTriageBrief,
   formatLinkedIssueContext,
   formatOwnerPrComments,
+  implementTicketContentKey,
   MAX_LINKED_COMMENTS,
   MAX_LINKED_ISSUE_COMMENTS_CHARS,
   skillPath,
@@ -2305,6 +2306,69 @@ process.exit(2);
     assert.doesNotMatch(noBaseScript, runsHeadScript);
   });
 
+  it("wires openfit reviewRubricPaths into elevated-path matching and review briefs", () => {
+    const openfit = getRepoPolicy("openfit")!;
+    assert.deepEqual(openfit.reviewRubricPaths, [
+      "docs/agents/",
+      ".agents/skills/domain-modeling/",
+      "apps/openfit/docs/vitest-browser-mode.md",
+      "apps/openfit/docs/visual-testing.md",
+      "apps/openfit/docs/production-e2e.md",
+    ]);
+    const rubricFiles = [
+      "docs/agents/domain.md",
+      ".agents/skills/domain-modeling/SKILL.md",
+      "apps/openfit/docs/vitest-browser-mode.md",
+      "apps/openfit/docs/visual-testing.md",
+      "apps/openfit/docs/production-e2e.md",
+    ];
+    const ordinaryDocs = [
+      "docs/self-hosting.md",
+      "apps/openfit/docs/tempo-dashboard.md",
+    ];
+    assert.deepEqual(
+      findElevatedPaths([...rubricFiles, ...ordinaryDocs], openfit),
+      rubricFiles,
+    );
+
+    const pr = {
+      number: 360,
+      title: "docs: update domain guidance",
+      body: "",
+      url: "https://github.com/soodoh/openfit/pull/360",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/360",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const dir = "/wt/review-pr-360-abc-r1-base-rubric";
+    const brief = buildReviewBrief(openfit, pr, ordinaryDocs, "", false, pr.headRefOid, {
+      baseRubric: { dir, files: [...rubricFiles, ...ordinaryDocs] },
+    });
+    const rubricSection = brief.slice(
+      brief.indexOf("### Review Rubric"),
+      brief.indexOf("### Sub-agent Review Inputs"),
+    );
+    for (const file of rubricFiles) {
+      assert.ok(rubricSection.includes(`${dir}/${file}`), file);
+    }
+    for (const doc of ordinaryDocs) {
+      assert.ok(!rubricSection.includes(`${dir}/${doc}`), doc);
+    }
+
+    // Without materialized copies, the reviewer is still pointed at the base rubric paths.
+    const fallback = buildReviewBrief(openfit, pr, [], "", false);
+    for (const entry of openfit.reviewRubricPaths!) {
+      assert.ok(fallback.includes(`\`${entry}\``), entry);
+    }
+  });
+
   it("wires openstudy reviewRubricPaths into elevated-path matching and review briefs", () => {
     const openstudy = getRepoPolicy("openstudy")!;
     assert.deepEqual(openstudy.reviewRubricPaths, [
@@ -4287,8 +4351,18 @@ describe("t3 workflows duplicate-ticket guards", () => {
       openPrs: [{ number: 435, title: "feat: slice 1" }],
       parentSpec: 419,
     });
+    assert.match(triageBrief, /\nOpen tickets with the same parent spec \(#419\):\n/);
     assert.match(triageBrief, /- #421: Slice 1/);
     assert.match(triageBrief, /- #435: feat: slice 1/);
+
+    const standaloneBrief = buildTriageBrief(policy, { ...issue(427, "Standalone dup", "x"), comments: [] }, true, {
+      siblings: [{ number: 422, title: "Existing standalone" }],
+      openPrs: [],
+      parentSpec: null,
+    });
+    assert.match(standaloneBrief, /\nOpen tickets \(this issue has no parent spec\):\n/);
+    assert.doesNotMatch(standaloneBrief, /Open tickets with the same parent spec/);
+    assert.match(standaloneBrief, /- #422: Existing standalone/);
   });
 });
 
@@ -11829,19 +11903,240 @@ describe("t3 workflows PR review convergence and budgets", () => {
       return brief.slice(brief.indexOf("### Review History"), brief.indexOf("### Review Rubric"));
     };
     const dir = "/wt/base-rubric";
+    const withScript = history({ dir, files: ["scripts/review-diff.sh"] });
+    const unknownScript = history();
+    const noScript = history({ dir, files: [] });
     // Without materialized copies the script's presence is only known at review time.
-    for (const section of [history({ dir, files: ["scripts/review-diff.sh"] }), history()]) {
+    for (const section of [withScript, unknownScript, noScript]) {
+      assert.match(section, /`git rev-list --first-parent --merges a{12}\.\.HEAD`/);
+      assert.match(section, /`git diff a{12} HEAD`/);
+      assert.match(section, /`git log -p --first-parent --sparse --remerge-diff --format= a{12}\.\.HEAD`/);
+    }
+    for (const section of [withScript, unknownScript]) {
       assert.match(section, /`EXCLUDED`/);
-      assert.match(section, /`git diff [^`]*-- \. ':\(exclude\)<path>'`/);
-      assert.match(section, /`git show --remerge-diff [^`]*<merge-sha> -- \. ':\(exclude\)<path>'`/);
+      assert.match(section, /`git diff a{12} HEAD -- \. ':\(exclude\)<path>'`/);
+      assert.match(
+        section,
+        /`git log -p --first-parent --sparse --remerge-diff --format= a{12}\.\.HEAD -- \. ':\(exclude\)<path>'`/,
+      );
       assert.match(section, /`git diff --stat=200 a{12} HEAD -- '<path>'`/);
-      assert.match(section, /`git show --remerge-diff --stat=200 --format= <merge-sha> -- '<path>'`/);
-      assert.match(section, /`REVIEW_DIR\/interdiff-excluded\.txt` for the sub-agents/);
+      assert.match(
+        section,
+        /`git log --first-parent --sparse --remerge-diff --stat=200 --format= a{12}\.\.HEAD -- '<path>'`/,
+      );
+      assert.match(section, /`REVIEW_DIR\/interdiff-excluded\.txt`/);
       assert.match(section, /that list is empty/);
     }
-    const noScript = history({ dir, files: [] });
-    assert.match(noScript, /git show --remerge-diff --format= <merge-sha>/);
     assert.doesNotMatch(noScript, /EXCLUDED|:\(exclude\)|interdiff-excluded/);
+  });
+
+  it("isolates PR-only merge and fix changes with --first-parent --sparse --remerge-diff in a real git repo", () => {
+    const prevPlaceholder = "a".repeat(40);
+    const prevShort = prevPlaceholder.slice(0, 12);
+    const pr = {
+      number: 660,
+      title: "feat: totals",
+      body: "",
+      url: "https://github.com/soodoh/openbudget/pull/660",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/issue-1-work",
+      headRefOid: "b".repeat(40),
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-14T00:00:00Z",
+      labels: [],
+    };
+    const brief = buildReviewBrief(getRepoPolicy("openbudget")!, pr, ["src/a.ts"], "", false, pr.headRefOid, {
+      history: { reviewNumber: 2, ledger: review(undefined, [finding("R1-1")], prevPlaceholder) },
+      baseRubric: { dir: "/wt/base-rubric", files: ["scripts/review-diff.sh"] },
+    });
+    const historySection = brief.slice(brief.indexOf("### Review History"), brief.indexOf("### Review Rubric"));
+    const extractGitArgs = (pattern: RegExp, prev: string) => {
+      const match = historySection.match(pattern);
+      assert.ok(match, `missing command matching ${pattern}`);
+      return match[0]
+        .replace(/^`git /, "")
+        .replace(/`$/, "")
+        .replaceAll(prevShort, prev)
+        .replaceAll("<path>", "gen.txt")
+        .split(" ")
+        .map((arg) => arg.replace(/^'(.*)'$/, "$1"));
+    };
+
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "t3-remerge-interdiff-"));
+    const gitConfig = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+    const git = (...args: string[]) => execFileSync("git", [...gitConfig, ...args], { cwd: repo, encoding: "utf8" });
+    const write = (rel: string, content: string) => fs.writeFileSync(path.join(repo, rel), content);
+    const commit = (msg: string, ...files: string[]) => {
+      git("add", ...files);
+      git("commit", "-q", "-m", msg);
+      return git("rev-parse", "--short=12", "HEAD").trim();
+    };
+    const firstParentMerges = (prev: string) =>
+      git(...extractGitArgs(new RegExp(`\`git rev-list[^\`]+${prevShort}\\.\\.HEAD\``), prev)).trim();
+    const remergePatch = (prev: string, excluded = false) =>
+      git(
+        ...extractGitArgs(
+          excluded
+            ? new RegExp(`\`git log -p[^\`]+${prevShort}\\.\\.HEAD -- \\. ':\\(exclude\\)<path>'\``)
+            : new RegExp(`\`git log -p[^\`]+${prevShort}\\.\\.HEAD\``),
+          prev,
+        ),
+      );
+    const remergeExcludedStat = (prev: string) =>
+      git(...extractGitArgs(new RegExp(`\`git log [^\`]+--stat=200[^\`]+${prevShort}\\.\\.HEAD -- '<path>'\``), prev));
+    try {
+      git("init", "-q", "-b", "main");
+      write("base.txt", "base-v1\n");
+      write("shared.txt", "shared-v1\n");
+      write("pr.txt", "pr-v1\n");
+      write("gen.txt", "gen-v1\n");
+      commit("init", "base.txt", "shared.txt", "pr.txt", "gen.txt");
+      const initSha = git("rev-parse", "HEAD").trim();
+
+      // Advance main with a nested merge commit touching unrelated files and gen.txt.
+      git("checkout", "-q", "-b", "other-pr");
+      write("base.txt", "base-from-other-pr\n");
+      write("gen.txt", "gen-from-other-pr\n");
+      commit("other pr", "base.txt", "gen.txt");
+      git("checkout", "-q", "main");
+      git("merge", "-q", "--no-ff", "other-pr", "-m", "merge other pr");
+      const mainMergeSha = git("rev-parse", "HEAD").trim();
+
+      // Start the PR from the initial commit.
+      git("checkout", "-q", "-b", "pr", initSha);
+      write("pr.txt", "pr-v2\n");
+      const prev = commit("pr initial", "pr.txt");
+
+      // No merges since prev: rev-list returns empty even after a fix commit.
+      write("pr.txt", "pr-v2-fix\n");
+      commit("fix before merge", "pr.txt");
+      assert.equal(firstParentMerges(prev), "");
+
+      // fix -> clean merge: Git < 2.48 --reverse --remerge-diff bug would emit add/add conflicts for base files.
+      git("merge", "-q", "--no-ff", "main", "-m", "clean merge after fix");
+      for (const patch of [remergePatch(prev), remergePatch(prev, true)]) {
+        assert.match(patch, /pr-v2-fix/);
+        assert.doesNotMatch(patch, /base-from-other-pr|gen-from-other-pr|remerge CONFLICT \(add\/add\)/);
+      }
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // Clean merge-only round from prev-before-merge: omits base changes completely.
+      git("reset", "-q", "--hard", prev);
+      git("merge", "-q", "--no-ff", "main", "-m", "merge main cleanly");
+      const cleanMergeSha = git("rev-parse", "HEAD").trim();
+      const cleanMerges = firstParentMerges(prev);
+      assert.deepEqual(cleanMerges.split("\n"), [cleanMergeSha]);
+      assert.ok(!cleanMerges.includes(mainMergeSha));
+      assert.equal(remergePatch(prev), "");
+      assert.equal(remergePatch(prev, true), "");
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // Clean merge + fix commit: only the PR fix appears; base.txt and base-only gen.txt are omitted.
+      write("pr.txt", "pr-v3-after-merge\n");
+      commit("fix after clean merge", "pr.txt");
+      for (const patch of [remergePatch(prev), remergePatch(prev, true)]) {
+        assert.match(patch, /pr-v3-after-merge/);
+        assert.doesNotMatch(patch, /base-from-other-pr|gen-from-other-pr/);
+      }
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // Advance main again for multi-merge and conflict sequences.
+      git("checkout", "-q", "main");
+      write("base.txt", "base-v3\n");
+      write("gen.txt", "gen-v3\n");
+      const mainV3 = commit("main v3", "base.txt", "gen.txt");
+
+      // clean merge 1 -> clean merge 2: empty output with no add/add conflict flood.
+      git("checkout", "-q", "pr");
+      git("reset", "-q", "--hard", prev);
+      git("merge", "-q", "--no-ff", mainMergeSha, "-m", "clean merge 1");
+      git("merge", "-q", "--no-ff", mainV3, "-m", "clean merge 2");
+      assert.equal(remergePatch(prev), "");
+      assert.equal(remergePatch(prev, true), "");
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // merge 1 -> fix -> merge 2: only the fix appears.
+      git("reset", "-q", "--hard", prev);
+      git("merge", "-q", "--no-ff", mainMergeSha, "-m", "merge 1");
+      write("pr.txt", "pr-between-merges\n");
+      commit("fix between merges", "pr.txt");
+      git("merge", "-q", "--no-ff", mainV3, "-m", "merge 2");
+      for (const patch of [remergePatch(prev), remergePatch(prev, true)]) {
+        assert.match(patch, /pr-between-merges/);
+        assert.doesNotMatch(patch, /base-from-other-pr|base-v3|gen-from-other-pr|gen-v3|remerge CONFLICT \(add\/add\)/);
+      }
+      assert.equal(remergeExcludedStat(prev), "");
+
+      // Conflicted merge (shared.txt and gen.txt) + follow-up fix commit.
+      git("checkout", "-q", "main");
+      write("shared.txt", "shared-from-main\n");
+      write("gen.txt", "gen-from-main\n");
+      const mainConflict = commit("main conflict changes", "shared.txt", "gen.txt");
+
+      git("checkout", "-q", "pr");
+      git("reset", "-q", "--hard", prev);
+      write("shared.txt", "shared-from-pr\n");
+      write("gen.txt", "gen-from-pr\n");
+      const prevConflict = commit("pr conflict side", "shared.txt", "gen.txt");
+
+      const mergeResult = spawnSync("git", [...gitConfig, "merge", "--no-ff", mainConflict], {
+        cwd: repo,
+        encoding: "utf8",
+      });
+      assert.equal(mergeResult.status, 1);
+      write("shared.txt", "shared-resolved\n");
+      write("gen.txt", "gen-resolved\n");
+      git("add", "shared.txt", "gen.txt");
+      git("commit", "-q", "--no-edit");
+
+      write("pr.txt", "pr-v4-after-conflict\n");
+      commit("fix after conflict", "pr.txt");
+
+      const unfiltered = remergePatch(prevConflict);
+      assert.match(unfiltered, /shared-resolved/);
+      assert.match(unfiltered, /gen-resolved/);
+      assert.match(unfiltered, /pr-v4-after-conflict/);
+      assert.doesNotMatch(unfiltered, /base-from-other-pr|base-v3/);
+
+      const filtered = remergePatch(prevConflict, true);
+      assert.match(filtered, /shared-resolved/);
+      assert.match(filtered, /pr-v4-after-conflict/);
+      assert.doesNotMatch(filtered, /base-from-other-pr|base-v3|gen-resolved|gen-from-main/);
+
+      const excludedStat = remergeExcludedStat(prevConflict);
+      assert.match(excludedStat, /gen\.txt/);
+      assert.doesNotMatch(excludedStat, /base\.txt|shared\.txt|pr\.txt/);
+
+      // --ours conflict resolution on a merge that only touches shared.txt and gen.txt:
+      // TREESAME to first parent on both pathspecs, so omitting --sparse would prune it.
+      git("checkout", "-q", "-B", "pr-ours", mainV3);
+      write("shared.txt", "shared-from-ours-pr\n");
+      write("gen.txt", "gen-from-ours-pr\n");
+      const prevOurs = commit("pr ours conflict side", "shared.txt", "gen.txt");
+      const oursMerge = spawnSync("git", [...gitConfig, "merge", "--no-ff", mainConflict], {
+        cwd: repo,
+        encoding: "utf8",
+      });
+      assert.equal(oursMerge.status, 1);
+      git("checkout", "--ours", "shared.txt", "gen.txt");
+      git("add", "shared.txt", "gen.txt");
+      git("commit", "-q", "--no-edit");
+
+      const oursExcluded = remergePatch(prevOurs, true);
+      assert.match(oursExcluded, /shared\.txt/);
+      assert.match(oursExcluded, /remerge CONFLICT/);
+      assert.doesNotMatch(oursExcluded, /gen-from-main|base-v3/);
+
+      const oursStat = remergeExcludedStat(prevOurs);
+      assert.match(oursStat, /gen\.txt/);
+      assert.doesNotMatch(oursStat, /base\.txt|shared\.txt|pr\.txt/);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   const prFixture = (number: number, headRefOid: string): FakeGhPrState => ({
@@ -15480,6 +15775,74 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.match(background, /Early note\.[\s\S]*Late note\./);
       assert.doesNotMatch(context, /Forged note/);
     });
+
+    it("keeps ~34k characters of handoff comments intact in buildImplementBrief while enforcing referenced and brief limits", () => {
+      const openbudget = getRepoPolicy("openbudget")!;
+      const makeHandoff = (index: number, noteBody: string) => ({
+        id: `h${index}`,
+        author: "soodoh",
+        body: `### Handoff from PR #${600 + index}\n\n- **review:** ${noteBody}`,
+        createdAt: `2026-12-20T${String(index).padStart(2, "0")}:00:00Z`,
+        url: `https://github.com/${repo}/issues/177#h${index}`,
+      });
+      // 11 handoff comments totaling ~34k rendered characters (above the old 12k cap, below 40k).
+      const handoffs = Array.from({ length: 11 }, (_, idx) =>
+        makeHandoff(idx, `Handoff ${idx} start. ${"x".repeat(3_000)} Handoff ${idx} end.`),
+      );
+      const issue = {
+        ...ticket(177),
+        comments: [
+          ...handoffs,
+          {
+            id: "brief",
+            author: "soodoh",
+            body: "## Agent Brief\n\nImplement the downstream milestone.",
+            createdAt: "2026-12-21T00:00:00Z",
+            url: `https://github.com/${repo}/issues/177#brief`,
+          },
+        ],
+      };
+
+      const linkedContext = formatLinkedIssueContext(openbudget, issue);
+      const totalHandoffChars = handoffs.reduce((sum, c) => sum + c.body.length, 0);
+      assert.ok(totalHandoffChars >= 31_000 && totalHandoffChars <= 35_000, `got ${totalHandoffChars}`);
+
+      const brief = buildImplementBrief(openbudget, issue, { linkedIssueContext: linkedContext });
+      assert.doesNotMatch(brief, /Earlier issue comments omitted/);
+      for (let idx = 0; idx < handoffs.length; idx++) {
+        assert.match(brief, new RegExp(`Handoff ${idx} start\\.`));
+        assert.match(brief, new RegExp(`Handoff ${idx} end\\.`));
+      }
+
+      // Editing the oldest handoff comment inside the retained range must change implementTicketContentKey.
+      const baseKey = implementTicketContentKey(openbudget, issue, "");
+      const editedIssue = {
+        ...issue,
+        comments: issue.comments.map((c, idx) =>
+          idx === 0 ? makeHandoff(0, `Handoff 0 start. ${"y".repeat(3_000)} Handoff 0 end.`) : c,
+        ),
+      };
+      assert.notEqual(formatLinkedIssueContext(openbudget, editedIssue), linkedContext);
+      assert.notEqual(implementTicketContentKey(openbudget, editedIssue, ""), baseKey);
+
+      // Referenced-only issues remain capped at MAX_REFERENCED_ISSUE_CHARS (10,000).
+      const referenced = formatLinkedIssueContext(openbudget, issue, { referenced: true });
+      assert.ok(referenced.length <= 10_000, `${referenced.length} characters`);
+
+      // Oversized implement briefs remain capped at MAX_BRIEF_CHARS (110,000) via fitIssueContext.
+      const oversizedContext = [
+        linkedContext,
+        formatLinkedIssueContext(openbudget, {
+          ...ticket(178),
+          body: "b".repeat(120_000),
+          comments: [],
+        }),
+      ].join("\n\n");
+      const oversizedBrief = buildImplementBrief(openbudget, issue, { linkedIssueContext: oversizedContext });
+      assert.ok(oversizedBrief.length <= 110_000, `${oversizedBrief.length} characters`);
+      assert.match(oversizedBrief, /cut to fit this brief/);
+      assert.match(oversizedBrief, /Handoff 0 start\./);
+    });
   });
 
   describe("holding tickets whose planned files overlap with work in progress", () => {
@@ -18086,6 +18449,153 @@ describe("t3 workflows issue-path retries and routing", () => {
           startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
           [201],
         );
+      },
+    );
+  });
+
+  it("offers standalone triage's duplicate check only trusted non-self open issues", async () => {
+    const repo = "soodoh/openbudget";
+    const openTicketsSection = (brief: string) =>
+      brief.split("\nOpen tickets (this issue has no parent spec):\n")[1]?.split("\n\nOpen PRs:\n")[0] ?? "";
+    const flaggedByIssue: Record<number, number[]> = {
+      301: [301, 711, 712],
+      302: [713],
+    };
+    const briefs = new Map<number, string>();
+    const issueComments = (readGh: () => FakeGhState, issueNumber: number) =>
+      readGh().comments.filter((c) => c.issueNumber === issueNumber);
+
+    await withFakeWorkflowHarness(
+      ghState([
+        issueIn(repo, 301, ["needs-triage"], { title: "Standalone target 1" }),
+        issueIn(repo, 302, ["needs-triage"], { title: "Standalone target 2" }),
+        issueIn(repo, 711, ["ready-for-agent"], {
+          title: "Stranger standalone issue",
+          author: "outsider",
+        }),
+        issueIn(repo, 712, [], {
+          title: "Post-cutoff retired app issue",
+          author: "app/",
+          createdAt: "2026-12-15T09:00:00Z",
+        }),
+        issueIn(repo, 713, ["ready-for-agent"], {
+          title: "Trusted standalone issue",
+          author: "soodoh",
+        }),
+        issueIn(repo, 714, [], {
+          title: "Pre-cutoff retired app issue",
+          author: "app/",
+          createdAt: "2026-12-01T00:00:00Z",
+        }),
+      ]),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          const title = String(agentOpts.title);
+          const issueNumber = Number(/#(\d+):/.exec(title)?.[1]);
+          briefs.set(issueNumber, String(agentOpts.brief));
+          return {
+            outcome: "done",
+            thread: { threadId: `t-triage-${issueNumber}` },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: flaggedByIssue[issueNumber] ?? [],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Triaged.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, startedRuns, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+
+        // Flagging self or untrusted open issues leaves #301 ready-for-agent and starts implement.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 301 })).outcome, "completed");
+        const offeredFor301 = openTicketsSection(briefs.get(301) ?? "");
+        assert.doesNotMatch(briefs.get(301) ?? "", /Open tickets with the same parent spec/);
+        for (const excluded of ["#301", "#711", "#712"]) {
+          assert.equal(
+            offeredFor301.includes(excluded),
+            false,
+            `expected ${excluded} omitted from standalone Open tickets`,
+          );
+        }
+        assert.match(offeredFor301, /- #302: Standalone target 2/);
+        assert.match(offeredFor301, /- #713: Trusted standalone issue/);
+        assert.match(offeredFor301, /- #714: Pre-cutoff retired app issue/);
+        assert.equal(readGh().issues["301"]!.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["301"]!.labels.includes("needs-info"), false);
+        assert.equal(
+          issueComments(readGh, 301).some((c) => c.body.includes("**Held:**")),
+          false,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [301],
+        );
+
+        // Flagging a trusted open issue holds #302 in needs-info and does not start implement.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 302 })).outcome, "completed");
+        const offeredFor302 = openTicketsSection(briefs.get(302) ?? "");
+        assert.equal(offeredFor302.includes("#302"), false, "expected #302 omitted from its own Open tickets");
+        assert.equal(readGh().issues["302"]!.labels.includes("needs-info"), true);
+        assert.equal(readGh().issues["302"]!.labels.includes("ready-for-agent"), false);
+        assert.match(
+          issueComments(readGh, 302).map((c) => c.body).join("\n"),
+          /\*\*Held:\*\* likely duplicate of #713/,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [301],
+        );
+      },
+    );
+  });
+
+  it("caps standalone triage's offered open issues at 100 newest trusted issues", async () => {
+    const repo = "soodoh/openbudget";
+    const openTicketsSection = (brief: string) =>
+      brief.split("\nOpen tickets (this issue has no parent spec):\n")[1]?.split("\n\nOpen PRs:\n")[0] ?? "";
+    let brief = "";
+    const issues = [
+      issueIn(repo, 201, ["needs-triage"], { title: "Standalone target" }),
+      ...Array.from({ length: 101 }, (_, i) =>
+        issueIn(repo, 100 + i, ["ready-for-agent"], { title: `Open issue ${100 + i}` }),
+      ),
+    ];
+
+    await withFakeWorkflowHarness(
+      ghState(issues, { listNewestFirst: true }),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          brief = String(agentOpts.brief);
+          return {
+            outcome: "done",
+            thread: { threadId: "t-triage-201" },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: [100],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Triaged.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 201 })).outcome, "completed");
+        const offered = openTicketsSection(brief).split("\n");
+        assert.equal(offered.length, 100);
+        assert.equal(offered[0], "- #200: Open issue 200");
+        assert.equal(offered[99], "- #101: Open issue 101");
+        assert.equal(offered.some((line) => line.startsWith("- #100:")), false);
+        assert.equal(readGh().issues["201"]!.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["201"]!.labels.includes("needs-info"), false);
       },
     );
   });
