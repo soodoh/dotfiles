@@ -48,9 +48,9 @@ checksum_source = "mise-versions"
 url = "https://github.com/opentofu/opentofu/releases/download/v1.13.12/tofu_1.13.12_darwin_amd64.tar.gz"
 url_api = "https://api.github.com/repos/opentofu/opentofu/releases/assets/896041362"
 
-[[tools."npm:@oliverames/mcp-server-for-ynab"]]
-version = "6.2.1"
-backend = "npm:@oliverames/mcp-server-for-ynab"
+[[tools."npm:ynab-mcp-server"]]
+version = "0.13.2"
+backend = "npm:ynab-mcp-server"
 
 [[tools."pipx:ansible-core"]]
 version = "2.22.1"
