@@ -3792,8 +3792,18 @@ describe("t3 workflows duplicate-ticket guards", () => {
       openPrs: [{ number: 435, title: "feat: slice 1" }],
       parentSpec: 419,
     });
+    assert.match(triageBrief, /\nOpen tickets with the same parent spec \(#419\):\n/);
     assert.match(triageBrief, /- #421: Slice 1/);
     assert.match(triageBrief, /- #435: feat: slice 1/);
+
+    const standaloneBrief = buildTriageBrief(policy, { ...issue(427, "Standalone dup", "x"), comments: [] }, true, {
+      siblings: [{ number: 422, title: "Existing standalone" }],
+      openPrs: [],
+      parentSpec: null,
+    });
+    assert.match(standaloneBrief, /\nOpen tickets \(this issue has no parent spec\):\n/);
+    assert.doesNotMatch(standaloneBrief, /Open tickets with the same parent spec/);
+    assert.match(standaloneBrief, /- #422: Existing standalone/);
   });
 });
 
@@ -17591,6 +17601,153 @@ describe("t3 workflows issue-path retries and routing", () => {
           startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
           [201],
         );
+      },
+    );
+  });
+
+  it("offers standalone triage's duplicate check only trusted non-self open issues", async () => {
+    const repo = "soodoh/openbudget";
+    const openTicketsSection = (brief: string) =>
+      brief.split("\nOpen tickets (this issue has no parent spec):\n")[1]?.split("\n\nOpen PRs:\n")[0] ?? "";
+    const flaggedByIssue: Record<number, number[]> = {
+      301: [301, 711, 712],
+      302: [713],
+    };
+    const briefs = new Map<number, string>();
+    const issueComments = (readGh: () => FakeGhState, issueNumber: number) =>
+      readGh().comments.filter((c) => c.issueNumber === issueNumber);
+
+    await withFakeWorkflowHarness(
+      ghState([
+        issueIn(repo, 301, ["needs-triage"], { title: "Standalone target 1" }),
+        issueIn(repo, 302, ["needs-triage"], { title: "Standalone target 2" }),
+        issueIn(repo, 711, ["ready-for-agent"], {
+          title: "Stranger standalone issue",
+          author: "outsider",
+        }),
+        issueIn(repo, 712, [], {
+          title: "Post-cutoff retired app issue",
+          author: "app/",
+          createdAt: "2026-12-15T09:00:00Z",
+        }),
+        issueIn(repo, 713, ["ready-for-agent"], {
+          title: "Trusted standalone issue",
+          author: "soodoh",
+        }),
+        issueIn(repo, 714, [], {
+          title: "Pre-cutoff retired app issue",
+          author: "app/",
+          createdAt: "2026-12-01T00:00:00Z",
+        }),
+      ]),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          const title = String(agentOpts.title);
+          const issueNumber = Number(/#(\d+):/.exec(title)?.[1]);
+          briefs.set(issueNumber, String(agentOpts.brief));
+          return {
+            outcome: "done",
+            thread: { threadId: `t-triage-${issueNumber}` },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: flaggedByIssue[issueNumber] ?? [],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Triaged.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, startedRuns, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+
+        // Flagging self or untrusted open issues leaves #301 ready-for-agent and starts implement.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 301 })).outcome, "completed");
+        const offeredFor301 = openTicketsSection(briefs.get(301) ?? "");
+        assert.doesNotMatch(briefs.get(301) ?? "", /Open tickets with the same parent spec/);
+        for (const excluded of ["#301", "#711", "#712"]) {
+          assert.equal(
+            offeredFor301.includes(excluded),
+            false,
+            `expected ${excluded} omitted from standalone Open tickets`,
+          );
+        }
+        assert.match(offeredFor301, /- #302: Standalone target 2/);
+        assert.match(offeredFor301, /- #713: Trusted standalone issue/);
+        assert.match(offeredFor301, /- #714: Pre-cutoff retired app issue/);
+        assert.equal(readGh().issues["301"]!.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["301"]!.labels.includes("needs-info"), false);
+        assert.equal(
+          issueComments(readGh, 301).some((c) => c.body.includes("**Held:**")),
+          false,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [301],
+        );
+
+        // Flagging a trusted open issue holds #302 in needs-info and does not start implement.
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 302 })).outcome, "completed");
+        const offeredFor302 = openTicketsSection(briefs.get(302) ?? "");
+        assert.equal(offeredFor302.includes("#302"), false, "expected #302 omitted from its own Open tickets");
+        assert.equal(readGh().issues["302"]!.labels.includes("needs-info"), true);
+        assert.equal(readGh().issues["302"]!.labels.includes("ready-for-agent"), false);
+        assert.match(
+          issueComments(readGh, 302).map((c) => c.body).join("\n"),
+          /\*\*Held:\*\* likely duplicate of #713/,
+        );
+        assert.deepEqual(
+          startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
+          [301],
+        );
+      },
+    );
+  });
+
+  it("caps standalone triage's offered open issues at 100 newest trusted issues", async () => {
+    const repo = "soodoh/openbudget";
+    const openTicketsSection = (brief: string) =>
+      brief.split("\nOpen tickets (this issue has no parent spec):\n")[1]?.split("\n\nOpen PRs:\n")[0] ?? "";
+    let brief = "";
+    const issues = [
+      issueIn(repo, 201, ["needs-triage"], { title: "Standalone target" }),
+      ...Array.from({ length: 101 }, (_, i) =>
+        issueIn(repo, 100 + i, ["ready-for-agent"], { title: `Open issue ${100 + i}` }),
+      ),
+    ];
+
+    await withFakeWorkflowHarness(
+      ghState(issues, { listNewestFirst: true }),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          brief = String(agentOpts.brief);
+          return {
+            outcome: "done",
+            thread: { threadId: "t-triage-201" },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: [100],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Triaged.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+        assert.equal((await runWorkflow(triage, { repo, issueNumber: 201 })).outcome, "completed");
+        const offered = openTicketsSection(brief).split("\n");
+        assert.equal(offered.length, 100);
+        assert.equal(offered[0], "- #200: Open issue 200");
+        assert.equal(offered[99], "- #101: Open issue 101");
+        assert.equal(offered.some((line) => line.startsWith("- #100:")), false);
+        assert.equal(readGh().issues["201"]!.labels.includes("ready-for-agent"), true);
+        assert.equal(readGh().issues["201"]!.labels.includes("needs-info"), false);
       },
     );
   });

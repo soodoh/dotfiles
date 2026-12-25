@@ -43,6 +43,9 @@ import {
   loadDispatchGates,
 } from "./to-tickets.ts";
 
+/** Maximum trusted open issues offered to standalone triage's duplicate check. */
+const MAX_STANDALONE_OVERLAP_ISSUES = 100;
+
 /** Consecutive failed triage runs before the issue goes to a human, and the first retry delay. */
 export const TRIAGE_FAILURE_RETRY = {
   maxConsecutiveFailures: 3,
@@ -224,21 +227,26 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       let latestIssue = initialIssue;
       let everClaimedWorking = false;
 
-      // Gather open siblings (same parent spec) and open PRs so triage can catch duplicate slices.
+      // Gather open overlap tickets (same parent spec, or trusted open issues when standalone)
+      // and open PRs so triage can catch duplicates.
       const overlap = yield* step(
         "load-overlap-context",
         { returns: OverlapContextSchema },
         Effect.gen(function* () {
           const parentSpec = extractParentSpecNumber(initialIssue.body);
-          const siblings =
+          const openIssues = yield* listOpenIssues(policy.repo, undefined, 200);
+          const siblings = (
             parentSpec === null
-              ? []
-              : findOpenSpecChildren(
-                  yield* listOpenIssues(policy.repo, undefined, 200),
-                  parentSpec,
-                  policy,
-                  initialIssue.number,
-                ).map((i) => ({ number: i.number, title: i.title }));
+              ? openIssues
+                  .filter(
+                    (i) =>
+                      i.state === "OPEN" &&
+                      i.number !== initialIssue.number &&
+                      isTrustedIssueAuthor(i, policy),
+                  )
+                  .slice(0, MAX_STANDALONE_OVERLAP_ISSUES)
+              : findOpenSpecChildren(openIssues, parentSpec, policy, initialIssue.number)
+          ).map((i) => ({ number: i.number, title: i.title }));
           const openPrs = (yield* listOpenPrs(policy.repo, 100))
             .filter((p) => canHoldTickets(p, policy))
             .map((p) => ({
