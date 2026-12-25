@@ -893,7 +893,7 @@ export function registerPrLifecycleWorkflow(
             title: input.title,
             brief: input.brief,
             returns: FixOutcomeSchema,
-            timeout: "45 minutes",
+            timeout: "60 minutes",
             longChecks: true,
             retryInterrupted,
           };
