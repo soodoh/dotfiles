@@ -25,6 +25,8 @@ export interface ProvisionWritableWorktreeInput extends WritableWorktreeSpec {
 export interface StaleBun {
   readonly pinned: string;
   readonly actual: string;
+  /** False when `<miseDataDir>/installs/bun/<pinned>` is absent locally; omitted on legacy journals. */
+  readonly pinnedInstalled?: boolean;
 }
 
 export interface ProvisionedWorktree extends WorktreeBinding {
@@ -116,12 +118,19 @@ function resolveMiseDataDir(env: Record<string, string | undefined>): string {
   );
 }
 
+function isPinnedBunInstalled(
+  env: Record<string, string | undefined>,
+  pinnedBun: string | undefined,
+): boolean {
+  if (!pinnedBun) return false;
+  return fs.existsSync(path.join(resolveMiseDataDir(env), "installs", "bun", pinnedBun));
+}
+
 export function buildBunPathEnv(
   overrides: Record<string, string | undefined> = {},
   pinnedBun?: string,
 ): Record<string, string | undefined> {
   const home = resolveHomeDir(overrides);
-  const miseDataDir = resolveMiseDataDir(overrides);
   const currentPath = overrides.PATH ?? process.env.PATH ?? "";
   const entries = currentPath.split(path.delimiter).filter((entry) => entry.length > 0);
   // A long-running server keeps the versioned install dirs of its start time on PATH; the shims
@@ -143,10 +152,7 @@ export function buildBunPathEnv(
       entries.push(dir);
     }
   }
-  const hasPinnedBun =
-    pinnedBun !== undefined &&
-    pinnedBun.length > 0 &&
-    fs.existsSync(path.join(miseDataDir, "installs", "bun", pinnedBun));
+  const hasPinnedBun = isPinnedBunInstalled(overrides, pinnedBun);
   return {
     ...overrides,
     PATH: [...new Set(entries)].join(path.delimiter),
@@ -160,7 +166,7 @@ export function readPinnedBunVersion(worktreePath: string): string | undefined {
       fs.readFileSync(path.join(worktreePath, "package.json"), "utf8"),
     ) as { readonly packageManager?: unknown };
     return typeof manifest.packageManager === "string"
-      ? /^bun@([^+]+)/.exec(manifest.packageManager)?.[1]
+      ? /^bun@(\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)(?:\+|$)/.exec(manifest.packageManager)?.[1]
       : undefined;
   } catch {
     return undefined;
@@ -180,7 +186,8 @@ async function findStaleBunAsync(
     allowFailure: true,
   });
   const actual = res.stdout.trim();
-  return res.exitCode === 0 && actual !== pinned ? { pinned, actual } : undefined;
+  if (res.exitCode !== 0 || actual === pinned) return undefined;
+  return { pinned, actual, pinnedInstalled: isPinnedBunInstalled(env ?? {}, pinned) };
 }
 
 export async function removeWritableWorktreeAsync(
@@ -415,7 +422,13 @@ export function ProvisionedWorktreeSchema() {
     branch: Schema.String,
     baseCommit: Schema.String,
     bunInstalled: Schema.Boolean,
-    staleBun: Schema.optional(Schema.Struct({ pinned: Schema.String, actual: Schema.String })),
+    staleBun: Schema.optional(
+      Schema.Struct({
+        pinned: Schema.String,
+        actual: Schema.String,
+        pinnedInstalled: Schema.optional(Schema.Boolean),
+      }),
+    ),
   });
 }
 

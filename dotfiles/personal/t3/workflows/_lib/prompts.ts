@@ -93,6 +93,12 @@ A defect is filed as recorded, even after a later commit of this PR fixed all or
 /** Leads an implement or fix brief when its agent would run a Bun the repo does not pin. */
 export function withStaleBunNotice(brief: string, staleBun: StaleBun | undefined): string {
   if (!staleBun) return brief;
+  if (staleBun.pinnedInstalled === false) {
+    return `## Stale Bun on PATH
+\`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, and the repository pins ${staleBun.pinned}, which is not installed under mise locally. Leave \`MISE_BUN_VERSION\` unset and start every shell command that runs a verification check or the PR title lint with \`export PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
+
+${brief}`;
+  }
   return `## Stale Bun on PATH
 \`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Start every shell command that runs a verification check or the PR title lint with \`export MISE_BUN_VERSION=${staleBun.pinned} PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`MISE_BUN_VERSION=… PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
 

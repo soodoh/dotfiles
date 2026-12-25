@@ -167,6 +167,7 @@ import {
   buildBunPathEnv,
   discardFailedWorktreeAsync,
   provisionWritableWorktreeAsync,
+  readPinnedBunVersion,
   removeWritableWorktreeAsync,
 } from "./workflows/_lib/worktree.ts";
 import {
@@ -2973,15 +2974,32 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
-  it("instructs agents with a stale Bun on PATH to export MISE_BUN_VERSION alongside the shims-first PATH", () => {
+  it("instructs agents with a stale Bun on PATH to export MISE_BUN_VERSION only when the pinned Bun is installed", () => {
     assert.equal(withStaleBunNotice("base brief", undefined), "base brief");
-    const notice = withStaleBunNotice("base brief", { pinned: "1.4.5", actual: "1.5.0" });
-    assert.match(
-      notice,
-      /`export MISE_BUN_VERSION=1\.4\.5 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/,
-    );
-    assert.match(notice, /1\.5\.0/);
-    assert.ok(notice.endsWith("\n\nbase brief"));
+
+    for (const staleBun of [
+      { pinned: "1.4.5", actual: "1.5.0", pinnedInstalled: true },
+      { pinned: "1.4.5", actual: "1.5.0" },
+    ]) {
+      const notice = withStaleBunNotice("base brief", staleBun);
+      assert.match(
+        notice,
+        /`export MISE_BUN_VERSION=1\.4\.5 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/,
+      );
+      assert.match(notice, /1\.5\.0/);
+      assert.ok(notice.endsWith("\n\nbase brief"));
+    }
+
+    const uninstalled = withStaleBunNotice("base brief", {
+      pinned: "1.6.0",
+      actual: "1.5.0",
+      pinnedInstalled: false,
+    });
+    assert.match(uninstalled, /1\.6\.0, which is not installed under mise locally/);
+    assert.match(uninstalled, /Leave `MISE_BUN_VERSION` unset/);
+    assert.match(uninstalled, /`export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/);
+    assert.doesNotMatch(uninstalled, /MISE_BUN_VERSION=1\.6\.0/);
+    assert.ok(uninstalled.endsWith("\n\nbase brief"));
   });
 
   function assertSkillReferences(policy: RepoPolicy) {
@@ -5164,6 +5182,21 @@ describe("t3 workflows writable worktree provisioning", () => {
         "1.4.5",
       );
       assert.equal(overridesStale.MISE_BUN_VERSION, "1.4.5");
+
+      const manifestDir = path.join(tmpRoot, "manifest");
+      fs.mkdirSync(manifestDir, { recursive: true });
+      const writeManifest = (packageManager: string) =>
+        fs.writeFileSync(path.join(manifestDir, "package.json"), JSON.stringify({ packageManager }));
+      writeManifest("bun@1.4.5+sha512.abc");
+      assert.equal(readPinnedBunVersion(manifestDir), "1.4.5");
+      writeManifest("bun@1.4.5-canary.1+sha512.abc");
+      assert.equal(readPinnedBunVersion(manifestDir), "1.4.5-canary.1");
+      writeManifest("bun@..");
+      assert.equal(readPinnedBunVersion(manifestDir), undefined);
+      writeManifest("bun@1.4.5;echo");
+      assert.equal(readPinnedBunVersion(manifestDir), undefined);
+      writeManifest("bun@>=1.4.5");
+      assert.equal(readPinnedBunVersion(manifestDir), undefined);
     } finally {
       if (prevMiseDataDir === undefined) {
         delete process.env.MISE_DATA_DIR;
@@ -5212,7 +5245,11 @@ describe("t3 workflows writable worktree provisioning", () => {
         env,
       });
       assert.equal(provisioned.bunInstalled, true);
-      assert.deepEqual(provisioned.staleBun, { pinned: "9.9.9", actual: "1.4.5" });
+      assert.deepEqual(provisioned.staleBun, {
+        pinned: "9.9.9",
+        actual: "1.4.5",
+        pinnedInstalled: false,
+      });
       await removeWritableWorktreeAsync(projectDir, provisioned, env);
 
       const currentBin = path.join(tmpRoot, "current");
@@ -5283,7 +5320,11 @@ describe("t3 workflows writable worktree provisioning", () => {
           env,
         });
         assert.equal(withPinned.bunInstalled, true);
-        assert.deepEqual(withPinned.staleBun, { pinned: "1.4.5", actual: "1.5.0" });
+        assert.deepEqual(withPinned.staleBun, {
+          pinned: "1.4.5",
+          actual: "1.5.0",
+          pinnedInstalled: true,
+        });
         assert.equal(fs.readFileSync(recordFile, "utf8"), "1.4.5");
         await removeWritableWorktreeAsync(projectDir, withPinned, env);
 
@@ -5296,7 +5337,11 @@ describe("t3 workflows writable worktree provisioning", () => {
           env,
         });
         assert.equal(withoutPinned.bunInstalled, true);
-        assert.deepEqual(withoutPinned.staleBun, { pinned: "1.4.5", actual: "1.5.0" });
+        assert.deepEqual(withoutPinned.staleBun, {
+          pinned: "1.4.5",
+          actual: "1.5.0",
+          pinnedInstalled: false,
+        });
         assert.equal(fs.readFileSync(recordFile, "utf8"), "<unset>");
         await removeWritableWorktreeAsync(projectDir, withoutPinned, env);
       });
@@ -6054,8 +6099,9 @@ describe("t3 workflows writable worktree provisioning", () => {
         for (const brief of agentBriefs) {
           assert.match(
             brief,
-            /pins 9\.9\.9\..*`export MISE_BUN_VERSION=9\.9\.9 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/s,
+            /pins 9\.9\.9, which is not installed under mise locally\..*Leave `MISE_BUN_VERSION` unset.*`export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/s,
           );
+          assert.doesNotMatch(brief, /MISE_BUN_VERSION=9\.9\.9/);
           assert.match(brief, /implement$/);
         }
         assert.deepEqual(events, [
