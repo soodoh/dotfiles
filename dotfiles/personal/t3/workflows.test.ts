@@ -4738,36 +4738,31 @@ describe("test-slot.sh", () => {
     const previous = process.env.T3_DOTFILES_PROJECT;
     process.env.T3_DOTFILES_PROJECT = fileURLToPath(new URL("../../..", import.meta.url));
     try {
-      for (const id of ["openfit", "openbudget"]) {
+      const cases = [
+        {
+          id: "openfit",
+          pattern: /`([^`\n]*visual-test\.sh [^`\n]*)`/g,
+          count: 3,
+          label: "components, app and --update",
+          triggers: ["ci"] as const,
+        },
+        {
+          id: "openbudget",
+          pattern: /`([^`\n]*visual-test\.sh [^`\n]*)`/g,
+          count: 3,
+          label: "components, app and --update",
+          triggers: ["ci"] as const,
+        },
+        {
+          id: "openstudy",
+          pattern: /`([^`\n]*bun run test:visual[^`\n]*)`/g,
+          count: 2,
+          label: "compare and --update",
+          triggers: ["ci", "review", "conflict"] as const,
+        },
+      ];
+      for (const { id, pattern, count, label, triggers } of cases) {
         const policy = getRepoPolicy(id)!;
-        const target = {
-          number: 1,
-          title: "feat: change a page",
-          body: "",
-          url: `https://github.com/${policy.repo}/issues/1`,
-          state: "OPEN",
-          author: "soodoh",
-          labels: [],
-          updatedAt: "2026-12-14T00:00:00Z",
-          createdAt: "2026-12-14T00:00:00Z",
-        };
-        const pr = {
-          ...target,
-          isDraft: false,
-          isCrossRepository: false,
-          headRefName: "t3/page",
-          headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
-          baseRefName: "main",
-          mergeable: "MERGEABLE",
-        };
-        for (const brief of [buildImplementBrief(policy, target), buildFixBrief(policy, pr, "ci", "details")]) {
-          const commands = [...brief.matchAll(/`([^`\n]*visual-test\.sh [^`\n]*)`/g)].map((match) => match[1]!);
-          assert.equal(commands.length, 3, "components, app and --update");
-          for (const command of commands) assert.match(command, /^\S+\/test-slot\.sh /);
-        }
-      }
-      {
-        const policy = getRepoPolicy("openstudy")!;
         const target = {
           number: 1,
           title: "feat: change a page",
@@ -4790,13 +4785,11 @@ describe("test-slot.sh", () => {
         };
         const briefs = [
           buildImplementBrief(policy, target),
-          ...(["ci", "review", "conflict"] as const).map((trigger) =>
-            buildFixBrief(policy, pr, trigger, "details"),
-          ),
+          ...triggers.map((trigger) => buildFixBrief(policy, pr, trigger, "details")),
         ];
         for (const brief of briefs) {
-          const commands = [...brief.matchAll(/`([^`\n]*bun run test:visual[^`\n]*)`/g)].map((match) => match[1]!);
-          assert.equal(commands.length, 2, "compare and --update");
+          const commands = [...brief.matchAll(pattern)].map((match) => match[1]!);
+          assert.equal(commands.length, count, label);
           for (const command of commands) assert.match(command, /^\S+\/test-slot\.sh /);
         }
       }
