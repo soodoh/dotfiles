@@ -476,16 +476,31 @@ describe("t3 workflows config & guardrails", () => {
     assert.deepEqual(
       findElevatedPaths(
         [
+          "tooling/config/scripts/visual-test.ts",
+          "tooling/config/src/visual-image.ts",
+          "tooling/config/src/visual-runner.ts",
+          "tooling/config/src/playwright.ts",
           "tooling/config/src/visual-helpers.ts",
           "tooling/config/src/visual-helpers.test.ts",
+          "packages/ui/playwright.visual.config.ts",
+          "apps/e2e/playwright.visual.config.ts",
           "apps/e2e/scripts/start-test-server.ts",
           "packages/ui/playwright/gallery/main.tsx",
+          "packages/ui/tests/active-review.visual.spec.ts-snapshots/home.png",
           "apps/e2e/tests/active-review.visual.spec.ts",
           "apps/e2e/tests/active-review.visual.spec.ts-snapshots/home.png",
         ],
         getRepoPolicy("openstudy")!,
       ),
-      ["tooling/config/src/visual-helpers.ts"],
+      [
+        "tooling/config/scripts/visual-test.ts",
+        "tooling/config/src/visual-image.ts",
+        "tooling/config/src/visual-runner.ts",
+        "tooling/config/src/playwright.ts",
+        "tooling/config/src/visual-helpers.ts",
+        "packages/ui/playwright.visual.config.ts",
+        "apps/e2e/playwright.visual.config.ts",
+      ],
     );
 
     // Everything that steers the reviewer needs a risk assessment in every repo: its skill, the
@@ -1251,6 +1266,7 @@ process.exitCode = reply.exitCode;
   it("wires visual-baseline guidance into implement, fix, and review briefs across repos", () => {
     const openfit = getRepoPolicy("openfit")!;
     const openbudget = getRepoPolicy("openbudget")!;
+    const openstudy = getRepoPolicy("openstudy")!;
     const sampleIssue = {
       number: 144,
       title: "Dashboard Records list",
@@ -1291,6 +1307,17 @@ process.exitCode = reply.exitCode;
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh components`/);
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh app`/);
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
+      // Server-only work must not pay for the container run.
+      assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
+    }
+
+    const openstudyImpl = buildImplementBrief(openstudy, sampleIssue);
+    const openstudyFixes = (["ci", "review", "conflict"] as const).map((trigger) =>
+      buildFixBrief(openstudy, samplePr, trigger, "details"),
+    );
+    for (const brief of [openstudyImpl, ...openstudyFixes]) {
+      assert.match(brief, /bun run test:visual`/);
+      assert.match(brief, /bun run test:visual --update <filter>`/);
       // Server-only work must not pay for the container run.
       assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
     }
@@ -1782,6 +1809,57 @@ process.exitCode = reply.exitCode;
     assert.equal(assessHeadChecks("failing", [fail, pass], false, ["CI gate"]), "settled");
     assert.equal(assessHeadChecks("failing", [fail, pending], false, ["CI gate"]), "pending");
     assert.equal(assessHeadChecks("failing", [fail, cancel], false, ["CI gate"]), "failing");
+  });
+
+  it("waits for policy.gateCheck before head checks count as settled", () => {
+    const titlePass = { name: "PR title", state: "SUCCESS", bucket: "pass" };
+    const gatePending = { name: "CI gate", state: "PENDING", bucket: "pending" };
+    const gatePass = { name: "CI gate", state: "SUCCESS", bucket: "pass" };
+    const gateFail = { name: "CI gate", state: "FAILURE", bucket: "fail" };
+
+    // A fast check like PR title finishing before ci.yml registers must not settle a gated repo.
+    assert.equal(assessHeadChecks("passing", [titlePass], true, [], "CI gate"), "registering");
+    assert.equal(assessHeadChecks("passing", [titlePass], false, [], "CI gate"), "pending");
+    // An override or a passing gate lets the head settle; pending/failing gates still block/route.
+    assert.equal(assessHeadChecks("passing", [titlePass], true, ["CI gate"], "CI gate"), "settled");
+    assert.equal(assessHeadChecks("passing", [titlePass, gatePass], false, [], "CI gate"), "settled");
+    assert.equal(assessHeadChecks("passing", [titlePass, gatePending], true, [], "CI gate"), "pending");
+    assert.equal(assessHeadChecks("passing", [titlePass, gateFail], true, [], "CI gate"), "failing");
+    assert.equal(assessHeadChecks("failing", [titlePass, gateFail], false, ["CI gate"], "CI gate"), "settled");
+    // Keep the empty-check fallback when gh pr checks fails, and leave repos without gateCheck unchanged.
+    assert.equal(assessHeadChecks("passing", [], true, [], "CI gate"), "settled");
+    assert.equal(assessHeadChecks("none", [], false, [], "CI gate"), "settled");
+    assert.equal(assessHeadChecks("passing", [titlePass], true), "settled");
+  });
+
+  it("blocks merging when policy.gateCheck is absent and not overridden", () => {
+    const titlePass = { name: "PR title", state: "SUCCESS", bucket: "pass" };
+    const gatePending = { name: "CI gate", state: "PENDING", bucket: "pending" };
+    const gatePass = { name: "CI gate", state: "SUCCESS", bucket: "pass" };
+    const gateFail = { name: "CI gate", state: "FAILURE", bucket: "fail" };
+    const testPending = { name: "Test", state: "IN_PROGRESS", bucket: "pending" };
+
+    assert.deepEqual(findMergeBlocker([titlePass], [], "CI gate"), {
+      kind: "pending",
+      names: ["CI gate"],
+    });
+    assert.equal(findMergeBlocker([titlePass], ["CI gate"], "CI gate"), null);
+    assert.equal(findMergeBlocker([titlePass, gatePass], [], "CI gate"), null);
+    assert.deepEqual(findMergeBlocker([titlePass, gatePending], [], "CI gate"), {
+      kind: "pending",
+      names: ["CI gate"],
+    });
+    assert.deepEqual(findMergeBlocker([titlePass, gateFail], [], "CI gate"), {
+      kind: "failing",
+      names: ["CI gate"],
+    });
+    assert.equal(findMergeBlocker([titlePass, gateFail], ["CI gate"], "CI gate"), null);
+    assert.deepEqual(findMergeBlocker([titlePass, testPending], [], "CI gate"), {
+      kind: "pending",
+      names: ["Test"],
+    });
+    assert.deepEqual(findMergeBlocker([], [], "CI gate"), { kind: "unreadable", names: [] });
+    assert.equal(findMergeBlocker([titlePass]), null);
   });
 
   it("inlines the latest trusted triage Agent Brief and later operator follow-ups while filtering untrusted, minimized, and workflow-status comments", () => {
@@ -4762,7 +4840,30 @@ describe("test-slot.sh", () => {
     const previous = process.env.T3_DOTFILES_PROJECT;
     process.env.T3_DOTFILES_PROJECT = fileURLToPath(new URL("../../..", import.meta.url));
     try {
-      for (const id of ["openfit", "openbudget"]) {
+      const cases = [
+        {
+          id: "openfit",
+          pattern: /`([^`\n]*visual-test\.sh [^`\n]*)`/g,
+          count: 3,
+          label: "components, app and --update",
+          triggers: ["ci"] as const,
+        },
+        {
+          id: "openbudget",
+          pattern: /`([^`\n]*visual-test\.sh [^`\n]*)`/g,
+          count: 3,
+          label: "components, app and --update",
+          triggers: ["ci"] as const,
+        },
+        {
+          id: "openstudy",
+          pattern: /`([^`\n]*bun run test:visual[^`\n]*)`/g,
+          count: 2,
+          label: "compare and --update",
+          triggers: ["ci", "review", "conflict"] as const,
+        },
+      ];
+      for (const { id, pattern, count, label, triggers } of cases) {
         const policy = getRepoPolicy(id)!;
         const target = {
           number: 1,
@@ -4784,9 +4885,13 @@ describe("test-slot.sh", () => {
           baseRefName: "main",
           mergeable: "MERGEABLE",
         };
-        for (const brief of [buildImplementBrief(policy, target), buildFixBrief(policy, pr, "ci", "details")]) {
-          const commands = [...brief.matchAll(/`([^`\n]*visual-test\.sh [^`\n]*)`/g)].map((match) => match[1]!);
-          assert.equal(commands.length, 3, "components, app and --update");
+        const briefs = [
+          buildImplementBrief(policy, target),
+          ...triggers.map((trigger) => buildFixBrief(policy, pr, trigger, "details")),
+        ];
+        for (const brief of briefs) {
+          const commands = [...brief.matchAll(pattern)].map((match) => match[1]!);
+          assert.equal(commands.length, count, label);
           for (const command of commands) assert.match(command, /^\S+\/test-slot\.sh /);
         }
       }
@@ -11777,6 +11882,72 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(run.stepsLeft, 1);
         assert.deepEqual(run.reruns, []);
         assert.equal(run.agents.length, 1);
+      });
+
+      const passingTitle = {
+        ...job("PR title", 86, "SUCCESS", "pass"),
+        link: "https://github.com/soodoh/openbudget/actions/runs/99/job/86",
+      };
+
+      it("waits for the gate when only PR title has passed", async () => {
+        const run = await drive([passingTitle], [passingTitle, passedGate]);
+        assert.equal(run.stepsLeft, 1);
+        assert.deepEqual(run.reruns, []);
+        assert.equal(run.agents.length, 1);
+        assert.match(run.briefs[0]!, /- CI gate: SUCCESS/);
+      });
+
+      it("refuses to merge at the merge gate when only PR title has passed", async () => {
+        const policy = getRepoPolicy("openbudget")! as { gateCheck?: string };
+        policy.gateCheck = "CI gate";
+        const recordedSleeps: string[] = [];
+        try {
+          await withFakeWorkflowHarness(
+            { ...emptyGh({}), completedRuns: ["99"] },
+            {
+              onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+              onSleep: (name, readGh, writeGh) => {
+                recordedSleeps.push(name);
+                if (name.startsWith("checks-pending-sleep-2-")) {
+                  setChecks(readGh, writeGh, [passingTitle, passedGate]);
+                }
+              },
+              onAgentTry: (name, _agentOpts, readGh, writeGh) => {
+                // Drop CI gate after review passes, simulating a missing gate at the merge call itself.
+                setChecks(readGh, writeGh, [passingTitle]);
+                return {
+                  outcome: "done",
+                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              },
+              onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+            },
+            async ({ readGh, writeGh, runWorkflow }) => {
+              prRepo(readGh, writeGh).publishPrHead();
+              setChecks(readGh, writeGh, [passingTitle, passedGate]);
+              const result = await runWorkflow(
+                registerPrLifecycleWorkflow({}),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+                {
+                  // Let settleChecks("merge-1") see a passing gate so guardedMerge observes the missing gate directly.
+                  journal: new Map<string, unknown>([
+                    ["step:read-settle-checks-merge-1-0", [passingTitle, passedGate]],
+                  ]),
+                },
+              );
+              assert.equal(result.outcome, "completed");
+              assert.equal(readGh().prs!["650"]!.state, "MERGED");
+              assert.ok(
+                recordedSleeps.some((name) => name.startsWith("checks-pending-sleep-2-")),
+                `expected guardedMerge to block on missing CI gate and retry in round 2, sleeps=${JSON.stringify(recordedSleeps)}`,
+              );
+            },
+          );
+        } finally {
+          delete policy.gateCheck;
+        }
       });
 
       for (const [state, bucket] of [

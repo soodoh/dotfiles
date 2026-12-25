@@ -2287,26 +2287,39 @@ export interface MergeBlocker {
 /**
  * Why a head must not be merged on these checks, or null when it may. The workflows' account bypasses
  * repo rulesets, so GitHub does not enforce this. `getHeadChecks` returns [] when its lookup fails,
- * so an empty list blocks too. `overridden` names the failed checks an operator chose to merge over.
+ * so an empty list blocks too. `overridden` names the checks an operator chose to merge over (including
+ * a missing `gateCheck`).
  */
 export function findMergeBlocker(
   checks: ReadonlyArray<ReviewCiCheck>,
   overridden: ReadonlyArray<string> = [],
+  gateCheck?: string,
 ): MergeBlocker | null {
   if (checks.length === 0) return { kind: "unreadable", names: [] };
   const failed = uncoveredFailures(failedCheckNames(checks), overridden);
   if (failed.length > 0) return { kind: "failing", names: failed };
   const pending = checks.filter(isPendingCheck).map((check) => check.name);
-  return pending.length > 0 ? { kind: "pending", names: pending } : null;
+  if (pending.length > 0) return { kind: "pending", names: pending };
+  if (
+    gateCheck &&
+    !overridden.includes(gateCheck) &&
+    !checks.some((check) => check.name === gateCheck)
+  ) {
+    return { kind: "pending", names: [gateCheck] };
+  }
+  return null;
 }
 
 /**
  * Where a PR head's checks stand before review or merge:
  * - `failing`: a check failed or was cancelled (route to the CI fix, even while others still run);
  * - `pending`: a check is still queued or running, so CI results cannot be relied on yet;
- * - `registering`: no check has registered on a new head, and `registrationOpen` says to keep
- *   waiting for them; once that window closes a repo with no CI counts as `settled`;
- * - `settled`: every registered check reached a terminal state.
+ * - `registering`: no check has registered on a new head (or `gateCheck` has not appeared yet on a
+ *   non-empty check list unless overridden), and `registrationOpen` says to keep waiting for it;
+ *   once that window closes a repo with no CI counts as `settled`, while a missing `gateCheck` stays
+ *   `pending`;
+ * - `settled`: every registered check reached a terminal state (and any configured `gateCheck` is
+ *   present or overridden, unless the check lookup returned empty).
  */
 export type HeadChecksAssessment = "failing" | "pending" | "registering" | "settled";
 
@@ -2315,6 +2328,7 @@ export function assessHeadChecks(
   checks: ReadonlyArray<ReviewCiCheck>,
   registrationOpen: boolean,
   overridden: ReadonlyArray<string> = [],
+  gateCheck?: string,
 ): HeadChecksAssessment {
   const failed = failedCheckNames(checks);
   // A failing standing with no failed check listed cannot be covered by an override.
@@ -2323,6 +2337,14 @@ export function assessHeadChecks(
   }
   if (standing === "pending" || checks.some(isPendingCheck)) return "pending";
   if (standing === "none" && checks.length === 0 && registrationOpen) return "registering";
+  if (
+    gateCheck &&
+    checks.length > 0 &&
+    !overridden.includes(gateCheck) &&
+    !checks.some((check) => check.name === gateCheck)
+  ) {
+    return registrationOpen ? "registering" : "pending";
+  }
   return "settled";
 }
 

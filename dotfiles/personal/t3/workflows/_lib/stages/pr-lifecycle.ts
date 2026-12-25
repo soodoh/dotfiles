@@ -1325,11 +1325,12 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               headChecks,
               awaitRegistration && registrationPolls < CHECKS_REGISTRATION_POLLS,
               overridden,
+              policy.gateCheck,
             );
             // Also when the standing reads failing with no failed check: the caller then settles again.
             // A failed check goes to the CI fix instead, whose push starts every check over.
             if (
-              findMergeBlocker(headChecks, overridden)?.kind === "pending" &&
+              findMergeBlocker(headChecks, overridden, policy.gateCheck)?.kind === "pending" &&
               (yield* rerunStuckChecks(`${label}-${poll}`, headChecks))
             ) {
               restartWait();
@@ -2625,7 +2626,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               { ...mergeOptions, returns: Schema.NullOr(MergeBlockerSchema) },
               Effect.gen(function* () {
                 const checks = yield* getHeadChecks(policy, pr.number);
-                let blocker = findMergeBlocker(checks, overridden);
+                let blocker = findMergeBlocker(checks, overridden, policy.gateCheck);
                 if (!blocker && guardBase) {
                   const untested = yield* findUntestedBaseFiles(policy, pr, headSha);
                   if (untested.length > 0) blocker = { kind: "stale_base", names: untested.slice(0, 20) };
