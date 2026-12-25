@@ -131,7 +131,7 @@ import {
   type ProviderRouteId,
 } from "../routing.ts";
 import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
-import { createStartCheck, oldestFirst } from "../start-check.ts";
+import { createStartCheck, mostAwaitedFirst, oldestFirst } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
   findInFlightToTicketsParents,
@@ -474,11 +474,12 @@ function writeRecordedNewIssuesForReview(
  * gives up its merge turn, at most twice per PR, when a job gets no runner. Version 12 re-runs a job,
  * at most twice per head, that GitHub leaves unfinished after it has a conclusion. Version 13 keeps a
  * passing review when the PR only took in its base since, with no conflict outside Cargo.lock and no
- * package there that neither side had. Earlier versions stay registered until their runs finish: T3
+ * package there that neither side had. Version 14 reviews a trusted author's PR while its checks still
+ * run, and waits for them after the review. Earlier versions stay registered until their runs finish: T3
  * replays a run from the top, so a check read its journal never recorded would run live, and could start
  * a fix agent ahead of the owner's recorded answer.
  */
-export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 = 13) {
+export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 = 14) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
   const confirmFailures = version >= 4;
@@ -491,6 +492,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
   const yieldWithoutRunner = version >= 11;
   const mayRerunStuckJobs = version >= 12;
   const carryBaseMerges = version >= 13;
+  const reviewWhileChecksRun = version >= 14;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -1502,6 +1504,11 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
       // The owner's note on a granted CI round, held until a CI fix uses it.
       let ciOperatorNote = "";
 
+      /** What the last `human` review asked the owner. The ledger does not keep it for a later round. */
+      let lastHumanDecision:
+        | { readonly headSha: string; readonly reason?: string; readonly recommendedOption?: string }
+        | undefined;
+
       for (let round = 1; ; round++) {
         if (round > maxTotalLoops) {
           yield* askInsteadOfStopping(
@@ -1630,236 +1637,264 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
         }
 
-        // 1. Wait for GitHub Actions CI (`ci.yml`) to settle BEFORE spending strong-model review quota.
-        let headChecks = yield* settleChecks(`${round}`, true);
-        if (settleGates) {
-          const maxReruns = MAX_STALLED_CHECK_RETRIES + extraReruns;
-          extraReruns = 0;
-          headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks, [], false, maxReruns);
-        }
-        const { standing, assessment: checksAssessment, mismatch } = confirmFailures
-          ? yield* confirmFailedCheck(`${round}`, headChecks)
-          : { ...headChecks, mismatch: undefined };
-        if (standing.state !== "open") {
-          return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
-        }
-
-        // 2. Handle merge conflicts (trusted and same-repo Renovate authors only; never execute untrusted
-        // PR branches). Renovate stops rebasing a branch someone else committed to, so after any agent
-        // fix the workflow owns conflict resolution; it merges the base in and fast-forward pushes.
-        if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
-          let operatorNote = "";
-          if (!canAutoFix || conflictFixesUsed >= maxConflictFixes) {
-            const choice = yield* ask(`escalate-conflict-${round}`, {
-              kind: "escalate",
-              title: canAutoFix
-                ? `PR ${policy.id}#${pr.number} has merge conflicts (${conflictFixesUsed}/${maxConflictFixes} fix rounds used)`
-                : `PR ${policy.id}#${pr.number} has merge conflicts`,
-              choices: buildEscalationChoices("conflict", canAutoFix),
-              links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
-              timeout: "7 days",
-            });
-            if (Option.isNone(choice) || choice.value.choice === "hold") {
-              return yield* stop("merge conflicts handed off to human");
+        /**
+         * 1-3. Waits for the head's checks and deals with a conflict or a failed check. "next-round" means
+         * the round is over: a fix was pushed, or the owner asked for another look.
+         */
+        const passChecks = () =>
+          Effect.gen(function* () {
+            let headChecks = yield* settleChecks(`${round}`, true);
+            if (settleGates) {
+              const maxReruns = MAX_STALLED_CHECK_RETRIES + extraReruns;
+              extraReruns = 0;
+              headChecks = yield* recoverAbandonedChecks(`${round}`, headChecks, [], false, maxReruns);
             }
-            if (choice.value.choice === "grant_round" && canAutoFix) {
-              maxConflictFixes += roundsToGrant(conflictFixesUsed, maxConflictFixes);
-              maxTotalLoops++;
-              operatorNote = choice.value.reason?.trim() ?? "";
-            } else if (choice.value.choice === "retry") {
-              maxTotalLoops++;
-              continue;
-            } else {
-              return yield* stop("merge conflicts handed off to human");
+            const { standing, assessment: checksAssessment, mismatch } = confirmFailures
+              ? yield* confirmFailedCheck(`${round}`, headChecks)
+              : { ...headChecks, mismatch: undefined };
+            if (standing.state !== "open") {
+              return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
             }
-          }
 
-          conflictFixesUsed++;
-          yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
-          // Advisory findings stay open in the ledger until the next review leaves them out, so this
-          // fix returns no dispositions for them.
-          let advisorySection = "";
-          let conflictOwnerComments = "";
-          if (briefConflictFixes) {
-            const saved = yield* loadReviewLedger(`load-review-ledger-conflict-${round}`);
-            advisorySection = formatAdvisorySection(
-              saved?.findings.filter((f) => f.status === "open") ?? [],
-              "Still open from earlier reviews. They are not blocking: fix one only when it is trivial and in scope.",
-            );
-            conflictOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-conflict-${round}`);
-          }
-          const conflictDetails =
-            `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}${advisorySection ? `\n\n${advisorySection}` : ""}`;
-          const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
-          const fixPr = yield* loadFixPr(`conflict-${round}`);
-          const conflictFix = yield* runFixOrAsk(
-            {
-              name: `fix-conflict-${round}`,
-              tier: "standard",
-              seed: `${policy.repo}#${pr.number}:conflict:${round}`,
-              branchSlug: `pr-${pr.number}-conflict-${round}`,
-              title: `Resolve conflicts ${policy.id}#${pr.number}`,
-              brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, {
-                ...(briefConflictFixes
-                  ? { linkedIssueContext, ownerPrComments: conflictOwnerComments, followMergedRules: true }
-                  : {}),
-                recordedNewIssues,
-              }),
-            },
-            `conflict resolution failed on round ${round}`,
-          );
-          if (!conflictFix) continue;
-          activeThread = conflictFix.thread;
-          activeThreadProvider = conflictFix.provider ?? activeThreadProvider;
-          yield* noteFixRunNotes("conflict", round, conflictFixesUsed, conflictFix.value);
-
-          const guard = yield* step(
-            `guard-conflict-${round}`,
-            { returns: PrePublishSchema },
-            checkPrePublishGuards(policy, conflictFix.value.branch),
-          );
-          if (!guard.ok) {
-            yield* askAboutGuard(`conflict-${round}`, guard.reason);
-            continue;
-          }
-
-          yield* step(
-            `push-conflict-${round}`,
-            { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
-            Effect.gen(function* () {
-              const pushed = yield* pushAndCreatePr(policy, {
-                branch: conflictFix.value.branch,
-                title: pr.title,
-                body: pr.body,
-                existingPrNumber: pr.number,
-                targetBranch: pr.headRefName,
-                expectedRemoteSha: pr.headRefOid,
-              });
-              yield* store.entry(activeShaKey, ActivePrShaSchema).set({
-                runId: run.id,
-                headSha: pushed.headSha,
-              });
-              yield* waitForChecksRegistration();
-              return pushed;
-            }),
-          );
-          yield* correctPrDescription(`conflict-${round}`, fixPr, conflictFix.value.prBody);
-          yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value);
-          continue;
-        }
-
-        // 3. Handle failing CI checks.
-        if (mismatch) {
-          const problem = `reads as failing, but ${mismatch}`;
-          const decision = yield* ask(`escalate-ci-unconfirmed-${round}`, {
-            kind: "escalate",
-            title: `CI on ${policy.id}#${pr.number} ${problem}`,
-            choices: buildEscalationChoices("ci", false),
-            links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
-            timeout: "7 days",
-          });
-          if (Option.isSome(decision) && decision.value.choice === "retry") {
-            maxTotalLoops++;
-            continue;
-          }
-          return yield* stop(`CI on PR #${pr.number} ${problem}; handed off to human`);
-        }
-        if (standing.checks === "failing" || checksAssessment === "failing") {
-          const ciDetails = yield* step(
-            `read-failed-checks-${round}`,
-            { returns: Schema.String },
-            getFailedChecksSummary(policy, pr.number),
-          );
-
-          if (!canAutoFix || ciFixesUsed >= maxCiFixes) {
-            const ciDecision = yield* ask(`escalate-ci-${round}`, {
-              kind: "escalate",
-              title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`,
-              choices: buildEscalationChoices("ci", canAutoFix),
-              data: { failedChecks: ciDetails },
-              links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
-              timeout: "7 days",
-            });
-            if (Option.isNone(ciDecision) || ciDecision.value.choice === "hold") {
-              return yield* stop("CI failure escalated to human");
-            }
-            if (ciDecision.value.choice === "grant_round" && canAutoFix) {
-              maxCiFixes += roundsToGrant(ciFixesUsed, maxCiFixes);
-              maxTotalLoops++;
-              ciOperatorNote = ciDecision.value.reason?.trim() ?? "";
-              // The ask can wait days: spend the granted round only if a check still reads failed.
-              if (confirmFailures) {
-                const latest = yield* readHeadChecks(`confirm-failed-checks-granted-${round}`);
-                if (failedCheckNames(latest).length === 0) {
-                  yield* saveFixBudget(`save-fix-budget-grant-${round}`);
+            // 2. Handle merge conflicts (trusted and same-repo Renovate authors only; never execute untrusted
+            // PR branches). Renovate stops rebasing a branch someone else committed to, so after any agent
+            // fix the workflow owns conflict resolution; it merges the base in and fast-forward pushes.
+            if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
+              let operatorNote = "";
+              if (!canAutoFix || conflictFixesUsed >= maxConflictFixes) {
+                const choice = yield* ask(`escalate-conflict-${round}`, {
+                  kind: "escalate",
+                  title: canAutoFix
+                    ? `PR ${policy.id}#${pr.number} has merge conflicts (${conflictFixesUsed}/${maxConflictFixes} fix rounds used)`
+                    : `PR ${policy.id}#${pr.number} has merge conflicts`,
+                  choices: buildEscalationChoices("conflict", canAutoFix),
+                  links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+                  timeout: "7 days",
+                });
+                if (Option.isNone(choice) || choice.value.choice === "hold") {
+                  return yield* stop("merge conflicts handed off to human");
+                }
+                if (choice.value.choice === "grant_round" && canAutoFix) {
+                  maxConflictFixes += roundsToGrant(conflictFixesUsed, maxConflictFixes);
                   maxTotalLoops++;
-                  continue;
+                  operatorNote = choice.value.reason?.trim() ?? "";
+                } else if (choice.value.choice === "retry") {
+                  maxTotalLoops++;
+                  return "next-round" as const;
+                } else {
+                  return yield* stop("merge conflicts handed off to human");
                 }
               }
-            } else if (ciDecision.value.choice === "retry") {
-              maxTotalLoops++;
-              continue;
-            } else {
-              return yield* stop("CI failure escalated to human");
+
+              conflictFixesUsed++;
+              yield* saveFixBudget(`save-fix-budget-conflict-${round}`);
+              // Advisory findings stay open in the ledger until the next review leaves them out, so this
+              // fix returns no dispositions for them.
+              let advisorySection = "";
+              let conflictOwnerComments = "";
+              if (briefConflictFixes) {
+                const saved = yield* loadReviewLedger(`load-review-ledger-conflict-${round}`);
+                advisorySection = formatAdvisorySection(
+                  saved?.findings.filter((f) => f.status === "open") ?? [],
+                  "Still open from earlier reviews. They are not blocking: fix one only when it is trivial and in scope.",
+                );
+                conflictOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-conflict-${round}`);
+              }
+              const conflictDetails =
+                `Merge \`origin/${pr.baseRefName}\` into \`${pr.headRefName}\`, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}${advisorySection ? `\n\n${advisorySection}` : ""}`;
+              const recordedNewIssues = yield* loadRecordedNewIssues(`conflict-${round}`);
+              const fixPr = yield* loadFixPr(`conflict-${round}`);
+              const conflictFix = yield* runFixOrAsk(
+                {
+                  name: `fix-conflict-${round}`,
+                  tier: "standard",
+                  seed: `${policy.repo}#${pr.number}:conflict:${round}`,
+                  branchSlug: `pr-${pr.number}-conflict-${round}`,
+                  title: `Resolve conflicts ${policy.id}#${pr.number}`,
+                  brief: buildFixBrief(policy, fixPr, "conflict", conflictDetails, {
+                    ...(briefConflictFixes
+                      ? { linkedIssueContext, ownerPrComments: conflictOwnerComments, followMergedRules: true }
+                      : {}),
+                    recordedNewIssues,
+                  }),
+                },
+                `conflict resolution failed on round ${round}`,
+              );
+              if (!conflictFix) return "next-round" as const;
+              activeThread = conflictFix.thread;
+              activeThreadProvider = conflictFix.provider ?? activeThreadProvider;
+              yield* noteFixRunNotes("conflict", round, conflictFixesUsed, conflictFix.value);
+
+              const guard = yield* step(
+                `guard-conflict-${round}`,
+                { returns: PrePublishSchema },
+                checkPrePublishGuards(policy, conflictFix.value.branch),
+              );
+              if (!guard.ok) {
+                yield* askAboutGuard(`conflict-${round}`, guard.reason);
+                return "next-round" as const;
+              }
+
+              yield* step(
+                `push-conflict-${round}`,
+                { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+                Effect.gen(function* () {
+                  const pushed = yield* pushAndCreatePr(policy, {
+                    branch: conflictFix.value.branch,
+                    title: pr.title,
+                    body: pr.body,
+                    existingPrNumber: pr.number,
+                    targetBranch: pr.headRefName,
+                    expectedRemoteSha: pr.headRefOid,
+                  });
+                  yield* store.entry(activeShaKey, ActivePrShaSchema).set({
+                    runId: run.id,
+                    headSha: pushed.headSha,
+                  });
+                  yield* waitForChecksRegistration();
+                  return pushed;
+                }),
+              );
+              yield* correctPrDescription(`conflict-${round}`, fixPr, conflictFix.value.prBody);
+              yield* keepFollowUps(`conflict-${round}`, "fix", conflictFix.value);
+              return "next-round" as const;
             }
-          }
 
-          ciFixesUsed++;
-          yield* saveFixBudget(`save-fix-budget-ci-${round}`);
-          const ciFixDetails = ciOperatorNote ? `${ciDetails}\n\nOperator note: ${ciOperatorNote}` : ciDetails;
-          ciOperatorNote = "";
-          const recordedNewIssues = yield* loadRecordedNewIssues(`ci-${round}`);
-          const fixPr = yield* loadFixPr(`ci-${round}`);
-          const ciFix = yield* runFixOrAsk(
-            {
-              name: `fix-ci-${round}`,
-              tier: "standard",
-              seed: `${policy.repo}#${pr.number}:ci:${round}`,
-              branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
-              title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
-              brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, { recordedNewIssues }),
-            },
-            `CI fix failed on round ${round}`,
-          );
-          if (!ciFix) continue;
-          activeThread = ciFix.thread;
-          activeThreadProvider = ciFix.provider ?? activeThreadProvider;
-          yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value);
+            // 3. Handle failing CI checks.
+            if (mismatch) {
+              const problem = `reads as failing, but ${mismatch}`;
+              const decision = yield* ask(`escalate-ci-unconfirmed-${round}`, {
+                kind: "escalate",
+                title: `CI on ${policy.id}#${pr.number} ${problem}`,
+                choices: buildEscalationChoices("ci", false),
+                links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+                timeout: "7 days",
+              });
+              if (Option.isSome(decision) && decision.value.choice === "retry") {
+                maxTotalLoops++;
+                return "next-round" as const;
+              }
+              return yield* stop(`CI on PR #${pr.number} ${problem}; handed off to human`);
+            }
+            if (standing.checks === "failing" || checksAssessment === "failing") {
+              const ciDetails = yield* step(
+                `read-failed-checks-${round}`,
+                { returns: Schema.String },
+                getFailedChecksSummary(policy, pr.number),
+              );
 
-          const guard = yield* step(
-            `guard-ci-${round}`,
-            { returns: PrePublishSchema },
-            checkPrePublishGuards(policy, ciFix.value.branch),
-          );
-          if (!guard.ok) {
-            yield* askAboutGuard(`ci-${round}`, guard.reason);
-            continue;
-          }
+              if (!canAutoFix || ciFixesUsed >= maxCiFixes) {
+                const ciDecision = yield* ask(`escalate-ci-${round}`, {
+                  kind: "escalate",
+                  title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`,
+                  choices: buildEscalationChoices("ci", canAutoFix),
+                  data: { failedChecks: ciDetails },
+                  links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
+                  timeout: "7 days",
+                });
+                if (Option.isNone(ciDecision) || ciDecision.value.choice === "hold") {
+                  return yield* stop("CI failure escalated to human");
+                }
+                if (ciDecision.value.choice === "grant_round" && canAutoFix) {
+                  maxCiFixes += roundsToGrant(ciFixesUsed, maxCiFixes);
+                  maxTotalLoops++;
+                  ciOperatorNote = ciDecision.value.reason?.trim() ?? "";
+                  // The ask can wait days: spend the granted round only if a check still reads failed.
+                  if (confirmFailures) {
+                    const latest = yield* readHeadChecks(`confirm-failed-checks-granted-${round}`);
+                    if (failedCheckNames(latest).length === 0) {
+                      yield* saveFixBudget(`save-fix-budget-grant-${round}`);
+                      maxTotalLoops++;
+                      return "next-round" as const;
+                    }
+                  }
+                } else if (ciDecision.value.choice === "retry") {
+                  maxTotalLoops++;
+                  return "next-round" as const;
+                } else {
+                  return yield* stop("CI failure escalated to human");
+                }
+              }
 
-          yield* step(
-            `push-ci-${round}`,
-            { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+              ciFixesUsed++;
+              yield* saveFixBudget(`save-fix-budget-ci-${round}`);
+              const ciFixDetails = ciOperatorNote ? `${ciDetails}\n\nOperator note: ${ciOperatorNote}` : ciDetails;
+              ciOperatorNote = "";
+              const recordedNewIssues = yield* loadRecordedNewIssues(`ci-${round}`);
+              const fixPr = yield* loadFixPr(`ci-${round}`);
+              const ciFix = yield* runFixOrAsk(
+                {
+                  name: `fix-ci-${round}`,
+                  tier: "standard",
+                  seed: `${policy.repo}#${pr.number}:ci:${round}`,
+                  branchSlug: `pr-${pr.number}-ci-${ciFixesUsed}`,
+                  title: `Fix CI ${policy.id}#${pr.number} (round ${ciFixesUsed})`,
+                  brief: buildFixBrief(policy, fixPr, "ci", ciFixDetails, { recordedNewIssues }),
+                },
+                `CI fix failed on round ${round}`,
+              );
+              if (!ciFix) return "next-round" as const;
+              activeThread = ciFix.thread;
+              activeThreadProvider = ciFix.provider ?? activeThreadProvider;
+              yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value);
+
+              const guard = yield* step(
+                `guard-ci-${round}`,
+                { returns: PrePublishSchema },
+                checkPrePublishGuards(policy, ciFix.value.branch),
+              );
+              if (!guard.ok) {
+                yield* askAboutGuard(`ci-${round}`, guard.reason);
+                return "next-round" as const;
+              }
+
+              yield* step(
+                `push-ci-${round}`,
+                { returns: Schema.Struct({ number: Schema.Number, url: Schema.String, headSha: Schema.String }) },
+                Effect.gen(function* () {
+                  const pushed = yield* pushAndCreatePr(policy, {
+                    branch: ciFix.value.branch,
+                    title: pr.title,
+                    body: pr.body,
+                    existingPrNumber: pr.number,
+                    targetBranch: pr.headRefName,
+                    expectedRemoteSha: pr.headRefOid,
+                  });
+                  yield* store.entry(activeShaKey, ActivePrShaSchema).set({
+                    runId: run.id,
+                    headSha: pushed.headSha,
+                  });
+                  yield* waitForChecksRegistration();
+                  return pushed;
+                }),
+              );
+              yield* correctPrDescription(`ci-${round}`, fixPr, ciFix.value.prBody);
+              yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
+              return "next-round" as const;
+            }
+            return "settled" as const;
+          });
+
+        // The review and the checks each take many minutes, so they run side by side. Once CI has failed
+        // on a PR its checks go first again: a review of a head that CI then rejects is wasted.
+        let reviewsFirst = false;
+        if (reviewWhileChecksRun && trustedAuthor && ciFixesUsed === 0 && pr.mergeable !== "CONFLICTING") {
+          const pushedHead = yield* step(
+            `read-pushed-head-${round}`,
+            { returns: Schema.NullOr(Schema.String) },
             Effect.gen(function* () {
-              const pushed = yield* pushAndCreatePr(policy, {
-                branch: ciFix.value.branch,
-                title: pr.title,
-                body: pr.body,
-                existingPrNumber: pr.number,
-                targetBranch: pr.headRefName,
-                expectedRemoteSha: pr.headRefOid,
-              });
-              yield* store.entry(activeShaKey, ActivePrShaSchema).set({
-                runId: run.id,
-                headSha: pushed.headSha,
-              });
-              yield* waitForChecksRegistration();
-              return pushed;
+              const saved = yield* store.entry(activeShaKey, ActivePrShaSchema).get;
+              return Option.isSome(saved) && saved.value.runId === run.id ? saved.value.headSha : null;
             }),
           );
-          yield* correctPrDescription(`ci-${round}`, fixPr, ciFix.value.prBody);
-          yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
-          continue;
+          // Just after a push GitHub can still show the old head, which must not be reviewed again.
+          if (pushedHead === null || pushedHead === pr.headRefOid) {
+            const checks = yield* readHeadChecks(`read-early-checks-${round}`);
+            reviewsFirst = checks.some(isPendingCheck) && !checks.some(isFailedCheck);
+          }
         }
+        if (!reviewsFirst && (yield* passChecks()) === "next-round") continue;
+        let checksPassed = !reviewsFirst;
 
         // 4. Inspect diff: Elevated-Review Paths, the merge hard floor, and patch-id carry-review.
         const inspection = yield* step(
@@ -1915,7 +1950,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
         let legacyReview = false;
         let ledger: ReviewLedger | undefined;
         let risk: ReviewRisk | undefined;
-        // Set only by a fresh `human` review; shown to the owner in the merge ask.
+        // Set only by a `human` review of this run; shown to the owner in the merge ask.
         let humanDecision: { readonly reason?: string; readonly recommendedOption?: string } | undefined;
         let operatorApprovedMerge = false;
         // Journals from before the hard floor carry no `hardFloorReasons`: keep their old
@@ -1968,6 +2003,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             findings = cached.findings;
             risk = cached.risk;
             ledger = ledgerBefore;
+            if (verdict === "human" && lastHumanDecision?.headSha === inspection.headSha) {
+              humanDecision = lastHumanDecision;
+            }
           } else {
             const reviewNumber = (ledgerBefore?.reviews ?? 0) + 1;
             const preferredReviewer = PROVIDER_ROUTE_IDS.find((id) => id === ledgerBefore?.reviewerProvider);
@@ -2114,6 +2152,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
                 reason: reviewAttempt.value.humanReason,
                 recommendedOption: reviewAttempt.value.recommendedOption,
               };
+              lastHumanDecision = { ...humanDecision, headSha: inspection.headSha };
             }
             const updatedLedger = recordReview(ledgerBefore, {
               headSha: inspection.headSha,
@@ -2192,6 +2231,9 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
           }
 
           if (escalationReason) {
+            // The owner's override holds for this head alone, so a CI or conflict fix must not follow it.
+            if (!checksPassed && (yield* passChecks()) === "next-round") continue;
+            checksPassed = true;
             const escalateReview = yield* ask(`escalate-review-${round}`, {
               kind: "escalate",
               title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used): ${escalationReason}`,
@@ -2321,6 +2363,10 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
             }),
           );
         }
+
+        // After the pass is saved, so a conflict fix that only takes in the base keeps it. Requested changes
+        // don't get here: their fix is pushed at once, and the checks start over on it.
+        if (!checksPassed && (yield* passChecks()) === "next-round") continue;
 
         // 6. Deterministic Merge Gate: hard floor, elevated-path risk, manual policy, external PRs, or `human` verdict.
         const reasons = mergeGateReasons({
@@ -3035,7 +3081,7 @@ export function registerPrLifecycleWorkflow(registry: WorkflowRegistry, version:
               );
               const openPrs = unblockCandidates.length > 0 ? yield* listOpenPrs(policy.repo, 50) : [];
               const isHeldByOverlap = createStartCheck(policy);
-              for (const candidate of unblockCandidates) {
+              for (const candidate of mostAwaitedFirst(unblockCandidates, batchRelations)) {
                 const relations =
                   batchRelations.get(candidate.number) ??
                   (yield* tryGetIssueRelations(policy.repo, candidate.number));

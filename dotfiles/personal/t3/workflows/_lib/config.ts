@@ -119,6 +119,12 @@ export const REPO_WORK_LIMIT = 5;
 export const TOTAL_WORK_LIMIT = 6;
 
 /**
+ * Coding slots, in each repo's pool and in the machine-wide one, that a new ticket never takes. PR fixes
+ * use them: an open PR holds every ticket that plans to edit its files, so finishing it comes first.
+ */
+export const SLOTS_KEPT_FOR_FIXES = 1;
+
+/**
  * No new agent starts while the worktrees' disk has less free space than this. A full disk cuts off
  * every running agent, and builds already under way keep growing: a stead worktree's build output is
  * usually 7-11 GB and has reached 21 GB.
@@ -634,6 +640,8 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "dotfiles/common/nvim/lazy-lock.json",
       "dotfiles/personal/agents/.skill-lock.json",
       "dotfiles/work/agents/.skill-lock.json",
+      // Nearly every workflow ticket adds a test here, so it would let only one of them run at a time.
+      "dotfiles/personal/t3/workflows.test.ts",
     ],
     skillsDir: "dotfiles/personal/agents/skills",
   },

@@ -2,6 +2,7 @@ import {
   isTrustedIssueAuthor,
   parseIssueNumberFromRunKey,
   REPO_WORK_LIMIT,
+  SLOTS_KEPT_FOR_FIXES,
   type RepoPolicy,
   TOTAL_WORK_LIMIT,
   WORKFLOW_LABELS,
@@ -775,5 +776,29 @@ export function withCodingSlot<A>(
     `repo-work:${repoId}`,
     { limit: REPO_WORK_LIMIT },
     T3.within("coding-agents", { limit: TOTAL_WORK_LIMIT }, body),
+  );
+}
+
+/**
+ * `withCodingSlot` for an agent that starts a new ticket, which leaves `SLOTS_KEPT_FOR_FIXES` places in
+ * both pools. Each extra pool is taken right before the one it guards, so a ticket that waits for the
+ * machine never holds a repo place that a fix needs.
+ */
+export function withNewTicketSlot<A>(
+  repoId: string,
+  body: T3WorkflowTypes.Effect<A>,
+): T3WorkflowTypes.Effect<A> {
+  return T3.within(
+    `new-tickets:${repoId}`,
+    { limit: REPO_WORK_LIMIT - SLOTS_KEPT_FOR_FIXES },
+    T3.within(
+      `repo-work:${repoId}`,
+      { limit: REPO_WORK_LIMIT },
+      T3.within(
+        "new-tickets",
+        { limit: TOTAL_WORK_LIMIT - SLOTS_KEPT_FOR_FIXES },
+        T3.within("coding-agents", { limit: TOTAL_WORK_LIMIT }, body),
+      ),
+    ),
   );
 }

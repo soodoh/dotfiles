@@ -126,7 +126,12 @@ import {
   type ReviewFinding,
   type ReviewLedger,
 } from "./workflows/_lib/pr-review-state.ts";
-import { runAgentWithFallback, type WorkflowRegistry } from "./workflows/_lib/stages/shared.ts";
+import {
+  runAgentWithFallback,
+  type WorkflowRegistry,
+  withCodingSlot,
+  withNewTicketSlot,
+} from "./workflows/_lib/stages/shared.ts";
 import { registerSweepWorkflow } from "./workflows/_lib/stages/sweep.ts";
 import {
   buildChildTicketLabels,
@@ -4826,8 +4831,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 24);
-      assert.equal(mod.default.length, 24);
+      assert.equal(registered.length, 26);
+      assert.equal(mod.default.length, 26);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -4837,6 +4842,8 @@ describe("t3 workflow loader contract", () => {
         "implement",
         "implement",
         "implement",
+        "implement",
+        "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
@@ -4859,9 +4866,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 24);
-      assert.ok([1, 2, 3].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.equal(keys.size, 26);
+      assert.ok([1, 2, 3, 4].every((v) => keys.has(`implement@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -6286,6 +6293,9 @@ g.T3 = {
               if (name === "plan-tickets") {
                 return { outcome: "done", value: { summary: "ok", tickets: [], runNotes: "" }, thread: { threadId: "t-plan" } };
               }
+              if (name === "estimate-files") {
+                return { outcome: "failed", reason: "no estimate in this test" };
+              }
               if (name.startsWith("review-")) {
                 reviewCount++;
                 const verdict = reviewCount === 1 ? "changes" : "pass";
@@ -6413,7 +6423,7 @@ fs.writeFileSync(${JSON.stringify(ghLogPath)}, "");
 launches.length = 0;
 const implOut = await runEff(workflows.get("implement").body({ repo: "soodoh/openbudget", issueNumber: 455 }, { id: "r-impl-fail" }));
 assert.match(String(implOut?.stopped ?? ""), /implement failed: worktree provisioning failed:/);
-assert.equal(launches.length, 0);
+assert.deepEqual(launches.filter((l) => l.name !== "estimate-files"), []);
 assert.equal(countWorktrees(), 1); // broken implement worktree rolled back cleanly
 
 const ghCalls = fs.readFileSync(${JSON.stringify(ghLogPath)}, "utf8").trim().split("\\n").map((l) => JSON.parse(l));
@@ -11086,7 +11096,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
         onPrWait: (readGh, writeGh) => {
           const state = readGh();
           const pr = state.prs!["650"]!;
-          if (!state.mergeRefusals || !state.calls.some((c) => c.args[1] === "checks")) {
+          // The first read of the checks comes before the first wait.
+          if (!state.mergeRefusals || state.calls.filter((c) => c.args[1] === "checks").length < 2) {
             return { state: "open", checks: "passing", mergeability: "mergeable" };
           }
           Object.assign(pr, duringWait);
@@ -11159,12 +11170,24 @@ describe("t3 workflows PR review convergence and budgets", () => {
     writeGh(state);
   };
 
+  const agentCommit = (agentOpts: Record<string, unknown>, file: string) => {
+    const { worktreePath, branch } = agentOpts.workspace as { worktreePath: string; branch: string };
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+        encoding: "utf8",
+      }).trim();
+    fs.writeFileSync(path.join(worktreePath, file), `${file}\n`);
+    git("add", file);
+    git("commit", "-q", "-m", `feat: add ${file}`);
+    return { branch, headSha: git("rev-parse", "HEAD") };
+  };
+
   describe("settling head checks", () => {
     const queued = (name: string) => ({ name, state: "QUEUED", bucket: "pending" });
     const mergeCount = (state: FakeGhState) =>
       state.calls.filter((c) => c.args[0] === "pr" && c.args[1] === "merge").length;
 
-    it("starts no review until a queued check finishes, and lists every finished check in the review brief", async () => {
+    it("starts no review of a version 13 run until a queued check finishes, and lists every finished check in the review brief", async () => {
       const sleeps: string[] = [];
       const reviewBriefs: string[] = [];
       let checksAtReview: FakeGhState["prChecks"] | undefined;
@@ -11195,7 +11218,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           setChecks(readGh, writeGh, [pass("Lint"), queued("Test (macos-latest)"), queued("CI gate")]);
 
           const result = await runWorkflow(
-            registerPrLifecycleWorkflow({}),
+            registerPrLifecycleWorkflow({}, 13),
             { repo: "soodoh/openbudget", prNumber: 650 },
             "run-1",
           );
@@ -11207,6 +11230,141 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.match(reviewBriefs[0]!, /- CI gate: SUCCESS \(pass\)/);
         },
       );
+    });
+
+    describe("a review while checks still run", () => {
+      const drive = async (scenario: {
+        readonly verdict?: "changes" | "human";
+        /** What the checks become while the review runs. */
+        readonly duringReview?: NonNullable<FakeGhState["prChecks"]>[string];
+        readonly store?: Readonly<Record<string, unknown>>;
+        /** The fix agent delivers, and GitHub shows its push as the PR's head only from the next wait on. */
+        readonly fixes?: boolean;
+      }) => {
+        /** Agents, asks, and the waits and sleeps on checks, in order. */
+        const events: string[] = [];
+        let mergeAsk: Record<string, unknown> | undefined;
+        let reviewBrief = "";
+        let merges = 0;
+        await withFakeWorkflowHarness(
+          emptyGh({}),
+          {
+            onPrWait: (readGh, writeGh) => {
+              events.push("wait");
+              if (scenario.fixes) {
+                const { projectPath } = getRepoPolicy("openbudget")!;
+                const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
+                git("fetch", "-q", "origin", "t3/issue-1-work");
+                git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
+                const state = readGh();
+                state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
+                writeGh(state);
+              }
+              return { state: "open", checks: "passing", mergeability: "mergeable" };
+            },
+            onSleep: (_name, readGh, writeGh) => {
+              assert.equal(mergeCount(readGh()), 0, "merged before the checks finished");
+              events.push("sleep");
+              setChecks(readGh, writeGh, [pass("Lint"), pass("CI gate")]);
+            },
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              events.push(name);
+              if (!name.startsWith("review")) {
+                return scenario.fixes
+                  ? {
+                      outcome: "done",
+                      value: { outcome: "fixed", ...agentCommit(agentOpts, "fix.txt"), summary: "Fixed.", runNotes: "" },
+                      thread: { threadId: "t-fix" },
+                    }
+                  : { outcome: "failed", reason: "no fix in this test" };
+              }
+              reviewBrief = String(agentOpts.brief);
+              if (scenario.duringReview) setChecks(readGh, writeGh, scenario.duringReview);
+              const findings = [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }];
+              return {
+                outcome: "done",
+                value: scenario.verdict && name === "review-1"
+                  ? {
+                      verdict: scenario.verdict,
+                      summary: "One defect.",
+                      findings: scenario.verdict === "human" ? [] : findings,
+                      runNotes: "",
+                      ...(scenario.verdict === "human" ? { humanReason: "Drops a feature.", recommendedOption: "Keep it." } : {}),
+                    }
+                  : { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            },
+            onAsk: (name, readGh, writeGh, askOpts) => {
+              events.push(name);
+              if (name.startsWith("approve-merge")) mergeAsk = (askOpts as { data: Record<string, unknown> }).data;
+              if (scenario.verdict !== "human" || !name.startsWith("escalate-fix-")) return { _tag: "None" };
+              // The owner re-ran the flaky job and asks for another look at the same head.
+              setChecks(readGh, writeGh, [pass("Lint"), pass("CI gate")]);
+              return { _tag: "Some", value: { choice: "retry" } };
+            },
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            prRepo(readGh, writeGh).publishPrHead();
+            setChecks(readGh, writeGh, [pass("Lint"), queued("CI gate")]);
+            for (const [key, value] of Object.entries(scenario.store ?? {})) storeMap.set(key, value);
+            await runWorkflow(registerPrLifecycleWorkflow({}), { repo: "soodoh/openbudget", prNumber: 650 }, "run-1");
+            merges = mergeCount(readGh());
+          },
+        );
+        return { events, reviewBrief, merges, mergeAsk };
+      };
+
+      it("merges a passing PR only once its checks finish", async () => {
+        const run = await drive({});
+        assert.deepEqual(run.events.slice(0, 3), ["review-1", "wait", "sleep"]);
+        assert.equal(run.merges, 1);
+        assert.match(run.reviewBrief, /- CI gate: QUEUED \(pending\)/);
+        assert.doesNotMatch(run.reviewBrief, /CI already ran these checks/);
+      });
+
+      it("fixes requested changes without waiting for the checks of the rejected head", async () => {
+        const run = await drive({ verdict: "changes" });
+        assert.deepEqual(run.events.slice(0, 2), ["review-1", "fix-review-1"]);
+        assert.equal(run.merges, 0);
+      });
+
+      it("sends a check that failed meanwhile to the CI fix instead of merging the reviewed head", async () => {
+        const run = await drive({ duringReview: [pass("Lint"), { name: "CI gate", state: "FAILURE", bucket: "fail" }] });
+        assert.deepEqual(run.events.slice(0, 3), ["review-1", "wait", "fix-ci-1"]);
+        assert.equal(run.merges, 0);
+      });
+
+      const spent = { reviewFixesUsed: 0, conflictFixesUsed: 0, ciGranted: 0, reviewGranted: 0, conflictGranted: 0 };
+      it("waits for the checks first once CI has failed on the PR", async () => {
+        const run = await drive({ store: { "pr-fix-budget/openbudget/650": { ciFixesUsed: 1, ...spent } } });
+        assert.deepEqual(run.events.slice(0, 2), ["wait", "sleep"]);
+        assert.equal(run.merges, 1);
+      });
+
+      it("asks the owner about a review out of fix rounds only once the checks finish", async () => {
+        const run = await drive({
+          verdict: "changes",
+          store: { "pr-fix-budget/openbudget/650": { ciFixesUsed: 0, ...spent, reviewFixesUsed: 99 } },
+        });
+        assert.deepEqual(run.events, ["review-1", "wait", "sleep", "wait", "escalate-review-1"]);
+      });
+
+      it("still tells the owner why a review needs them after the checks took another round", async () => {
+        const failed = { name: "CI gate", state: "FAILURE", bucket: "fail" };
+        const run = await drive({ verdict: "human", duringReview: [pass("Lint"), failed] });
+        assert.equal(run.events.filter((event) => event.startsWith("review-")).length, 1);
+        assert.equal(run.events.at(-1), "approve-merge-2");
+        assert.equal(run.mergeAsk?.humanReason, "Drops a feature.");
+        assert.equal(run.mergeAsk?.recommendedOption, "Keep it.");
+      });
+
+      it("doesn't review the old head again while GitHub hasn't caught up with the run's own push", async () => {
+        const run = await drive({ verdict: "changes", fixes: true });
+        assert.deepEqual(run.events.slice(0, 3), ["review-1", "fix-review-1", "wait"]);
+        assert.equal(run.events.filter((event) => event.startsWith("fix-")).length, 1);
+        assert.equal(run.merges, 1);
+      });
     });
 
     it("waits for checks that start after review before merging, instead of escalating a refused merge", async () => {
@@ -11934,7 +12092,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
       it("says so when checks are still running as the wait runs out", async () => {
         const run = await drive({ checks: [pass("Lint"), queued("Test (macos-latest)")] });
-        assert.deepEqual(run.agents, []);
+        assert.deepEqual(run.agents, ["review-1"]);
         assert.match(run.asks[0]!.title, /no check has failed and some are still running/);
       });
 
@@ -12735,17 +12893,6 @@ describe("t3 workflows PR review convergence and budgets", () => {
       state.comments.filter(
         (c) => c.body.startsWith("### Handoff from PR #") && (issueNumber ?? c.issueNumber) === c.issueNumber,
       );
-    const agentCommit = (agentOpts: Record<string, unknown>, file: string) => {
-      const { worktreePath, branch } = agentOpts.workspace as { worktreePath: string; branch: string };
-      const git = (...args: string[]) =>
-        execFileSync("git", ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
-          encoding: "utf8",
-        }).trim();
-      fs.writeFileSync(path.join(worktreePath, file), `${file}\n`);
-      git("add", file);
-      git("commit", "-q", "-m", `feat: add ${file}`);
-      return { branch, headSha: git("rev-parse", "HEAD") };
-    };
     const passingReview = (followUps?: unknown) => ({
       outcome: "done",
       value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "", ...(followUps ? { followUps } : {}) },
@@ -13746,6 +13893,50 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.deepEqual(takeStarted(ctx), [80, 82]);
         },
       );
+    });
+
+    it("starts the overlapping ticket that the most others wait for, directly or not, before an older one", async () => {
+      const state = gh([80, 81, 82, 83, 84, 85, 86].map((n) => ticket(n, n <= 81 ? ["src/a.ts"] : [])));
+      const waitsFor = (number: number, ...openBlockers: number[]) =>
+        (state.relations[String(number)] = { openBlockers, subIssueCount: 0 });
+      waitsFor(84, 80);
+      waitsFor(82, 81);
+      waitsFor(83, 82);
+      // Two tickets that block each other never start, and must not hang the poll.
+      waitsFor(85, 86);
+      waitsFor(86, 85);
+      await withFakeWorkflowHarness(state, {}, async (ctx) => {
+        await poll(ctx);
+        assert.deepEqual(takeStarted(ctx), [81]);
+      });
+    });
+
+    it("never lets new tickets take the last place of a pool that PR fixes share", () => {
+      const pools: Array<{ pool: string; limit: number }> = [];
+      const g = globalThis as Record<string, unknown>;
+      const before = g.T3;
+      g.T3 = {
+        within: (pool: string, { limit }: { limit: number }, body: unknown) => {
+          pools.push({ pool, limit });
+          return body;
+        },
+      };
+      try {
+        const body = {} as T3WorkflowTypes.Effect<void>;
+        withCodingSlot("stead", body);
+        const shared = pools.splice(0).reverse();
+        withNewTicketSlot("stead", body);
+        const order = pools.splice(0).reverse();
+        for (const { pool, limit } of shared) {
+          const at = order.findIndex((p) => p.pool === pool);
+          assert.equal(order[at]!.limit, limit, pool);
+          // Taken just before the place it guards, so a ticket that waits there holds none a fix needs.
+          assert.ok(order[at - 1]!.limit < limit, pool);
+          assert.ok(!shared.some((p) => p.pool === order[at - 1]!.pool), pool);
+        }
+      } finally {
+        g.T3 = before;
+      }
     });
 
     it("lets exactly the first of two overlapping runs that started together go ahead, and starts the other later", async () => {

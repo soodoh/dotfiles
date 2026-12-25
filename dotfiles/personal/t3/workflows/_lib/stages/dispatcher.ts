@@ -23,7 +23,7 @@ import {
   tryLoadLiveTriageState,
   tryViewPr,
 } from "../github.ts";
-import { createStartCheck, oldestFirst } from "../start-check.ts";
+import { createStartCheck, mostAwaitedFirst, oldestFirst } from "../start-check.ts";
 import { startCleanupIfDiskLow } from "./cleanup.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
@@ -283,7 +283,10 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 : undefined;
             const isHeldByOverlap = createStartCheck(policy);
             let openPrsForIssues = registry.prLifecycle ? openPrs : undefined;
-            for (const { issue, target, key } of candidates) {
+            const byNumber = new Map(candidates.map((candidate) => [candidate.issue.number, candidate]));
+            const ordered = mostAwaitedFirst(candidates.map(({ issue }) => issue), batchRelations ?? new Map());
+            for (const { number } of ordered) {
+              const { issue, target, key } = byNumber.get(number)!;
               const known = batchRelations?.get(issue.number);
               if (known && (known.subIssueCount > 0 || known.openBlockers.length > 0)) continue;
 
