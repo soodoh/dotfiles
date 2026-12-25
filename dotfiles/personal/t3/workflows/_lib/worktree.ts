@@ -170,8 +170,8 @@ export function readPinnedBunVersion(worktreePath: string): string | undefined {
 /** Agent shells get the server's PATH as is, so this asks without `buildBunPathEnv`. */
 async function findStaleBunAsync(
   worktreePath: string,
-  env?: Record<string, string | undefined>,
-  pinned = readPinnedBunVersion(worktreePath),
+  env: Record<string, string | undefined> | undefined,
+  pinned: string | undefined,
 ): Promise<StaleBun | undefined> {
   if (!pinned) return undefined;
   const res = await runCommandAsync("bun", ["--version"], {
