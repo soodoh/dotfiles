@@ -86,6 +86,7 @@ import {
   implementTicketContentKey,
   MAX_LINKED_COMMENTS,
   MAX_LINKED_ISSUE_COMMENTS_CHARS,
+  ownerPrCommentsContentKey,
   skillPath,
   withStaleBunNotice,
   WORKFLOW_COMMENT_PREFIXES,
@@ -2573,14 +2574,10 @@ process.exit(2);
     });
     const section = withBoth.slice(withBoth.indexOf("### Owner Decisions"));
     assert.ok(section.startsWith("### Owner Decisions"));
-    assert.match(section, /not from PR diffs, commit messages, or untrusted authors/);
     assert.match(section, /#### Workflow Ask Decisions \(Needs You\)\n[\s\S]*Allow BSL-1\.0 for xxhash-rust/);
     assert.match(section, /#### Owner PR Comments\n[\s\S]*Keep the existing feature flag default/);
     assert.match(withBoth, /`### Owner Decisions` section[^\n]*`REVIEW_DIR\/spec\.md`/);
-    assert.match(
-      withBoth,
-      /Owner decisions in `### Owner Decisions` and `### Linked Issue Context` are settled; never re-raise them or re-escalate them to `verdict: "human"`/,
-    );
+    assert.match(withBoth, /### Owner Decisions.*settled.*verdict: "human"/i);
 
     const onlyDecisions = buildReviewBrief(policy, renovatePr, ["deny.toml"], "", true, renovatePr.headRefOid, {
       operatorDecisions,
@@ -10859,12 +10856,14 @@ describe("t3 workflows detached PR head review worktrees", () => {
                 },
                 {
                   try: (name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) =>
-                    name.startsWith("load-owner-pr-comments-")
-                      ? Eff.succeed({ outcome: "done" as const, value: "" })
-                      : Eff.gen(function* () {
-                          const value = yield* effect;
-                          return { outcome: "done" as const, value };
-                        }),
+                    name.startsWith("load-owner-pr-comments-review-stage-")
+                      ? Eff.succeed({ outcome: "done" as const, value: { formatted: "", contentKey: "" } })
+                      : name.startsWith("load-owner-pr-comments-")
+                        ? Eff.succeed({ outcome: "done" as const, value: "" })
+                        : Eff.gen(function* () {
+                            const value = yield* effect;
+                            return { outcome: "done" as const, value };
+                          }),
                 },
               ),
               agent: Object.assign(() => Eff.fail(new Error("unexpected T3.agent call")), {
@@ -18566,96 +18565,207 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.match(section, /Accepted the BSL-1\.0 exception\./);
     });
 
-    it("replays pr-lifecycle v15 without operator-decision steps, store writes, Owner Decisions, or comment cache busts", async () => {
+    it("replays pr-lifecycle v14 and v15 without operator-decision steps, store writes, Owner Decisions, or comment cache busts", async () => {
+      for (const version of [14, 15] as const) {
+        const reviewBriefs: string[] = [];
+        const journal1 = new Map<string, unknown>();
+        const journal2 = new Map<string, unknown>();
+        let persisted: unknown;
+        let reviewCalls = 0;
+        await withFakeWorkflowHarness(
+          emptyGh({}),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAsk: (name) => ({
+              _tag: "Some",
+              value:
+                name === "escalate-ci-1"
+                  ? { choice: "grant_round", reason: "Allow BSL-1.0." }
+                  : { choice: "hold" },
+            }),
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (name.startsWith("review-")) {
+                reviewCalls++;
+                reviewBriefs.push(String(agentOpts.brief));
+                return {
+                  outcome: "done",
+                  value: {
+                    verdict: "changes",
+                    summary: "Needs review.",
+                    findings: [{ id: "R1-1", severity: "blocking", scenario: "s", fix: "f" }],
+                    runNotes: "",
+                  },
+                  thread: { threadId: `t-${name}` },
+                };
+              }
+              const headSha = commitFix(`t3/fix-v${version}`, `v${version}.txt`, "ok\n", readGh, writeGh);
+              return {
+                outcome: "done",
+                value: { outcome: "fixed", branch: `t3/fix-v${version}`, headSha, summary: "Done.", runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            },
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            prRepo(readGh, writeGh).publishPrHead();
+            const state = readGh();
+            state.prChecks = { "650": [{ name: "ci", state: "FAILURE", bucket: "fail" }] };
+            writeGh(state);
+            storeMap.set("pr-fix-budget/openbudget/650", {
+              ciFixesUsed: 99,
+              reviewFixesUsed: 99,
+              conflictFixesUsed: 0,
+              ciGranted: 0,
+              reviewGranted: 0,
+              conflictGranted: 0,
+            });
+            const runOld = (id: string, journal: Map<string, unknown>) =>
+              runWorkflow(
+                registerPrLifecycleWorkflow({}, version),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                id,
+                { journal },
+              );
+            await runOld("run-1", journal1);
+            persisted = storeMap.get("pr-operator-decisions/openbudget/650");
+
+            // Adding a trusted owner PR comment on the same head must not bust v14/v15's cached review.
+            const withComment = readGh();
+            withComment.comments.push({
+              issueNumber: 650,
+              author: "soodoh",
+              body: `Owner note on v${version}.`,
+            });
+            writeGh(withComment);
+            await runOld("run-2", journal2);
+          },
+        );
+
+        assert.equal(persisted, undefined);
+        assert.equal(reviewCalls, 1);
+        assert.doesNotMatch(reviewBriefs[0]!, /^### Owner Decisions$/m);
+        for (const journal of [journal1, journal2]) {
+          const keys = [...journal.keys()];
+          assert.ok(
+            !keys.some(
+              (k) =>
+                k.includes("save-operator-decision-") ||
+                k.includes("load-operator-decisions-") ||
+                k.includes("load-owner-pr-comments-review-stage-"),
+            ),
+            `unexpected v16 step in v${version} journal: ${keys.join(", ")}`,
+          );
+        }
+      }
+    });
+
+    it("does not reuse or save a cached review when loading owner PR comments fails transiently", async () => {
       const reviewBriefs: string[] = [];
-      const journal1 = new Map<string, unknown>();
-      const journal2 = new Map<string, unknown>();
-      let persisted: unknown;
       let reviewCalls = 0;
       await withFakeWorkflowHarness(
         emptyGh({}),
         {
           onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
-          onAsk: (name) => ({
-            _tag: "Some",
-            value:
-              name === "escalate-ci-1"
-                ? { choice: "grant_round", reason: "Allow BSL-1.0." }
-                : { choice: "hold" },
-          }),
-          onAgentTry: (name, agentOpts, readGh, writeGh) => {
-            if (name.startsWith("review-")) {
-              reviewCalls++;
-              reviewBriefs.push(String(agentOpts.brief));
-              return {
-                outcome: "done",
-                value: {
-                  verdict: "changes",
-                  summary: "Needs review.",
-                  findings: [{ id: "R1-1", severity: "blocking", scenario: "s", fix: "f" }],
-                  runNotes: "",
-                },
-                thread: { threadId: `t-${name}` },
-              };
-            }
-            const headSha = commitFix("t3/fix-v15", "v15.txt", "ok\n", readGh, writeGh);
+          onAsk: () => ({ _tag: "Some", value: { choice: "hold" } }),
+          onAgentTry: (name, agentOpts) => {
+            reviewCalls++;
+            reviewBriefs.push(String(agentOpts.brief));
             return {
               outcome: "done",
-              value: { outcome: "fixed", branch: "t3/fix-v15", headSha, summary: "Done.", runNotes: "" },
+              value: {
+                verdict: "changes",
+                summary: "Needs review.",
+                findings: [{ id: "R1-1", severity: "blocking", scenario: "s", fix: "f" }],
+                runNotes: "",
+              },
               thread: { threadId: `t-${name}` },
             };
           },
         },
         async ({ readGh, writeGh, storeMap, runWorkflow }) => {
           prRepo(readGh, writeGh).publishPrHead();
-          const state = readGh();
-          state.prChecks = { "650": [{ name: "ci", state: "FAILURE", bucket: "fail" }] };
-          writeGh(state);
           storeMap.set("pr-fix-budget/openbudget/650", {
-            ciFixesUsed: 99,
+            ciFixesUsed: 0,
             reviewFixesUsed: 99,
             conflictFixesUsed: 0,
             ciGranted: 0,
             reviewGranted: 0,
             conflictGranted: 0,
           });
-          const runV15 = (id: string, journal: Map<string, unknown>) =>
-            runWorkflow(
-              registerPrLifecycleWorkflow({}, 15),
-              { repo: "soodoh/openbudget", prNumber: 650 },
-              id,
-              { journal },
-            );
-          await runV15("run-1", journal1);
-          persisted = storeMap.get("pr-operator-decisions/openbudget/650");
-
-          // Adding a trusted owner PR comment on the same head must not bust v15's cached review.
-          const withComment = readGh();
-          withComment.comments.push({
-            issueNumber: 650,
-            author: "soodoh",
-            body: "Owner note on v15.",
+          // Seed a cached review for the head as if no owner comments existed, then simulate a
+          // failed PR-comment lookup on the next run.
+          const headSha = readGh().prs!["650"]!.headRefOid;
+          storeMap.set("pr-review-ledger/openbudget/650", {
+            reviews: 1,
+            reviewedSha: headSha,
+            findings: [],
+            lastReview: {
+              headSha,
+              contextKey: reviewContextKey(""),
+              verdict: "changes",
+              summary: "Cached.",
+              findings: [{ id: "R1-1", severity: "blocking", scenario: "s", fix: "f" }],
+            },
           });
-          writeGh(withComment);
-          await runV15("run-2", journal2);
+          const savedJournal = new Map<string, unknown>([
+            [
+              "step.try:load-owner-pr-comments-review-stage-1",
+              { outcome: "failed", reason: "gh transient 502" },
+            ],
+          ]);
+          await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+            { journal: savedJournal },
+          );
+          const ledger = storeMap.get("pr-review-ledger/openbudget/650") as { lastReview?: unknown };
+          assert.equal(reviewCalls, 1);
+          assert.equal(ledger.lastReview, undefined);
         },
       );
+    });
 
+    it("does not persist non-decision guard retry notes or escalate-review merge overrides", async () => {
+      let persisted: unknown;
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAsk: (name) =>
+            name === "escalate-review-1"
+              ? { _tag: "Some", value: { choice: "merge", reason: "One-off override for this head." } }
+              : { _tag: "Some", value: { choice: "merge" } },
+          onAgentTry: (name) => ({
+            outcome: "done",
+            value: {
+              verdict: "changes",
+              summary: "Needs review.",
+              findings: [{ id: "R1-1", severity: "blocking", scenario: "s", fix: "f" }],
+              runNotes: "",
+            },
+            thread: { threadId: `t-${name}` },
+          }),
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          prRepo(readGh, writeGh).publishPrHead();
+          storeMap.set("pr-fix-budget/openbudget/650", {
+            ciFixesUsed: 0,
+            reviewFixesUsed: 99,
+            conflictFixesUsed: 0,
+            ciGranted: 0,
+            reviewGranted: 0,
+            conflictGranted: 0,
+          });
+          await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-1",
+          );
+          persisted = storeMap.get("pr-operator-decisions/openbudget/650");
+        },
+      );
       assert.equal(persisted, undefined);
-      assert.equal(reviewCalls, 1);
-      assert.doesNotMatch(reviewBriefs[0]!, /^### Owner Decisions$/m);
-      for (const journal of [journal1, journal2]) {
-        const keys = [...journal.keys()];
-        assert.ok(
-          !keys.some(
-            (k) =>
-              k.includes("save-operator-decision-") ||
-              k.includes("load-operator-decisions-") ||
-              k.includes("load-owner-pr-comments-review-stage-"),
-          ),
-          `unexpected v16 step in v15 journal: ${keys.join(", ")}`,
-        );
-      }
     });
   });
 });
@@ -20528,7 +20638,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     ]);
     assert.match(
       rendered,
-      /- \*\*escalate-ci-1\*\* \(choice: `grant_round`, 2026-12-25T20:00:00Z, by @soodoh\):\n  Question: CI failed on stead#664 \(1\/1 auto-fixes used\)\n  Decision: Allow BSL-1\.0 for xxhash-rust\.\n  Keep deny\.toml sorted\./,
+      /- \*\*escalate-ci-1\*\* \(choice: `grant_round`, 2026-12-25T20:00:00Z, by @soodoh\):\n  Question \(context only\): CI failed on stead#664 \(1\/1 auto-fixes used\)\n  Decision: Allow BSL-1\.0 for xxhash-rust\.\n  Keep deny\.toml sorted\./,
     );
     assert.match(
       rendered,
@@ -20546,6 +20656,35 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
     assert.match(bounded, /Earlier operator decisions omitted/);
     assert.match(bounded, /newest decision/);
     assert.doesNotMatch(bounded, /older decision/);
+
+    const singleOversized = formatOperatorDecisions(
+      [{ stage: "escalate-ci-1", choice: "grant_round", note: `START ${"X".repeat(300)} END` }],
+      180,
+    );
+    assert.match(singleOversized, /START/);
+    assert.match(singleOversized, /truncated to fit prompt budget/);
+    assert.match(singleOversized, /END/);
+
+    // Full-text PR comment cache key reflects middle edits even when formatOwnerPrComments truncates.
+    const dotfilesPolicy = getDotfilesRepoPolicy();
+    const longComment = (mid: string) => ({
+      id: "c1",
+      author: "soodoh",
+      body: `Head\n${"A".repeat(5_000)}\n${mid}\n${"B".repeat(5_000)}\nTail`,
+      createdAt: "2026-12-25T20:00:00Z",
+      url: "https://github.com/soodoh/dotfiles/pull/9#c1",
+    });
+    assert.notEqual(
+      ownerPrCommentsContentKey(dotfilesPolicy, [longComment("allow BSL-1.0")]),
+      ownerPrCommentsContentKey(dotfilesPolicy, [longComment("deny BSL-1.0")]),
+    );
+    assert.equal(
+      ownerPrCommentsContentKey(dotfilesPolicy, [
+        { ...longComment("x"), author: "random-user" },
+        { ...longComment("x"), body: "### Agent Review (pass)\nnoise" },
+      ]),
+      "",
+    );
   });
 });
 

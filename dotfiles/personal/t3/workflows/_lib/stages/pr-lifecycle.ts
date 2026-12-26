@@ -103,6 +103,7 @@ import {
   formatParentSpec,
   issueViewCommand,
   type OperatorDecisionRecord,
+  ownerPrCommentsContentKey,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
@@ -1149,7 +1150,12 @@ export function registerPrLifecycleWorkflow(
       const askInsteadOfStopping = (
         name: string,
         problem: string,
-        options: { readonly detail?: string; readonly retry: string; readonly again?: string },
+        options: {
+          readonly detail?: string;
+          readonly retry: string;
+          readonly again?: string;
+          readonly recordDecision?: boolean;
+        },
       ) =>
         Effect.gen(function* () {
           if (!askBeforeStopping) return yield* stop(problem);
@@ -1176,11 +1182,13 @@ export function registerPrLifecycleWorkflow(
           if (Option.isNone(decision) || decision.value.choice === "hold") return yield* stop(problem);
           maxTotalLoops++;
           const note = decision.value.reason?.trim() ?? "";
-          yield* recordOperatorDecision(
-            name,
-            decision.value,
-            detail ? `${problem}: ${detail}` : problem,
-          );
+          if (options.recordDecision) {
+            yield* recordOperatorDecision(
+              name,
+              decision.value,
+              detail ? `${problem}: ${detail}` : problem,
+            );
+          }
           return { choice: decision.value.choice, note };
         });
 
@@ -1238,6 +1246,7 @@ export function registerPrLifecycleWorkflow(
               detail: fix.outcome === "done" ? question : fix.reason,
               again: "Run the fix agent again, with your note if you add one",
               retry: "I fixed it myself; re-check the PR",
+              recordDecision: true,
             });
             if (next.choice !== "grant_round") return undefined;
             attemptInput = {
@@ -2258,10 +2267,30 @@ export function registerPrLifecycleWorkflow(
           const loadedLedger = yield* loadReviewLedger(`load-review-ledger-${round}`);
           const ledgerBefore: ReviewLedger | undefined = loadedLedger ?? undefined;
           let reviewOwnerComments = "";
+          let reviewOwnerCommentsKey = "";
+          let ownerCommentsLoaded = true;
           let reviewOperatorDecisions = "";
           let operatorDecisionsKeyText = "";
           if (forwardOperatorDecisions) {
-            reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-stage-${round}`);
+            const loadedComments = yield* step.try(
+              `load-owner-pr-comments-review-stage-${round}`,
+              { returns: Schema.Struct({ formatted: Schema.String, contentKey: Schema.String }) },
+              Effect.gen(function* () {
+                const comments = yield* listPrComments(policy.repo, pr.number);
+                return {
+                  formatted: formatOwnerPrComments(policy, pr, comments),
+                  contentKey: ownerPrCommentsContentKey(policy, comments),
+                };
+              }),
+            );
+            if (loadedComments.outcome === "done") {
+              reviewOwnerComments = loadedComments.value.formatted;
+              reviewOwnerCommentsKey = loadedComments.value.contentKey;
+            } else {
+              // Fail closed on cache lookup when PR comments cannot be read, so a transient GitHub
+              // error never serves a stale review or caches an incomplete context.
+              ownerCommentsLoaded = false;
+            }
             const loadedDecisions = yield* step(
               `load-operator-decisions-${round}`,
               { returns: Schema.Array(OperatorDecisionSchema) },
@@ -2279,13 +2308,15 @@ export function registerPrLifecycleWorkflow(
           // unless the linked issues, owner PR comments, or operator decisions changed since.
           const ownerDecisionContextParts = [
             operatorDecisionsKeyText ? `operator-decisions:\n${operatorDecisionsKeyText}` : "",
-            reviewOwnerComments ? `owner-pr-comments:\n${reviewOwnerComments}` : "",
+            reviewOwnerCommentsKey ? `owner-pr-comments:\n${reviewOwnerCommentsKey}` : "",
           ].filter(Boolean);
           const contextKey =
             forwardOperatorDecisions && ownerDecisionContextParts.length > 0
               ? reviewContextKey([linkedIssueContext, ...ownerDecisionContextParts].join("\n\n---\n\n"))
               : reviewContextKey(linkedIssueContext);
-          const cached = cachedReviewFor(ledgerBefore, inspection.headSha, contextKey);
+          const cached = ownerCommentsLoaded
+            ? cachedReviewFor(ledgerBefore, inspection.headSha, contextKey)
+            : undefined;
 
           if (cached) {
             verdict = cached.verdict;
@@ -2458,7 +2489,7 @@ export function registerPrLifecycleWorkflow(
               findings,
               risk,
               contextKey,
-              cacheable: !legacyReview,
+              cacheable: !legacyReview && ownerCommentsLoaded,
             });
             ledger = updatedLedger;
 
@@ -2552,7 +2583,6 @@ export function registerPrLifecycleWorkflow(
               yield* recordOperatorDecision(`escalate-review-${round}`, escalateReview.value, reviewAskTitle);
               continue;
             } else if (escalateReview.value.choice === "merge") {
-              yield* recordOperatorDecision(`escalate-review-${round}`, escalateReview.value, reviewAskTitle);
               // Fall through to merge on explicit operator override.
               verdict = "pass";
               runReviewFix = false;
