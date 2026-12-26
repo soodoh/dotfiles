@@ -2093,14 +2093,14 @@ export function registerPrLifecycleWorkflow(
 
               ciFixesUsed++;
               yield* saveFixBudget(`save-fix-budget-ci-${round}`);
-              const flakeRerunsUsed = handleCiFlakes
+              const agentRerunsUsed = handleCiFlakes
                 ? yield* step(
                     `load-flake-reruns-ci-${round}`,
                     { returns: Schema.Number },
                     readFlakeRerunsUsed("agent"),
                   )
                 : 0;
-              const canRerunCi = handleCiFlakes && flakeRerunsUsed < MAX_FLAKE_RERUNS_PER_HEAD;
+              const canRerunCi = handleCiFlakes && agentRerunsUsed < MAX_FLAKE_RERUNS_PER_HEAD;
               const autoRerunsUsed =
                 splitFlakeReruns && canRerunCi
                   ? yield* step(
@@ -2111,7 +2111,9 @@ export function registerPrLifecycleWorkflow(
                   : 0;
               let rerunBudgetNote = "";
               if (handleCiFlakes && !canRerunCi) {
-                rerunBudgetNote = `Note: ${splitFlakeReruns ? "the rerun an agent can request on this head SHA is used up" : "failed checks were already rerun once on this head SHA"}; \`rerun_ci\` is no longer available for this head — either fix the failure in scope or return \`needs_info\`.`;
+                // From version 18 a stored entry may not say who spent the rerun, so no cause is given.
+                const cause = splitFlakeReruns ? "" : "failed checks were already rerun once on this head SHA; ";
+                rerunBudgetNote = `Note: ${cause}\`rerun_ci\` is no longer available for this head — either fix the failure in scope or return \`needs_info\`.`;
               } else if (autoRerunsUsed > 0) {
                 rerunBudgetNote =
                   "Note: failed checks were already rerun automatically on this head SHA; `rerun_ci` is still available to you for this head.";
