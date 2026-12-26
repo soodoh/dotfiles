@@ -5541,7 +5541,7 @@ describe("t3 workflows routing & usage caps", () => {
       }
 
       // 4. Coding stages (`longChecks: true`) extend quiet grace up to 15 minutes on both Claude and Antigravity
-      //    (fresh and continued), still clamped to `timeout / 4` (e.g. 675 seconds for 45-minute fix runs).
+      //    (fresh and continued), still clamped to `timeout / 4` (e.g. 675 seconds for 45-minute runs).
       nextRoute = {
         primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
         fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
@@ -7614,7 +7614,7 @@ g.Effect = {
 };
 
 const workflows = new Map<string, any>();
-const launches: Array<{ name: string; workspace: any; thread: any; quiet: any; model: any }> = [];
+const launches: Array<{ name: string; workspace: any; thread: any; quiet: any; model: any; timeout: any }> = [];
 const storeMap = new Map<string, unknown>();
 let waitRound = 0;
 let reviewCount = 0;
@@ -7646,7 +7646,7 @@ g.T3 = {
   ),
   agent: Object.assign(() => ({}), {
     try: (name: string, options: any) => {
-      launches.push({ name, workspace: options.workspace, thread: options.thread, quiet: options.quiet, model: options.model });
+      launches.push({ name, workspace: options.workspace, thread: options.thread, quiet: options.quiet, model: options.model, timeout: options.timeout });
       return {
         [Symbol.iterator]: function* () {
           return yield {
@@ -7766,7 +7766,8 @@ assert.equal(mergeCalls[0][mergeCalls[0].indexOf("--match-head-commit") + 1], re
 assert.notEqual(reviewedHead, ${JSON.stringify(driftedPrSha)});
 assert.equal(countWorktrees(), 1);
 assert.equal(launches.find((l) => l.name === "fix-ci-1")?.workspace?.type, "existing_worktree");
-assert.equal(launches.find((l) => l.name === "fix-ci-1")?.quiet, "675 seconds");
+assert.equal(launches.find((l) => l.name === "fix-ci-1")?.timeout, "60 minutes");
+assert.equal(launches.find((l) => l.name === "fix-ci-1")?.quiet, "15 minutes");
 const review2Launch = launches.find((l) => l.name === "review-2");
 const review2Workspace = review2Launch?.workspace;
 assert.equal(review2Workspace?.type, "existing_worktree");
@@ -7777,7 +7778,8 @@ assert.equal(
 );
 assert.equal(launches.find((l) => l.name === "fix-review-2")?.workspace, undefined);
 assert.deepEqual(launches.find((l) => l.name === "fix-review-2")?.thread, { threadId: "thread-fix-ci-1" });
-assert.equal(launches.find((l) => l.name === "fix-review-2")?.quiet, "675 seconds");
+assert.equal(launches.find((l) => l.name === "fix-review-2")?.timeout, "60 minutes");
+assert.equal(launches.find((l) => l.name === "fix-review-2")?.quiet, "15 minutes");
 
 // 3. implement permanent provisioning failure (broken bun.lock on origin/main) escalates to ready-for-human via step.try instead of pausing!
 execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "checkout", "main"]);
