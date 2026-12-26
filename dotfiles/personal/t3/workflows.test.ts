@@ -18109,7 +18109,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
     ) => {
       const { projectPath } = getRepoPolicy("openbudget")!;
       const git = (...args: string[]) =>
-        execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" }).trim();
+        execFileSync(
+          "git",
+          ["-C", projectPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+          { encoding: "utf8" },
+        ).trim();
       git("fetch", "-q", "origin", "t3/issue-1-work");
       git("checkout", "-q", "--detach", "FETCH_HEAD");
       fs.writeFileSync(path.join(projectPath, fileName), content);
