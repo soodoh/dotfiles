@@ -13208,18 +13208,36 @@ describe("t3 workflows PR review convergence and budgets", () => {
         });
 
         it("re-checks on the next round on retry without spending a fix or review round", async () => {
-          const run = await driveEscalation({
+          // Case 1: checks are still failing on the unchanged head — no fix-ci or second review runs.
+          const stillFailing = await driveEscalation({
+            duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing" },
+            answer: (name) => ({ _tag: "Some", value: { choice: name === "escalate-review-1" ? "retry" : "hold" } }),
+          });
+          assert.deepEqual(stillFailing.events, ["review-1", "escalate-review-1", "escalate-review-2"]);
+          assert.equal(stillFailing.fixBriefs.length, 0);
+          assert.equal(
+            (stillFailing.asks[1]!.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"),
+            false,
+          );
+          assert.equal(stillFailing.outcome, "stopped");
+          assert.equal(stillFailing.merges, 0);
+
+          // Case 2: checks clear before the next round — no fix or second review runs and merge returns.
+          const cleared = await driveEscalation({
             duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing" },
             onAskOverride: (name, readGh, writeGh) => {
               if (name === "escalate-review-1") clearAfterFix(name, readGh, writeGh);
             },
             answer: (name) => ({ _tag: "Some", value: { choice: name === "escalate-review-1" ? "retry" : "merge" } }),
           });
-          assert.deepEqual(run.events, ["review-1", "escalate-review-1", "escalate-review-2"]);
-          assert.equal(run.fixBriefs.length, 0);
-          assert.equal((run.asks[1]!.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"), true);
-          assert.equal(run.outcome, "completed");
-          assert.equal(run.merges, 1);
+          assert.deepEqual(cleared.events, ["review-1", "escalate-review-1", "escalate-review-2"]);
+          assert.equal(cleared.fixBriefs.length, 0);
+          assert.equal(
+            (cleared.asks[1]!.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"),
+            true,
+          );
+          assert.equal(cleared.outcome, "completed");
+          assert.equal(cleared.merges, 1);
         });
 
         it("settles merge conflicts read-only before escalate-review, omits merge, and forwards conflict details on grant_round", async () => {
