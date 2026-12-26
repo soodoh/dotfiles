@@ -381,10 +381,11 @@ export function loadLinkedIssuesForReview(
  */
 export const MAX_STALLED_CHECK_RETRIES = 2;
 /**
- * Automatic failed-check reruns (after a clean base merge over a prior passing review) and
- * agent-requested `rerun_ci` reruns share this per-head-SHA cap.
+ * Failed-check reruns per head SHA of each kind: automatic (after a clean base merge over a prior
+ * passing review) and agent-requested (`rerun_ci`). Before version 18 the two kinds share it.
  */
 const MAX_FLAKE_RERUNS_PER_HEAD = 1;
+type FlakeRerunKind = "auto" | "agent";
 /** Extra rounds per run for checks that start between the settle gate and the merge. */
 const MAX_PENDING_MERGE_ROUNDS = 2;
 /** Automatic branch updates per PR when its base moved; beyond them the owner is asked. */
@@ -500,13 +501,14 @@ function writeRecordedNewIssuesForReview(
  * checks are still pending, omits the `merge` override choice unless checks settle green, folds
  * conflict or failed-check details into `escalate-review` and into `reviewFixDetails` on
  * `grant_round`, and keeps `retry` from launching `fix-ci` or `fix-conflict` while the head is
- * unchanged. Earlier versions stay registered until their runs finish: T3
- * replays a run from the top, so a check read its journal never recorded would run live, and could start
- * a fix agent ahead of the owner's recorded answer.
+ * unchanged. Version 18 counts the automatic flake rerun and the agent-requested one separately, so a
+ * CI fix can still rerun a head the workflow already reran. Earlier versions stay registered until
+ * their runs finish: T3 replays a run from the top, so a check read its journal never recorded would
+ * run live, and could start a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 = 17,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 = 18,
 ) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -524,6 +526,7 @@ export function registerPrLifecycleWorkflow(
   const handleCiFlakes = version >= 15;
   const forwardOperatorDecisions = version >= 16;
   const settleEscalationWithoutFix = version >= 17;
+  const splitFlakeReruns = version >= 18;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -724,6 +727,13 @@ export function registerPrLifecycleWorkflow(
   const HeadRerunsSchema = Schema.Struct({
     headSha: Schema.String,
     reruns: Schema.Number,
+  });
+
+  const HeadFlakeRerunsSchema = Schema.Struct({
+    headSha: Schema.String,
+    reruns: Schema.Number,
+    /** The kind of each rerun, written from version 18. An older entry names none. */
+    kinds: Schema.optional(Schema.Array(Schema.Literals(["auto", "agent"]))),
   });
 
   const RerunChecksSchema = Schema.Struct({
@@ -1579,22 +1589,32 @@ export function registerPrLifecycleWorkflow(
           );
         });
 
-      const readFlakeRerunsUsed = () =>
+      const readHeadFlakeReruns = () =>
         Effect.gen(function* () {
-          const saved = yield* store.entry(flakeRerunsKey, HeadRerunsSchema).get;
-          return Option.isSome(saved) && saved.value.headSha === pr.headRefOid
-            ? saved.value.reruns
-            : 0;
+          const saved = yield* store.entry(flakeRerunsKey, HeadFlakeRerunsSchema).get;
+          return Option.isSome(saved) && saved.value.headSha === pr.headRefOid ? saved.value : undefined;
+        });
+
+      /**
+       * The reruns of the current head that count against `kind`. An entry that names no kinds may have
+       * spent either one, so it counts against both.
+       */
+      const readFlakeRerunsUsed = (kind: FlakeRerunKind) =>
+        Effect.gen(function* () {
+          const spent = yield* readHeadFlakeReruns();
+          if (!spent) return 0;
+          if (!splitFlakeReruns || !spent.kinds) return spent.reruns;
+          return spent.kinds.filter((k) => k === kind).length;
         });
 
       /**
        * Re-runs failed Actions runs on the current PR head once for a flake, waiting for in-progress
        * sibling jobs when GitHub refuses while a workflow run is still going (including when one
-       * workflow run reran and another run's sibling is still pending). Records the spent re-run
-       * against `pr.headRefOid` atomically with the first successful re-run in this pass. Returns
+       * workflow run reran and another run's sibling is still pending). Records the spent `kind` of
+       * re-run against `pr.headRefOid` atomically with the first successful re-run in this pass. Returns
        * true when any run was re-run or failures cleared while waiting for siblings.
        */
-      const rerunFlakeChecks = (label: string) =>
+      const rerunFlakeChecks = (kind: FlakeRerunKind, label: string) =>
         Effect.gen(function* () {
           const rerunSoFar = new Set<string>();
           for (let poll = 0; poll < CHECKS_SETTLE_POLLS; poll++) {
@@ -1604,15 +1624,17 @@ export function registerPrLifecycleWorkflow(
               `rerun-failed-checks-${label}-${poll}`,
               { returns: RerunChecksSchema },
               Effect.gen(function* () {
-                const used = yield* readFlakeRerunsUsed();
-                if (!startedPass && used >= MAX_FLAKE_RERUNS_PER_HEAD) {
+                if (!startedPass && (yield* readFlakeRerunsUsed(kind)) >= MAX_FLAKE_RERUNS_PER_HEAD) {
                   return { pending: 0, rerunRunIds: [], refused: 0 };
                 }
                 const res = yield* rerunFailedChecks(policy, pr.number, exclude);
                 if (res.rerunRunIds.length > 0 && !startedPass) {
-                  yield* store
-                    .entry(flakeRerunsKey, HeadRerunsSchema)
-                    .set({ headSha: pr.headRefOid, reruns: used + 1 });
+                  const spent = yield* readHeadFlakeReruns();
+                  yield* store.entry(flakeRerunsKey, HeadFlakeRerunsSchema).set({
+                    headSha: pr.headRefOid,
+                    reruns: (spent?.reruns ?? 0) + 1,
+                    ...(splitFlakeReruns ? { kinds: [...(spent?.kinds ?? []), kind] } : {}),
+                  });
                 }
                 return res;
               }),
@@ -1999,12 +2021,12 @@ export function registerPrLifecycleWorkflow(
                   `check-auto-rerun-clean-base-${round}`,
                   { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
                   Effect.gen(function* () {
-                    if ((yield* readFlakeRerunsUsed()) >= MAX_FLAKE_RERUNS_PER_HEAD) return false;
+                    if ((yield* readFlakeRerunsUsed("auto")) >= MAX_FLAKE_RERUNS_PER_HEAD) return false;
                     return carriedCleanBaseMerge || (yield* hasOnlyMergedBaseSincePass(pr.headRefOid));
                   }),
                 );
                 if (eligible.outcome === "done" && eligible.value) {
-                  if (yield* rerunFlakeChecks(`auto-${round}`)) {
+                  if (yield* rerunFlakeChecks("auto", `auto-${round}`)) {
                     let rerunSettled = yield* settleChecks(`auto-flake-${round}`, false);
                     rerunSettled = yield* recoverAbandonedChecks(`auto-flake-${round}`, rerunSettled);
                     const reconfirmed = yield* confirmFailedCheck(`auto-flake-${round}`, rerunSettled);
@@ -2075,14 +2097,25 @@ export function registerPrLifecycleWorkflow(
                 ? yield* step(
                     `load-flake-reruns-ci-${round}`,
                     { returns: Schema.Number },
-                    readFlakeRerunsUsed(),
+                    readFlakeRerunsUsed("agent"),
                   )
                 : 0;
               const canRerunCi = handleCiFlakes && flakeRerunsUsed < MAX_FLAKE_RERUNS_PER_HEAD;
-              const rerunBudgetNote =
-                handleCiFlakes && !canRerunCi
-                  ? "Note: failed checks were already rerun once on this head SHA; `rerun_ci` is no longer available for this head — either fix the failure in scope or return `needs_info`."
-                  : "";
+              const autoRerunsUsed =
+                splitFlakeReruns && canRerunCi
+                  ? yield* step(
+                      `load-auto-rerun-ci-${round}`,
+                      { returns: Schema.Number },
+                      readFlakeRerunsUsed("auto"),
+                    )
+                  : 0;
+              let rerunBudgetNote = "";
+              if (handleCiFlakes && !canRerunCi) {
+                rerunBudgetNote = `Note: ${splitFlakeReruns ? "the rerun an agent can request on this head SHA is used up" : "failed checks were already rerun once on this head SHA"}; \`rerun_ci\` is no longer available for this head — either fix the failure in scope or return \`needs_info\`.`;
+              } else if (autoRerunsUsed > 0) {
+                rerunBudgetNote =
+                  "Note: failed checks were already rerun automatically on this head SHA; `rerun_ci` is still available to you for this head.";
+              }
               const ciFixDetails = [
                 ciDetails,
                 ciOperatorNote ? `Operator note: ${ciOperatorNote}` : "",
@@ -2107,6 +2140,7 @@ export function registerPrLifecycleWorkflow(
                     ...(handleCiFlakes
                       ? { linkedIssueContext, ownerPrComments: ciOwnerComments }
                       : { allowRerunCi: false }),
+                    sharedRerunBudget: !splitFlakeReruns,
                     recordedNewIssues,
                   }),
                 },
@@ -2119,7 +2153,7 @@ export function registerPrLifecycleWorkflow(
               if (ciFix.value.outcome === "rerun_ci") {
                 yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value, "ci-rerun");
                 yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value);
-                if (!(yield* rerunFlakeChecks(`ci-${round}`))) {
+                if (!(yield* rerunFlakeChecks("agent", `ci-${round}`))) {
                   yield* askInsteadOfStopping(
                     `escalate-ci-rerun-${round}`,
                     `could not rerun failed CI checks on round ${round}`,
