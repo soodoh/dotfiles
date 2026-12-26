@@ -72,6 +72,12 @@ jobs:
       - name: Refresh Herdr plugin pin (no plugin installation)
         run: mise run update:herdr-plugin-pin
 
+      # mise deploys skill catalogs from Git's index (manifest = "git"), so validation
+      # sees added or removed skills only once the index lists them. Intent-to-add keeps
+      # file contents unstaged for `git diff --check`.
+      - name: Expose refreshed skill catalogs to Git
+        run: git add --intent-to-add dotfiles/personal/agents dotfiles/work/agents
+
       - name: Validate repository updates
         run: |
           mise run validate:config
