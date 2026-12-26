@@ -762,8 +762,17 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             clone = Path(directory) / "clone"
             output = Path(directory) / "output"
+            # A caller's Git variables or config must not redirect or filter the clone's index.
+            environment = {
+                key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+            } | {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GITHUB_OUTPUT": str(output),
+            }
             subprocess.run(
                 ["git", "clone", "--quiet", "--shared", str(ROOT), str(clone)],
+                env=environment,
                 check=True,
                 timeout=60,
             )
@@ -772,7 +781,7 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                 return subprocess.run(
                     command,
                     cwd=clone,
-                    env=os.environ | {"GITHUB_OUTPUT": str(output)},
+                    env=environment,
                     capture_output=True,
                     text=True,
                     timeout=30,
