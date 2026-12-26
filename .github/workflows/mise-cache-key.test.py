@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -745,6 +746,67 @@ class WorkflowSecurityPolicyTests(unittest.TestCase):
                 r"^\$\{\{\s*secrets\.[A-Za-z_][A-Za-z_0-9]*\s*\}\}$",
                 "a trusted user token must publish updates so PR validation can run",
             )
+
+    def test_refreshed_skill_catalogs_are_indexed_before_validation(self) -> None:
+        # mise deploys these catalogs from Git's index (manifest = "git"), while validation
+        # expects every skill on disk, so a refresh that adds or drops one must update it.
+        catalogs = [
+            tomllib.loads((ROOT / f"mise.{profile}.toml").read_text())["dotfiles"][
+                "~/.claude/skills"
+            ]["source"]
+            for profile in ("personal", "work")
+        ]
+        steps = self.update_workflow["jobs"]["update"]["steps"]
+        names = [step.get("name") for step in steps]
+        validation = names.index("Validate repository updates")
+        with tempfile.TemporaryDirectory() as directory:
+            clone = Path(directory) / "clone"
+            output = Path(directory) / "output"
+            subprocess.run(
+                ["git", "clone", "--quiet", "--shared", str(ROOT), str(clone)],
+                check=True,
+                timeout=60,
+            )
+
+            def run(*command: str) -> str:
+                return subprocess.run(
+                    command,
+                    cwd=clone,
+                    env=os.environ | {"GITHUB_OUTPUT": str(output)},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                ).stdout
+
+            added = []
+            for catalog in catalogs:
+                shutil.rmtree(next((clone / catalog).glob("*/SKILL.md")).parent)
+                skill = clone / catalog / "added-by-refresh/SKILL.md"
+                skill.parent.mkdir()
+                skill.write_text("---\nname: added-by-refresh\n---\n")
+                added.append(skill.relative_to(clone).as_posix())
+
+            for step in steps[:validation]:
+                if re.search(r"(?m)^\s*git add\b", step.get("run", "")):
+                    run("bash", "-eo", "pipefail", "-c", step["run"])
+            for catalog in catalogs:
+                with self.subTest(catalog=catalog):
+                    self.assertEqual(
+                        set(run("git", "ls-files", "-z", "--", catalog).split("\0")[:-1]),
+                        {
+                            path.relative_to(clone).as_posix()
+                            for path in (clone / catalog).rglob("*")
+                            if path.is_symlink() or path.is_file()
+                        },
+                    )
+
+            # The later stage step must still commit the new skills and report a change.
+            stage = next(step for step in steps if step.get("id") == "changes")
+            run("bash", "-eo", "pipefail", "-c", stage["run"])
+            staged = run("git", "diff", "--cached", "--name-only").splitlines()
+            self.assertLessEqual(set(added), set(staged))
+            self.assertEqual(output.read_text(), "changed=true\n")
 
     def test_update_jobs_leave_merging_to_the_review_workflow(self) -> None:
         # The T3 PR workflow reviews update PRs (skill catalogs need its risk assessment) and
