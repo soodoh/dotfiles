@@ -6089,8 +6089,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 30);
-      assert.equal(mod.default.length, 30);
+      assert.equal(registered.length, 31);
+      assert.equal(mod.default.length, 31);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6119,6 +6119,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6128,9 +6129,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 30);
+      assert.equal(keys.size, 31);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -15074,7 +15075,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(recovered.reruns, ["77"]);
       assert.deepEqual(recovered.agents, []);
       assert.equal(recovered.merged, true);
-      assert.deepEqual(recovered.flakeStore, { headSha: recovered.mergedHead, reruns: 1 });
+      assert.deepEqual(recovered.flakeStore, { headSha: recovered.mergedHead, reruns: 1, kinds: ["auto"] });
 
       // Same when CI starts pending (reviewWhileChecksRun carries pass first) and fails while waiting.
       const pendingThenFlaked = await driveAutoRerun({ clearOnRerun: true, startPendingThenFail: true });
@@ -15094,13 +15095,164 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(stillFailing.reruns, ["77"]);
       assert.ok(stillFailing.agents.some((a) => a.startsWith("fix-ci-")), stillFailing.agents.join(","));
       assert.equal(stillFailing.merged, false);
-      assert.deepEqual(stillFailing.flakeStore, { headSha: stillFailing.mergedHead, reruns: 1 });
+      assert.deepEqual(stillFailing.flakeStore, { headSha: stillFailing.mergedHead, reruns: 1, kinds: ["auto"] });
 
       // Extra unreviewed PR commit after base merge does NOT qualify for auto-rerun.
       const extraCommit = await driveAutoRerun({ clearOnRerun: true, extraPrCommit: true });
       assert.deepEqual(extraCommit.reruns, []);
       assert.ok(extraCommit.agents.some((a) => a.startsWith("fix-ci-")), extraCommit.agents.join(","));
       assert.equal(extraCommit.merged, false);
+    });
+
+    /**
+     * A PR with a passing review takes in its base, then `Unit` fails. The automatic rerun fails too, and
+     * every CI-fix agent calls it a flake.
+     */
+    const driveFlakeAfterBaseMerge = async (scenario: {
+      readonly version?: 17;
+      readonly agentRerunClears?: boolean;
+      /** A second run after the first one stopped, on the same head or after another base merge. */
+      readonly thenRunAgain?: "same_head" | "new_head";
+      /** Replaces the rerun record before the flaky run, as an earlier run would have left it. */
+      readonly storedReruns?: (headSha: string) => unknown;
+    }) => {
+      const agents: string[] = [];
+      const briefs: string[] = [];
+      const asks: string[] = [];
+      const journal = new Map<string, unknown>();
+      let clears = scenario.agentRerunClears ?? false;
+      let reruns: string[] = [];
+      let merged = false;
+      let flakeStore: unknown;
+      let flakyHead = "";
+      await withFakeWorkflowHarness(
+        { ...emptyGh({}), mergeRefusals: { "650": "Temporary merge refusal." } },
+        {
+          onPrWait: (readGh) => {
+            const checks = readGh().prChecks?.["650"] ?? [];
+            const failing = checks.some((c) => c.bucket === "fail" || c.bucket === "cancel");
+            return { state: "open", checks: failing ? "failing" : "passing", mergeability: "mergeable" };
+          },
+          onAgentTry: (name, opts, readGh, writeGh) => {
+            agents.push(name);
+            const thread = { threadId: `t-${name}` };
+            if (!name.startsWith("fix-ci-")) {
+              return { outcome: "done", value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" }, thread };
+            }
+            briefs.push(String((opts as { brief: string }).brief));
+            writeGh({ ...readGh(), clearRefusalOnRerun: clears });
+            return {
+              outcome: "done",
+              value: {
+                outcome: "rerun_ci",
+                branch: "no-such-branch",
+                headSha: "a".repeat(40),
+                summary: "A second flaky test failed.",
+                runNotes: "second flake",
+              },
+              thread,
+            };
+          },
+          onAsk: (name) => {
+            asks.push(name);
+            return { _tag: "None" };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          const repo = prRepo(readGh, writeGh);
+          repo.publishPrHead();
+          const run = (id: string, runJournal?: Map<string, unknown>) =>
+            runWorkflow(
+              registerPrLifecycleWorkflow({}, scenario.version),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              id,
+              { journal: runJournal },
+            );
+          const takeInBase = (file: string) => {
+            repo.advanceMain(file);
+            flakyHead = repo.mergeIntoPr();
+            writeGh({
+              ...readGh(),
+              mergeRefusals: {},
+              clearRefusalOnRerun: false,
+              prChecks: { "650": [failedJob("Unit", 77, 88), failedJob("CI gate", 77, 91)] },
+            });
+          };
+          await run("run-1");
+          takeInBase("unrelated-base.txt");
+          if (scenario.storedReruns) {
+            storeMap.set("pr-flake-reruns/openbudget/650", scenario.storedReruns(flakyHead));
+          }
+          writeGh({ ...readGh(), rerunRuns: [] });
+          agents.length = 0;
+          asks.length = 0;
+          await run("run-2", journal);
+          if (scenario.thenRunAgain) {
+            if (scenario.thenRunAgain === "new_head") {
+              takeInBase("more-base.txt");
+              clears = true;
+            }
+            agents.length = 0;
+            briefs.length = 0;
+            asks.length = 0;
+            await run("run-3");
+          }
+          merged = readGh().prs!["650"]!.state === "MERGED";
+          reruns = readGh().rerunRuns ?? [];
+          flakeStore = storeMap.get("pr-flake-reruns/openbudget/650");
+        },
+      );
+      return { agents, briefs, asks, reruns, merged, flakeStore, flakyHead, journal };
+    };
+
+    it("lets fix-ci rerun once more after the automatic rerun failed again, and merges without asking", async () => {
+      const run = await driveFlakeAfterBaseMerge({ agentRerunClears: true });
+      assert.deepEqual(run.reruns, ["77", "77"]);
+      assert.deepEqual(run.agents, ["fix-ci-1"]);
+      assert.deepEqual(run.asks, []);
+      assert.equal(run.merged, true);
+      assert.match(run.briefs[0]!, /rerun automatically on this head SHA; `rerun_ci` is still available/);
+      assert.match(run.briefs[0]!, /an automatic rerun does not use it up/);
+    });
+
+    it("reruns a head once automatically and once for an agent, then asks, also in a later run", async () => {
+      const first = await driveFlakeAfterBaseMerge({});
+      assert.deepEqual(first.reruns, ["77", "77"]);
+      assert.deepEqual(first.agents, ["fix-ci-1", "fix-ci-2"]);
+      assert.deepEqual(first.asks, ["escalate-fix-ci-2"]);
+      assert.match(first.briefs[1]!, /`rerun_ci` is no longer available for this head/);
+      assert.equal(first.merged, false);
+
+      const later = await driveFlakeAfterBaseMerge({ thenRunAgain: "same_head" });
+      assert.deepEqual(later.reruns, ["77", "77"]);
+      assert.match(later.briefs[0]!, /`rerun_ci` is no longer available for this head/);
+      assert.equal(later.merged, false);
+    });
+
+    it("gives a new head SHA both reruns again", async () => {
+      const run = await driveFlakeAfterBaseMerge({ thenRunAgain: "new_head" });
+      assert.deepEqual(run.reruns, ["77", "77", "77", "77"]);
+      assert.deepEqual(run.asks, []);
+      assert.equal(run.merged, true);
+    });
+
+    it("counts a stored rerun that names no kind against both, and keeps one shared rerun on version 17", async () => {
+      // Written before version 18: which of the two spent it is unknown.
+      const stored = await driveFlakeAfterBaseMerge({
+        agentRerunClears: true,
+        storedReruns: (headSha) => ({ headSha, reruns: 1 }),
+      });
+      assert.deepEqual(stored.reruns, []);
+      assert.deepEqual(stored.asks, ["escalate-fix-ci-1"]);
+
+      const v17 = await driveFlakeAfterBaseMerge({ version: 17, agentRerunClears: true });
+      assert.deepEqual(v17.reruns, ["77"]);
+      assert.deepEqual(v17.asks, ["escalate-fix-ci-1"]);
+      assert.deepEqual(v17.flakeStore, { headSha: v17.flakyHead, reruns: 1 });
+      assert.match(v17.briefs[0]!, /already rerun once on this head SHA/);
+      assert.match(v17.briefs[0]!, /if this head SHA already used its rerun budget, a real fix or `needs_info` is required\)\./);
+      // A step its journal never recorded would run live on replay.
+      assert.equal(v17.journal.has("step:load-auto-rerun-ci-1"), false);
     });
 
     it("handles fix-ci outcome rerun_ci by rerunning failed checks, saving followUps/newIssues and runNotes, and skipping guard/push", async () => {
@@ -15209,7 +15361,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(agents, ["fix-ci-1", "review-2"]);
       assert.equal(journal.has("step:guard-ci-1"), false);
       assert.equal(journal.has("step:push-ci-1"), false);
-      assert.deepEqual(savedStore.get("pr-flake-reruns/openbudget/650"), { headSha: headBefore, reruns: 1 });
+      assert.deepEqual(savedStore.get("pr-flake-reruns/openbudget/650"), { headSha: headBefore, reruns: 1, kinds: ["agent"] });
       assert.equal((savedStore.get("pr-fix-budget/openbudget/650") as { ciFixesUsed: number }).ciFixesUsed, 0);
       const fixNotes = [...savedStore]
         .filter(([k]) => k.startsWith("run-notes/"))
@@ -15277,7 +15429,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.deepEqual(reruns, ["77"]);
       assert.deepEqual(asks.map((a) => a.name), ["escalate-fix-ci-2"]);
       assert.match(asks[0]!.title, /rerun_ci/i);
-      assert.match(briefs[1]!, /already rerun once on this head SHA/i);
+      assert.match(briefs[1]!, /`rerun_ci` is no longer available for this head/);
       const fixNotes = [...savedStore]
         .filter(([k]) => k.startsWith("run-notes/"))
         .map(([, v]) => v as { stage: string; outcome: string })
@@ -15414,7 +15566,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
       assert.ok(sleeps.some((s) => s.startsWith("rerun-failed-refused-sleep-")), sleeps.join(","));
       assert.deepEqual(reruns, ["77", "88"]);
-      assert.deepEqual(flakeStore, { headSha, reruns: 1 });
+      assert.deepEqual(flakeStore, { headSha, reruns: 1, kinds: ["agent"] });
     });
   });
 
