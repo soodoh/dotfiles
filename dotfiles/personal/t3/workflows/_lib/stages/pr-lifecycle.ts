@@ -200,6 +200,7 @@ export function summarizeMergeRefusal(reason: string): string {
 export function buildEscalationChoices(
   kind: EscalationKind,
   canGrantAgentRound: boolean,
+  options?: { readonly allowMerge?: boolean },
 ): ReadonlyArray<T3WorkflowTypes.AskChoiceObject> {
   if (kind === "merge") {
     // The review already passed and no check failed, so no agent round can help.
@@ -237,7 +238,9 @@ export function buildEscalationChoices(
   }
   return [
     ...(canGrantAgentRound ? [grantChoice] : []),
-    { value: "merge", description: "Override and squash-merge anyway" },
+    ...(options?.allowMerge !== false
+      ? [{ value: "merge", description: "Override and squash-merge anyway" }]
+      : []),
     { value: "retry", description: "I pushed fixes or answered on the linked issue; re-run CI & review" },
     { value: "hold", description: "Stop workflow and leave PR open" },
   ];
@@ -492,13 +495,17 @@ function writeRecordedNewIssuesForReview(
  * flakes. Version 16 persists non-empty operator answers from `Needs You` asks per PR, loads them
  * alongside trusted owner PR comments before review cache lookup (folding both into
  * `reviewContextKey`), and forwards both into `buildReviewBrief`'s trusted `### Owner Decisions`
- * section. Earlier versions stay registered until their runs finish: T3
+ * section. Version 17 settles checks read-only (without launching `fix-ci` or `fix-conflict`)
+ * inside `escalate-review` when review-budget escalation fires while checks are still pending,
+ * omitting the `merge` override choice unless checks settle green and folding conflict or
+ * failed-check details into `escalate-review` and into `reviewFixDetails` on `grant_round`.
+ * Earlier versions stay registered until their runs finish: T3
  * replays a run from the top, so a check read its journal never recorded would run live, and could start
  * a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 = 16,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 = 17,
 ) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -515,6 +522,7 @@ export function registerPrLifecycleWorkflow(
   const reviewWhileChecksRun = version >= 14;
   const handleCiFlakes = version >= 15;
   const forwardOperatorDecisions = version >= 16;
+  const settleEscalationChecksReadOnly = version >= 17;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -2537,6 +2545,7 @@ export function registerPrLifecycleWorkflow(
         if (verdict === "changes") {
           let runReviewFix = true;
           let operatorNote = "";
+          let escalationChecksNote = "";
           let escalationReason = "";
           if (!canAutoFix) {
             escalationReason = "agent fixes are disabled for this PR (external author, fork, or Renovate lock-file maintenance)";
@@ -2558,15 +2567,64 @@ export function registerPrLifecycleWorkflow(
           }
 
           if (escalationReason) {
-            // The owner's override holds for this head alone, so a CI or conflict fix must not follow it.
-            if (!checksPassed && (yield* passChecks()) === "next-round") continue;
-            checksPassed = true;
-            const reviewAskTitle = `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used): ${escalationReason}`;
+            let escalationTitleSuffix = "";
+            let escalationDataExtra: Record<string, unknown> = {};
+            if (!checksPassed) {
+              if (settleEscalationChecksReadOnly) {
+                const maxReruns = MAX_STALLED_CHECK_RETRIES + extraReruns;
+                extraReruns = 0;
+                let headChecks = yield* settleChecks(`escalate-review-${round}`, true);
+                headChecks = yield* recoverAbandonedChecks(
+                  `escalate-review-${round}`,
+                  headChecks,
+                  [],
+                  false,
+                  maxReruns,
+                );
+                const { standing, assessment: checksAssessment, mismatch } =
+                  yield* confirmFailedCheck(`escalate-review-${round}`, headChecks);
+                if (standing.state !== "open") {
+                  return yield* stop(`PR #${pr.number} became ${standing.state} while waiting for checks`);
+                }
+                if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
+                  const conflictNotice = `Merge conflict with \`origin/${pr.baseRefName}\` (PR head \`${pr.headRefName}\`). Merge \`origin/${pr.baseRefName}\` into the current worktree branch, resolve all conflicts cleanly without dropping intentional changes, and verify checks pass.`;
+                  escalationTitleSuffix = " and has merge conflicts";
+                  escalationDataExtra = { conflict: conflictNotice };
+                  escalationChecksNote = `#### Merge conflict\n${conflictNotice}`;
+                } else if (mismatch) {
+                  const mismatchDetail = `CI reads as failing, but ${mismatch}`;
+                  escalationTitleSuffix = ` and ${mismatchDetail}`;
+                  escalationDataExtra = { failedChecks: mismatchDetail };
+                  escalationChecksNote = `#### CI status\n${mismatchDetail}. Check the PR status and verify checks pass.`;
+                } else if (standing.checks === "failing" || checksAssessment === "failing") {
+                  const ciDetails = yield* step(
+                    `read-escalate-failed-checks-${round}`,
+                    { returns: Schema.String },
+                    getFailedChecksSummary(policy, pr.number),
+                  );
+                  escalationTitleSuffix = " and CI failed";
+                  escalationDataExtra = { failedChecks: ciDetails };
+                  escalationChecksNote = `#### Failing CI checks\n${ciDetails}`;
+                } else {
+                  checksPassed = true;
+                }
+              } else {
+                // The owner's override holds for this head alone, so a CI or conflict fix must not follow it.
+                if ((yield* passChecks()) === "next-round") continue;
+                checksPassed = true;
+              }
+            }
+            const reviewAskTitle = `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used)${escalationTitleSuffix}: ${escalationReason}`;
             const escalateReview = yield* ask(`escalate-review-${round}`, {
               kind: "escalate",
               title: reviewAskTitle,
-              choices: buildEscalationChoices("review", canAutoFix),
-              data: { summary: reviewSummary, findings: findings.map(formatFinding), reason: escalationReason },
+              choices: buildEscalationChoices("review", canAutoFix, { allowMerge: checksPassed }),
+              data: {
+                summary: reviewSummary,
+                findings: findings.map(formatFinding),
+                reason: escalationReason,
+                ...escalationDataExtra,
+              },
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
               timeout: "7 days",
             });
@@ -2582,7 +2640,7 @@ export function registerPrLifecycleWorkflow(
               maxTotalLoops++;
               yield* recordOperatorDecision(`escalate-review-${round}`, escalateReview.value, reviewAskTitle);
               continue;
-            } else if (escalateReview.value.choice === "merge") {
+            } else if (escalateReview.value.choice === "merge" && checksPassed) {
               // Fall through to merge on explicit operator override.
               verdict = "pass";
               runReviewFix = false;
@@ -2606,7 +2664,14 @@ export function registerPrLifecycleWorkflow(
             ]
               .filter(Boolean)
               .join("\n\n");
-            const reviewFixDetails = `${reviewSummary}\n\n${findingsText}${operatorNote ? `\n\nOperator note: ${operatorNote}` : ""}`;
+            const reviewFixDetails = [
+              reviewSummary,
+              findingsText,
+              escalationChecksNote,
+              operatorNote ? `Operator note: ${operatorNote}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n");
             const reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-${round}`);
             const recordedNewIssues = yield* loadRecordedNewIssues(`review-fix-${round}`);
             const fixPr = yield* loadFixPr(`review-fix-${round}`);

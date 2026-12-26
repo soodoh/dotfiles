@@ -3463,6 +3463,17 @@ process.stdout.write(JSON.stringify(payloads[num]));
     }
 
     assert.ok(buildEscalationChoices("review", true).some((c) => c.value === "merge"));
+    assert.ok(buildEscalationChoices("review", true, { allowMerge: true }).some((c) => c.value === "merge"));
+    const reviewWithoutMerge = buildEscalationChoices("review", true, { allowMerge: false });
+    assert.equal(reviewWithoutMerge.some((c) => c.value === "merge"), false);
+    assert.deepEqual(
+      reviewWithoutMerge.map((c) => c.value),
+      ["grant_round", "retry", "hold"],
+    );
+    assert.deepEqual(
+      buildEscalationChoices("review", false, { allowMerge: false }).map((c) => c.value),
+      ["retry", "hold"],
+    );
     assert.equal(
       buildEscalationChoices("ci", true).some((c) => c.value === "merge"),
       false,
@@ -6078,8 +6089,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 29);
-      assert.equal(mod.default.length, 29);
+      assert.equal(registered.length, 30);
+      assert.equal(mod.default.length, 30);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6107,6 +6118,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6116,9 +6128,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 29);
+      assert.equal(keys.size, 30);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -13034,6 +13046,280 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.deepEqual(run.events.slice(0, 3), ["review-1", "fix-review-1", "wait"]);
         assert.equal(run.events.filter((event) => event.startsWith("fix-")).length, 1);
         assert.equal(run.merges, 1);
+      });
+
+      describe("read-only check settling at escalate-review (v17)", () => {
+        const spentBudget = {
+          ciFixesUsed: 0,
+          reviewFixesUsed: 99,
+          conflictFixesUsed: 0,
+          ciGranted: 0,
+          reviewGranted: 0,
+          conflictGranted: 0,
+        };
+        const failedUnit = {
+          name: "Unit",
+          state: "FAILURE",
+          bucket: "fail",
+          link: "https://github.com/soodoh/openbudget/actions/runs/77/job/91",
+        };
+        const driveEscalation = async (scenario: {
+          readonly version?: 14 | 15 | 16 | 17;
+          readonly duringReview: {
+            readonly checks: NonNullable<FakeGhState["prChecks"]>[string];
+            readonly standing: "passing" | "failing";
+            readonly mergeability?: "mergeable" | "conflicting";
+            readonly state?: "open" | "closed";
+          };
+          readonly onFixDone?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
+          readonly onAskOverride?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
+          readonly answer?: (name: string) => { _tag: "None" } | { _tag: "Some"; value: { choice: string; reason?: string } };
+        }) => {
+          const events: string[] = [];
+          const asks: Array<{ name: string; opts: Record<string, unknown> }> = [];
+          const fixBriefs: Array<{ name: string; brief: string }> = [];
+          const journal = new Map<string, unknown>();
+          let currentStanding: "passing" | "failing" = scenario.duringReview.standing;
+          let currentMergeability: "mergeable" | "conflicting" = scenario.duringReview.mergeability ?? "mergeable";
+          let outcome = "";
+          let reason = "";
+          let merges = 0;
+          await withFakeWorkflowHarness(
+            emptyGh({}),
+            {
+              onPrWait: () => ({
+                state: scenario.duringReview.state ?? "open",
+                checks: currentStanding,
+                mergeability: currentMergeability,
+              }),
+              onSleep: (_name, readGh, writeGh) => {
+                events.push("sleep");
+                // Keep mismatch checks unreadable so confirmFailedCheck exhausts retries without hanging.
+                if (currentStanding === "failing" && scenario.duringReview.checks.length === 0) {
+                  setChecks(readGh, writeGh, []);
+                }
+              },
+              onAgentTry: (name, agentOpts, readGh, writeGh) => {
+                events.push(name);
+                if (name.startsWith("review-")) {
+                  if (name === "review-1") {
+                    setChecks(readGh, writeGh, scenario.duringReview.checks);
+                  }
+                  return {
+                    outcome: "done",
+                    value: {
+                      verdict: name === "review-1" ? "changes" : "pass",
+                      summary: name === "review-1" ? "Blocking defect R1-1." : "Clean.",
+                      findings:
+                        name === "review-1"
+                          ? [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }]
+                          : [],
+                      runNotes: "",
+                    },
+                    thread: { threadId: `t-${name}` },
+                  };
+                }
+                fixBriefs.push({ name, brief: String(agentOpts.brief) });
+                if (!agentOpts.workspace) {
+                  return { outcome: "failed", reason: `no workspace for ${name}` };
+                }
+                if (scenario.onFixDone) {
+                  scenario.onFixDone(name, readGh, writeGh);
+                  currentStanding = "passing";
+                  currentMergeability = "mergeable";
+                }
+                return {
+                  outcome: "done",
+                  value: { outcome: "fixed", ...agentCommit(agentOpts, `${name}.txt`), summary: "Fixed.", runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              },
+              onAsk: (name, readGh, writeGh, askOpts) => {
+                events.push(name);
+                asks.push({ name, opts: askOpts as Record<string, unknown> });
+                if (scenario.onAskOverride) {
+                  scenario.onAskOverride(name, readGh, writeGh);
+                  currentStanding = "passing";
+                  currentMergeability = "mergeable";
+                }
+                return scenario.answer ? scenario.answer(name) : { _tag: "Some", value: { choice: "hold" } };
+              },
+            },
+            async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+              prRepo(readGh, writeGh).publishPrHead();
+              setChecks(readGh, writeGh, [pass("Lint"), queued("Unit")]);
+              storeMap.set("pr-fix-budget/openbudget/650", { ...spentBudget });
+              const res = await runWorkflow(
+                scenario.version ? registerPrLifecycleWorkflow({}, scenario.version) : registerPrLifecycleWorkflow({}),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                "run-1",
+                { journal },
+              );
+              outcome = res.outcome;
+              reason = res.reason ?? "";
+              merges = mergeCount(readGh());
+            },
+          );
+          return { events, asks, fixBriefs, journal, outcome, reason, merges };
+        };
+
+        const clearAfterFix = (_name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+          setChecks(readGh, writeGh, [pass("Lint"), pass("Unit")]);
+          const state = readGh();
+          state.prs!["650"]!.mergeable = "MERGEABLE";
+          writeGh(state);
+        };
+
+        it("settles failing checks read-only before escalate-review, omits merge, and forwards failure details on grant_round", async () => {
+          const run = await driveEscalation({
+            duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing" },
+            onFixDone: clearAfterFix,
+            answer: (name) =>
+              name === "escalate-review-1"
+                ? { _tag: "Some", value: { choice: "grant_round" } }
+                : { _tag: "Some", value: { choice: "hold" } },
+          });
+          assert.deepEqual(run.events, ["review-1", "escalate-review-1", "fix-review-1-fresh", "review-2"]);
+          assert.equal(run.events.some((e) => e.startsWith("fix-ci-") || e.startsWith("fix-conflict-")), false);
+          const ask = run.asks[0]!;
+          assert.match(String(ask.opts.title), /CI failed/);
+          assert.match(String((ask.opts.data as Record<string, unknown>).failedChecks), /- Unit: FAILURE/);
+          const choices = ask.opts.choices as ReadonlyArray<{ value: string }>;
+          assert.equal(choices.some((c) => c.value === "merge"), false);
+          assert.equal(choices.some((c) => c.value === "grant_round"), true);
+          assert.equal(run.fixBriefs.length, 1);
+          assert.match(run.fixBriefs[0]!.brief, /R1-1/);
+          assert.match(run.fixBriefs[0]!.brief, /- Unit: FAILURE/);
+          assert.equal(run.outcome, "completed");
+          assert.equal(run.merges, 1);
+        });
+
+        it("stops immediately on hold and rejects a programmatic merge answer while checks fail", async () => {
+          for (const choice of ["hold", "merge"] as const) {
+            const run = await driveEscalation({
+              duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing" },
+              answer: () => ({ _tag: "Some", value: { choice } }),
+            });
+            assert.deepEqual(run.events, ["review-1", "escalate-review-1"], choice);
+            assert.equal(run.fixBriefs.length, 0, choice);
+            assert.equal(run.outcome, "stopped", choice);
+            assert.equal(run.merges, 0, choice);
+          }
+        });
+
+        it("re-checks on the next round on retry without spending a fix or review round", async () => {
+          const run = await driveEscalation({
+            duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing" },
+            onAskOverride: (name, readGh, writeGh) => {
+              if (name === "escalate-review-1") clearAfterFix(name, readGh, writeGh);
+            },
+            answer: (name) => ({ _tag: "Some", value: { choice: name === "escalate-review-1" ? "retry" : "merge" } }),
+          });
+          assert.deepEqual(run.events, ["review-1", "escalate-review-1", "escalate-review-2"]);
+          assert.equal(run.fixBriefs.length, 0);
+          assert.equal((run.asks[1]!.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"), true);
+          assert.equal(run.outcome, "completed");
+          assert.equal(run.merges, 1);
+        });
+
+        it("settles merge conflicts read-only before escalate-review, omits merge, and forwards conflict details on grant_round", async () => {
+          const run = await driveEscalation({
+            duringReview: {
+              checks: [pass("Lint"), pass("Unit")],
+              standing: "passing",
+              mergeability: "conflicting",
+            },
+            onFixDone: clearAfterFix,
+            answer: (name) =>
+              name === "escalate-review-1"
+                ? { _tag: "Some", value: { choice: "grant_round" } }
+                : { _tag: "Some", value: { choice: "hold" } },
+          });
+          assert.deepEqual(run.events, ["review-1", "escalate-review-1", "fix-review-1-fresh", "review-2"]);
+          assert.equal(run.events.some((e) => e.startsWith("fix-ci-") || e.startsWith("fix-conflict-")), false);
+          const ask = run.asks[0]!;
+          assert.match(String(ask.opts.title), /merge conflicts/);
+          assert.match(String((ask.opts.data as Record<string, unknown>).conflict), /origin\/main/);
+          assert.equal((ask.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"), false);
+          assert.match(run.fixBriefs[0]!.brief, /R1-1/);
+          assert.match(run.fixBriefs[0]!.brief, /Merge `origin\/main`/);
+          assert.equal(run.merges, 1);
+        });
+
+        it("handles unconfirmed check failure mismatches read-only without running fix-ci or read-escalate-failed-checks", async () => {
+          const run = await driveEscalation({
+            duringReview: { checks: [], standing: "failing" },
+            onFixDone: clearAfterFix,
+            answer: (name) =>
+              name === "escalate-review-1"
+                ? { _tag: "Some", value: { choice: "grant_round" } }
+                : { _tag: "Some", value: { choice: "hold" } },
+          });
+          assert.equal(run.events.some((e) => e.startsWith("fix-ci-") || e.startsWith("fix-conflict-")), false);
+          assert.equal(run.events.filter((e) => e.startsWith("review-")).length, 2);
+          const ask = run.asks[0]!;
+          assert.match(String(ask.opts.title), /CI reads as failing, but/);
+          assert.match(String((ask.opts.data as Record<string, unknown>).failedChecks), /CI reads as failing, but/);
+          assert.equal((ask.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"), false);
+          assert.match(run.fixBriefs[0]!.brief, /R1-1/);
+          assert.match(run.fixBriefs[0]!.brief, /CI reads as failing, but/);
+          assert.equal([...run.journal.keys()].some((k) => k.includes("read-escalate-failed-checks-")), false);
+          assert.equal(run.merges, 1);
+        });
+
+        it("keeps the merge override on escalate-review when settled checks pass", async () => {
+          const run = await driveEscalation({
+            duringReview: { checks: [pass("Lint"), pass("Unit")], standing: "passing" },
+            answer: () => ({ _tag: "Some", value: { choice: "merge" } }),
+          });
+          assert.deepEqual(run.events, ["review-1", "escalate-review-1"]);
+          const ask = run.asks[0]!;
+          assert.doesNotMatch(String(ask.opts.title), /CI failed|merge conflicts|CI reads as failing/);
+          const data = ask.opts.data as Record<string, unknown>;
+          assert.equal("failedChecks" in data, false);
+          assert.equal("conflict" in data, false);
+          assert.equal((ask.opts.choices as ReadonlyArray<{ value: string }>).some((c) => c.value === "merge"), true);
+          assert.equal(run.outcome, "completed");
+          assert.equal(run.merges, 1);
+        });
+
+        it("stops without asking escalate-review when the PR stops being open while settling checks", async () => {
+          const run = await driveEscalation({
+            duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing", state: "closed" },
+          });
+          assert.deepEqual(run.events, ["review-1"]);
+          assert.equal(run.asks.length, 0);
+          assert.equal(run.outcome, "stopped");
+          assert.match(run.reason, /became closed while waiting for checks/);
+        });
+
+        it("replays pr-lifecycle v14, v15, and v16 using passChecks before escalate-review without v17 steps", async () => {
+          for (const version of [14, 15, 16] as const) {
+            const run = await driveEscalation({
+              version,
+              duringReview: { checks: [pass("Lint"), failedUnit], standing: "failing" },
+              onFixDone: clearAfterFix,
+              answer: (name) => ({ _tag: "Some", value: { choice: name === "escalate-review-2" ? "hold" : "grant_round" } }),
+            });
+            assert.equal(run.events[0], "review-1", `v${version}`);
+            assert.equal(run.events[1], "fix-ci-1", `v${version}`);
+            assert.equal(
+              [...run.journal.keys()].some(
+                (k) => k.includes("wait-checks-escalate-review-") || k.includes("read-escalate-failed-checks-"),
+              ),
+              false,
+              `unexpected v17 step in v${version} journal`,
+            );
+          }
+          // Also verify v16 still runs fix-conflict when conflicting during review.
+          const conflictV16 = await driveEscalation({
+            version: 16,
+            duringReview: { checks: [pass("Lint"), pass("Unit")], standing: "passing", mergeability: "conflicting" },
+            onFixDone: clearAfterFix,
+            answer: () => ({ _tag: "Some", value: { choice: "hold" } }),
+          });
+          assert.deepEqual(conflictV16.events.slice(0, 2), ["review-1", "fix-conflict-1"]);
+        });
       });
     });
 
