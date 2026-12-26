@@ -98,9 +98,11 @@ import {
   buildReviewBrief,
   canCorrectPrDescription,
   formatLinkedIssueContext,
+  formatOperatorDecisions,
   formatOwnerPrComments,
   formatParentSpec,
   issueViewCommand,
+  type OperatorDecisionRecord,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
 import {
@@ -180,6 +182,8 @@ const MERGE_TURN_NEXT_WAIT_MINUTES = 2;
 const MAX_TURN_GIVE_UPS = 2;
 /** Pause before re-reading a failing standing that no finished check explains. */
 const UNCONFIRMED_FAILURE_SLEEP = "1 minute";
+/** Cap on stored ask question context so long agent errors never crowd out decision notes. */
+const MAX_OPERATOR_DECISION_QUESTION_CHARS = 500;
 
 /**
  * One line for an ask title from a failed `gh pr merge`: GitHub's own refusal, without the command
@@ -484,13 +488,16 @@ function writeRecordedNewIssuesForReview(
  * run, and waits for them after the review. Version 15 passes linked issue context and owner PR
  * comments to CI fixes, automatically re-runs failed checks once per head after a clean base merge
  * over a prior passing review, and accepts a bounded `rerun_ci` outcome from CI fixes for unrelated
- * flakes. Earlier versions stay registered until their runs finish: T3
+ * flakes. Version 16 persists non-empty operator answers from `Needs You` asks per PR, loads them
+ * alongside trusted owner PR comments before review cache lookup (folding both into
+ * `reviewContextKey`), and forwards both into `buildReviewBrief`'s trusted `### Owner Decisions`
+ * section. Earlier versions stay registered until their runs finish: T3
  * replays a run from the top, so a check read its journal never recorded would run live, and could start
  * a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 = 15,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 = 16,
 ) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -506,6 +513,7 @@ export function registerPrLifecycleWorkflow(
   const carryBaseMerges = version >= 13;
   const reviewWhileChecksRun = version >= 14;
   const handleCiFlakes = version >= 15;
+  const forwardOperatorDecisions = version >= 16;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -726,6 +734,15 @@ export function registerPrLifecycleWorkflow(
     changedFiles: Schema.Array(Schema.String),
     protectedFiles: Schema.Array(Schema.String),
     hasConflictMarkers: Schema.Boolean,
+  });
+
+  const OperatorDecisionSchema = Schema.Struct({
+    stage: Schema.String,
+    choice: Schema.String,
+    note: Schema.String,
+    question: Schema.optional(Schema.String),
+    answeredAt: Schema.optional(Schema.String),
+    answeredBy: Schema.optional(Schema.String),
   });
 
   return workflow(
@@ -1041,6 +1058,44 @@ export function registerPrLifecycleWorkflow(
       const turnGiveUpsKey = `pr-turn-give-ups/${policy.id}/${pr.number}`;
       const stuckRerunsKey = `pr-stuck-reruns/${policy.id}/${pr.number}`;
       const flakeRerunsKey = `pr-flake-reruns/${policy.id}/${pr.number}`;
+      const operatorDecisionsKey = `pr-operator-decisions/${policy.id}/${pr.number}`;
+
+      /**
+       * Persists a non-empty operator answer from a workflow `ask(...)` prompt so subsequent
+       * reviews (including across rounds and new runs on pushed heads) treat it as settled.
+       */
+      const recordOperatorDecision = (
+        stage: string,
+        answer: T3WorkflowTypes.AskAnswer,
+        question: string,
+      ) =>
+        Effect.gen(function* () {
+          const note = answer.reason?.trim() ?? "";
+          if (!forwardOperatorDecisions || !note) return;
+          const normalizedQuestion = question.replace(/\s+/g, " ").trim();
+          const boundedQuestion =
+            normalizedQuestion.length > MAX_OPERATOR_DECISION_QUESTION_CHARS
+              ? `${normalizedQuestion.slice(0, MAX_OPERATOR_DECISION_QUESTION_CHARS - 3)}...`
+              : normalizedQuestion;
+          const entry: OperatorDecisionRecord = {
+            stage,
+            choice: answer.choice,
+            note,
+            ...(boundedQuestion ? { question: boundedQuestion } : {}),
+            ...(answer.answeredAt ? { answeredAt: answer.answeredAt } : {}),
+            ...(answer.answeredBy ? { answeredBy: answer.answeredBy } : {}),
+          };
+          yield* step(
+            `save-operator-decision-${stage}`,
+            { returns: Schema.Void },
+            Effect.gen(function* () {
+              const storeEntry = store.entry(operatorDecisionsKey, Schema.Array(OperatorDecisionSchema));
+              const saved = yield* storeEntry.get;
+              const existing = Option.isSome(saved) ? saved.value : [];
+              yield* storeEntry.set([...existing, entry]);
+            }),
+          );
+        });
 
       yield* step(
         "claim-active-sha-initial",
@@ -1120,7 +1175,13 @@ export function registerPrLifecycleWorkflow(
           });
           if (Option.isNone(decision) || decision.value.choice === "hold") return yield* stop(problem);
           maxTotalLoops++;
-          return { choice: decision.value.choice, note: decision.value.reason?.trim() ?? "" };
+          const note = decision.value.reason?.trim() ?? "";
+          yield* recordOperatorDecision(
+            name,
+            decision.value,
+            detail ? `${problem}: ${detail}` : problem,
+          );
+          return { choice: decision.value.choice, note };
         });
 
       /**
@@ -1797,11 +1858,12 @@ export function registerPrLifecycleWorkflow(
             if (standing.mergeability === "conflicting" || pr.mergeable === "CONFLICTING") {
               let operatorNote = "";
               if (!canAutoFix || conflictFixesUsed >= maxConflictFixes) {
+                const conflictAskTitle = canAutoFix
+                  ? `PR ${policy.id}#${pr.number} has merge conflicts (${conflictFixesUsed}/${maxConflictFixes} fix rounds used)`
+                  : `PR ${policy.id}#${pr.number} has merge conflicts`;
                 const choice = yield* ask(`escalate-conflict-${round}`, {
                   kind: "escalate",
-                  title: canAutoFix
-                    ? `PR ${policy.id}#${pr.number} has merge conflicts (${conflictFixesUsed}/${maxConflictFixes} fix rounds used)`
-                    : `PR ${policy.id}#${pr.number} has merge conflicts`,
+                  title: conflictAskTitle,
                   choices: buildEscalationChoices("conflict", canAutoFix),
                   links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
                   timeout: "7 days",
@@ -1813,8 +1875,10 @@ export function registerPrLifecycleWorkflow(
                   maxConflictFixes += roundsToGrant(conflictFixesUsed, maxConflictFixes);
                   maxTotalLoops++;
                   operatorNote = choice.value.reason?.trim() ?? "";
+                  yield* recordOperatorDecision(`escalate-conflict-${round}`, choice.value, conflictAskTitle);
                 } else if (choice.value.choice === "retry") {
                   maxTotalLoops++;
+                  yield* recordOperatorDecision(`escalate-conflict-${round}`, choice.value, conflictAskTitle);
                   return "next-round" as const;
                 } else {
                   return yield* stop("merge conflicts handed off to human");
@@ -1942,9 +2006,10 @@ export function registerPrLifecycleWorkflow(
               );
 
               if (!canAutoFix || ciFixesUsed >= maxCiFixes) {
+                const ciAskTitle = `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`;
                 const ciDecision = yield* ask(`escalate-ci-${round}`, {
                   kind: "escalate",
-                  title: `CI failed on ${policy.id}#${pr.number} (${ciFixesUsed}/${maxCiFixes} auto-fixes used)`,
+                  title: ciAskTitle,
                   choices: buildEscalationChoices("ci", canAutoFix),
                   data: { failedChecks: ciDetails },
                   links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
@@ -1957,6 +2022,7 @@ export function registerPrLifecycleWorkflow(
                   maxCiFixes += roundsToGrant(ciFixesUsed, maxCiFixes);
                   maxTotalLoops++;
                   ciOperatorNote = ciDecision.value.reason?.trim() ?? "";
+                  yield* recordOperatorDecision(`escalate-ci-${round}`, ciDecision.value, ciAskTitle);
                   // The ask can wait days: spend the granted round only if a check still reads failed.
                   if (confirmFailures) {
                     const latest = yield* readHeadChecks(`confirm-failed-checks-granted-${round}`);
@@ -1968,6 +2034,7 @@ export function registerPrLifecycleWorkflow(
                   }
                 } else if (ciDecision.value.choice === "retry") {
                   maxTotalLoops++;
+                  yield* recordOperatorDecision(`escalate-ci-${round}`, ciDecision.value, ciAskTitle);
                   return "next-round" as const;
                 } else {
                   return yield* stop("CI failure escalated to human");
@@ -2190,9 +2257,34 @@ export function registerPrLifecycleWorkflow(
         if (!carriedPass && !approval) {
           const loadedLedger = yield* loadReviewLedger(`load-review-ledger-${round}`);
           const ledgerBefore: ReviewLedger | undefined = loadedLedger ?? undefined;
+          let reviewOwnerComments = "";
+          let reviewOperatorDecisions = "";
+          let operatorDecisionsKeyText = "";
+          if (forwardOperatorDecisions) {
+            reviewOwnerComments = yield* loadOwnerPrComments(`load-owner-pr-comments-review-stage-${round}`);
+            const loadedDecisions = yield* step(
+              `load-operator-decisions-${round}`,
+              { returns: Schema.Array(OperatorDecisionSchema) },
+              Effect.gen(function* () {
+                const saved = yield* store.entry(operatorDecisionsKey, Schema.Array(OperatorDecisionSchema)).get;
+                return Option.isSome(saved) ? saved.value : [];
+              }),
+            );
+            const nonEmptyDecisions = loadedDecisions.filter((d) => d.note.trim().length > 0);
+            reviewOperatorDecisions = formatOperatorDecisions(nonEmptyDecisions);
+            operatorDecisionsKeyText =
+              nonEmptyDecisions.length > 0 ? JSON.stringify(nonEmptyDecisions) : "";
+          }
           // A retry answer (or a new run) on a head that already has a completed review reuses it,
-          // unless the linked issues changed since (an owner's decision or clarification there).
-          const contextKey = reviewContextKey(linkedIssueContext);
+          // unless the linked issues, owner PR comments, or operator decisions changed since.
+          const ownerDecisionContextParts = [
+            operatorDecisionsKeyText ? `operator-decisions:\n${operatorDecisionsKeyText}` : "",
+            reviewOwnerComments ? `owner-pr-comments:\n${reviewOwnerComments}` : "",
+          ].filter(Boolean);
+          const contextKey =
+            forwardOperatorDecisions && ownerDecisionContextParts.length > 0
+              ? reviewContextKey([linkedIssueContext, ...ownerDecisionContextParts].join("\n\n---\n\n"))
+              : reviewContextKey(linkedIssueContext);
           const cached = cachedReviewFor(ledgerBefore, inspection.headSha, contextKey);
 
           if (cached) {
@@ -2269,6 +2361,12 @@ export function registerPrLifecycleWorkflow(
                         recordedNewIssues,
                         recordedIssuesFile: reviewWorktree.recordedIssuesFile,
                         parentSpecs: reviewWorktree.parentSpecs,
+                        ...(forwardOperatorDecisions
+                          ? {
+                              operatorDecisions: reviewOperatorDecisions,
+                              ownerPrComments: reviewOwnerComments,
+                            }
+                          : {}),
                       },
                     ),
                     returns: ReviewOutcomeSchema,
@@ -2432,9 +2530,10 @@ export function registerPrLifecycleWorkflow(
             // The owner's override holds for this head alone, so a CI or conflict fix must not follow it.
             if (!checksPassed && (yield* passChecks()) === "next-round") continue;
             checksPassed = true;
+            const reviewAskTitle = `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used): ${escalationReason}`;
             const escalateReview = yield* ask(`escalate-review-${round}`, {
               kind: "escalate",
-              title: `PR ${policy.id}#${pr.number} still needs changes (${reviewFixesUsed}/${maxReviewFixes} fix rounds used): ${escalationReason}`,
+              title: reviewAskTitle,
               choices: buildEscalationChoices("review", canAutoFix),
               data: { summary: reviewSummary, findings: findings.map(formatFinding), reason: escalationReason },
               links: [{ label: `${policy.repo}#${pr.number}`, url: pr.url }],
@@ -2447,10 +2546,13 @@ export function registerPrLifecycleWorkflow(
               maxReviewFixes += roundsToGrant(reviewFixesUsed, maxReviewFixes);
               maxTotalLoops++;
               operatorNote = escalateReview.value.reason?.trim() ?? "";
+              yield* recordOperatorDecision(`escalate-review-${round}`, escalateReview.value, reviewAskTitle);
             } else if (escalateReview.value.choice === "retry") {
               maxTotalLoops++;
+              yield* recordOperatorDecision(`escalate-review-${round}`, escalateReview.value, reviewAskTitle);
               continue;
             } else if (escalateReview.value.choice === "merge") {
+              yield* recordOperatorDecision(`escalate-review-${round}`, escalateReview.value, reviewAskTitle);
               // Fall through to merge on explicit operator override.
               verdict = "pass";
               runReviewFix = false;
@@ -2613,12 +2715,14 @@ export function registerPrLifecycleWorkflow(
           const failedNames = failedCheckNames(failedChecks);
           const failedList = failedNames.join(", ");
 
+          const mergeAskTitle =
+            failedNames.length > 0
+              ? `Merge ${policy.id}#${pr.number} over failed checks: ${failedList}? (${reasons.join("; ")})`
+              : `Merge ${policy.id}#${pr.number}? (${reasons.join("; ")})`;
+
           const mergeDecision = yield* ask(`approve-merge-${round}`, {
             kind: "merge",
-            title:
-              failedNames.length > 0
-                ? `Merge ${policy.id}#${pr.number} over failed checks: ${failedList}? (${reasons.join("; ")})`
-                : `Merge ${policy.id}#${pr.number}? (${reasons.join("; ")})`,
+            title: mergeAskTitle,
             choices: [
               failedNames.length > 0
                 ? { value: "merge_failed_checks", description: `Squash-merge anyway over failed checks: ${failedList}` }
@@ -2650,6 +2754,7 @@ export function registerPrLifecycleWorkflow(
             if (!canAutoFix) {
               return yield* stop("cannot run unattended fix on external PR");
             }
+            yield* recordOperatorDecision(`approve-merge-${round}`, mergeDecision.value, mergeAskTitle);
             const ownerFixComments = yield* loadOwnerPrComments(`load-owner-pr-comments-owner-${round}`);
             const recordedNewIssues = yield* loadRecordedNewIssues(`owner-fix-${round}`);
             const fixPr = yield* loadFixPr(`owner-fix-${round}`);

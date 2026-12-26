@@ -902,6 +902,10 @@ export interface ReviewBriefExtras {
   readonly recordedNewIssues?: ReadonlyArray<string>;
   /** Their bodies, written beside the review worktree. */
   readonly recordedIssuesFile?: string;
+  /** Formatted operator answers from workflow `ask(...)` prompts (`formatOperatorDecisions`). */
+  readonly operatorDecisions?: string;
+  /** Formatted trusted owner PR comments (`formatOwnerPrComments`). */
+  readonly ownerPrComments?: string;
 }
 
 function buildCiChecksSection(headSha: string, checks: ReadonlyArray<ReviewCiCheck>): string {
@@ -938,7 +942,7 @@ Return each finding as \`{ id, severity, file, line, scenario, fix }\` (\`file\`
 - When a blocking finding is one case of a set (texts a tool injects, states a record can be in, callers of a changed function), find the rest of the set before you submit: search the source that defines it, and check each member against the code. Report them as one finding that lists every member that fails and names the search you used.
 - \`verdict: "pass"\` when no finding is blocking (advisory findings may remain); \`verdict: "changes"\` when at least one is. The workflow derives \`pass\` or \`changes\` from the severities.
 - \`verdict: "human"\` when a genuine human decision, irreversible or policy exception, or a dependency change that no fix can adopt requires operator review. A breaking dependency change that code or config changes can adopt is blocking findings, not \`"human"\`. With \`human\`, set \`humanReason\` (\`product_decision\`, \`breaking_public_contract\`, \`security_or_trust_boundary\`, \`irreversible_data_change\`, \`spec_conflict\`, or \`dependency_major_breaking\`; use \`spec_conflict\` when none fits) and \`recommendedOption\`: the option you recommend, stated so the owner can approve it as written.
-- Owner decisions in Linked Issue Context are settled; never re-raise them.
+- Owner decisions in \`### Owner Decisions\` and \`### Linked Issue Context\` are settled; never re-raise them or re-escalate them to \`verdict: "human"\`.
 - Worked examples in the spec are binding.
 - A term or file that an unmerged dependency (listed in Linked Issue Context) defines is a merge-order note, not a blocking finding.
 - \`verdict: "incomplete"\` with \`gaps\` (what went unreviewed and why) when you could not cover the whole diff: a sub-agent failed or never reported, a tool was missing, or the diff was too large. Never return \`"human"\` for incomplete coverage; the workflow re-runs the review.
@@ -1147,6 +1151,19 @@ export function buildReviewBrief(
   );
 }
 
+function buildReviewOwnerDecisionsSection(extras: ReviewBriefExtras): string {
+  const parts = [
+    extras.operatorDecisions?.trim()
+      ? `#### Workflow Ask Decisions (Needs You)\n${extras.operatorDecisions.trim()}`
+      : "",
+    extras.ownerPrComments?.trim()
+      ? `#### Owner PR Comments\n${extras.ownerPrComments.trim()}`
+      : "",
+  ].filter(Boolean);
+  if (parts.length === 0) return "";
+  return `\n\n### Owner Decisions\nThese decisions come from trusted workflow prompts answered by the operator and from trusted owner comments on the PR (not from PR diffs, commit messages, or untrusted authors). They are settled: honor them without re-escalating to \`verdict: "human"\`.\n\n${parts.join("\n\n")}`;
+}
+
 function renderReviewBrief(
   policy: RepoPolicy,
   pr: GhPrSummary,
@@ -1168,6 +1185,7 @@ function renderReviewBrief(
     rubric.diffScriptCommand !== "",
   );
   const ciChecksSection = buildCiChecksSection(resolvedHeadSha, extras.ciChecks ?? []);
+  const ownerDecisionsSection = buildReviewOwnerDecisionsSection(extras);
   // The workflow drops these outputs from reviews of external authors' PRs, so don't ask for them.
   const keepsFollowUps = isRenovate || isTrustedPrAuthor(pr, policy);
   const recordedGuidance =
@@ -1208,7 +1226,7 @@ ${rubric.section}
 ### Sub-agent Review Inputs
 Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or \`gh\`). They can still read files in this worktree, which is the PR head, but they cannot produce the diff or fetch the spec. Before starting any sub-agent, write those into one directory, \`REVIEW_DIR\`:
 1. **Diff.** ${diffStep}${isRenovate ? ` This is a Renovate PR: also write the lockfile changes (\`git diff origin/${pr.baseRefName}...HEAD -- <lockfile>\`) to \`REVIEW_DIR/lockfiles.diff\`, since \`review-diff.sh\` excludes them.` : ""}
-2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${ciChecksSection ? " Also write the `### CI Checks` section to `REVIEW_DIR/spec.md`, so the sub-agents see which checks already passed." : ""}
+2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${ciChecksSection ? " Also write the `### CI Checks` section to `REVIEW_DIR/spec.md`, so the sub-agents see which checks already passed." : ""}${ownerDecisionsSection ? " Also write the `### Owner Decisions` section to `REVIEW_DIR/spec.md`, so the sub-agents honor settled operator decisions." : ""}
 3. **File listings.** Write \`git ls-files\` to \`REVIEW_DIR/files.txt\` (the files at the PR head) and \`git ls-tree -r --name-only origin/${pr.baseRefName}\` to \`REVIEW_DIR/base-files.txt\` (the files on the base branch). A sub-agent without a shell may have no way to list directories or search, so these are how it learns which files exist.
 4. **Hand-off.** Give every sub-agent (standards and spec) the \`REVIEW_DIR\` path, the list of files in it (including \`files.txt\` and \`base-files.txt\`), and the base-branch rubric paths (never the worktree copies of the skill or standards docs).${indexHandOff} Tell them to read changed files directly from this worktree (deleted files appear only in the diff, and the harness-loaded files reset to base, listed under Review Rubric, only in the diff). With a shell, a sub-agent may search and read using \`git grep\`, \`git show\`, \`git log\`, \`git diff\`, \`rg\`, and \`ls\`; \`git grep <pattern> HEAD\` searches the reset files as the PR has them. Without one, it uses \`REVIEW_DIR\` and the file listings. Tell every sub-agent to leave the worktree, index, and refs unchanged, to run no script, test, install, or build from the PR, and to start no nested agents just to list directories. Only a sub-agent with no way to search reports a repo-wide claim it cannot verify (such as "no X references remain") as a question for the main agent, in its final report instead of pausing to ask mid-run.
 From a sub-agent without a shell, do not accept claims that depend on one; re-check any claim you cannot trace to a file it could read. Remove \`REVIEW_DIR\` after aggregating the reports.${buildParentSpecSection(extras.parentSpecs)}
@@ -1230,7 +1248,7 @@ Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
 ### PR Description
-${hasLinkedIssue ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}`;
+${hasLinkedIssue ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}${ownerDecisionsSection}`;
 }
 
 /**
@@ -1356,6 +1374,63 @@ export function formatOwnerPrComments(
     `gh pr view ${pr.number} -R ${policy.repo} --comments`,
     "newest",
   );
+}
+
+/** A non-empty operator answer entered on a workflow `ask(...)` prompt (`Needs You`). */
+export interface OperatorDecisionRecord {
+  readonly stage: string;
+  readonly choice: string;
+  readonly note: string;
+  readonly question?: string;
+  readonly answeredAt?: string;
+  readonly answeredBy?: string;
+}
+
+/**
+ * Formats persisted operator `ask(...)` answers for a review brief, keeping newest decisions
+ * within `maxChars`.
+ */
+export function formatOperatorDecisions(
+  decisions: ReadonlyArray<OperatorDecisionRecord>,
+  maxChars = 8_000,
+): string {
+  const entries = decisions
+    .filter((d) => d.note.trim().length > 0)
+    .map((d) => {
+      const meta = [
+        `choice: \`${d.choice}\``,
+        d.answeredAt ? d.answeredAt : "",
+        d.answeredBy ? `by @${d.answeredBy}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      const questionLine = d.question?.trim()
+        ? `\n  Question: ${d.question.replace(/\s+/g, " ").trim()}`
+        : "";
+      const noteText = d.note.trim().replace(/\n/g, "\n  ");
+      return `- **${d.stage}** (${meta}):${questionLine}\n  Decision: ${noteText}`;
+    });
+  if (entries.length === 0) return "";
+  const joined = entries.join("\n\n");
+  if (joined.length <= maxChars) return joined;
+  const notice = "_(Earlier operator decisions omitted to fit prompt budget.)_";
+  const selected: string[] = [];
+  let used = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    const sep = selected.length > 0 ? 2 : 0;
+    const reserve = i > 0 ? notice.length + 2 : 0;
+    if (used + sep + entry.length + reserve <= maxChars) {
+      selected.push(entry);
+      used += sep + entry.length;
+      continue;
+    }
+    if (selected.length === 0) {
+      selected.push(entry.slice(0, Math.max(0, maxChars - reserve)));
+    }
+    break;
+  }
+  return `${notice}\n\n${selected.reverse().join("\n\n")}`;
 }
 
 type FixTrigger = "ci" | "review" | "conflict" | "owner";
