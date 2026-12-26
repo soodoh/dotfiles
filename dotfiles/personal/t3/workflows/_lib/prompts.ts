@@ -1299,7 +1299,7 @@ const REVIEW_FIX_SECTION = `
  * CI-fix rules: confirm the failure is caused by this PR before editing, and request a rerun
  * instead of touching out-of-scope files when CI hit an unrelated pre-existing flake.
  */
-const CI_FIX_SECTION = (baseRefName: string) => `
+const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean) => `
 
 ### CI Failure Scope and Flake Rerun Contract
 - Before editing anything, verify whether the failing check is caused by this PR's diff using \`Linked Issue Context\` below and \`git diff origin/${baseRefName}...HEAD\`.
@@ -1307,7 +1307,11 @@ const CI_FIX_SECTION = (baseRefName: string) => `
 - When the failure is an unrelated pre-existing flake (especially one that passes locally or is already covered by another open issue or PR):
   - Leave the branch and worktree untouched (make no edits or commits).
   - Record it in \`newIssues\` if no open issue covers it, or in \`followUps\` if an open issue covers it and you have useful evidence to add.
-  - Return \`outcome: "rerun_ci"\` with concrete evidence in \`summary\` (the failing check/test, why this PR's diff is unrelated, and local pass results or the covering open issue/PR). The workflow will rerun the failed CI jobs without pushing a commit (at most once per head SHA; if this head SHA already used its rerun budget, a real fix or \`needs_info\` is required).`;
+  - Return \`outcome: "rerun_ci"\` with concrete evidence in \`summary\` (the failing check/test, why this PR's diff is unrelated, and local pass results or the covering open issue/PR). The workflow will rerun the failed CI jobs without pushing a commit (${
+    sharedRerunBudget
+      ? "at most once per head SHA; if this head SHA already used its rerun budget, a real fix or `needs_info` is required"
+      : "an agent can request this once per head SHA, and an automatic rerun does not use it up; once an agent has used it on this head SHA, a real fix or `needs_info` is required"
+  }).`;
 
 /**
  * A conflict fix brings in code its PR was not written against. The next review blocks on a new rule
@@ -1485,6 +1489,8 @@ interface FixBriefContext {
   readonly followMergedRules?: boolean;
   /** CI fixes: include the scope and `rerun_ci` flake contract (defaults to true; false on legacy pre-v15 replay). */
   readonly allowRerunCi?: boolean;
+  /** CI fixes: automatic and agent-requested reruns share one per-head budget (pre-v18 replay). */
+  readonly sharedRerunBudget?: boolean;
 }
 
 export function buildFixBrief(
@@ -1527,7 +1533,7 @@ ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you re
 - Ensure zero merge-conflict markers remain and verify locally to completion before committing ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "ci" && context.allowRerunCi !== false ? CI_FIX_SECTION(pr.baseRefName) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "ci" && context.allowRerunCi !== false ? CI_FIX_SECTION(pr.baseRefName, context.sharedRerunBudget === true) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
 ${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
 
