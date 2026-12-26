@@ -387,9 +387,17 @@ On an already configured Mac (use `work` on the work Mac):
 
 ```bash
 mise --env personal install http:agy npm:@upstash/context7-mcp
-mise --env personal dot apply --prune '~/.gemini/antigravity-cli/settings.json' \
+mise --env personal dot apply '~/.gemini/antigravity-cli/settings.json' \
   '~/.gemini/config/mcp_config.json' '~/.gemini/config/skills' '~/.gemini/GEMINI.md'
 mise --env personal run configure:agy-hooks
+```
+
+To remove copies of deleted or renamed skills, run a separate prune (again with
+`work` on the work Mac). `--prune` cannot be combined with targets, so this
+applies every dotfile, not only the agy ones:
+
+```bash
+mise --env personal dot apply --prune
 ```
 
 Antigravity uses native Google OAuth directly (no CLIProxyAPI):
