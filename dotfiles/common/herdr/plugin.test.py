@@ -40,7 +40,13 @@ class PluginTests(unittest.TestCase):
         self.config_dir = self.home / "config/herdr"
         self.config_dir.mkdir(parents=True)
         self.registry = self.config_dir / "plugins.json"
-        self.checkout = self.config_dir / "plugins/github" / self.spec.checkout
+        self.legacy_checkout = (
+            self.config_dir / "plugins/github" / self.spec.managed_name
+        )
+        self.installations = (
+            self.config_dir / "plugins/github-installations" / self.spec.managed_name
+        )
+        self.generation = 0
         self.upstream = self.home / "upstream"
         plugin.git("init", "--quiet", self.upstream, host=self.host)
         (self.upstream / ".gitignore").write_text("/target/\n/bin/\n")
@@ -91,11 +97,12 @@ class PluginTests(unittest.TestCase):
             home=lambda: self.home,
         )
 
-    def seed_install(self, pin):
-        if self.checkout.exists():
-            shutil.rmtree(
-                self.checkout
-            )  # Disposable fixture only, not production behavior.
+    def seed_install(self, pin, checkout=None):
+        """Install like Herdr: a new generation, leaving earlier files in place."""
+        if checkout is None:
+            checkout = self.installations / f"123-{self.generation}" / "checkout"
+            self.generation += 1
+        self.checkout = checkout
         plugin.git("clone", "--quiet", self.upstream, self.checkout, host=self.host)
         plugin.git(
             "-C", self.checkout, "checkout", "--quiet", "--detach", pin, host=self.host
@@ -159,6 +166,39 @@ class PluginTests(unittest.TestCase):
                     self.assertEqual(self.registry.read_bytes(), before)
                 self.assertEqual(len(self.installs), 2)
 
+    def test_legacy_checkout_is_adopted_then_upgraded_to_a_generation(self):
+        self.seed_install(self.old, self.legacy_checkout)
+        plugin.reconcile("bootstrap", self.old, self.spec, host=self.host)
+        self.assertEqual(self.installs, [])
+        plugin.reconcile("bootstrap", self.new, self.spec, host=self.host)
+        self.assertEqual(self.installs, [(self.spec.repo, self.new)])
+        self.assertNotEqual(self.checkout, self.legacy_checkout)
+        self.assertTrue(self.legacy_checkout.is_dir())
+
+    def test_files_left_by_uninstall_do_not_block_reinstall(self):
+        for checkout in (None, self.legacy_checkout):
+            with self.subTest(checkout=checkout):
+                self.installs.clear()
+                self.seed_install(self.old, checkout)
+                self.registry.write_text("[]")
+                plugin.reconcile("bootstrap", self.old, self.spec, host=self.host)
+                self.assertEqual(self.installs, [(self.spec.repo, self.old)])
+
+    def test_checkouts_outside_the_plugins_managed_directories_are_rejected(self):
+        plugins = self.config_dir / "plugins"
+        for checkout in (
+            plugins / "github-installations/other-plugin/123-0/checkout",
+            self.installations / "checkout",
+            self.installations / "123-0/other",
+            self.home / "elsewhere/123-0/checkout",
+        ):
+            with self.subTest(checkout=checkout):
+                self.seed_install(self.old, checkout)
+                with self.assertRaisesRegex(ValueError, "managed checkout"):
+                    plugin.reconcile("update", self.new, self.spec, host=self.host)
+                shutil.rmtree(checkout)
+        self.assertEqual(self.installs, [])
+
     def test_platform_scoping_and_explicit_macos_profile(self):
         without_profile = self.make_host(
             environ={k: v for k, v in self.env.items() if k != "MISE_ENV"}
@@ -192,7 +232,6 @@ class PluginTests(unittest.TestCase):
             "binary",
             "malformed",
             "duplicate",
-            "orphan",
         ):
             with self.subTest(state=state):
                 self.seed_install(self.old)
@@ -229,8 +268,6 @@ class PluginTests(unittest.TestCase):
                     self.registry.write_text("invalid JSON")
                 elif state == "duplicate":
                     self.registry.write_text(json.dumps([self.entry, self.entry]))
-                elif state == "orphan":
-                    self.registry.write_text("[]")
                 before = self.registry.read_bytes()
                 for action in ("bootstrap", "update"):
                     with self.assertRaises(ValueError):
@@ -521,7 +558,12 @@ class RunActionTests(unittest.TestCase):
                 pins: dict[str, str] = {}
                 real_host = plugin.Host(environ=base_env)
                 for spec in applicable:
-                    checkout = cfg / "plugins/github" / spec.checkout
+                    checkout = (
+                        cfg
+                        / "plugins/github-installations"
+                        / spec.managed_name
+                        / "123-0/checkout"
+                    )
                     checkout.mkdir(parents=True)
                     plugin.git("init", "--quiet", checkout, host=real_host)
                     (checkout / ".gitignore").write_text("/target/\n/bin/\n")

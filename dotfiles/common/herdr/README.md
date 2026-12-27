@@ -193,7 +193,7 @@ the native mise package phase supplies the declared alerter formula. Desired ful
   `update` includes it after native package updates.
 - An explicit profile is required on macOS. On Linux, `bootstrap` and `update:herdr-plugins`
   are no-ops; `update:herdr-plugin-pin` still refreshes pins on any OS for CI.
-- Disabled, linked/foreign, dirty, orphaned or broken installations fail even
+- Disabled, linked/foreign, dirty or broken installations fail even
   during update. They are never silently repaired or re-enabled.
 - Healthy manual release installs can be adopted without rebuilding: Git HEAD
   and registry commit must equal the desired SHA, and the requested release must
@@ -212,6 +212,11 @@ plugin config or learned state itself. Colocated behavioral tests cover both
 plugins using disposable Git repositories and mocked installation, not upstream code.
 The notifier requires Git, Cargo, alerter and Xcode Command Line Tools; Sesh requires
 Git and Go >=1.26.4 (the shared mise pin satisfies this).
+Herdr 0.9.4+ puts each install in a new
+`plugins/github-installations/<plugin>/<generation>/checkout` and reclaims unused
+generations itself. Checkouts from older versions under `plugins/github/` stay valid
+until their pin changes; Herdr then leaves the old directory behind. Unregistered
+leftovers do not block a reinstall.
 Do not run these tasks concurrently with manual plugin mutations. Checks are not
 binary integrity verification; ignored build outputs are allowed. The notifier's
 upstream build still lacks `--locked`. `--yes` approves executing pinned build code.
