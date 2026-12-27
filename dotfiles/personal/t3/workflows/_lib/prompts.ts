@@ -43,17 +43,29 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - Follow the repository's \`AGENTS.md\`, \`CODING_STANDARDS.md\`, and \`GLOSSARY.md\` when present.
 - Write Conventional Commits without \`Co-authored-by\` or \`Generated with\` trailers.
 - Changes to Elevated-Review Paths (CI and \`.github/**\`, \`CODEOWNERS\`, agent harness config and skills, agent instructions) need the reviewer's explicit risk assessment: keep them to what the ticket or dependency update requires, which includes any edit the repo's \`AGENTS.md\` requires because of the ticket's or update's change (such as registering a new file in a CI list).
-- Keep work strictly scoped to the assigned ticket. Record concise \`runNotes\` (< 12 lines) capturing any friction, missing context, or slow/flaky checks for \`retro\`.`;
+- Keep work strictly scoped to the assigned ticket. Record concise \`runNotes\` (< 12 lines) capturing any friction, missing context, or slow/flaky checks for \`retro\`; noting a flaky test there does not replace anything else this brief asks you to do with it.`;
 
 /**
  * For stages whose output has `followUps` and `newIssues`: the ones that work on a PR.
  * `recordedNewIssues` are the titles its earlier stages reported. `filesIssuesAtOnce` is for CI fixes.
+ * A review (`forReview`) cannot fix what the PR causes, and has the PR description to read.
  */
 function buildFollowUpsGuidance(
   policy: RepoPolicy,
-  recordedNewIssues: ReadonlyArray<string> = [],
-  filesIssuesAtOnce = false,
+  {
+    recordedNewIssues = [],
+    filesIssuesAtOnce = false,
+    forReview = false,
+  }: {
+    readonly recordedNewIssues?: ReadonlyArray<string>;
+    readonly filesIssuesAtOnce?: boolean;
+    readonly forReview?: boolean;
+  } = {},
 ): string {
+  const causedFlake = forReview
+    ? `- A flaky test this PR causes is not a new issue: it is a regression this diff introduces, so report it as a \`blocking\` finding to be fixed in this PR.
+- A flaky test this PR did not cause, that only the PR description mentions, counts too: when no open issue covers it, return it in \`newIssues\` with the details the description gives.`
+    : "- A flaky test this PR causes is yours: fix it in this PR, and do not report it.";
   const recorded =
     recordedNewIssues.length > 0
       ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again${filesIssuesAtOnce ? " (except the flake you return `rerun_ci` or `needs_info` for)" : ""}, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
@@ -68,6 +80,8 @@ When your work turns up a fact that a specific other open ticket in \`${policy.r
 When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges${filesIssuesAtOnce ? ", or at once when you return `rerun_ci` or `needs_info`" : ""}, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
 - Search open issues first: \`gh issue list -R ${policy.repo} --search "<words from the defect>"\`. When one covers the defect, use \`followUps\` instead if you have something to add to it.
 - Report defects only: no feature ideas, refactors, or tooling friction, and nothing this PR causes or its ticket asks for.
+- A test that fails and then passes without a code change is a defect, not tooling friction, even when you cannot reproduce it. When this PR did not cause it and no open ticket covers it, return it in \`newIssues\`; noting it in \`runNotes\` is not enough. In place of steps to reproduce, its \`body\` gives the test name, the failure message, where it failed (the command or CI run, and the commit), how many reruns passed, and the likely cause if known. A failure that a network or runner outage explains stays in \`runNotes\`.
+${causedFlake}
 - Return at most ${MAX_NEW_ISSUES_PER_STAGE}, the ones that hurt users most. Leave \`newIssues\` out when you have none.
 - Make \`title\` name the defect. In \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), give the steps to reproduce it, the expected and actual result, and the files involved.${recorded}`;
 }
@@ -345,7 +359,7 @@ const WAIT_FOR_CHECKS_NOTE =
 
 /** How implement and fix agents run full test suites, and what a failure in one means. */
 const TEST_SLOT_NOTE = `- Start every full test suite and visual test run through \`test-slot.sh\` where this brief shows it, not only the final one. It may wait up to 5 minutes for a free slot and a full run can take up to 30 minutes more, so give the command a 60-minute timeout. If your shell tool caps synchronous foreground timeouts at 10 minutes, let it run as a background task, set the 60-minute timeout explicitly on that background command too (the tool's background default can be shorter), and await its completion wakeup instead of aborting it at 10 minutes. A check stopped by its time limit is not a test failure: rerun the steps that did not finish. Run single test files directly, without it.
-- When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`. Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
+- When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`, and treat each that no network or runner outage explains as a flaky test for \`newIssues\` (see Existing Defects No Ticket Covers). Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
 /**
  * For implement and fix briefs: later agents read these documents first and reviewers grade against
@@ -1273,7 +1287,7 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
   changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
 }
-${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, extras.recordedNewIssues)}\n` : ""}${recordedGuidance}
+${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, { recordedNewIssues: extras.recordedNewIssues, forReview: true })}\n` : ""}${recordedGuidance}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}
@@ -1553,7 +1567,7 @@ ${checks}
 ${TEST_SLOT_NOTE}
 - Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${mayRerunCi ? CI_FIX_SECTION(pr.baseRefName, context.sharedRerunBudget === true, filesIssuesAtOnce) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
-${buildFollowUpsGuidance(policy, context.recordedNewIssues, filesIssuesAtOnce)}
+${buildFollowUpsGuidance(policy, { recordedNewIssues: context.recordedNewIssues, filesIssuesAtOnce })}
 
 ### Trigger Details (${trigger})
 ${details}${buildOwnerDecisionsSection(context)}${buildPrDescriptionSection(policy, pr)}`;
