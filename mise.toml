@@ -40,8 +40,8 @@ _.path = [
 dotfiles_root = "{{ config_source | canonicalize | dirname }}"
 skills_cli_version = "1.5.22"
 # Refreshed from upstream main by the repository-updates PR workflow.
-herdr_focus_notify_ref = "94e8e1394e1bdbaa3dd55d4d83e0e3f98ecab743"
-herdr_sesh_ref = "1d1bcc518347b468e438b05ef806102c97414348"
+herdr_focus_notify_ref = "bb0752bafe35a518b6c463827743d89ad5ce0466"
+herdr_sesh_ref = "5f13fcb2196b226a554aace17c425a84d3080648"
 
 [tools]
 node = "26.15.1" # LTS; keep aligned with .nvmrc
