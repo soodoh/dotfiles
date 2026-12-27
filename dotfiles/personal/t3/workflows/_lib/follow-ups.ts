@@ -132,10 +132,14 @@ const ticketsOf = (notes: PendingFollowUps["notes"]) => [...new Set(notes.map((n
 /** First line of a handoff comment. Also the marker that keeps one PR from commenting twice. */
 const handoffHeading = (prNumber: number) => `### Handoff from PR #${prNumber}`;
 
+/** First line of triage's comment on a covering issue. Also the marker that keeps it from being posted twice. */
+export const duplicateReportHeading = (duplicate: number) => `### Duplicate report from #${duplicate}`;
+
 const firstLine = (body: string) => body.trim().split(/\r?\n/, 1)[0]!.trim();
 
+/** Whether the workflow wrote this comment as background for another ticket: a handoff or a duplicate report. */
 export function isHandoffComment(body: string): boolean {
-  return /^### Handoff from PR #\d+$/.test(firstLine(body));
+  return /^### (Handoff from PR|Duplicate report from) #\d+$/.test(firstLine(body));
 }
 
 const truncate = (text: string, maxChars: number) =>

@@ -24,7 +24,12 @@ import {
   tryViewIssue,
   viewIssueWithComments,
 } from "../github.ts";
-import { isAwaitingFollowUps, isFiledFromPr, isOpenIssueIn } from "../follow-ups.ts";
+import {
+  duplicateReportHeading,
+  isAwaitingFollowUps,
+  isFiledFromPr,
+  isOpenIssueIn,
+} from "../follow-ups.ts";
 import { buildTriageBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import { createStartCheck } from "../start-check.ts";
@@ -112,9 +117,6 @@ export function isTriageBackedOff(record: TriageFailureRecord | undefined, nowMs
   const nextMs = Date.parse(record.nextAttemptAfter);
   return Number.isFinite(nextMs) && nowMs < nextMs;
 }
-
-/** First line of the comment on a covering issue. Also the marker that keeps it from being posted twice. */
-const duplicateReportHeading = (duplicate: number) => `### Duplicate report from #${duplicate}`;
 
 /**
  * Copies what triage found about a duplicate to the open `ready-for-agent` issue that covers it, and
@@ -523,8 +525,10 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       const coveringNumber = overlap.siblings.find(
         (t) => t.number === result.fullyCoveredBy && isOffered(t.number),
       )?.number;
+      const claimsFullCover =
+        result.fullyCoveredBy !== undefined && authorTrusted && isFiledFromPr(issue.body);
       let closedAsDuplicateOf: number | undefined;
-      if (coveringNumber !== undefined && authorTrusted && isFiledFromPr(issue.body)) {
+      if (claimsFullCover && coveringNumber !== undefined) {
         const reported = yield* step(
           "report-to-covering-issue",
           { returns: Schema.Boolean },
@@ -536,7 +540,13 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
             "close-covered-duplicate",
             { returns: Schema.Boolean },
             Effect.gen(function* () {
-              if (!(yield* closeIssue(policy.repo, issue.number, "not planned"))) return false;
+              // `gh` can report a failure, such as a timeout, after GitHub applied the close.
+              if (
+                !(yield* closeIssue(policy.repo, issue.number, "not planned")) &&
+                (yield* tryViewIssue(policy.repo, issue.number))?.state !== "CLOSED"
+              ) {
+                return false;
+              }
               // Not `gh issue close --comment`: that posts even when the close then fails.
               yield* commentOnIssue(
                 policy.repo,
@@ -550,11 +560,15 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         if (closed) closedAsDuplicateOf = coveringNumber;
       }
 
-      // `wontfix` keeps a reopened duplicate from being triaged, and so closed, again.
+      // `wontfix` keeps a reopened duplicate from being triaged, and so closed, again. A claimed full
+      // cover that did not close goes to the owner whatever the agent picked: left `wontfix` or
+      // `ready-for-human`, the issue would not name its duplicate.
       const effectiveRole =
-        closedAsDuplicateOf === undefined
-          ? resolveTriageRole(result.nextRole, authorTrusted, likelyDuplicateOf)
-          : "wontfix";
+        closedAsDuplicateOf !== undefined
+          ? "wontfix"
+          : claimsFullCover && likelyDuplicateOf.length > 0
+            ? "needs-info"
+            : resolveTriageRole(result.nextRole, authorTrusted, likelyDuplicateOf);
       // Name the duplicate whether the workflow overrode ready-for-agent or the agent chose needs-info.
       const heldAsDuplicate = effectiveRole === "needs-info" && likelyDuplicateOf.length > 0;
       // A closed duplicate needs no spec split, tier or blockers.
