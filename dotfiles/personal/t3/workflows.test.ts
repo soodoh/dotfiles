@@ -3239,7 +3239,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
 
     try {
       const empty = await runEffectAsync(loadLinkedIssuesForReview(openbudget, []));
-      assert.deepEqual(empty, { context: "", labels: [] });
+      assert.deepEqual(empty, { context: "", labels: [], numbers: [] });
       assert.equal(fs.existsSync(argsLogPath), false);
 
       const loaded = await runEffectAsync(loadLinkedIssuesForReview(openbudget, [298, 297]));
@@ -7933,7 +7933,8 @@ interface FakeGhState {
   listNewestFirst?: boolean;
   staleListLabels?: Record<string, string[]>;
   staleListStates?: Record<string, string>;
-  graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string }>;
+  /** Failed GraphQL lookups by issue number; `times` limits how many fail, else all do. */
+  graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string; times?: number }>;
   failBlockedByFor?: number[];
   /** Native sub-issue parents: child issue number to parent issue number. */
   parents?: Record<string, number>;
@@ -7976,6 +7977,8 @@ interface FakeGhState {
   failLabelRemovalFor?: number[];
   /** Issues whose `gh issue view` calls fail, like a transient GitHub outage. */
   failIssueViewFor?: number[];
+  /** How many more `gh issue view` calls of an issue fail. */
+  flakyIssueViews?: Record<string, number>;
   /** Comment IDs (1-indexed) whose `gh api .../issues/comments/<id>` calls fail transiently. */
   failCommentLookups?: number[];
   /** Labels the repo doesn't define: like real `gh`, an edit naming one fails as a whole. */
@@ -8101,7 +8104,9 @@ function toRawIssue(iss) {
 
 if (args[0] === "issue" && args[1] === "view") {
   const num = String(args[2]);
-  if ((state.failIssueViewFor || []).includes(Number(num))) {
+  const flaky = (state.flakyIssueViews || {})[num] > 0;
+  if (flaky) state.flakyIssueViews[num] -= 1;
+  if (flaky || (state.failIssueViewFor || []).includes(Number(num))) {
     save();
     process.stderr.write("HTTP 502\\n");
     process.exit(1);
@@ -8436,6 +8441,7 @@ if (args[0] === "api" && args[1] === "graphql") {
   const num = numArg.split("=")[1];
   const gqlErr = state.graphqlErrors && state.graphqlErrors[num];
   if (gqlErr) {
+    if (gqlErr.times && --gqlErr.times === 0) delete state.graphqlErrors[num];
     save();
     if (gqlErr.partialIssueNullFields) {
       process.stdout.write(JSON.stringify({
@@ -12465,6 +12471,118 @@ describe("t3 workflows PR review convergence and budgets", () => {
         const planted = await run("Parent spec: #97", "run-6", {}, "stranger");
         assert.equal(planted.specPath, undefined);
         assert.match(planted.brief, /#97 was not loaded: its author is not trusted\./);
+      },
+    );
+  });
+
+  it("leaves a pull request named by a closing keyword out of the linked issues, but not an unresolved number", async () => {
+    const briefs: string[] = [];
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name, agentOpts) => {
+          briefs.push(String(agentOpts.brief));
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: `t-${name}` },
+          };
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        publishPrHead();
+        const state = readGh();
+        // Only the first three linked issues are read for the review, so #34 is never retried.
+        state.prs!["650"]!.body =
+          "It builds on the branch of the closed #40.\n\nCloses #31\nCloses #32\nCloses #33\nCloses #34";
+        const issue = (number: number, kind: "issues" | "pull" = "issues"): FakeGhIssueState => ({
+          number,
+          title: `Issue ${number}`,
+          body: `Body of ${number}.`,
+          url: `https://github.com/soodoh/openbudget/${kind}/${number}`,
+          state: kind === "pull" ? "CLOSED" : "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-13T12:00:00Z",
+          createdAt: "2026-12-13T11:00:00Z",
+        });
+        // As real `gh issue view` does, #40 resolves to a pull request, which `issue(number:)` doesn't.
+        state.issues = { "31": issue(31), "32": issue(32), "33": issue(33), "40": issue(40, "pull") };
+        state.graphqlErrors = { "40": { message: "Could not resolve to an Issue with the number of 40." } };
+        state.failIssueViewFor = [34];
+        writeGh(state);
+
+        const lifecycle = registerPrLifecycleWorkflow({});
+        assert.equal((await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, "run-1")).outcome, "completed");
+
+        assert.equal(briefs.length, 1);
+        assert.match(briefs[0]!, /Body of 33\./);
+        assert.doesNotMatch(briefs[0]!, /parent spec of #40|Body of 40\./);
+
+        const changed = (action: "edit" | "close") =>
+          [...new Set(readGh().calls.flatMap((c) => (c.args[0] === "issue" && c.args[1] === action ? [c.args[2]] : [])))];
+        assert.deepEqual(changed("close"), ["31", "32", "33", "34"]);
+        assert.deepEqual(changed("edit"), ["31", "32", "33", "34"]);
+      },
+    );
+  });
+
+  it("looks a parent spec up once more before reporting it as a gap", async () => {
+    let brief = "";
+    let outage: Pick<FakeGhState, "graphqlErrors" | "flakyIssueViews"> = {};
+    await withFakeWorkflowHarness(
+      emptyGh({}),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        // The review's worktree and parent specs are prepared next; earlier reads are not affected.
+        onEnterWithin: (pool, readGh, writeGh) => {
+          if (pool === "agent-pool:review") writeGh({ ...readGh(), ...outage });
+        },
+        onAgentTry: (name, agentOpts) => {
+          brief = String(agentOpts.brief);
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: `t-${name}` },
+          };
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const { publishPrHead } = prRepo(readGh, writeGh);
+        const lifecycle = registerPrLifecycleWorkflow({});
+        const issue = (number: number, body: string): FakeGhIssueState => ({
+          number,
+          title: `Issue ${number}`,
+          body,
+          url: `https://github.com/soodoh/openbudget/issues/${number}`,
+          state: "OPEN",
+          author: "soodoh",
+          labels: [],
+          updatedAt: "2026-12-13T12:00:00Z",
+          createdAt: "2026-12-13T11:00:00Z",
+        });
+        const run = async (ticketBody: string, runId: string, failures: typeof outage) => {
+          publishPrHead(`feature ${runId}\n`);
+          const state = readGh();
+          state.prs!["650"]!.body = "Closes #31";
+          state.issues = { "31": issue(31, ticketBody), "97": issue(97, "Spec body.") };
+          writeGh({ ...state, graphqlErrors: {}, flakyIssueViews: {} });
+          outage = failures;
+          assert.equal((await runWorkflow(lifecycle, { repo: "soodoh/openbudget", prNumber: 650 }, runId)).outcome, "completed");
+          return brief;
+        };
+        const gap = /could not be (looked up|loaded)/;
+        const boom = { message: "boom" };
+
+        assert.doesNotMatch(await run("No footer.", "run-1", { graphqlErrors: { "31": { ...boom, times: 1 } } }), gap);
+        assert.doesNotMatch(await run("No footer.", "run-2", { flakyIssueViews: { "31": 1 } }), gap);
+        assert.match(await run("Parent spec: #97", "run-3", { flakyIssueViews: { "97": 1 } }), /is parent spec #97/);
+
+        assert.match(await run("No footer.", "run-4", { graphqlErrors: { "31": boom } }), /parent spec of #31 could not be looked up/);
+        assert.match(await run("No footer.", "run-5", { flakyIssueViews: { "31": 2 } }), /parent spec of #31 could not be looked up/);
+        assert.match(await run("Parent spec: #97", "run-6", { flakyIssueViews: { "97": 2 } }), /Parent spec #97 could not be loaded/);
       },
     );
   });
