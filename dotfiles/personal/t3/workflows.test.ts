@@ -1995,6 +1995,46 @@ process.exit(2);
     assert.match(reviewBrief, /Do \*\*not\*\* escalate to `verdict: "human"` merely because screenshot references changed/);
   });
 
+  it("gives openfit implement and fix briefs the coverage run CI gates on as the only full unit-test check", () => {
+    const openfit = getRepoPolicy("openfit")!;
+    const issue = {
+      number: 1,
+      title: "Ticket",
+      body: "Body.",
+      url: "https://github.com/soodoh/openfit/issues/1",
+      state: "OPEN",
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: "2026-12-27T00:00:00Z",
+      createdAt: "2026-12-27T00:00:00Z",
+    };
+    const pr = {
+      number: 2,
+      title: "feat: change",
+      body: "Closes #1",
+      url: "https://github.com/soodoh/openfit/pull/2",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/change",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-27T00:00:00Z",
+      labels: [],
+    };
+
+    const briefs = [
+      buildImplementBrief(openfit, issue),
+      ...(["ci", "review", "conflict"] as const).map((trigger) => buildFixBrief(openfit, pr, trigger, "details")),
+    ];
+    for (const brief of briefs) {
+      assert.match(brief, /bun run test:coverage`/);
+      assert.doesNotMatch(brief, /bun run test:run`/);
+    }
+  });
+
   it("asks implement, fix, and review for defects no ticket covers, and grades a visual defect by whether the PR caused it", () => {
     const openbudget = getRepoPolicy("openbudget")!;
     const issue = {

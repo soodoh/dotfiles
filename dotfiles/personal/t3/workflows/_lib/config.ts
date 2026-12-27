@@ -467,7 +467,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     mergePolicy: "auto",
     renovateUsesExemption: true,
     trustedOperators: DEFAULT_TRUSTED_OPERATORS,
-    verificationChecks: ["bun run lint", "bun run typecheck", "bun run test:run"],
+    verificationChecks: ["bun run lint", "bun run typecheck", "bun run test:coverage"],
     visualTesting: {
       compareCommands: [
         "apps/openfit/scripts/visual-test.sh components",
