@@ -30,8 +30,8 @@ class Plugin:
     systems: tuple[str, ...]
 
     @property
-    def checkout(self):
-        # Herdr 0.8.2: readable plugin ID plus the first six SHA-256 bytes.
+    def managed_name(self):
+        # Herdr: readable plugin ID plus the first six SHA-256 bytes.
         return f"{self.id}-{hashlib.sha256(self.id.encode()).hexdigest()[:12]}"
 
     @property
@@ -143,15 +143,29 @@ def registry_entries(config_dir):
     return entries
 
 
+def managed_checkout(config_dir, spec, managed_path):
+    """Resolve a registered checkout, accepting only the layouts Herdr itself accepts."""
+    require(
+        isinstance(managed_path, str) and Path(managed_path).is_absolute(),
+        "plugin paths do not match Herdr's managed checkout",
+    )
+    checkout = Path(managed_path).resolve()
+    # Herdr 0.9.4+ builds each install in a new generation directory and reclaims
+    # unused ones; plugins installed by older versions keep their fixed path.
+    installations = config_dir / "plugins/github-installations" / spec.managed_name
+    require(
+        checkout == config_dir / "plugins/github" / spec.managed_name
+        or (checkout.name == "checkout" and checkout.parent.parent == installations),
+        "plugin paths do not match Herdr's managed checkout",
+    )
+    return checkout
+
+
 def installed_pin(config_dir, spec, *, host: Host = DEFAULT_HOST):
     """Return a healthy, owned pin or None; ambiguity is never permission to replace."""
-    checkout = config_dir / "plugins/github" / spec.checkout
     matches = [e for e in registry_entries(config_dir) if e["plugin_id"] == spec.id]
     if not matches:
-        require(
-            not checkout.exists() and not checkout.is_symlink(),
-            f"unregistered checkout: {checkout}; inspect it manually",
-        )
+        # Uninstalling can leave files behind; installs never reuse or replace them.
         return None
 
     entry = matches[0]
@@ -179,8 +193,8 @@ def installed_pin(config_dir, spec, *, host: Host = DEFAULT_HOST):
         and (requested == pin or RELEASE.fullmatch(requested)),
         "plugin is not pinned consistently; inspect manually",
     )
+    checkout = managed_checkout(config_dir, spec, source.get("managed_path"))
     for value, expected in (
-        (source.get("managed_path"), checkout),
         (entry.get("plugin_root"), checkout),
         (entry.get("manifest_path"), checkout / "herdr-plugin.toml"),
     ):
@@ -191,9 +205,7 @@ def installed_pin(config_dir, spec, *, host: Host = DEFAULT_HOST):
             "plugin paths do not match Herdr's managed checkout",
         )
     require(
-        checkout.resolve() == checkout
-        and (checkout / ".git").is_dir()
-        and not (checkout / ".git").is_symlink(),
+        (checkout / ".git").is_dir() and not (checkout / ".git").is_symlink(),
         "missing, linked or symlinked checkout",
     )
     require(
