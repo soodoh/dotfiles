@@ -3905,8 +3905,8 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
-  // `test-slot.sh` can wait up to 5 minutes and full checks like `mise run check` can take 10–15 minutes (#705).
-  it("gives implement and fix agents a 20-minute timeout and background-completion guidance for test-slot.sh checks", () => {
+  // `test-slot.sh` can wait up to 5 minutes and full checks like `mise run check` can take up to 30 minutes (#767).
+  it("gives implement and fix agents a 60-minute timeout and background-completion guidance for test-slot.sh checks", () => {
     const assertCompletionLine = (line: string, id: string, requireBackgroundTask: boolean) => {
       assert.match(line, /to completion/, id);
       assert.doesNotMatch(line, /in the foreground/i, id);
@@ -3922,7 +3922,13 @@ describe("t3 workflow prompt skill references", () => {
       const rules = new Set(briefs.map((brief) => lineWith(brief, "Start every full test suite")));
       assert.equal(rules.size, 1, policy.id);
       const [rule] = rules;
-      for (const part of [/20-minute timeout/, /background task/, /completion wakeup/]) {
+      for (const part of [
+        /60-minute timeout/,
+        /background task/,
+        /explicitly on that background command/,
+        /completion wakeup/,
+        /stopped by its time limit is not a test failure: rerun the steps that did not finish/,
+      ]) {
         assert.match(rule ?? "", part, policy.id);
       }
 
