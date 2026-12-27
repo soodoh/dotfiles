@@ -1737,7 +1737,7 @@ backend = "npm:bash-language-server"
 trust_policy_excludes = '["fastq@1.20.2"]'
 
 [[tools."npm:eslint_d"]]
-version = "15.1.1"
+version = "15.1.2"
 backend = "npm:eslint_d"
 
 [[tools."npm:graphql-language-service-cli"]]
