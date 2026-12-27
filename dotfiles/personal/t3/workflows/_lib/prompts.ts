@@ -47,15 +47,16 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 
 /**
  * For stages whose output has `followUps` and `newIssues`: the ones that work on a PR.
- * `recordedNewIssues` are the titles its earlier stages reported.
+ * `recordedNewIssues` are the titles its earlier stages reported. `filesIssuesAtOnce` is for CI fixes.
  */
 function buildFollowUpsGuidance(
   policy: RepoPolicy,
   recordedNewIssues: ReadonlyArray<string> = [],
+  filesIssuesAtOnce = false,
 ): string {
   const recorded =
     recordedNewIssues.length > 0
-      ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
+      ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again${filesIssuesAtOnce ? " (except the flake you return `rerun_ci` or `needs_info` for)" : ""}, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
       : "";
   return `### Follow-ups for Other Tickets
 When your work turns up a fact that a specific other open ticket in \`${policy.repo}\` needs (a requirement its criteria miss, a contract its code must honor, a limit this PR leaves in place), return it in \`followUps\` as \`{ issueNumber, note }\`. When this PR merges, the workflow posts the note on that ticket for the agent that implements it. Do not post it yourself.
@@ -64,7 +65,7 @@ When your work turns up a fact that a specific other open ticket in \`${policy.r
 - Friction still goes in \`runNotes\`. Leave \`followUps\` out when you have none.
 
 ### Existing Defects No Ticket Covers
-When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
+When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges${filesIssuesAtOnce ? ", or at once when you return `rerun_ci` or `needs_info`" : ""}, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
 - Search open issues first: \`gh issue list -R ${policy.repo} --search "<words from the defect>"\`. When one covers the defect, use \`followUps\` instead if you have something to add to it.
 - Report defects only: no feature ideas, refactors, or tooling friction, and nothing this PR causes or its ticket asks for.
 - Return at most ${MAX_NEW_ISSUES_PER_STAGE}, the ones that hurt users most. Leave \`newIssues\` out when you have none.
@@ -75,7 +76,7 @@ When you find a reproducible defect in existing behavior that this PR does not f
 function buildCoveredNewIssuesGuidance(policy: RepoPolicy): string {
   return `### Recorded Defects Another Issue Now Covers
 An issue can be opened after a defect was recorded. Search open issues for each title listed under "Already recorded for this PR": \`gh issue list -R ${policy.repo} --search "<words from the title>"\`.
-- Return each one that another open issue covers, so that fixing that issue fixes the defect, in \`coveredNewIssues\` as \`{ title, issueNumber }\`, with the title as listed. The workflow then does not file it. An issue this PR closes does not count.
+- Return each one that another open issue covers, so that fixing that issue fixes the defect, in \`coveredNewIssues\` as \`{ title, issueNumber }\`, with the title as listed. The workflow then does not file it. An issue this PR closes does not count, and neither does the one the workflow has already filed for the defect itself.
 - When the recorded defect adds a fact that issue lacks, also return the fact in \`followUps\`.`;
 }
 
@@ -87,7 +88,7 @@ function buildRevisedNewIssuesGuidance(file: string, baseRefName: string): strin
   const baseRef = `origin/${baseRefName}`;
   return `### Recorded Defects Already Fixed on the PR or Base
 A defect is filed as recorded, even after a later commit of this PR or on \`${baseRef}\` fixed all or part of it. \`${file}\` holds the body of each title listed under "Already recorded for this PR". Check each one against both the PR head and \`${baseRef}\` (this worktree is at the PR head and may not include newer \`${baseRef}\` commits; inspect \`${baseRef}\` with \`git show ${baseRef}:<path>\` or \`git log HEAD..${baseRef} -- <path>\`): its symptom, cause and steps.
-- Return each one that no longer matches in \`revisedNewIssues\` as \`{ title, body? }\`, with the title as listed. Leave \`body\` out when this PR or \`${baseRef}\` has already fixed all of it (nothing of it remains after fixes on either branch): the workflow then does not file it.
+- Return each one that no longer matches in \`revisedNewIssues\` as \`{ title, body? }\`, with the title as listed. Leave \`body\` out when this PR or \`${baseRef}\` has already fixed all of it (nothing of it remains after fixes on either branch): the workflow then does not file it. For one marked as already filed, it comments on that issue when this PR merges instead.
 - When only part of it remains, give the whole new \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), which replaces the recorded one. The title stays, so say in the body what of it no longer happens.
 - Leave out each one that still matches on both, and leave \`revisedNewIssues\` out when all do.`;
 }
@@ -1308,14 +1309,18 @@ const REVIEW_FIX_SECTION = `
  * CI-fix rules: confirm the failure is caused by this PR before editing, and request a rerun
  * instead of touching out-of-scope files when CI hit an unrelated pre-existing flake.
  */
-const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean) => `
+const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean, filesIssuesAtOnce: boolean) => `
 
 ### CI Failure Scope and Flake Rerun Contract
 - Before editing anything, verify whether the failing check is caused by this PR's diff using \`Linked Issue Context\` below and \`git diff origin/${baseRefName}...HEAD\`.
 - Only edit files inside this PR's scope to fix failures caused by this PR or its base-branch merge. Do not edit unrelated files or implement another open issue or PR to work around an unrelated failure.
 - When the failure is an unrelated pre-existing flake (especially one that passes locally or is already covered by another open issue or PR):
   - Leave the branch and worktree untouched (make no edits or commits).
-  - Record it in \`newIssues\` if no open issue covers it, or in \`followUps\` if an open issue covers it and you have useful evidence to add.
+  - Record it in \`newIssues\` if no open issue covers it, or in \`followUps\` if an open issue covers it and you have useful evidence to add.${
+    filesIssuesAtOnce
+      ? " The workflow files it at once, since the flake can keep this PR from merging. So when the flake is already recorded for this PR but has no open issue yet, return it again with the title exactly as listed."
+      : ""
+  }
   - Return \`outcome: "rerun_ci"\` with concrete evidence in \`summary\` (the failing check/test, why this PR's diff is unrelated, and local pass results or the covering open issue/PR). The workflow will rerun the failed CI jobs without pushing a commit (${
     sharedRerunBudget
       ? "at most once per head SHA; if this head SHA already used its rerun budget, a real fix or `needs_info` is required"
@@ -1498,6 +1503,8 @@ interface FixBriefContext {
   readonly followMergedRules?: boolean;
   /** CI fixes: include the scope and `rerun_ci` flake contract (defaults to true; false on legacy pre-v15 replay). */
   readonly allowRerunCi?: boolean;
+  /** CI fixes: new issues wait for the merge even with `rerun_ci` or `needs_info` (pre-v19 replay). */
+  readonly holdNewIssuesForMerge?: boolean;
   /** CI fixes: automatic and agent-requested reruns share one per-head budget (pre-v18 replay). */
   readonly sharedRerunBudget?: boolean;
 }
@@ -1527,6 +1534,8 @@ function renderFixBrief(
       : "- Run relevant repository lint/test checks.";
   // A conflict fix merges the base branch, which can change rendered UI.
   const visualGuidance = trigger === "owner" ? "" : buildVisualTestingGuidance(policy, "fix");
+  const mayRerunCi = trigger === "ci" && context.allowRerunCi !== false;
+  const filesIssuesAtOnce = mayRerunCi && context.holdNewIssuesForMerge !== true;
 
   return `${UNATTENDED_PREAMBLE}
 
@@ -1542,9 +1551,9 @@ ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you re
 - Ensure zero merge-conflict markers remain and verify locally to completion before committing ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${trigger === "ci" && context.allowRerunCi !== false ? CI_FIX_SECTION(pr.baseRefName, context.sharedRerunBudget === true) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${mayRerunCi ? CI_FIX_SECTION(pr.baseRefName, context.sharedRerunBudget === true, filesIssuesAtOnce) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
-${buildFollowUpsGuidance(policy, context.recordedNewIssues)}
+${buildFollowUpsGuidance(policy, context.recordedNewIssues, filesIssuesAtOnce)}
 
 ### Trigger Details (${trigger})
 ${details}${buildOwnerDecisionsSection(context)}${buildPrDescriptionSection(policy, pr)}`;

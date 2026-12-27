@@ -3482,6 +3482,14 @@ process.stdout.write(JSON.stringify(payloads[num]));
     assert.match(ciBrief, /`newIssues`[\s\S]*`followUps`/);
     assert.match(ciBrief, /`outcome: "rerun_ci"`[\s\S]*`summary`/);
     assert.doesNotMatch(buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { ...context, allowRerunCi: false }), /rerun_ci/);
+    // A flake recorded earlier waits for the merge it blocks, unless the CI fix reports it again.
+    const recordedNewIssues = ["Stress flakes in forge.rs"];
+    const flakeRules = /at once when you return `rerun_ci` or `needs_info`[\s\S]*Already recorded[^\n]*\(except the flake/;
+    assert.match(buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { recordedNewIssues }), flakeRules);
+    assert.doesNotMatch(
+      buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { recordedNewIssues, holdNewIssuesForMerge: true }),
+      /at once|except the flake/,
+    );
     for (const trigger of ["review", "conflict", "owner"] as const) {
       assert.doesNotMatch(buildFixBrief(policy, pr, trigger, "details", context), /rerun_ci/, trigger);
     }
@@ -6135,8 +6143,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 31);
-      assert.equal(mod.default.length, 31);
+      assert.equal(registered.length, 32);
+      assert.equal(mod.default.length, 32);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6166,6 +6174,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6175,9 +6184,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 31);
+      assert.equal(keys.size, 32);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -15879,6 +15888,17 @@ describe("t3 workflows PR review convergence and budgets", () => {
         runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
       );
 
+    /** GitHub moves PR #650's head as soon as its branch is pushed. */
+    const followPushedHead = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+      const { projectPath } = getRepoPolicy("openbudget")!;
+      const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
+      git("fetch", "-q", "origin", "t3/issue-1-work");
+      const state = readGh();
+      state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
+      writeGh(state);
+      git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
+    };
+
     it("posts review and fix follow-ups as one comment per open ticket at merge, and not again on replay", async () => {
       let commentsBeforeMerge = -1;
       const journal = new Map<string, unknown>();
@@ -15892,15 +15912,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
           ticket(181, { url: "https://github.com/soodoh/stead/issues/9" }),
         ]),
         {
-          // GitHub moves the PR's head as soon as its branch is pushed.
           onPrWait: (readGh, writeGh) => {
-            const { projectPath } = getRepoPolicy("openbudget")!;
-            const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
-            git("fetch", "-q", "origin", "t3/issue-1-work");
-            const state = readGh();
-            state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
-            writeGh(state);
-            git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
+            followPushedHead(readGh, writeGh);
             return { state: "open", checks: "passing", mergeability: "mergeable" };
           },
           onAgentTry: (name, agentOpts, readGh) => {
@@ -16528,6 +16541,462 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.deepEqual([...storeMap.keys()].filter((key) => key.startsWith("pr-follow-ups/")), []);
         },
       );
+    });
+
+    describe("from a CI fix", () => {
+      const flake = {
+        title: "forge.rs drops the lock before the write",
+        body: "Run Stress three times. It fails in `forge::write`.",
+      };
+      const ciFix = (outcome: "rerun_ci" | "needs_info", found: Record<string, unknown> = { newIssues: [flake] }) => ({
+        outcome,
+        // A nonexistent branch proves that nothing is pushed.
+        branch: "no-such-branch",
+        headSha: "a".repeat(40),
+        summary: "Stress flaked in forge.rs, which this PR does not touch.",
+        runNotes: "",
+        ...found,
+      });
+      const pendingKey = "pr-follow-ups/openbudget/650";
+      const flakes = (state: FakeGhState) => Object.values(state.issues).filter((i) => i.title === flake.title);
+
+      /**
+       * PR #650 with a failed check, which a rerun or a "retry" answer turns green. `duringReview` sees,
+       * and can change, GitHub after the CI fix and before the merge.
+       */
+      const drive = async (
+        scenario: {
+          readonly version?: 18;
+          readonly issues?: FakeGhIssueState[];
+          readonly onFix: (
+            name: string,
+            brief: string,
+            commit: (file: string) => ReturnType<typeof agentCommit>,
+          ) => Record<string, unknown>;
+          readonly review?: Record<string, unknown>;
+          readonly answer?: (name: string, state: FakeGhState) => { choice: string; reason?: string };
+          readonly arrange?: (state: FakeGhState, storeMap: Map<string, unknown>) => void;
+          readonly duringReview?: (state: FakeGhState, brief: string) => void;
+          /** How the run ends, when not with a merge. */
+          readonly outcome?: "stopped";
+        },
+        check: (ctx: {
+          readonly state: FakeGhState;
+          readonly storeMap: Map<string, unknown>;
+          readonly journal: Map<string, unknown>;
+          readonly agents: ReadonlyArray<string>;
+          /** Runs again as after a crash that lost the journal entries `lost` matches. */
+          readonly rerun: (lost?: RegExp) => Promise<FakeGhState>;
+        }) => Promise<void> | void,
+      ) => {
+        const agents: string[] = [];
+        const journal = new Map<string, unknown>();
+        // A continued thread keeps the worktree its first turn got.
+        let workspace: unknown;
+        await withFakeWorkflowHarness(
+          {
+            ...ghWith(scenario.issues ?? []),
+            clearRefusalOnRerun: true,
+            prChecks: {
+              "650": [
+                {
+                  name: "Stress",
+                  state: "FAILURE",
+                  bucket: "fail",
+                  link: `https://github.com/${repo}/actions/runs/77/job/88`,
+                },
+              ],
+            },
+          },
+          {
+            onPrWait: (readGh, writeGh) => {
+              followPushedHead(readGh, writeGh);
+              const failing = (readGh().prChecks?.["650"] ?? []).some((c) => c.bucket === "fail");
+              return { state: "open", checks: failing ? "failing" : "passing", mergeability: "mergeable" };
+            },
+            onAgentTry: (name, opts, readGh, writeGh) => {
+              agents.push(name);
+              const brief = String((opts as { brief: string }).brief);
+              const thread = { threadId: `t-${name}` };
+              if (name.startsWith("fix-")) {
+                workspace = opts.workspace ?? workspace;
+                const commit = (file: string) => agentCommit({ workspace }, file);
+                return { outcome: "done", value: scenario.onFix(name, brief, commit), thread };
+              }
+              const during = readGh();
+              scenario.duringReview?.(during, brief);
+              writeGh(during);
+              const review = passingReview();
+              return { ...review, value: { ...review.value, ...scenario.review } };
+            },
+            onAsk: (name, readGh, writeGh) => {
+              const value = scenario.answer?.(name, readGh()) ?? { choice: "retry" };
+              if (value.choice === "retry") setChecks(readGh, writeGh, [pass("Stress")]);
+              return { _tag: "Some", value };
+            },
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            prRepo(readGh, writeGh).publishPrHead();
+            const opened = readGh();
+            scenario.arrange?.(opened, storeMap);
+            writeGh(opened);
+            const run = async () => {
+              const res = await runWorkflow(
+                registerPrLifecycleWorkflow({}, scenario.version),
+                { repo, prNumber: 650 },
+                "run-1",
+                { journal },
+              );
+              assert.equal(res.outcome, scenario.outcome ?? "completed");
+              return readGh();
+            };
+            const rerun = async (lost = /follow-ups|file-new-issues/) => {
+              for (const key of [...journal.keys()]) {
+                if (lost.test(key)) journal.delete(key);
+              }
+              return run();
+            };
+            await check({ state: await run(), storeMap, journal, agents, rerun });
+          },
+        );
+      };
+
+      it("files a rerun_ci fix's new issue before the merge, and only once", async () => {
+        let beforeMerge: FakeGhIssueState[] = [];
+        await drive(
+          { onFix: () => ciFix("rerun_ci"), duringReview: (state) => (beforeMerge = flakes(state)) },
+          async ({ state, storeMap, rerun }) => {
+            assert.equal(beforeMerge.length, 1);
+            assert.deepEqual(beforeMerge[0]!.labels, ["needs-triage"]);
+            assert.match(beforeMerge[0]!.body, /^Run Stress three times\./);
+            assert.match(beforeMerge[0]!.body, /<!-- filed-from-pr: 650 forge rs drops the lock before the write -->$/);
+            assert.equal(flakes(state).length, 1);
+            assert.equal(storeMap.has(pendingKey), false);
+            assert.equal(flakes(await rerun()).length, 1);
+          },
+        );
+      });
+
+      it("files a needs_info fix's new issue at once, and keeps its follow-ups for the merge", async () => {
+        const seen: Array<{ filed: number; handoffs: number }> = [];
+        await drive(
+          {
+            issues: [ticket(177)],
+            onFix: () =>
+              ciFix("needs_info", { newIssues: [flake], followUps: [{ issueNumber: 177, note: "Stress is racy." }] }),
+            duringReview: (state) => seen.push({ filed: flakes(state).length, handoffs: handoffs(state).length }),
+          },
+          async ({ state, rerun }) => {
+            assert.deepEqual(seen, [{ filed: 1, handoffs: 0 }]);
+            for (const after of [state, await rerun()]) {
+              assert.equal(flakes(after).length, 1);
+              assert.deepEqual(handoffs(after).map((c) => c.issueNumber), [177]);
+            }
+          },
+        );
+      });
+
+      it("files a refused rerun_ci fix's new issue at once", async () => {
+        let filedBeforeMerge = -1;
+        await drive(
+          {
+            onFix: () => ciFix("rerun_ci"),
+            // The head has already used its agent-requested rerun.
+            arrange: (state, storeMap) =>
+              storeMap.set("pr-flake-reruns/openbudget/650", {
+                headSha: state.prs!["650"]!.headRefOid,
+                reruns: 1,
+                kinds: ["agent"],
+              }),
+            duringReview: (state) => (filedBeforeMerge = flakes(state).length),
+          },
+          async ({ state, rerun }) => {
+            assert.deepEqual(state.rerunRuns ?? [], []);
+            assert.equal(filedBeforeMerge, 1);
+            assert.equal(flakes(state).length, 1);
+            assert.equal(flakes(await rerun()).length, 1);
+          },
+        );
+      });
+
+      it("leaves an issue it could not file for the merge, which files it once", async () => {
+        // A timed-out creation files the issue, but reports a failure.
+        for (const failure of ["rejected", "timed_out"] as const) {
+          let filedBeforeMerge = -1;
+          await drive(
+            {
+              onFix: () => ciFix("rerun_ci"),
+              arrange: (state) => (state.nextIssueCreateFailures = [failure]),
+              duringReview: (state) => {
+                filedBeforeMerge = flakes(state).length;
+                // Triage appends a line to the issue, and another PR fixes it, before this PR merges.
+                for (const filed of flakes(state)) {
+                  Object.assign(filed, { state: "CLOSED", body: `${filed.body}\n\n${formatPlannedFiles(["src/forge.rs"])}` });
+                }
+              },
+            },
+            ({ state, storeMap }) => {
+              assert.equal(filedBeforeMerge, failure === "rejected" ? 0 : 1, failure);
+              assert.equal(flakes(state).length, 1, failure);
+              assert.equal(storeMap.has(pendingKey), false, failure);
+            },
+          );
+        }
+      });
+
+      it("files nothing at merge for an issue closed since, whether filed here or already open under that title", async () => {
+        for (const issues of [[], [ticket(90, { title: flake.title })]]) {
+          let tracking: FakeGhIssueState | undefined;
+          await drive(
+            {
+              issues,
+              onFix: () => ciFix("rerun_ci"),
+              duringReview: (state) => {
+                [tracking] = flakes(state);
+                Object.assign(tracking!, { state: "CLOSED", body: "Fixed.", labels: [] });
+              },
+            },
+            ({ state }) => assert.deepEqual(flakes(state).map((i) => i.number), [tracking!.number]),
+          );
+        }
+      });
+
+      it("comments on the filed issue at merge when a review finds the PR fixed all or part of it, once", async () => {
+        const answers = [
+          { revised: { title: flake.title }, comment: /already fixed all of it/ },
+          {
+            revised: { title: flake.title, body: "Only `forge::append` still races." },
+            comment: /already fixed part of it[\s\S]*Only `forge::append` still races\./,
+          },
+        ];
+        for (const { revised, comment } of answers) {
+          let commentsBeforeMerge = -1;
+          let recorded = "";
+          await drive(
+            {
+              onFix: () => ciFix("rerun_ci"),
+              review: { revisedNewIssues: [revised] },
+              duringReview: (state, brief) => {
+                commentsBeforeMerge = handoffs(state).length;
+                recorded = fs.readFileSync(recordedIssuesFile(brief)!, "utf8");
+              },
+            },
+            async ({ state, rerun }) => {
+              const [filed] = flakes(state);
+              assert.ok(recorded.includes(`Already filed as #${filed!.number}`), recorded);
+              // The PR's fix reaches the base branch only when it merges.
+              assert.equal(commentsBeforeMerge, 0);
+              for (const after of [state, await rerun()]) {
+                assert.equal(flakes(after).length, 1);
+                assert.deepEqual(handoffs(after).map((c) => c.issueNumber), [filed!.number]);
+                assert.match(handoffs(after)[0]!.body, comment);
+              }
+            },
+          );
+        }
+      });
+
+      it("keeps a filed defect recorded when a review finds an open issue covers it, so no later stage reports it again", async () => {
+        const briefs: string[] = [];
+        let filedNumber = 0;
+        const changes = {
+          verdict: "changes",
+          findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
+        };
+        const review: Record<string, unknown> = { ...changes };
+        await drive(
+          {
+            onFix: (name, brief) => {
+              if (name.startsWith("fix-ci")) return ciFix("rerun_ci");
+              briefs.push(brief);
+              // The same defect again, from an agent that missed the list.
+              return ciFix("needs_info");
+            },
+            review,
+            duringReview: (state) => {
+              filedNumber = flakes(state)[0]!.number;
+              // A search for the title finds the very issue the workflow filed for it.
+              review.coveredNewIssues = [{ title: flake.title, issueNumber: filedNumber }];
+            },
+            answer: (name) => {
+              if (name.startsWith("escalate-fix-review")) Object.assign(review, { verdict: "pass", findings: [] });
+              return { choice: name.startsWith("escalate-fix-review") ? "retry" : "merge" };
+            },
+          },
+          ({ state }) => {
+            assert.match(briefs[0]!, /Already recorded[\s\S]*forge\.rs drops the lock before the write/);
+            assert.deepEqual(flakes(state).map((i) => i.number), [filedNumber]);
+          },
+        );
+      });
+
+      it("withdraws the comment when a later review finds the defect is back", async () => {
+        const review: Record<string, unknown> = {
+          verdict: "changes",
+          findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
+          revisedNewIssues: [{ title: flake.title }],
+        };
+        let reviews = 0;
+        await drive(
+          {
+            onFix: (name, _brief, commit) => {
+              if (name.startsWith("fix-ci")) return ciFix("rerun_ci");
+              // This fix takes the defect's fix out again, so the next review has nothing to say about it.
+              Object.assign(review, { verdict: "pass", findings: [], revisedNewIssues: undefined });
+              return { outcome: "fixed", ...commit("fix.txt"), summary: "Fixed.", runNotes: "" };
+            },
+            review,
+            duringReview: () => reviews++,
+          },
+          ({ state }) => {
+            assert.equal(reviews, 2);
+            assert.equal(flakes(state).length, 1);
+            assert.deepEqual(handoffs(state), []);
+          },
+        );
+      });
+
+      it("files a flake at once however many defects earlier fixes recorded, but no more than two per report", async () => {
+        const report = [flake, { title: "Second flake", body: "Steps." }, { title: "Third flake", body: "Steps." }];
+        const earlier = ["Row actions overflow", "Close button is hidden"];
+        let beforeMerge: string[] = [];
+        const titles = (state: FakeGhState) => Object.values(state.issues).map((i) => i.title);
+        await drive(
+          {
+            arrange: (_state, storeMap) =>
+              storeMap.set(pendingKey, {
+                prNumber: 650,
+                notes: [],
+                newIssues: earlier.map((title) => ({ title, body: "Steps.", stage: "fix" })),
+                failedDeliveries: 0,
+                closed: false,
+              }),
+            onFix: () => ciFix("rerun_ci", { newIssues: report }),
+            duringReview: (state) => (beforeMerge = titles(state)),
+          },
+          async ({ state, rerun }) => {
+            assert.deepEqual(beforeMerge, [flake.title, "Second flake"]);
+            assert.deepEqual(titles(state), [...beforeMerge, ...earlier]);
+            assert.deepEqual(titles(await rerun()), titles(state));
+          },
+        );
+      });
+
+      it("files at once a flake that an earlier stage recorded, when the CI fix reports it again, and no other", async () => {
+        let beforeMerge: string[] = [];
+        const titles = (state: FakeGhState) => Object.values(state.issues).map((i) => i.title);
+        const other = "Forecast ribbon covers half the screen";
+        await drive(
+          {
+            arrange: (_state, storeMap) =>
+              storeMap.set(pendingKey, {
+                prNumber: 650,
+                notes: [],
+                newIssues: [
+                  { title: other, body: "Open Forecast.", stage: "implement" },
+                  { ...flake, stage: "implement" },
+                ],
+                failedDeliveries: 0,
+                closed: false,
+              }),
+            onFix: () => ciFix("rerun_ci"),
+            duringReview: (state) => (beforeMerge = titles(state)),
+          },
+          ({ state }) => {
+            assert.deepEqual(beforeMerge, [flake.title]);
+            assert.deepEqual(titles(state), [flake.title, other]);
+          },
+        );
+      });
+
+      it("tells the next agent on the same fix what the last one reported, and does not file it twice", async () => {
+        const briefs: string[] = [];
+        await drive(
+          {
+            onFix: (_name, brief) => {
+              briefs.push(brief);
+              return ciFix(briefs.length === 1 ? "needs_info" : "rerun_ci");
+            },
+            answer: () => ({ choice: "grant_round", reason: "Rerun it." }),
+          },
+          ({ state, agents }) => {
+            assert.deepEqual(agents.slice(0, 2), ["fix-ci-1", "fix-ci-1-again-1"]);
+            assert.doesNotMatch(briefs[0]!, /forge\.rs/);
+            assert.match(briefs[1]!, /Now recorded for this PR[^\n]*: forge\.rs drops the lock before the write/);
+            assert.equal(flakes(state).length, 1);
+          },
+        );
+      });
+
+      it("files nothing for an external author's PR, whose CI gets no fix agent", async () => {
+        const asks: string[] = [];
+        await drive(
+          {
+            outcome: "stopped",
+            arrange: (state) => Object.assign(state.prs!["650"]!, { author: "outsider", isCrossRepository: true }),
+            onFix: () => ciFix("rerun_ci"),
+            answer: (name) => {
+              asks.push(name);
+              return { choice: name === "approve-external-pr" ? "review" : "grant_round" };
+            },
+          },
+          ({ state, storeMap, agents }) => {
+            assert.deepEqual(asks, ["approve-external-pr", "escalate-ci-1"]);
+            assert.deepEqual(agents, []);
+            assert.deepEqual(state.issues, {});
+            assert.equal(storeMap.has(pendingKey), false);
+          },
+        );
+      });
+
+      it("keeps what a review fix found when it needs the owner, and files it only at merge", async () => {
+        const filedDuringReview: number[] = [];
+        const review: Record<string, unknown> = {
+          verdict: "changes",
+          findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
+        };
+        let filedAtAsk = -1;
+        await drive(
+          {
+            issues: [ticket(177)],
+            arrange: (state) => (state.prChecks = { "650": [pass("Stress")] }),
+            review,
+            onFix: () =>
+              ciFix("needs_info", { newIssues: [flake], followUps: [{ issueNumber: 177, note: "Stress is racy." }] }),
+            duringReview: (state) => filedDuringReview.push(flakes(state).length),
+            answer: (name, state) => {
+              if (name.startsWith("escalate-fix-review")) filedAtAsk = flakes(state).length;
+              return { choice: "merge" };
+            },
+          },
+          ({ state }) => {
+            assert.deepEqual([filedDuringReview, filedAtAsk], [[0], 0]);
+            assert.equal(flakes(state).length, 1);
+            assert.deepEqual(handoffs(state).map((c) => c.issueNumber), [177]);
+          },
+        );
+      });
+
+      it("files a version 18 run's new issue at merge, and runs no step its journal could lack", async () => {
+        let filedBeforeMerge = -1;
+        const briefs: string[] = [];
+        const duringReview = (state: FakeGhState) => (filedBeforeMerge = flakes(state).length);
+        const onFix = (outcome: "rerun_ci" | "needs_info") => (_name: string, brief: string) => {
+          briefs.push(brief);
+          return ciFix(outcome);
+        };
+        await drive({ version: 18, onFix: onFix("rerun_ci"), duringReview }, ({ state, journal }) => {
+          assert.equal(filedBeforeMerge, 0);
+          assert.equal(flakes(state).length, 1);
+          assert.deepEqual([...journal.keys()].filter((key) => /file-new-issues/.test(key)), []);
+        });
+        // That version dropped what a fix that needed the owner had found.
+        await drive({ version: 18, onFix: onFix("needs_info"), duringReview }, ({ state, journal }) => {
+          assert.equal(flakes(state).length, 0);
+          assert.deepEqual([...journal.keys()].filter((key) => /file-new-issues|save-follow-ups/.test(key)), []);
+        });
+        for (const brief of briefs) assert.doesNotMatch(brief, /at once/);
+      });
     });
 
     it("keeps handoff notes apart from the triage brief and owner comments, whichever came first", () => {

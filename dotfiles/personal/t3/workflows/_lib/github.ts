@@ -563,6 +563,7 @@ export function listOpenIssuesByLabelViaRest(
 }
 
 export interface RecentIssue {
+  readonly number: number;
   readonly title: string;
   readonly body: string;
   readonly author: string;
@@ -578,6 +579,7 @@ export function tryListNewestIssuesViaRest(
 ): T3WorkflowTypes.Effect<ReadonlyArray<RecentIssue> | null> {
   return tryGhJson<
     ReadonlyArray<{
+      readonly number: number;
       readonly title: string;
       readonly body?: string | null;
       readonly state: string;
@@ -589,6 +591,7 @@ export function tryListNewestIssuesViaRest(
     raw
       .filter((i) => !i.pull_request)
       .map((i) => ({
+        number: i.number,
         title: i.title,
         body: i.body ?? "",
         author: i.user?.login ?? "",
