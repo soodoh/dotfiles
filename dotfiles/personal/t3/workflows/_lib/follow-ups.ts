@@ -1,7 +1,7 @@
 /**
  * What an agent working on one PR found for work outside it. Both kinds wait in the workflow store
  * until the PR merges, except that a CI fix that asks for a rerun or for the owner has its new issues
- * filed at once (`fileNewIssuesBeforeMerge`):
+ * filed at once (`fileNewIssuesAtOnce`):
  * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
  *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
  * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue. A review
@@ -63,6 +63,10 @@ type PendingNewIssue = NewIssue & {
    * title. Kept so that later stages don't report the defect again and the merge files nothing for it.
    */
   readonly filedAs?: number;
+  /** Filed, and the latest review found all of it fixed. */
+  readonly fixed?: boolean;
+  /** Filed, and a review has since replaced `body`, because only part of the defect remains. */
+  readonly rewritten?: boolean;
 };
 
 interface PendingFollowUps {
@@ -78,7 +82,7 @@ interface PendingFollowUps {
 
 export const MAX_FOLLOW_UP_NOTE_CHARS = 1_500;
 const MAX_HANDOFF_NOTES_CHARS = 6_000;
-/** Per PR, counting every round of a stage together. */
+/** Per PR, counting every round of a stage together, except that a report filed at once counts alone. */
 export const MAX_NEW_ISSUES_PER_STAGE = 2;
 export const MAX_NEW_ISSUE_BODY_CHARS = 4_000;
 /** GitHub rejects titles over 256 characters. */
@@ -128,6 +132,8 @@ function PendingFollowUpsSchema() {
           stage,
           // Absent from entries saved before anything was filed ahead of the merge.
           filedAs: Schema.optional(Schema.Number),
+          fixed: Schema.optional(Schema.Boolean),
+          rewritten: Schema.optional(Schema.Boolean),
         }),
       ),
     ),
@@ -145,6 +151,25 @@ const pendingEntry = (policy: RepoPolicy, prNumber: number) =>
   T3.store.entry(`${pendingPrefix(policy)}${prNumber}`, PendingFollowUpsSchema());
 
 const isUnfiled = (newIssue: PendingNewIssue) => newIssue.filedAs === undefined;
+
+/** The pending notes, and one for each filed defect a review found fixed: its issue does not know yet. */
+function notesOf({ notes, newIssues = [] }: PendingFollowUps): PendingFollowUps["notes"] {
+  const lead = "A review of the PR checked this defect again. The PR or its base branch has already fixed";
+  return [
+    ...notes,
+    ...newIssues.flatMap(({ filedAs, fixed, rewritten, body }) =>
+      filedAs === undefined || !(fixed || rewritten)
+        ? []
+        : [
+            {
+              issueNumber: filedAs,
+              note: fixed ? `${lead} all of it.` : `${lead} part of it. What remains:\n\n${body}`,
+              stage: "review" as const,
+            },
+          ],
+    ),
+  ];
+}
 
 const ticketsOf = (notes: PendingFollowUps["notes"]) => [...new Set(notes.map((n) => n.issueNumber))];
 
@@ -185,9 +210,11 @@ _Written by the agents that worked on PR #${prNumber}, for whoever picks up this
 ${lines.join("\n")}`;
 }
 
+const hasLine = (body: string, line: string) => body.split(/\r?\n/).some((l) => l.trim() === line);
+
 /**
- * Last line of a filed issue. A repeated delivery finds the issue by it even after triage renamed,
- * relabeled, or closed the issue.
+ * Last line of a filed issue; other lines, such as planned files, can follow later. A repeated delivery
+ * finds the issue by it even after triage renamed, relabeled, or closed the issue.
  */
 const newIssueMarker = (prNumber: number, title: string) =>
   `<!-- filed-from-pr: ${prNumber} ${normalizeTicketTitle(title)} -->`;
@@ -215,7 +242,7 @@ export function isAwaitingFollowUps(
   return Effect.gen(function* () {
     const waiting = yield* T3.store.entries(pendingPrefix(policy), PendingFollowUpsSchema());
     for (const { value: pending } of waiting) {
-      if (pending.closed || !ticketsOf(pending.notes).includes(issueNumber)) continue;
+      if (pending.closed || !ticketsOf(notesOf(pending)).includes(issueNumber)) continue;
       const pr = yield* tryViewPr(policy.repo, pending.prNumber);
       // A PR that cannot be read may have merged.
       if (!pr) return true;
@@ -251,52 +278,42 @@ function findCoveredNewIssues(
   });
 }
 
-const FIX_NOTE_LEAD = "A review of the PR checked this defect again:";
-
-/** For the issue of a defect filed before the merge, once a review finds it fixed: in part with a `body`. */
-const formatFixNote = (body?: string) =>
-  body === undefined
-    ? `${FIX_NOTE_LEAD} the PR or its base branch has already fixed all of this defect.`
-    : `${FIX_NOTE_LEAD} the PR or its base branch has already fixed part of this defect. What remains:\n\n${body}`;
-
 /**
  * The recorded new issues with a review's revisions: one returned without a `body` is left out, and
  * a `body` replaces the recorded one. The title stays, because `newIssueMarker` and the duplicate
  * checks find the defect by it. A blank `body` changes nothing, so it cannot lose a defect. One already
- * filed is always kept, and yields a note for its issue.
+ * filed is always kept, marked with what its issue should be told.
  */
 function reviseNewIssues(
   recorded: ReadonlyArray<PendingNewIssue>,
   revised: ReadonlyArray<RevisedNewIssue>,
-): {
-  readonly kept: PendingNewIssue[];
-  readonly fixed: ReadonlyArray<PendingNewIssue>;
-  readonly fixNotes: ReadonlyArray<FollowUp>;
-} {
+): { readonly kept: PendingNewIssue[]; readonly fixed: ReadonlyArray<PendingNewIssue> } {
   const kept = [...recorded];
   const fixed: PendingNewIssue[] = [];
-  const fixNotes: FollowUp[] = [];
   for (const { title, body: rawBody } of revised) {
     const defect = findTicketWithSameTitle(title, kept);
     const body = rawBody?.trim();
     if (!defect || body === "") continue;
     const index = kept.indexOf(defect);
-    if (body !== undefined) kept[index] = { ...defect, body };
+    if (body !== undefined) kept[index] = { ...defect, body, ...(isUnfiled(defect) ? {} : { rewritten: true }) };
     else if (isUnfiled(defect)) fixed.push(...kept.splice(index, 1));
-    if (defect.filedAs !== undefined) fixNotes.push({ issueNumber: defect.filedAs, note: formatFixNote(body) });
+    else kept[index] = { ...defect, fixed: true };
   }
-  return { kept, fixed, fixNotes };
+  return { kept, fixed };
 }
 
 /**
  * Adds what an agent reported to what waits for this PR to merge, and drops or rewrites the recorded
- * new issues it found covered or fixed. Must be called inside a `step`.
+ * new issues it found covered or fixed. With `atOnce`, for `fileNewIssuesAtOnce`, the limit on new issues
+ * counts this report alone: what earlier stages found must not hold back a flake that blocks the PR.
+ * Must be called inside a `step`.
  */
 export function saveFollowUps(
   policy: RepoPolicy,
   prNumber: number,
   stage: FollowUpStage,
   found: OutOfScopeFindings,
+  { atOnce = false }: { readonly atOnce?: boolean } = {},
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
     // `pushAndCreatePr` yields 0 when it cannot read the new PR's number.
@@ -314,26 +331,23 @@ export function saveFollowUps(
     const recorded = recordedIn(saved);
     // The issue filed for a defect covers it too, and triage closes that one if it is a duplicate.
     const covered = yield* findCoveredNewIssues(policy, recorded.filter(isUnfiled), found.coveredNewIssues ?? []);
-    const { kept: newIssues, fixed, fixNotes } = reviseNewIssues(
-      recorded.filter((i) => !covered.includes(i)),
+    const { kept: newIssues, fixed } = reviseNewIssues(
+      recorded
+        .filter((i) => !covered.includes(i))
+        // A review returns every defect that is fixed, so one it leaves out is back.
+        .map((i) => (stage === "review" && i.fixed ? { ...i, fixed: false } : i)),
       found.revisedNewIssues ?? [],
     );
-    for (const fixNote of fixNotes) {
-      // The latest review knows best what remains.
-      const earlier = notes.findIndex(
-        (n) => n.issueNumber === fixNote.issueNumber && n.note.startsWith(FIX_NOTE_LEAD),
-      );
-      if (earlier >= 0) notes.splice(earlier, 1);
-      notes.push({ ...fixNote, stage });
-    }
     const dropped = [...covered, ...fixed];
+    let accepted = 0;
     for (const { title: rawTitle, body: rawBody } of found.newIssues ?? []) {
       const title = cleanTitle(rawTitle);
       const body = rawBody.trim();
       if (!normalizeTicketTitle(title) || !body) continue;
+      if (atOnce && accepted++ >= MAX_NEW_ISSUES_PER_STAGE) break;
       // Another stage, or a retried step, can report the same defect again.
       if (findTicketWithSameTitle(title, [...dropped, ...newIssues])) continue;
-      if (newIssues.filter((i) => i.stage === stage).length >= MAX_NEW_ISSUES_PER_STAGE) break;
+      if (!atOnce && newIssues.filter((i) => i.stage === stage).length >= MAX_NEW_ISSUES_PER_STAGE) break;
       newIssues.push({ title, body, stage });
     }
     if (notes.length === 0 && newIssues.length === 0) {
@@ -403,26 +417,29 @@ function deliverToTicket(
  * Files a PR's new issues and yields them all, with `filedAs` on each one an issue now tracks. Creates
  * none for one this PR already filed, or whose title an open issue already has. After a creation that
  * failed, or whose step was not journaled, the issue may exist, so every call looks before it creates.
+ * Leaves the ones that are not `due` alone.
  */
 function fileNewIssues(
   policy: RepoPolicy,
   prNumber: number,
   newIssues: ReadonlyArray<PendingNewIssue>,
+  due: (newIssue: PendingNewIssue) => boolean = () => true,
 ): T3WorkflowTypes.Effect<ReadonlyArray<PendingNewIssue>> {
   return Effect.gen(function* () {
-    if (!newIssues.some(isUnfiled)) return newIssues;
+    const mustFile = (newIssue: PendingNewIssue) => isUnfiled(newIssue) && due(newIssue);
+    if (!newIssues.some(mustFile)) return newIssues;
     const existing = yield* tryListNewestIssuesViaRest(policy.repo);
     if (!existing) return newIssues;
     const openIssues = existing.filter((i) => i.isOpen);
     const results: PendingNewIssue[] = [];
     for (const newIssue of newIssues) {
-      if (!isUnfiled(newIssue)) {
+      if (!mustFile(newIssue)) {
         results.push(newIssue);
         continue;
       }
       const marker = newIssueMarker(prNumber, newIssue.title);
       const tracking =
-        existing.find((i) => isTrustedOperator(i.author, policy) && i.body.trimEnd().endsWith(marker)) ??
+        existing.find((i) => isTrustedOperator(i.author, policy) && hasLine(i.body, marker)) ??
         findTicketWithSameTitle(newIssue.title, openIssues);
       if (tracking) {
         results.push({ ...newIssue, filedAs: tracking.number });
@@ -446,9 +463,9 @@ function fileNewIssues(
 /**
  * Files the recorded new issues that `reported` names, without waiting for the merge: a flake that keeps
  * CI red blocks the merge that would file it. One that cannot be filed waits for the merge like the rest.
- * Call it after `saveFollowUps`, inside a `step`.
+ * Call it after `saveFollowUps` with `atOnce`, inside a `step`.
  */
-export function fileNewIssuesBeforeMerge(
+export function fileNewIssuesAtOnce(
   policy: RepoPolicy,
   prNumber: number,
   reported: ReadonlyArray<NewIssue>,
@@ -457,13 +474,14 @@ export function fileNewIssuesBeforeMerge(
     const entry = pendingEntry(policy, prNumber);
     const saved = yield* entry.get;
     if (Option.isNone(saved)) return;
-    const recorded = recordedIn(saved);
-    const due = new Set(reported.map((i) => findTicketWithSameTitle(cleanTitle(i.title), recorded)));
-    const filed = yield* fileNewIssues(policy, prNumber, recorded.filter((i) => due.has(i)));
-    yield* entry.set({
-      ...saved.value,
-      newIssues: recorded.map((i) => findTicketWithSameTitle(i.title, filed) ?? i),
-    });
+    const titles = reported.map((i) => ({ title: cleanTitle(i.title) }));
+    const newIssues = yield* fileNewIssues(
+      policy,
+      prNumber,
+      recordedIn(saved),
+      (i) => findTicketWithSameTitle(i.title, titles) !== undefined,
+    );
+    yield* entry.set({ ...saved.value, newIssues });
   });
 }
 
@@ -483,11 +501,12 @@ export function deliverFollowUps(
     if (Option.isNone(saved)) return [];
     const pending = saved.value;
     const ownIssues = extractWorkflowPrIssueNumbers(policy, pr);
-    const tickets = ticketsOf(pending.notes).filter((issueNumber) => !ownIssues.includes(issueNumber));
+    const allNotes = notesOf(pending);
+    const tickets = ticketsOf(allNotes).filter((issueNumber) => !ownIssues.includes(issueNumber));
 
     const undelivered: PendingFollowUps["notes"][number][] = [];
     for (const issueNumber of tickets) {
-      const notes = pending.notes.filter((n) => n.issueNumber === issueNumber);
+      const notes = allNotes.filter((n) => n.issueNumber === issueNumber);
       if (!(yield* deliverToTicket(policy, pr.number, issueNumber, notes))) undelivered.push(...notes);
     }
     const unfiled = (yield* fileNewIssues(policy, pr.number, pending.newIssues ?? [])).filter(isUnfiled);
@@ -537,7 +556,7 @@ export function deliverPendingFollowUps(
       const pr = prRuns.some((run) => run.status === "running")
         ? null
         : yield* tryViewPr(policy.repo, prNumber);
-      if (!pr) undelivered.push(...ticketsOf(pending.notes));
+      if (!pr) undelivered.push(...ticketsOf(notesOf(pending)));
       if (pr?.state === "MERGED") undelivered.push(...(yield* deliverFollowUps(policy, pr)));
       if (pr?.state === "CLOSED") yield* pendingEntry(policy, prNumber).set({ ...pending, closed: true });
     }

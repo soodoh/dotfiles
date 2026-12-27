@@ -47,16 +47,16 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 
 /**
  * For stages whose output has `followUps` and `newIssues`: the ones that work on a PR.
- * `recordedNewIssues` are the titles its earlier stages reported. `filesFlakesAtOnce` is for CI fixes.
+ * `recordedNewIssues` are the titles its earlier stages reported. `filesIssuesAtOnce` is for CI fixes.
  */
 function buildFollowUpsGuidance(
   policy: RepoPolicy,
   recordedNewIssues: ReadonlyArray<string> = [],
-  filesFlakesAtOnce = false,
+  filesIssuesAtOnce = false,
 ): string {
   const recorded =
     recordedNewIssues.length > 0
-      ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again${filesFlakesAtOnce ? " (except the flake you return `rerun_ci` or `needs_info` for)" : ""}, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
+      ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again${filesIssuesAtOnce ? " (except the flake you return `rerun_ci` or `needs_info` for)" : ""}, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
       : "";
   return `### Follow-ups for Other Tickets
 When your work turns up a fact that a specific other open ticket in \`${policy.repo}\` needs (a requirement its criteria miss, a contract its code must honor, a limit this PR leaves in place), return it in \`followUps\` as \`{ issueNumber, note }\`. When this PR merges, the workflow posts the note on that ticket for the agent that implements it. Do not post it yourself.
@@ -65,7 +65,7 @@ When your work turns up a fact that a specific other open ticket in \`${policy.r
 - Friction still goes in \`runNotes\`. Leave \`followUps\` out when you have none.
 
 ### Existing Defects No Ticket Covers
-When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges${filesFlakesAtOnce ? ", or at once when you return `rerun_ci` or `needs_info`" : ""}, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
+When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges${filesIssuesAtOnce ? ", or at once when you return `rerun_ci` or `needs_info`" : ""}, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
 - Search open issues first: \`gh issue list -R ${policy.repo} --search "<words from the defect>"\`. When one covers the defect, use \`followUps\` instead if you have something to add to it.
 - Report defects only: no feature ideas, refactors, or tooling friction, and nothing this PR causes or its ticket asks for.
 - Return at most ${MAX_NEW_ISSUES_PER_STAGE}, the ones that hurt users most. Leave \`newIssues\` out when you have none.
@@ -1309,7 +1309,7 @@ const REVIEW_FIX_SECTION = `
  * CI-fix rules: confirm the failure is caused by this PR before editing, and request a rerun
  * instead of touching out-of-scope files when CI hit an unrelated pre-existing flake.
  */
-const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean, filesFlakesAtOnce: boolean) => `
+const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean, filesIssuesAtOnce: boolean) => `
 
 ### CI Failure Scope and Flake Rerun Contract
 - Before editing anything, verify whether the failing check is caused by this PR's diff using \`Linked Issue Context\` below and \`git diff origin/${baseRefName}...HEAD\`.
@@ -1317,7 +1317,7 @@ const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean, filesFl
 - When the failure is an unrelated pre-existing flake (especially one that passes locally or is already covered by another open issue or PR):
   - Leave the branch and worktree untouched (make no edits or commits).
   - Record it in \`newIssues\` if no open issue covers it, or in \`followUps\` if an open issue covers it and you have useful evidence to add.${
-    filesFlakesAtOnce
+    filesIssuesAtOnce
       ? " The workflow files it at once, since the flake can keep this PR from merging. So when the flake is already recorded for this PR but has no open issue yet, return it again with the title exactly as listed."
       : ""
   }
@@ -1535,7 +1535,7 @@ function renderFixBrief(
   // A conflict fix merges the base branch, which can change rendered UI.
   const visualGuidance = trigger === "owner" ? "" : buildVisualTestingGuidance(policy, "fix");
   const mayRerunCi = trigger === "ci" && context.allowRerunCi !== false;
-  const filesFlakesAtOnce = mayRerunCi && context.holdNewIssuesForMerge !== true;
+  const filesIssuesAtOnce = mayRerunCi && context.holdNewIssuesForMerge !== true;
 
   return `${UNATTENDED_PREAMBLE}
 
@@ -1551,9 +1551,9 @@ ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you re
 - Ensure zero merge-conflict markers remain and verify locally to completion before committing ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
-- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${mayRerunCi ? CI_FIX_SECTION(pr.baseRefName, context.sharedRerunBudget === true, filesFlakesAtOnce) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
+- Return \`branch\` (\`git branch --show-current\`) and \`headSha\` (\`git rev-parse HEAD\`).${visualGuidance}${mayRerunCi ? CI_FIX_SECTION(pr.baseRefName, context.sharedRerunBudget === true, filesIssuesAtOnce) : ""}${trigger === "conflict" && context.followMergedRules ? CONFLICT_FIX_SECTION : ""}${trigger === "review" ? REVIEW_FIX_SECTION : ""}${buildRenovateFixSection(pr)}
 
-${buildFollowUpsGuidance(policy, context.recordedNewIssues, filesFlakesAtOnce)}
+${buildFollowUpsGuidance(policy, context.recordedNewIssues, filesIssuesAtOnce)}
 
 ### Trigger Details (${trigger})
 ${details}${buildOwnerDecisionsSection(context)}${buildPrDescriptionSection(policy, pr)}`;

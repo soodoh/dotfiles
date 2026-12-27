@@ -23,7 +23,7 @@ import {
 import {
   CoveredNewIssuesSchema,
   deliverFollowUps,
-  fileNewIssuesBeforeMerge,
+  fileNewIssuesAtOnce,
   FollowUpsSchema,
   formatRecordedNewIssues,
   isAwaitingFollowUps,
@@ -560,7 +560,7 @@ export function registerPrLifecycleWorkflow(
   const forwardOperatorDecisions = version >= 16;
   const settleEscalationWithoutFix = version >= 17;
   const splitFlakeReruns = version >= 18;
-  const fileCiIssuesEarly = version >= 19;
+  const fileCiIssuesAtOnce = version >= 19;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -993,7 +993,7 @@ export function registerPrLifecycleWorkflow(
         });
 
       /**
-       * Keeps an agent's follow-ups and new issues until the PR merges, or with `fileNow` files its new
+       * Keeps an agent's follow-ups and new issues until the PR merges, or with `atOnce` files its new
        * issues at once. An external author's diff could steer what its reviewer writes, and both are
        * posted from the trusted account, so those are dropped.
        */
@@ -1001,7 +1001,14 @@ export function registerPrLifecycleWorkflow(
         source: string,
         stage: "fix" | "review",
         found: OutOfScopeFindings,
-        { fileNow = false }: { readonly fileNow?: boolean } = {},
+        {
+          atOnce = false,
+          mayWithdrawFix = false,
+        }: {
+          readonly atOnce?: boolean;
+          /** A review of recorded defects that says nothing about one says that it is not fixed. */
+          readonly mayWithdrawFix?: boolean;
+        } = {},
       ) =>
         Effect.gen(function* () {
           if (!trustedAuthor && !renovateAuthor) return;
@@ -1009,18 +1016,19 @@ export function registerPrLifecycleWorkflow(
           const ownIssues = extractWorkflowPrIssueNumbers(policy, pr);
           const coveredNewIssues = found.coveredNewIssues?.filter((c) => !ownIssues.includes(c.issueNumber));
           const { followUps, newIssues, revisedNewIssues } = found;
-          if (![followUps, newIssues, coveredNewIssues, revisedNewIssues].some((list) => list?.length)) return;
+          const foundNothing = ![followUps, newIssues, coveredNewIssues, revisedNewIssues].some((list) => list?.length);
+          if (foundNothing && !mayWithdrawFix) return;
           yield* step(
             `save-follow-ups-${source}`,
             { returns: Schema.Void },
-            saveFollowUps(policy, pr.number, stage, { ...found, coveredNewIssues }),
+            saveFollowUps(policy, pr.number, stage, { ...found, coveredNewIssues }, { atOnce }),
           );
-          if (!fileNow || !newIssues?.length) return;
+          if (!atOnce || !newIssues?.length) return;
           // A failure never blocks the fix round: what is not filed here is filed at merge.
           yield* step.try(
             `file-new-issues-${source}`,
             { returns: Schema.Void },
-            fileNewIssuesBeforeMerge(policy, pr.number, newIssues),
+            fileNewIssuesAtOnce(policy, pr.number, newIssues),
           );
         });
 
@@ -1297,15 +1305,17 @@ export function registerPrLifecycleWorkflow(
                 }),
               );
               // Before asking: the owner can take days to answer, or end the run.
-              if (fileCiIssuesEarly) {
+              if (fileCiIssuesAtOnce) {
                 yield* keepFollowUps(attemptInput.name, "fix", fix.value, {
                   // Only a CI fix can be offered a rerun, whether or not one is left for this head.
-                  fileNow: rerunCiPolicy !== "unsupported",
+                  atOnce: rerunCiPolicy !== "unsupported",
                 });
               }
             }
-            const newlyRecorded =
-              fileCiIssuesEarly && fix.outcome === "done" ? (fix.value.newIssues ?? []).map((i) => i.title) : [];
+            const nowRecorded =
+              fileCiIssuesAtOnce && fix.outcome === "done" && fix.value.newIssues?.length
+                ? yield* loadRecordedNewIssues(attemptInput.name)
+                : [];
             const rejectionReason =
               rerunCiPolicy === "budget_spent"
                 ? "rerun budget already used for this head"
@@ -1331,8 +1341,8 @@ export function registerPrLifecycleWorkflow(
               brief: [
                 attemptInput.brief,
                 question ? `An earlier agent on this fix asked: ${question}` : "",
-                newlyRecorded.length > 0
-                  ? `The workflow has recorded these defects from that agent, so do not return them in \`newIssues\` again: ${newlyRecorded.join("; ")}`
+                nowRecorded.length > 0
+                  ? `Now recorded for this PR, under the same rules as the defects already recorded: ${nowRecorded.join("; ")}`
                   : "",
                 next.note ? `Operator note: ${next.note}` : "",
               ]
@@ -2202,7 +2212,7 @@ export function registerPrLifecycleWorkflow(
                       ? { linkedIssueContext, ownerPrComments: ciOwnerComments }
                       : { allowRerunCi: false }),
                     sharedRerunBudget: !splitFlakeReruns,
-                    holdNewIssuesForMerge: !fileCiIssuesEarly,
+                    holdNewIssuesForMerge: !fileCiIssuesAtOnce,
                     recordedNewIssues,
                   }),
                 },
@@ -2214,7 +2224,7 @@ export function registerPrLifecycleWorkflow(
               activeThreadProvider = ciFix.provider ?? activeThreadProvider;
               if (ciFix.value.outcome === "rerun_ci") {
                 yield* noteFixRunNotes("ci", round, ciFixesUsed, ciFix.value, "ci-rerun");
-                yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value, { fileNow: fileCiIssuesEarly });
+                yield* keepFollowUps(`ci-${round}`, "fix", ciFix.value, { atOnce: fileCiIssuesAtOnce });
                 if (!(yield* rerunFlakeChecks("agent", `ci-${round}`))) {
                   yield* askInsteadOfStopping(
                     `escalate-ci-rerun-${round}`,
@@ -2613,7 +2623,9 @@ export function registerPrLifecycleWorkflow(
 
             // Before the ledger is saved: a new run on this head reuses the saved review, which carries
             // none of these.
-            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value);
+            yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value, {
+              mayWithdrawFix: fileCiIssuesAtOnce && recordedNewIssues.length > 0,
+            });
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },

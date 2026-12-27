@@ -15888,6 +15888,17 @@ describe("t3 workflows PR review convergence and budgets", () => {
         runWorkflow(registerDispatcherWorkflow(registry), { scheduledAt: new Date().toISOString() }),
       );
 
+    /** GitHub moves PR #650's head as soon as its branch is pushed. */
+    const followPushedHead = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+      const { projectPath } = getRepoPolicy("openbudget")!;
+      const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
+      git("fetch", "-q", "origin", "t3/issue-1-work");
+      const state = readGh();
+      state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
+      writeGh(state);
+      git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
+    };
+
     it("posts review and fix follow-ups as one comment per open ticket at merge, and not again on replay", async () => {
       let commentsBeforeMerge = -1;
       const journal = new Map<string, unknown>();
@@ -15901,15 +15912,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
           ticket(181, { url: "https://github.com/soodoh/stead/issues/9" }),
         ]),
         {
-          // GitHub moves the PR's head as soon as its branch is pushed.
           onPrWait: (readGh, writeGh) => {
-            const { projectPath } = getRepoPolicy("openbudget")!;
-            const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
-            git("fetch", "-q", "origin", "t3/issue-1-work");
-            const state = readGh();
-            state.prs!["650"]!.headRefOid = git("rev-parse", "FETCH_HEAD").trim();
-            writeGh(state);
-            git("push", "-q", "-f", "origin", "FETCH_HEAD:refs/pull/650/head");
+            followPushedHead(readGh, writeGh);
             return { state: "open", checks: "passing", mergeability: "mergeable" };
           },
           onAgentTry: (name, agentOpts, readGh) => {
@@ -16564,7 +16568,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
         scenario: {
           readonly version?: 18;
           readonly issues?: FakeGhIssueState[];
-          readonly onFix: (name: string, brief: string) => Record<string, unknown>;
+          readonly onFix: (
+            name: string,
+            brief: string,
+            commit: (file: string) => ReturnType<typeof agentCommit>,
+          ) => Record<string, unknown>;
           readonly review?: Record<string, unknown>;
           readonly answer?: (name: string, state: FakeGhState) => { choice: string; reason?: string };
           readonly arrange?: (state: FakeGhState, storeMap: Map<string, unknown>) => void;
@@ -16583,6 +16591,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
       ) => {
         const agents: string[] = [];
         const journal = new Map<string, unknown>();
+        // A continued thread keeps the worktree its first turn got.
+        let workspace: unknown;
         await withFakeWorkflowHarness(
           {
             ...ghWith(scenario.issues ?? []),
@@ -16599,7 +16609,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
             },
           },
           {
-            onPrWait: (readGh) => {
+            onPrWait: (readGh, writeGh) => {
+              followPushedHead(readGh, writeGh);
               const failing = (readGh().prChecks?.["650"] ?? []).some((c) => c.bucket === "fail");
               return { state: "open", checks: failing ? "failing" : "passing", mergeability: "mergeable" };
             },
@@ -16607,7 +16618,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
               agents.push(name);
               const brief = String((opts as { brief: string }).brief);
               const thread = { threadId: `t-${name}` };
-              if (name.startsWith("fix-")) return { outcome: "done", value: scenario.onFix(name, brief), thread };
+              if (name.startsWith("fix-")) {
+                workspace = opts.workspace ?? workspace;
+                const commit = (file: string) => agentCommit({ workspace }, file);
+                return { outcome: "done", value: scenario.onFix(name, brief, commit), thread };
+              }
               const during = readGh();
               scenario.duringReview?.(during, brief);
               writeGh(during);
@@ -16712,7 +16727,13 @@ describe("t3 workflows PR review convergence and budgets", () => {
             {
               onFix: () => ciFix("rerun_ci"),
               arrange: (state) => (state.nextIssueCreateFailures = [failure]),
-              duringReview: (state) => (filedBeforeMerge = flakes(state).length),
+              duringReview: (state) => {
+                filedBeforeMerge = flakes(state).length;
+                // Triage appends a line to the issue, and another PR fixes it, before this PR merges.
+                for (const filed of flakes(state)) {
+                  Object.assign(filed, { state: "CLOSED", body: `${filed.body}\n\n${formatPlannedFiles(["src/forge.rs"])}` });
+                }
+              },
             },
             ({ state, storeMap }) => {
               assert.equal(filedBeforeMerge, failure === "rejected" ? 0 : 1, failure);
@@ -16742,10 +16763,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
       it("comments on the filed issue at merge when a review finds the PR fixed all or part of it, once", async () => {
         const answers = [
-          { revised: { title: flake.title }, comment: /already fixed all of this defect/ },
+          { revised: { title: flake.title }, comment: /already fixed all of it/ },
           {
             revised: { title: flake.title, body: "Only `forge::append` still races." },
-            comment: /already fixed part of this defect[\s\S]*Only `forge::append` still races\./,
+            comment: /already fixed part of it[\s\S]*Only `forge::append` still races\./,
           },
         ];
         for (const { revised, comment } of answers) {
@@ -16809,6 +16830,58 @@ describe("t3 workflows PR review convergence and budgets", () => {
         );
       });
 
+      it("withdraws the comment when a later review finds the defect is back", async () => {
+        const review: Record<string, unknown> = {
+          verdict: "changes",
+          findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
+          revisedNewIssues: [{ title: flake.title }],
+        };
+        let reviews = 0;
+        await drive(
+          {
+            onFix: (name, _brief, commit) => {
+              if (name.startsWith("fix-ci")) return ciFix("rerun_ci");
+              // This fix takes the defect's fix out again, so the next review has nothing to say about it.
+              Object.assign(review, { verdict: "pass", findings: [], revisedNewIssues: undefined });
+              return { outcome: "fixed", ...commit("fix.txt"), summary: "Fixed.", runNotes: "" };
+            },
+            review,
+            duringReview: () => reviews++,
+          },
+          ({ state }) => {
+            assert.equal(reviews, 2);
+            assert.equal(flakes(state).length, 1);
+            assert.deepEqual(handoffs(state), []);
+          },
+        );
+      });
+
+      it("files a flake at once however many defects earlier fixes recorded, but no more than two per report", async () => {
+        const report = [flake, { title: "Second flake", body: "Steps." }, { title: "Third flake", body: "Steps." }];
+        const earlier = ["Row actions overflow", "Close button is hidden"];
+        let beforeMerge: string[] = [];
+        const titles = (state: FakeGhState) => Object.values(state.issues).map((i) => i.title);
+        await drive(
+          {
+            arrange: (_state, storeMap) =>
+              storeMap.set(pendingKey, {
+                prNumber: 650,
+                notes: [],
+                newIssues: earlier.map((title) => ({ title, body: "Steps.", stage: "fix" })),
+                failedDeliveries: 0,
+                closed: false,
+              }),
+            onFix: () => ciFix("rerun_ci", { newIssues: report }),
+            duringReview: (state) => (beforeMerge = titles(state)),
+          },
+          async ({ state, rerun }) => {
+            assert.deepEqual(beforeMerge, [flake.title, "Second flake"]);
+            assert.deepEqual(titles(state), [...beforeMerge, ...earlier]);
+            assert.deepEqual(titles(await rerun()), titles(state));
+          },
+        );
+      });
+
       it("files at once a flake that an earlier stage recorded, when the CI fix reports it again, and no other", async () => {
         let beforeMerge: string[] = [];
         const titles = (state: FakeGhState) => Object.values(state.issues).map((i) => i.title);
@@ -16849,7 +16922,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           ({ state, agents }) => {
             assert.deepEqual(agents.slice(0, 2), ["fix-ci-1", "fix-ci-1-again-1"]);
             assert.doesNotMatch(briefs[0]!, /forge\.rs/);
-            assert.match(briefs[1]!, /do not return them in `newIssues` again: forge\.rs drops the lock before the write/);
+            assert.match(briefs[1]!, /Now recorded for this PR[^\n]*: forge\.rs drops the lock before the write/);
             assert.equal(flakes(state).length, 1);
           },
         );
