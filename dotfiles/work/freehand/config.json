@@ -1,0 +1,231 @@
+{
+  "model": "copilot/claude-opus-5.6",
+  "connections": {
+    "cliproxyapi": {
+      "models": [
+        "copilot/claude-opus-5.6",
+        "copilot/gpt-6.2-astra",
+        "copilot/gemini-4-neon",
+        "copilot/gemini-helium"
+      ]
+    }
+  },
+  "mcp_servers": {
+    "glean": {
+      "url": "https://docusign-prod-be.glean.com/mcp/default"
+    },
+    "slack": {
+      "command": "mcp-remote",
+      "args": [
+        "https://mcp.slack.com/mcp",
+        "3881",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"600065862099.11377879108135\"}"
+      ],
+      "persistent": true
+    },
+    "gws-calendar": {
+      "command": "mcp-remote",
+      "args": [
+        "https://calendarmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly\"}"
+      ],
+      "persistent": true
+    },
+    "gws-gmail": {
+      "command": "mcp-remote",
+      "args": [
+        "https://gmailmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/gmail.readonly\"}"
+      ],
+      "persistent": true
+    },
+    "gws-docs": {
+      "command": "mcp-remote",
+      "args": [
+        "https://docsmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/documents\"}"
+      ],
+      "persistent": true
+    },
+    "gws-sheets": {
+      "command": "mcp-remote",
+      "args": [
+        "https://sheetsmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/spreadsheets\"}"
+      ],
+      "persistent": true
+    },
+    "gws-slides": {
+      "command": "mcp-remote",
+      "args": [
+        "https://slidesmcp.googleapis.com/mcp/v1",
+        "8080",
+        "--transport",
+        "http-only",
+        "--callback-path",
+        "/callback",
+        "--static-oauth-client-info",
+        "{\"client_id\":\"105985112021-luu148b1ql78qaait7iqj4b28icltaka.apps.googleusercontent.com\",\"client_secret\":\"${GWS_MCP_CLIENT_SECRET}\"}",
+        "--static-oauth-client-metadata",
+        "{\"scope\":\"https://www.googleapis.com/auth/presentations\"}"
+      ],
+      "persistent": true
+    },
+    "krew": {
+      "url": "https://internal-services.dev.docusign.net/jarvis-ai-engineer/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${KREW_DEVELOPER_KEY}",
+        "Krew-Require-Approval": "false"
+      }
+    },
+    "heimdall": {
+      "url": "https://services.dev.docusign.net/heimdall/v1.0/api/mcp/heimdall-queries/mcp"
+    },
+    "azure": {
+      "command": "azmcp",
+      "args": [
+        "server",
+        "start",
+        "--read-only",
+        "--namespace",
+        "kusto",
+        "--namespace",
+        "subscription",
+        "--namespace",
+        "group",
+        "--namespace",
+        "resourcehealth",
+        "--namespace",
+        "monitor"
+      ],
+      "env": {
+        "HOME": "${HOME}/.azure/prod",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/prod/.azure",
+        "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
+      },
+      "persistent": true
+    },
+    "azure-test": {
+      "command": "/usr/bin/env",
+      "args": [
+        "-u",
+        "AZURE_SUBSCRIPTION_ID",
+        "azmcp",
+        "server",
+        "start",
+        "--read-only",
+        "--namespace",
+        "kusto",
+        "--namespace",
+        "subscription",
+        "--namespace",
+        "group",
+        "--namespace",
+        "resourcehealth",
+        "--namespace",
+        "monitor"
+      ],
+      "env": {
+        "HOME": "${HOME}/.azure/dev",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/dev/.azure",
+        "AZURE_TOKEN_CREDENTIALS": "AzureCliCredential"
+      },
+      "persistent": true
+    },
+    "grafana-prod": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec node \"$GRAFANA_BRIDGE\""
+      ],
+      "env": {
+        "GRAFANA_BRIDGE": "${HOME}/.local/share/dotfiles/agent-tools/packages/grafana-bridge/index.ts",
+        "HOME": "${HOME}/.azure/prod",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/prod/.azure",
+        "GRAFANA_AZURE_TENANT": "${AZURE_PROD_TENANT_ID}",
+        "GRAFANA_AZURE_RESOURCE": "${GRAFANA_PROD_AZURE_RESOURCE}",
+        "GRAFANA_URL": "${GRAFANA_PROD_URL}"
+      },
+      "persistent": true
+    },
+    "grafana-dev": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec node \"$GRAFANA_BRIDGE\""
+      ],
+      "env": {
+        "GRAFANA_BRIDGE": "${HOME}/.local/share/dotfiles/agent-tools/packages/grafana-bridge/index.ts",
+        "HOME": "${HOME}/.azure/dev",
+        "AZURE_CONFIG_DIR": "${HOME}/.azure/dev/.azure",
+        "GRAFANA_AZURE_TENANT": "${AZURE_DEV_TENANT_ID}",
+        "GRAFANA_AZURE_RESOURCE": "${GRAFANA_DEV_AZURE_RESOURCE}",
+        "GRAFANA_URL": "${GRAFANA_DEV_URL}"
+      },
+      "persistent": true
+    },
+    "azure-devops": {
+      "command": "mcp-server-azuredevops",
+      "args": [
+        "DocusignOrg",
+        "--authentication",
+        "pat",
+        "--domains",
+        "core",
+        "--domains",
+        "pipelines"
+      ],
+      "env": {
+        "PERSONAL_ACCESS_TOKEN": "${ADO_MCP_PAT_BASIC}"
+      },
+      "persistent": true
+    },
+    "figma": {
+      "command": "figma-developer-mcp",
+      "args": [
+        "--stdio"
+      ],
+      "env": {
+        "FIGMA_API_KEY": "${FIGMA_API_KEY}"
+      },
+      "persistent": true
+    }
+  }
+}

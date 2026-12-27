@@ -1779,6 +1779,10 @@ backend = "npm:vscode-langservers-extracted"
 version = "2.0.0"
 backend = "npm:yaml-language-server"
 
+[[tools."pipx:freehand-ai"]]
+version = "0.2.0"
+backend = "pipx:freehand-ai"
+
 [[tools."pipx:yamllint"]]
 version = "1.38.0"
 backend = "pipx:yamllint"

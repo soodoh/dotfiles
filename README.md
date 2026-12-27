@@ -289,7 +289,7 @@ update install the native Herdr pane-state and Moshi notification hooks into
 - Both profiles reuse the Context7 key from mise. Personal also uses the pinned YNAB
   server, which only reads unless `YNAB_READ_ONLY` is `false`. The macOS-only
   `dotfiles/personal/mise-credentials.toml` sets that, so agents on the Linux server
-  can't change YNAB. On macOS both harnesses share the write workflow in
+  can't change YNAB. On macOS all three harnesses share the write workflow in
   `dotfiles/personal/agents/ynab.md` without harness-level `ask` prompts.
 - MCP servers ship in plugins loaded through `CLAUDE_CODE_PLUGIN_DIRS`: Context7 in
   `dotfiles/common/claude/plugin/.mcp.json`, the rest in each profile plugin's
@@ -392,8 +392,9 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   in-process. Because all five Google Workspace servers share callback port 8080,
   sign into them one at a time on a fresh machine (once tokens are cached under
   `~/.mcp-auth`, they start together cleanly). ACM owns the `1ds` Heimdall server
-  (`ds-heimdall-1ds`) for both Claude and agy. Azure and Azure Test
-  narrow `azmcp` via `--namespace` to the same six tools across both harnesses.
+  (`ds-heimdall-1ds`) for both Claude and agy; only Freehand keeps a manual
+  `heimdall` entry for the same endpoint. Azure and Azure Test
+  narrow `azmcp` via `--namespace` to the same six tools across all three harnesses.
 - **Skills and rules** are Claude's: the profile catalog is copied as regular files
   into `~/.gemini/config/skills` via `[dotfile_groups.agy-skills]` (agy blocks
   `read_file` on symlinks pointing outside `~/.gemini/`), and `~/.gemini/GEMINI.md`
@@ -412,6 +413,67 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   reads `antigravity` usage from the `ai-usage` snapshot, strips the redundant
   effort suffix from the model name when `model.effort` is shown, and renders
   effort, Git, and context.
+
+### Freehand
+
+Both profiles install the same mise-pinned [Freehand](https://github.com/microsoft/FreeHand)
+(`pipx:freehand-ai`, an alpha). On an already configured Mac (use `work` on the work Mac):
+
+```bash
+mise --env personal install pipx:freehand-ai
+mise --env personal dot apply '~/.freehand/config.json' '~/.freehand/AGENTS.md'
+```
+
+No `freehand login` is needed: it reads `CLIPROXYAPI_API_KEY` from the mise environment.
+Freehand has no sandbox and no approval prompts.
+
+- **Settings.** Freehand rewrites `~/.freehand/config.json` (`/model`, folder trust,
+  Settings), so mise merges `dotfiles/common/freehand/config.json` and the profile's
+  `dotfiles/{personal,work}/freehand/config.json` into it. A `/model` choice becomes the
+  default until the next apply. Servers added with `freehand mcp add` are kept.
+- **Models.** Its `gateway` points at CLIProxyAPI and picks the API from the model id:
+  `claude-` uses Messages, `gemini-` Chat Completions, and the rest Responses. Both
+  profiles default to Opus on Copilot. The `cliproxyapi` connection's `models` list limits
+  `/model` to those, but only while its `config.gateway` equals the top-level `gateway`.
+  `freehand models` still lists everything CLIProxyAPI serves. `model_options` holds
+  their limits: the Copilot caps for GPT-6.2 Astra, Neon, and Helium from Claude Code's
+  `modelSettings`, CLIProxyAPI's catalog window for Opus 5.6, and published limits for
+  the OpenRouter models, whose catalog entries are wrong.
+- **Which models.** Freehand's minimal prompt helps some models and hurts others, so the
+  list follows [its paper](https://arxiv.org/abs/2612.02442) (v2, 9 December 2026): models
+  it improved, or their successors, chosen from Claude Code's Copilot rows and, on
+  personal, the OpenRouter models Pi used to enable. Scores are Terminal-Bench 4,
+  Freehand against the model's own harness:
+
+  | Measured model | Freehand | Own harness | Offered here |
+  | -------------- | -------- | ----------- | ------------ |
+  | Claude Opus 5.5 | 61.9% | 54.9% | Opus 5.6 (Copilot), Opus 5.5 (OpenRouter) |
+  | GPT-6 Astra | 57.1% | 54.6% | GPT-6.2 Astra (both) |
+  | Gemini 4 Carbon | 57.1% | 49.5% | Gemini 4 Neon (both), Gemini Helium (Copilot) |
+  | Claude Sonnet 5.5 | 34.9% | 41.6% | no Sonnet |
+  | GPT-6 Sol | 29.2% | 34.9% | no Sol |
+  | DeepSeek V4.1 Flash | 23.8% | 28.9% | no DeepSeek |
+
+  Opus 5.6, GPT-6.2 Astra, Neon, and Helium are inferred, not measured; Neon and Helium
+  stand in for Carbon. Freehand 0.2.0 sends no reasoning effort for Helium, so `/effort`
+  does nothing there. Argon, Hydrogen, Haiku, Kimi, and Ergo have no Freehand results and
+  are left out. A model's general benchmark score does not settle it: Sonnet 5.5 outscores
+  GPT-6 Astra in [Vals' single-harness runs](https://www.vals.ai/benchmarks/terminal-bench-4).
+- **MCP.** The model runs `freehand mcp tools|call <server>` in bash instead of loading
+  tool schemas. The servers match Claude Code's, plus `heimdall`, which Claude gets from
+  ACM. Freehand has no per-server disable or per-tool deny, so Mixpanel is left out and
+  Glean's `code_search` is discouraged only by `work-services.md`. It does not
+  expand `${NAME}` in `url`, `command`, or `args`. `persistent` keeps a stdio server
+  running for five idle minutes instead of starting it on every call, but hides startup
+  errors: if a server "did not start in time", run its command directly to see why.
+- **MCP sign-in.** Glean opens the browser on its first call. Slack and Google Workspace
+  go through `mcp-remote`, because Freehand's own OAuth redirects to `127.0.0.1` rather
+  than the registered `localhost` callbacks. They share `~/.mcp-auth` with agy; on a
+  fresh machine sign in to the Workspace servers one at a time, for example with
+  `freehand mcp tools gws-calendar`.
+- **Skills and rules.** Freehand reads the profile's skills from `~/.agents/skills`, and
+  `~/.freehand/AGENTS.md` links the same profile rule as Claude Code's. Skills
+  that ship in Claude Code's plugins, including ACM's, are not loaded.
 
 ### Browser automation (terminal-browser)
 

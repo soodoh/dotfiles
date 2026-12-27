@@ -84,6 +84,7 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "cargo:kdlfmt" = "0.1.7"
 "cargo:taplo-cli" = "0.10.0"
 "go:golang.org/x/tools/gopls" = "v0.25.0"
+"pipx:freehand-ai" = "0.2.0"
 "pipx:yamllint" = "1.38.0"
 "aqua:anthropics/claude-code" = "2.1.358"
 # agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
@@ -170,6 +171,10 @@ fi
 "~/.gemini/antigravity-cli/settings.json/common" = { source = "dotfiles/common/antigravity/settings.json", merge = true }
 "~/.gemini/antigravity-cli/settings.json/defaults" = { source = "dotfiles/common/antigravity/settings.defaults.json", merge = "missing" }
 "~/.gemini/config/mcp_config.json/common" = { source = "dotfiles/common/antigravity/mcp_config.json", merge = true }
+# Freehand rewrites config.json at runtime (/model, folder trust, Settings), so mise
+# merges the keys it owns; profiles add their models and MCP servers. It reads
+# personal skills from ~/.agents/skills itself.
+"~/.freehand/config.json/common" = { source = "dotfiles/common/freehand/config.json", merge = true }
 # T3 Code rewrites settings.json and client-settings.json atomically at runtime
 # (migration flags, redacted secrets, onboarding state), so mise merges only the
 # keys it owns; profiles add provider overrides. Model order and visibility belong in
@@ -367,6 +372,7 @@ python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
 claude plugin test dotfiles/common/claude/mods/model-router
 python3 dotfiles/common/antigravity/settings.test.py
+python3 dotfiles/common/freehand/config.test.py
 if [ "$(uname -s)" = Darwin ]; then
   HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
 fi
