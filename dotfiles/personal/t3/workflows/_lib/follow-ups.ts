@@ -132,10 +132,14 @@ const ticketsOf = (notes: PendingFollowUps["notes"]) => [...new Set(notes.map((n
 /** First line of a handoff comment. Also the marker that keeps one PR from commenting twice. */
 const handoffHeading = (prNumber: number) => `### Handoff from PR #${prNumber}`;
 
+/** First line of triage's comment on a covering issue. Also the marker that keeps it from being posted twice. */
+export const duplicateReportHeading = (duplicate: number) => `### Duplicate report from #${duplicate}`;
+
 const firstLine = (body: string) => body.trim().split(/\r?\n/, 1)[0]!.trim();
 
+/** Whether the workflow wrote this comment as background for another ticket: a handoff or a duplicate report. */
 export function isHandoffComment(body: string): boolean {
-  return /^### Handoff from PR #\d+$/.test(firstLine(body));
+  return /^### (Handoff from PR|Duplicate report from) #\d+$/.test(firstLine(body));
 }
 
 const truncate = (text: string, maxChars: number) =>
@@ -166,6 +170,9 @@ ${lines.join("\n")}`;
  */
 const newIssueMarker = (prNumber: number, title: string) =>
   `<!-- filed-from-pr: ${prNumber} ${normalizeTicketTitle(title)} -->`;
+
+/** Whether `fileNewIssues` wrote this body. Lines such as planned files can follow the marker. */
+export const isFiledFromPr = (body: string): boolean => /^<!-- filed-from-pr: \d+ .*-->\s*$/m.test(body);
 
 function formatNewIssueBody(prNumber: number, { title, body, stage }: PendingNewIssue): string {
   return `${truncate(body, MAX_NEW_ISSUE_BODY_CHARS)}
@@ -199,7 +206,7 @@ export function isAwaitingFollowUps(
 }
 
 /** `gh issue view` also resolves PR numbers and follows issues transferred to another repo. */
-const isOpenIssueIn = (policy: RepoPolicy, issue: { readonly url: string; readonly state: string }) =>
+export const isOpenIssueIn = (policy: RepoPolicy, issue: { readonly url: string; readonly state: string }) =>
   issue.state === "OPEN" && issue.url.toLowerCase().includes(`/${policy.repo.toLowerCase()}/issues/`);
 
 /**
