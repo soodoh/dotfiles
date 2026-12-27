@@ -43,7 +43,6 @@
 "~/.gemini/GEMINI.md" = { source = "dotfiles/personal/agents/ynab.md", mode = "copy" }
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/personal/t3/settings.json", merge = true }
-"~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/personal/t3/client-settings.json", merge = true }
 # The headless home-lab server runs the personal T3 Workflows.
 "~/.t3/workflows" = { source = "dotfiles/personal/t3/workflows", mode = "symlink-each", manifest = "git", variants = [{ os = "linux" }] }
 

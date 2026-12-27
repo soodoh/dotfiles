@@ -1058,16 +1058,16 @@ class MiseConfigurationTests(unittest.TestCase):
                         )
                         self.assertEqual(applied_desktop["serverExposureMode"], "local-only")
                         self.assertIs(applied_desktop["tailscaleServeEnabled"], True)
-                    claude_prefs = applied_client["providerModelPreferences"]["claudeAgent"]
+                    claude_prefs = applied["providerModelPreferences"]["claudeAgent"]
                     self.assertEqual(
                         claude_prefs["hiddenModels"],
-                        common_client["providerModelPreferences"]["claudeAgent"]["hiddenModels"],
+                        common_settings["providerModelPreferences"]["claudeAgent"]["hiddenModels"],
                     )
                     if mise_env == "work":
                         self.assertTrue(claude_prefs["modelOrder"][0].startswith("copilot/"))
                         self.assertIn(
                             "claude-fable-5-2",
-                            applied_client["providerModelPreferences"]["claudeAgent-llm-hub"]["hiddenModels"],
+                            applied["providerModelPreferences"]["claudeAgent-llm-hub"]["hiddenModels"],
                         )
                     else:
                         self.assertTrue(claude_prefs["modelOrder"][0].startswith("claude-"))
