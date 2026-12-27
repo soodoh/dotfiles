@@ -1,0 +1,26 @@
+{
+	"name": "agent-tools",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"packageManager": "bun@1.5.0",
+	"description": "Statusline commands and MCP launchers shared by the agent harnesses. They have no runtime dependencies.",
+	"scripts": {
+		"build": "tsc --noEmit",
+		"check": "biome check .",
+		"check:write": "biome check --write .",
+		"ci": "bun run check && bun run typecheck && bun run test",
+		"test": "vitest run",
+		"test:coverage": "vitest run --coverage",
+		"typecheck": "tsc --noEmit",
+		"test:coverage:html": "vitest run --coverage --coverage.reporter=text --coverage.reporter=lcov --coverage.reporter=html"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.12",
+		"@types/bun": "^1.5.0",
+		"@types/node": "^26.6.12",
+		"@vitest/coverage-v8": "^5.1.2",
+		"typescript": "^7.1.2",
+		"vitest": "^5.1.2"
+	}
+}

@@ -82,7 +82,7 @@
       "type": "stdio",
       "command": "node",
       "args": [
-        "${HOME}/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts"
+        "${HOME}/.local/share/dotfiles/agent-tools/packages/grafana-bridge/index.ts"
       ],
       "env": {
         "HOME": "${HOME}/.azure/prod",
@@ -96,7 +96,7 @@
       "type": "stdio",
       "command": "node",
       "args": [
-        "${HOME}/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts"
+        "${HOME}/.local/share/dotfiles/agent-tools/packages/grafana-bridge/index.ts"
       ],
       "env": {
         "HOME": "${HOME}/.azure/dev",

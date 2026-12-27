@@ -280,12 +280,9 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(browser.main(["configure-skill"], host=ok.host()), 0)
         choice = ok.state_dir / "terminal-browser/skills-choice"
         self.assertEqual(choice.read_text(), "no\n")
-        for target in (
-            ok.home_dir / ".pi/agent/skills/terminal-browser",
-            ok.home_dir / ".claude/skills/terminal-browser",
-        ):
-            self.assertTrue(target.is_symlink())
-            self.assertEqual(Path(os.readlink(target)), bundle_skill)
+        target = ok.home_dir / ".claude/skills/terminal-browser"
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(Path(os.readlink(target)), bundle_skill)
         # Idempotent repeat run succeeds.
         self.assertEqual(browser.main(["configure-skill"], host=ok.host()), 0)
 
@@ -298,7 +295,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(browser.main(["configure-skill"], host=optin.host()), 1)
         self.assertIn("decline agent skill installation", optin.stderr.getvalue())
         self.assertEqual(optin_choice.read_text(), "yes\n")
-        self.assertFalse((optin.home_dir / ".pi/agent/skills/terminal-browser").exists())
+        self.assertFalse((optin.home_dir / ".claude/skills/terminal-browser").exists())
 
         # Refuses to replace a non-symlink skill directory.
         dir_root = self.root / "non-symlink"
@@ -313,7 +310,6 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(browser.main(["configure-skill"], host=non_sym.host()), 1)
         self.assertIn("Refusing to replace", non_sym.stderr.getvalue())
         self.assertTrue((real_dir / "local.txt").is_file())
-        self.assertFalse((non_sym.home_dir / ".pi/agent/skills/terminal-browser").exists())
         self.assertFalse(
             (non_sym.home_dir / ".local/state/terminal-browser/skills-choice").exists()
         )
@@ -331,7 +327,7 @@ class BrowserTests(unittest.TestCase):
             "no\n",
         )
         self.assertEqual(
-            Path(os.readlink(rel.home_dir / ".pi/agent/skills/terminal-browser")),
+            Path(os.readlink(rel.home_dir / ".claude/skills/terminal-browser")),
             bundle_skill,
         )
 
@@ -458,9 +454,9 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(browser.main(["configure-skill"], host=bad_choice.host()), 1)
         self.assertIn("Could not write", bad_choice.stderr.getvalue())
 
-        # Parent path for ~/.pi/agent/skills is a file -> _atomic_symlink mkdir fails cleanly.
+        # Parent path for ~/.claude/skills is a file -> _atomic_symlink mkdir fails cleanly.
         bad_link = FakeHost(self.root / "bad-link", browser_bin=browser_bin)
-        (bad_link.home_dir / ".pi").write_text("not a directory\n")
+        (bad_link.home_dir / ".claude").write_text("not a directory\n")
         self.assertEqual(browser.main(["configure-skill"], host=bad_link.host()), 1)
         self.assertIn("Could not link", bad_link.stderr.getvalue())
 

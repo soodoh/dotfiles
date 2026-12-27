@@ -15,7 +15,6 @@ from pathlib import Path
 # Nerd Fonts 3.x code points; every glyph exists in FiraCode Nerd Font Mono 3.5.0.
 ICONS = {
     "neovim": "\uf36f",  # nf-linux-neovim
-    "pi": "\U000f03ff",  # nf-md-pi
     "claude": "\uec82",  # nf-cod-claude (Nerd Fonts 3.5+)
     "codex": "\uec81",  # nf-cod-openai (Nerd Fonts 3.5+)
     "antigravity": "\U000f02ad",  # nf-md-google
@@ -34,7 +33,6 @@ ICONS = {
 }
 EXECUTABLES = {
     "neovim": ("nvim", "vim", "vi", "view", "vimdiff"),
-    "pi": ("pi",),
     "claude": ("claude",),
     "codex": ("codex",),
     "antigravity": ("agy",),
@@ -76,7 +74,7 @@ ALL_TABS = "*"
 
 
 def executable_names(process):
-    """Names a process may be known by: its argv0 (e.g. pi under node), then its image."""
+    """Names a process may be known by: its argv0 (e.g. claude under node), then its image."""
     names = []
     for value in (process.get("argv0"), process.get("name")):
         if isinstance(value, str) and value:

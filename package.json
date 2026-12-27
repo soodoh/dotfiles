@@ -14,12 +14,12 @@
   },
   "description": "Dot files used in my personal developer environments across multiple OSs.",
   "scripts": {
-    "check": "bun run --cwd pi-extensions check",
-    "check:write": "bun run --cwd pi-extensions check:write",
-    "ci": "bun run --cwd pi-extensions ci",
-    "test": "bun run --cwd pi-extensions test",
-    "test:coverage": "bun run --cwd pi-extensions test:coverage",
-    "typecheck": "bun run --cwd pi-extensions typecheck"
+    "check": "bun run --cwd agent-tools check",
+    "check:write": "bun run --cwd agent-tools check:write",
+    "ci": "bun run --cwd agent-tools ci",
+    "test": "bun run --cwd agent-tools test",
+    "test:coverage": "bun run --cwd agent-tools test:coverage",
+    "typecheck": "bun run --cwd agent-tools typecheck"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",
