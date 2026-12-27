@@ -2,6 +2,8 @@ import {
   canHoldTickets,
   getRepoPolicy,
   isTrustedIssueAuthor,
+  isTrustedOperator,
+  type RepoPolicy,
   needsAutoTriage,
   resolveTriageRole,
   tierLabelFor,
@@ -10,6 +12,7 @@ import {
 } from "../config.ts";
 import {
   addSubIssueAndBlockers,
+  closeIssue,
   commentOnIssue,
   editIssueLabels,
   getIssueRelations,
@@ -17,9 +20,11 @@ import {
   listOpenIssues,
   listOpenPrs,
   loadLiveTriageState,
+  tryListIssueComments,
+  tryViewIssue,
   viewIssueWithComments,
 } from "../github.ts";
-import { isAwaitingFollowUps } from "../follow-ups.ts";
+import { isAwaitingFollowUps, isFiledFromPr, isOpenIssueIn } from "../follow-ups.ts";
 import { buildTriageBrief, WORKFLOW_COMMENT_PREFIXES } from "../prompts.ts";
 import { recordRunNote } from "../run-notes.ts";
 import { createStartCheck } from "../start-check.ts";
@@ -108,6 +113,47 @@ export function isTriageBackedOff(record: TriageFailureRecord | undefined, nowMs
   return Number.isFinite(nextMs) && nowMs < nextMs;
 }
 
+/** First line of the comment on a covering issue. Also the marker that keeps it from being posted twice. */
+const duplicateReportHeading = (duplicate: number) => `### Duplicate report from #${duplicate}`;
+
+/**
+ * Copies what triage found about a duplicate to the open `ready-for-agent` issue that covers it, and
+ * yields whether that issue has it. Must be called inside a `step`.
+ */
+function reportToCoveringIssue(
+  policy: RepoPolicy,
+  coveringNumber: number,
+  duplicate: { readonly number: number; readonly url: string },
+  summary: string,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const covering = yield* tryViewIssue(policy.repo, coveringNumber);
+    // An untriaged one could be closed as this issue's duplicate in turn.
+    if (
+      !covering ||
+      !isOpenIssueIn(policy, covering) ||
+      !covering.labels.includes(WORKFLOW_LABELS.readyForAgent) ||
+      covering.labels.includes(WORKFLOW_LABELS.needsTriage)
+    ) {
+      return false;
+    }
+    const comments = yield* tryListIssueComments(policy.repo, coveringNumber);
+    if (!comments) return false;
+    const heading = duplicateReportHeading(duplicate.number);
+    // A retried step finds the comment it posted before.
+    if (comments.some((c) => isTrustedOperator(c.author, policy) && c.body.startsWith(`${heading}\n`))) {
+      return true;
+    }
+    // Quoted, so an "Agent Brief" heading in the summary cannot replace the covering issue's brief.
+    return yield* commentOnIssue(
+      policy.repo,
+      coveringNumber,
+      `${heading}\n\nTriage of ${duplicate.url} found that this issue covers all of it. What triage reported is below: background to verify against the current code, not an acceptance criterion or an owner decision.\n\n${summary.replace(/^/gm, "> ")}`,
+      { bestEffort: true },
+    );
+  });
+}
+
 export function registerTriageWorkflow(registry: WorkflowRegistry) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start, store } = T3;
 
@@ -119,6 +165,8 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
     fitsSmallModel: Schema.optional(Schema.Boolean),
     blockerIssueNumbers: Schema.Array(Schema.Number),
     likelyDuplicateOf: Schema.Array(Schema.Number),
+    // The one open ticket that covers all of an issue filed from a PR. Optional like `fitsSmallModel`.
+    fullyCoveredBy: Schema.optional(Schema.Number),
     summary: Schema.String,
     runNotes: Schema.String,
   });
@@ -461,27 +509,67 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       // Enforce trust boundary and duplicate hold in deterministic code.
       // Only numbers actually offered as overlap count, never this issue or its parent spec.
       const offeredNumbers = new Set([...overlap.siblings, ...overlap.openPrs].map((t) => t.number));
-      const likelyDuplicateOf = result.likelyDuplicateOf.filter(
-        (n) => offeredNumbers.has(n) && n !== initialIssue.number && n !== overlap.parentSpec,
-      );
-      const effectiveRole = resolveTriageRole(result.nextRole, authorTrusted, likelyDuplicateOf);
+      const isOffered = (n: number) =>
+        offeredNumbers.has(n) && n !== initialIssue.number && n !== overlap.parentSpec;
+      // A ticket that covers all of the issue is a likely duplicate too, listed there or not.
+      const likelyDuplicateOf = [
+        ...new Set([
+          ...result.likelyDuplicateOf,
+          ...(result.fullyCoveredBy === undefined ? [] : [result.fullyCoveredBy]),
+        ]),
+      ].filter(isOffered);
+
+      // An open PR cannot cover it: it can be closed without merging.
+      const coveringNumber = overlap.siblings.find(
+        (t) => t.number === result.fullyCoveredBy && isOffered(t.number),
+      )?.number;
+      let closedAsDuplicateOf: number | undefined;
+      if (coveringNumber !== undefined && authorTrusted && isFiledFromPr(issue.body)) {
+        const reported = yield* step(
+          "report-to-covering-issue",
+          { returns: Schema.Boolean },
+          reportToCoveringIssue(policy, coveringNumber, issue, result.summary),
+        );
+        const closed =
+          reported &&
+          (yield* step(
+            "close-covered-duplicate",
+            { returns: Schema.Boolean },
+            closeIssue(
+              policy.repo,
+              issue.number,
+              "not planned",
+              `Closing as a duplicate of #${coveringNumber}, which covers all of it. If this issue is distinct, reopen it and replace \`${WORKFLOW_LABELS.wontfix}\` with \`${WORKFLOW_LABELS.readyForAgent}\`.`,
+            ),
+          ));
+        if (closed) closedAsDuplicateOf = coveringNumber;
+      }
+
+      // `wontfix` keeps a reopened duplicate from being triaged, and so closed, again.
+      const effectiveRole =
+        closedAsDuplicateOf === undefined
+          ? resolveTriageRole(result.nextRole, authorTrusted, likelyDuplicateOf)
+          : "wontfix";
       // Name the duplicate whether the workflow overrode ready-for-agent or the agent chose needs-info.
       const heldAsDuplicate = effectiveRole === "needs-info" && likelyDuplicateOf.length > 0;
+      // A closed duplicate needs no spec split, tier or blockers.
+      const isSpec = result.isSpec && closedAsDuplicateOf === undefined;
+      const blockers = closedAsDuplicateOf === undefined ? result.blockerIssueNumbers : [];
 
       const addLabels: string[] = [effectiveRole];
-      if (result.isSpec) addLabels.push(WORKFLOW_LABELS.spec);
-      const tierLabel = tierLabelFor({
-        strong: result.needsStrongModel,
-        small: result.fitsSmallModel,
-      });
+      if (isSpec) addLabels.push(WORKFLOW_LABELS.spec);
+      const tierLabel =
+        closedAsDuplicateOf === undefined
+          ? tierLabelFor({ strong: result.needsStrongModel, small: result.fitsSmallModel })
+          : undefined;
       if (tierLabel) addLabels.push(tierLabel);
 
       yield* step(
         "apply-triage-labels",
         { returns: Schema.Void },
         Effect.gen(function* () {
-          if (result.blockerIssueNumbers.length > 0) {
-            yield* addSubIssueAndBlockers(policy.repo, 0, issue.number, result.blockerIssueNumbers);
+          if (blockers.length > 0) {
+            yield* addSubIssueAndBlockers(policy.repo, 0, issue.number, blockers);
           }
           yield* editIssueLabels(policy.repo, issue.number, {
             add: addLabels,
@@ -503,7 +591,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         voided(commentOnIssue(
           policy.repo,
           issue.number,
-          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${result.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${tierLabel ? `\n- **Tier:** \`${tierLabel.replace("tier:", "")}\`` : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}\n\n${result.summary}`,
+          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${tierLabel ? `\n- **Tier:** \`${tierLabel.replace("tier:", "")}\`` : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}${closedAsDuplicateOf === undefined ? "" : `\n- **Closed:** duplicate of #${closedAsDuplicateOf}`}\n\n${result.summary}`,
         )),
       );
 
@@ -515,7 +603,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           repo: policy.repo,
           stage: "triage",
           targetRef: `#${issue.number}`,
-          outcome: effectiveRole,
+          outcome: closedAsDuplicateOf === undefined ? effectiveRole : "closed-duplicate",
           notes: result.runNotes || result.summary.slice(0, 400),
           fixRounds: 0,
         }),
@@ -570,7 +658,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         }
       }
 
-      return { issueNumber: issue.number, nextRole: effectiveRole, isSpec: result.isSpec };
+      return { issueNumber: issue.number, nextRole: effectiveRole, isSpec };
     }),
   );
 }

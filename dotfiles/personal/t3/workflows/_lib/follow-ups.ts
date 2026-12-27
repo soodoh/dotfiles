@@ -167,6 +167,9 @@ ${lines.join("\n")}`;
 const newIssueMarker = (prNumber: number, title: string) =>
   `<!-- filed-from-pr: ${prNumber} ${normalizeTicketTitle(title)} -->`;
 
+/** Whether `fileNewIssues` wrote this body. Lines such as planned files can follow the marker. */
+export const isFiledFromPr = (body: string): boolean => /^<!-- filed-from-pr: \d+ .*-->\s*$/m.test(body);
+
 function formatNewIssueBody(prNumber: number, { title, body, stage }: PendingNewIssue): string {
   return `${truncate(body, MAX_NEW_ISSUE_BODY_CHARS)}
 
@@ -199,7 +202,7 @@ export function isAwaitingFollowUps(
 }
 
 /** `gh issue view` also resolves PR numbers and follows issues transferred to another repo. */
-const isOpenIssueIn = (policy: RepoPolicy, issue: { readonly url: string; readonly state: string }) =>
+export const isOpenIssueIn = (policy: RepoPolicy, issue: { readonly url: string; readonly state: string }) =>
   issue.state === "OPEN" && issue.url.toLowerCase().includes(`/${policy.repo.toLowerCase()}/issues/`);
 
 /**

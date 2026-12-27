@@ -874,11 +874,12 @@ export function closeIssue(
   number: number,
   reason: "completed" | "not planned",
   comment?: string,
-): T3WorkflowTypes.Effect<void> {
+): T3WorkflowTypes.Effect<boolean> {
   return Effect.gen(function* () {
     const args = ["issue", "close", String(number), "-R", repo, "--reason", reason];
     if (comment) args.push("--comment", comment);
-    yield* runGh(args, { allowFailure: true });
+    const res = yield* runGh(args, { allowFailure: true });
+    return res.exitCode === 0;
   });
 }
 

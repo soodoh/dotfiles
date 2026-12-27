@@ -7977,6 +7977,8 @@ interface FakeGhState {
   clearRefusalOnRerun?: boolean;
   /** Issues whose comments and label edits fail, like a locked issue. */
   lockedIssues?: number[];
+  /** Issues whose `gh issue close` fails after posting its comment, as a failed API call would. */
+  failIssueCloseFor?: number[];
   /** How the next `gh issue create` calls fail. A timed-out one files the issue, then exits with an error. */
   nextIssueCreateFailures?: Array<"rejected" | "timed_out">;
   /** Issues whose label removals fail while additions still land. */
@@ -8243,6 +8245,28 @@ if (args[0] === "issue" && args[1] === "comment") {
   const num = Number(args[2]);
   const body = getFlagValues("--body")[0] || "";
   state.comments.push({ issueNumber: num, body, createdAt: new Date().toISOString() });
+  save();
+  process.exit(0);
+}
+
+// Like real gh: a closed issue gets neither the comment nor an error, and the comment lands first.
+if (args[0] === "issue" && args[1] === "close") {
+  const iss = state.issues[String(args[2])];
+  if (!iss) {
+    save();
+    process.stderr.write("issue not found\\n");
+    process.exit(1);
+  }
+  const comment = getFlagValues("--comment")[0];
+  if (iss.state === "OPEN" && comment) {
+    state.comments.push({ issueNumber: iss.number, body: comment, createdAt: new Date().toISOString() });
+  }
+  if ((state.failIssueCloseFor || []).includes(iss.number)) {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
+  iss.state = "CLOSED";
   save();
   process.exit(0);
 }
@@ -19941,6 +19965,199 @@ describe("t3 workflows issue-path retries and routing", () => {
           startedRuns.map((r) => (r.payload as { issueNumber: number }).issueNumber),
           [301],
         );
+      },
+    );
+  });
+
+  /** The body `fileNewIssues` gives a defect: its marker on the last line. */
+  const filedBody = "Steps.\n\n---\n_Reported by the implement agent._\n<!-- filed-from-pr: 427 next page is requested endlessly -->";
+  /** #442 was filed from a PR, and triage finds that #434 covers it. */
+  const duplicateRepo = "soodoh/openbudget";
+  const duplicateOf = (
+    covering: Partial<FakeGhIssueState> = {},
+    duplicate: Partial<FakeGhIssueState> = {},
+    extra: Partial<FakeGhState> = {},
+  ) =>
+    ghState(
+      [
+        issueIn(duplicateRepo, 434, ["ready-for-agent"], covering),
+        issueIn(duplicateRepo, 442, ["needs-triage"], { body: filedBody, ...duplicate }),
+      ],
+      extra,
+    );
+  const coveredResult = (value: Record<string, unknown> = {}) => {
+    const result = triageResult("needs-info");
+    return {
+      ...result,
+      value: { ...result.value, likelyDuplicateOf: [434], fullyCoveredBy: 434, summary: "Reproduced on page 2.", ...value },
+    };
+  };
+  const commentsOn = (state: FakeGhState, issueNumber: number) =>
+    state.comments.filter((c) => c.issueNumber === issueNumber).map((c) => c.body);
+  const runNoteOutcomes = (storeMap: Map<string, unknown>) =>
+    [...storeMap]
+      .filter(([key]) => key.startsWith("run-notes/"))
+      .map(([, note]) => (note as { outcome: string }).outcome);
+
+  for (const [name, body] of [
+    ["the marker ends the body", filedBody],
+    ["a planned-files comment follows the marker", `${filedBody}\n\n${formatPlannedFiles(["src/list.ts"])}`],
+  ] as const) {
+    it(`closes a filed defect that a ready-for-agent issue fully covers, when ${name}`, async () => {
+      await withFakeWorkflowHarness(
+        duplicateOf({}, { body }),
+        { onAgentTry: () => coveredResult() },
+        async ({ readGh, storeMap, startedRuns, runWorkflow }) => {
+          const triage = registerTriageWorkflow({
+            implement: { name: "implement", version: 1 },
+            toTickets: { name: "to-tickets", version: 1 },
+          });
+          assert.equal((await runWorkflow(triage, { repo: duplicateRepo, issueNumber: 442 })).outcome, "completed");
+
+          const state = readGh();
+          assert.equal(state.issues["442"]!.state, "CLOSED");
+          assert.ok(state.calls.some((c) => c.args[1] === "close" && c.args[c.args.indexOf("--reason") + 1] === "not planned"));
+          assert.deepEqual(state.issues["442"]!.labels, ["wontfix"]);
+          assert.equal(storeMap.has(`working-claim/${duplicateRepo}#442`), false);
+
+          assert.equal(commentsOn(state, 434).length, 1);
+          assert.ok(commentsOn(state, 434)[0]!.includes(state.issues["442"]!.url));
+          assert.match(commentsOn(state, 434)[0]!, /Reproduced on page 2\./);
+          assert.match(commentsOn(state, 442)[0]!, /duplicate of #434\b[\s\S]*reopen/);
+          assert.doesNotMatch(commentsOn(state, 442).join("\n"), /\*\*Held:\*\*/);
+          assert.deepEqual(startedRuns, []);
+          assert.deepEqual(runNoteOutcomes(storeMap), ["closed-duplicate"]);
+        },
+      );
+    });
+  }
+
+  const heldCases: ReadonlyArray<{
+    readonly name: string;
+    readonly state: () => FakeGhState;
+    readonly result?: Record<string, unknown>;
+    readonly heldOn?: number;
+  }> = [
+    { name: "triage only set likelyDuplicateOf", state: () => duplicateOf(), result: { fullyCoveredBy: undefined } },
+    { name: "the body has no marker", state: () => duplicateOf({}, { body: "Mentions `<!-- filed-from-pr: 427 -->` inline." }) },
+    { name: "the author is not trusted", state: () => duplicateOf({}, { author: "outsider" }) },
+    {
+      name: "the covering number was not offered",
+      state: () => duplicateOf(),
+      result: { likelyDuplicateOf: [434], fullyCoveredBy: 999 },
+    },
+    {
+      name: "the covering number is an open PR",
+      state: () =>
+        duplicateOf({}, {}, {
+          prs: {
+            "435": {
+              number: 435,
+              title: "Stop requesting a failed page",
+              body: "",
+              url: `https://github.com/${duplicateRepo}/pull/435`,
+              state: "OPEN",
+              headRefName: "t3/page-fix",
+              headRefOid: "sha-435",
+              baseRefName: "main",
+              author: "soodoh",
+            },
+          },
+        }),
+      result: { likelyDuplicateOf: [], fullyCoveredBy: 435 },
+      heldOn: 435,
+    },
+    // The listing still shows it, so only the fresh read finds it closed.
+    { name: "the covering issue has closed", state: () => duplicateOf({ state: "CLOSED" }, {}, { staleListStates: { "434": "OPEN" } }) },
+    { name: "the covering issue is still in needs-triage", state: () => duplicateOf({ labels: ["needs-triage"] }) },
+    { name: "the covering issue cannot be read", state: () => duplicateOf({}, {}, { failIssueViewFor: [434] }) },
+    { name: "the comment on the covering issue fails", state: () => duplicateOf({}, {}, { lockedIssues: [434] }) },
+    {
+      name: "the covering issue is not ready-for-agent, though the agent only set fullyCoveredBy",
+      state: () => duplicateOf({ labels: ["ready-for-human"] }),
+      result: { nextRole: "ready-for-agent", likelyDuplicateOf: [] },
+    },
+  ];
+  for (const { name, state, result, heldOn = 434 } of heldCases) {
+    it(`holds a covered defect in needs-info when ${name}`, async () => {
+      await withFakeWorkflowHarness(
+        state(),
+        { onAgentTry: () => coveredResult(result), onAsk: () => ({ _tag: "Some", value: { choice: "triage" } }) },
+        async ({ readGh, storeMap, startedRuns, runWorkflow }) => {
+          const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+          assert.equal((await runWorkflow(triage, { repo: duplicateRepo, issueNumber: 442 })).outcome, "completed");
+
+          const after = readGh();
+          assert.equal(after.issues["442"]!.state, "OPEN");
+          assert.deepEqual(after.issues["442"]!.labels, ["needs-info"]);
+          assert.match(commentsOn(after, 442).join("\n"), new RegExp(`\\*\\*Held:\\*\\* likely duplicate of #${heldOn}\\b`));
+          assert.deepEqual(commentsOn(after, 434), []);
+          assert.deepEqual(startedRuns, []);
+          assert.deepEqual(runNoteOutcomes(storeMap), ["needs-info"]);
+        },
+      );
+    });
+  }
+
+  it("holds a covered defect in needs-info when GitHub refuses to close it", async () => {
+    await withFakeWorkflowHarness(
+      duplicateOf({}, {}, { failIssueCloseFor: [442] }),
+      { onAgentTry: () => coveredResult({ nextRole: "ready-for-agent", likelyDuplicateOf: [] }) },
+      async ({ readGh, storeMap, startedRuns, runWorkflow }) => {
+        const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
+        assert.equal((await runWorkflow(triage, { repo: duplicateRepo, issueNumber: 442 })).outcome, "completed");
+        assert.equal(readGh().issues["442"]!.state, "OPEN");
+        assert.deepEqual(readGh().issues["442"]!.labels, ["needs-info"]);
+        assert.match(commentsOn(readGh(), 442).join("\n"), /\*\*Held:\*\* likely duplicate of #434\b/);
+        assert.deepEqual(startedRuns, []);
+        assert.deepEqual(runNoteOutcomes(storeMap), ["needs-info"]);
+      },
+    );
+  });
+
+  it("comments once on the covering issue when the run replays, or its step is retried", async () => {
+    const journal = new Map<string, unknown>();
+    await withFakeWorkflowHarness(
+      duplicateOf(),
+      { onAgentTry: () => coveredResult() },
+      async ({ readGh, runWorkflow }) => {
+        const triage = registerTriageWorkflow({});
+        const run = () => runWorkflow(triage, { repo: duplicateRepo, issueNumber: 442 }, "run-442", { journal });
+        assert.equal((await run()).outcome, "completed");
+        assert.equal((await run()).outcome, "completed");
+        assert.equal(commentsOn(readGh(), 434).length, 1);
+
+        // A crash after the comment but before its step was journaled runs that step again.
+        assert.equal(journal.delete("step:report-to-covering-issue"), true);
+        assert.equal((await run()).outcome, "completed");
+        assert.equal(commentsOn(readGh(), 434).length, 1);
+        assert.equal(readGh().issues["442"]!.state, "CLOSED");
+      },
+    );
+  });
+
+  it("asks for fullyCoveredBy only about a filed defect, and decodes a result without it", async () => {
+    const briefs: string[] = [];
+    await withFakeWorkflowHarness(
+      duplicateOf(),
+      {
+        onAgentTry: (_name, agentOpts) => {
+          briefs.push(String(agentOpts.brief));
+          // The harness decodes nothing, and results journaled before this field lack it.
+          const returns = agentOpts.returns as { fields: Record<string, { kind: string }> };
+          assert.equal(returns.fields.fullyCoveredBy?.kind, "optional");
+          return triageResult("needs-info");
+        },
+      },
+      async ({ readGh, writeGh, runWorkflow }) => {
+        const triage = registerTriageWorkflow({});
+        await runWorkflow(triage, { repo: duplicateRepo, issueNumber: 442 });
+        const state = readGh();
+        state.issues["442"] = issueIn(duplicateRepo, 442, ["needs-triage"]);
+        writeGh(state);
+        await runWorkflow(triage, { repo: duplicateRepo, issueNumber: 442 }, "run-by-hand");
+        assert.match(briefs[0]!, /`fullyCoveredBy`/);
+        assert.doesNotMatch(briefs[1]!, /fullyCoveredBy/);
       },
     );
   });
