@@ -35,6 +35,8 @@
 "~/.gemini/antigravity-cli/settings.json/shared" = { source = "dotfiles/personal/antigravity/settings.json", merge = true }
 "~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/personal/antigravity/mcp_config.json", merge = true }
 "~/.gemini/GEMINI.md" = { source = "dotfiles/personal/agents/ynab.md", mode = "copy" }
+"~/.freehand/config.json/shared" = { source = "dotfiles/personal/freehand/config.json", merge = true }
+"~/.freehand/AGENTS.md" = "dotfiles/personal/agents/ynab.md"
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/personal/t3/settings.json", merge = true }
 # The headless home-lab server runs the personal T3 Workflows.

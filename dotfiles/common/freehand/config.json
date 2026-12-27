@@ -1,0 +1,41 @@
+{
+  "gateway": {
+    "api_base": "https://llm.ts.diloreto.com/v1",
+    "api_key_env": "CLIPROXYAPI_API_KEY"
+  },
+  "active_connection": "cliproxyapi",
+  "connections": {
+    "cliproxyapi": {
+      "name": "CLIProxyAPI",
+      "config": {
+        "gateway": {
+          "api_base": "https://llm.ts.diloreto.com/v1",
+          "api_key_env": "CLIPROXYAPI_API_KEY"
+        }
+      }
+    }
+  },
+  "model_options": {
+    "copilot/claude-opus-5.6": {
+      "context_window": 1000000
+    },
+    "copilot/gpt-6.2-astra": {
+      "context_window": 272000
+    },
+    "copilot/gemini-4-neon": {
+      "context_window": 983040
+    },
+    "copilot/gemini-helium": {
+      "context_window": 983040
+    }
+  },
+  "mcp_servers": {
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "headers": {
+        "CONTEXT7_API_KEY": "${CONTEXT7_API_KEY}"
+      }
+    }
+  },
+  "update_check": false
+}

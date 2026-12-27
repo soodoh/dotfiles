@@ -156,6 +156,8 @@ fi
 "~/.gemini/antigravity-cli/settings.json/shared" = { source = "dotfiles/work/antigravity/settings.json", merge = true }
 "~/.gemini/config/mcp_config.json/shared" = { source = "dotfiles/work/antigravity/mcp_config.json", merge = true }
 "~/.gemini/GEMINI.md" = { source = "dotfiles/work/agents/work-services.md", mode = "copy" }
+"~/.freehand/config.json/shared" = { source = "dotfiles/work/freehand/config.json", merge = true }
+"~/.freehand/AGENTS.md" = "dotfiles/work/agents/work-services.md"
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/work/t3/settings.json", merge = true }
 

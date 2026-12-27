@@ -54,7 +54,7 @@ Fish configuration and vendored plugins are symlinked from `dotfiles/common`. Ke
 
 ## Agents
 
-Profile-specific complete skill catalogs point directly into the checkout. Claude Code and agy settings are merged, not linked: tracked `settings.json` layers hold enforced keys (including each harness's default model), `settings.defaults.json` seeds preferences only where missing, and runtime state stays untracked. Preserve local Bun locks.
+Profile-specific complete skill catalogs point directly into the checkout. Claude Code, agy, and Freehand settings are merged, not linked: tracked `settings.json` (Freehand: `config.json`) layers hold enforced keys (including each harness's default model), `settings.defaults.json` seeds preferences only where missing, and runtime state stays untracked. Preserve local Bun locks.
 
 ## Commit standards
 
