@@ -3981,7 +3981,7 @@ describe("t3 workflow prompt skill references", () => {
       }
       // A reviewer cannot edit, so a flake the PR causes reaches a fix round as a finding.
       for (const brief of [review, renovateReview]) {
-        assert.match(lineWith(brief, "flaky test this PR causes") ?? "", /`blocking` finding.*fixed in this PR/, policy.id);
+        assert.match(lineWith(brief, "flaky test this PR causes") ?? "", /regression this diff introduces.*`blocking` finding.*fixed in this PR/, policy.id);
         assert.match(lineWith(brief, "only the PR description mentions") ?? "", /no open issue covers it/, policy.id);
       }
       for (const brief of [implement, ...fixes]) {

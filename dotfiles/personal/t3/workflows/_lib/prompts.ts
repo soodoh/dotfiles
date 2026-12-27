@@ -48,23 +48,23 @@ const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 /**
  * For stages whose output has `followUps` and `newIssues`: the ones that work on a PR.
  * `recordedNewIssues` are the titles its earlier stages reported. `filesIssuesAtOnce` is for CI fixes.
- * A review is `readOnly`: it cannot fix what the PR causes, and it has the PR description to read.
+ * A review (`forReview`) cannot fix what the PR causes, and has the PR description to read.
  */
 function buildFollowUpsGuidance(
   policy: RepoPolicy,
   {
     recordedNewIssues = [],
     filesIssuesAtOnce = false,
-    readOnly = false,
+    forReview = false,
   }: {
     readonly recordedNewIssues?: ReadonlyArray<string>;
     readonly filesIssuesAtOnce?: boolean;
-    readonly readOnly?: boolean;
+    readonly forReview?: boolean;
   } = {},
 ): string {
-  const causedFlake = readOnly
-    ? `- A flaky test this PR causes is not a new issue: report it as a \`blocking\` finding, so it is fixed in this PR.
-- A flaky test that only the PR description mentions counts too: when no open issue covers it, return it in \`newIssues\` with the details the description gives.`
+  const causedFlake = forReview
+    ? `- A flaky test this PR causes is not a new issue: it is a regression this diff introduces, so report it as a \`blocking\` finding to be fixed in this PR.
+- A flaky test this PR did not cause, that only the PR description mentions, counts too: when no open issue covers it, return it in \`newIssues\` with the details the description gives.`
     : "- A flaky test this PR causes is yours: fix it in this PR, and do not report it.";
   const recorded =
     recordedNewIssues.length > 0
@@ -359,7 +359,7 @@ const WAIT_FOR_CHECKS_NOTE =
 
 /** How implement and fix agents run full test suites, and what a failure in one means. */
 const TEST_SLOT_NOTE = `- Start every full test suite and visual test run through \`test-slot.sh\` where this brief shows it, not only the final one. It may wait up to 5 minutes for a free slot and a full run can take up to 30 minutes more, so give the command a 60-minute timeout. If your shell tool caps synchronous foreground timeouts at 10 minutes, let it run as a background task, set the 60-minute timeout explicitly on that background command too (the tool's background default can be shorter), and await its completion wakeup instead of aborting it at 10 minutes. A check stopped by its time limit is not a test failure: rerun the steps that did not finish. Run single test files directly, without it.
-- When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`, and treat each as a flaky test for \`newIssues\` (see Existing Defects No Ticket Covers). Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
+- When a full run fails on tests, rerun just the failed files directly. If they all pass and nothing this branch changes (a dependency bump included) touches the code they test, the check counts as passed: don't repeat the full suite, and name each of those tests and its error in \`runNotes\`, and treat each that no network or runner outage explains as a flaky test for \`newIssues\` (see Existing Defects No Ticket Covers). Still run any steps the failure kept the command from reaching. If a file fails again, or this branch touches what it tests, treat it as a real failure. Never skip or weaken a test to get a pass.`;
 
 /**
  * For implement and fix briefs: later agents read these documents first and reviewers grade against
@@ -1287,7 +1287,7 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
   changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
 }
-${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, { recordedNewIssues: extras.recordedNewIssues, readOnly: true })}\n` : ""}${recordedGuidance}
+${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, { recordedNewIssues: extras.recordedNewIssues, forReview: true })}\n` : ""}${recordedGuidance}
 ### PR #${pr.number}: ${pr.title}
 URL: ${pr.url}
 Author: ${pr.author}
