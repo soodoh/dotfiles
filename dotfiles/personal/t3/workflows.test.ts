@@ -19973,7 +19973,7 @@ describe("t3 workflows issue-path retries and routing", () => {
   const filedBody = "Steps.\n\n---\n_Reported by the implement agent._\n<!-- filed-from-pr: 427 next page is requested endlessly -->";
   /** #442 was filed from a PR, and triage finds that #434 covers it. */
   const duplicateRepo = "soodoh/openbudget";
-  const duplicateOf = (
+  const coveredDefectState = (
     covering: Partial<FakeGhIssueState> = {},
     duplicate: Partial<FakeGhIssueState> = {},
     extra: Partial<FakeGhState> = {},
@@ -20005,7 +20005,7 @@ describe("t3 workflows issue-path retries and routing", () => {
   ] as const) {
     it(`closes a filed defect that a ready-for-agent issue fully covers, when ${name}`, async () => {
       await withFakeWorkflowHarness(
-        duplicateOf({}, { body }),
+        coveredDefectState({}, { body }),
         { onAgentTry: () => coveredResult() },
         async ({ readGh, storeMap, startedRuns, runWorkflow }) => {
           const triage = registerTriageWorkflow({
@@ -20036,20 +20036,20 @@ describe("t3 workflows issue-path retries and routing", () => {
     readonly name: string;
     readonly state: () => FakeGhState;
     readonly result?: Record<string, unknown>;
-    readonly heldOn?: number;
+    readonly heldAsDuplicateOf?: number;
   }> = [
-    { name: "triage only set likelyDuplicateOf", state: () => duplicateOf(), result: { fullyCoveredBy: undefined } },
-    { name: "the body has no marker", state: () => duplicateOf({}, { body: "Mentions `<!-- filed-from-pr: 427 -->` inline." }) },
-    { name: "the author is not trusted", state: () => duplicateOf({}, { author: "outsider" }) },
+    { name: "triage only set likelyDuplicateOf", state: () => coveredDefectState(), result: { fullyCoveredBy: undefined } },
+    { name: "the body has no marker", state: () => coveredDefectState({}, { body: "Mentions `<!-- filed-from-pr: 427 -->` inline." }) },
+    { name: "the author is not trusted", state: () => coveredDefectState({}, { author: "outsider" }) },
     {
       name: "the covering number was not offered",
-      state: () => duplicateOf(),
+      state: () => coveredDefectState(),
       result: { likelyDuplicateOf: [434], fullyCoveredBy: 999 },
     },
     {
       name: "the covering number is an open PR",
       state: () =>
-        duplicateOf({}, {}, {
+        coveredDefectState({}, {}, {
           prs: {
             "435": {
               number: 435,
@@ -20065,20 +20065,20 @@ describe("t3 workflows issue-path retries and routing", () => {
           },
         }),
       result: { likelyDuplicateOf: [], fullyCoveredBy: 435 },
-      heldOn: 435,
+      heldAsDuplicateOf: 435,
     },
     // The listing still shows it, so only the fresh read finds it closed.
-    { name: "the covering issue has closed", state: () => duplicateOf({ state: "CLOSED" }, {}, { staleListStates: { "434": "OPEN" } }) },
-    { name: "the covering issue is still in needs-triage", state: () => duplicateOf({ labels: ["needs-triage"] }) },
-    { name: "the covering issue cannot be read", state: () => duplicateOf({}, {}, { failIssueViewFor: [434] }) },
-    { name: "the comment on the covering issue fails", state: () => duplicateOf({}, {}, { lockedIssues: [434] }) },
+    { name: "the covering issue has closed", state: () => coveredDefectState({ state: "CLOSED" }, {}, { staleListStates: { "434": "OPEN" } }) },
+    { name: "the covering issue is still in needs-triage", state: () => coveredDefectState({ labels: ["needs-triage"] }) },
+    { name: "the covering issue cannot be read", state: () => coveredDefectState({}, {}, { failIssueViewFor: [434] }) },
+    { name: "the comment on the covering issue fails", state: () => coveredDefectState({}, {}, { lockedIssues: [434] }) },
     {
       name: "the covering issue is not ready-for-agent, though the agent only set fullyCoveredBy",
-      state: () => duplicateOf({ labels: ["ready-for-human"] }),
+      state: () => coveredDefectState({ labels: ["ready-for-human"] }),
       result: { nextRole: "ready-for-agent", likelyDuplicateOf: [] },
     },
   ];
-  for (const { name, state, result, heldOn = 434 } of heldCases) {
+  for (const { name, state, result, heldAsDuplicateOf = 434 } of heldCases) {
     it(`holds a covered defect in needs-info when ${name}`, async () => {
       await withFakeWorkflowHarness(
         state(),
@@ -20090,7 +20090,7 @@ describe("t3 workflows issue-path retries and routing", () => {
           const after = readGh();
           assert.equal(after.issues["442"]!.state, "OPEN");
           assert.deepEqual(after.issues["442"]!.labels, ["needs-info"]);
-          assert.match(commentsOn(after, 442).join("\n"), new RegExp(`\\*\\*Held:\\*\\* likely duplicate of #${heldOn}\\b`));
+          assert.match(commentsOn(after, 442).join("\n"), new RegExp(`\\*\\*Held:\\*\\* likely duplicate of #${heldAsDuplicateOf}\\b`));
           assert.deepEqual(commentsOn(after, 434), []);
           assert.deepEqual(startedRuns, []);
           assert.deepEqual(runNoteOutcomes(storeMap), ["needs-info"]);
@@ -20101,7 +20101,7 @@ describe("t3 workflows issue-path retries and routing", () => {
 
   it("holds a covered defect in needs-info when GitHub refuses to close it", async () => {
     await withFakeWorkflowHarness(
-      duplicateOf({}, {}, { failIssueCloseFor: [442] }),
+      coveredDefectState({}, {}, { failIssueCloseFor: [442] }),
       { onAgentTry: () => coveredResult({ nextRole: "ready-for-agent", likelyDuplicateOf: [] }) },
       async ({ readGh, storeMap, startedRuns, runWorkflow }) => {
         const triage = registerTriageWorkflow({ implement: { name: "implement", version: 1 } });
@@ -20109,6 +20109,7 @@ describe("t3 workflows issue-path retries and routing", () => {
         assert.equal(readGh().issues["442"]!.state, "OPEN");
         assert.deepEqual(readGh().issues["442"]!.labels, ["needs-info"]);
         assert.match(commentsOn(readGh(), 442).join("\n"), /\*\*Held:\*\* likely duplicate of #434\b/);
+        assert.doesNotMatch(commentsOn(readGh(), 442).join("\n"), /reopen/);
         assert.deepEqual(startedRuns, []);
         assert.deepEqual(runNoteOutcomes(storeMap), ["needs-info"]);
       },
@@ -20118,7 +20119,7 @@ describe("t3 workflows issue-path retries and routing", () => {
   it("comments once on the covering issue when the run replays, or its step is retried", async () => {
     const journal = new Map<string, unknown>();
     await withFakeWorkflowHarness(
-      duplicateOf(),
+      coveredDefectState(),
       { onAgentTry: () => coveredResult() },
       async ({ readGh, runWorkflow }) => {
         const triage = registerTriageWorkflow({});
@@ -20136,10 +20137,10 @@ describe("t3 workflows issue-path retries and routing", () => {
     );
   });
 
-  it("asks for fullyCoveredBy only about a filed defect, and decodes a result without it", async () => {
+  it("asks for fullyCoveredBy only about a filed defect, and lets a result leave it out", async () => {
     const briefs: string[] = [];
     await withFakeWorkflowHarness(
-      duplicateOf(),
+      coveredDefectState(),
       {
         onAgentTry: (_name, agentOpts) => {
           briefs.push(String(agentOpts.brief));

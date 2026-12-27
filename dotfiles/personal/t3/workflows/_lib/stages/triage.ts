@@ -535,12 +535,17 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
           (yield* step(
             "close-covered-duplicate",
             { returns: Schema.Boolean },
-            closeIssue(
-              policy.repo,
-              issue.number,
-              "not planned",
-              `Closing as a duplicate of #${coveringNumber}, which covers all of it. If this issue is distinct, reopen it and replace \`${WORKFLOW_LABELS.wontfix}\` with \`${WORKFLOW_LABELS.readyForAgent}\`.`,
-            ),
+            Effect.gen(function* () {
+              if (!(yield* closeIssue(policy.repo, issue.number, "not planned"))) return false;
+              // Not `gh issue close --comment`: that posts even when the close then fails.
+              yield* commentOnIssue(
+                policy.repo,
+                issue.number,
+                `Closed as a duplicate of #${coveringNumber}, which covers all of it. If this issue is distinct, reopen it and replace \`${WORKFLOW_LABELS.wontfix}\` with \`${WORKFLOW_LABELS.readyForAgent}\`.`,
+                { bestEffort: true },
+              );
+              return true;
+            }),
           ));
         if (closed) closedAsDuplicateOf = coveringNumber;
       }
@@ -553,23 +558,25 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
       // Name the duplicate whether the workflow overrode ready-for-agent or the agent chose needs-info.
       const heldAsDuplicate = effectiveRole === "needs-info" && likelyDuplicateOf.length > 0;
       // A closed duplicate needs no spec split, tier or blockers.
-      const isSpec = result.isSpec && closedAsDuplicateOf === undefined;
-      const blockers = closedAsDuplicateOf === undefined ? result.blockerIssueNumbers : [];
+      const applied =
+        closedAsDuplicateOf === undefined
+          ? result
+          : { ...result, isSpec: false, needsStrongModel: false, fitsSmallModel: false, blockerIssueNumbers: [] };
 
       const addLabels: string[] = [effectiveRole];
-      if (isSpec) addLabels.push(WORKFLOW_LABELS.spec);
-      const tierLabel =
-        closedAsDuplicateOf === undefined
-          ? tierLabelFor({ strong: result.needsStrongModel, small: result.fitsSmallModel })
-          : undefined;
+      if (applied.isSpec) addLabels.push(WORKFLOW_LABELS.spec);
+      const tierLabel = tierLabelFor({
+        strong: applied.needsStrongModel,
+        small: applied.fitsSmallModel,
+      });
       if (tierLabel) addLabels.push(tierLabel);
 
       yield* step(
         "apply-triage-labels",
         { returns: Schema.Void },
         Effect.gen(function* () {
-          if (blockers.length > 0) {
-            yield* addSubIssueAndBlockers(policy.repo, 0, issue.number, blockers);
+          if (applied.blockerIssueNumbers.length > 0) {
+            yield* addSubIssueAndBlockers(policy.repo, 0, issue.number, applied.blockerIssueNumbers);
           }
           yield* editIssueLabels(policy.repo, issue.number, {
             add: addLabels,
@@ -591,7 +598,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         voided(commentOnIssue(
           policy.repo,
           issue.number,
-          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${tierLabel ? `\n- **Tier:** \`${tierLabel.replace("tier:", "")}\`` : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}${closedAsDuplicateOf === undefined ? "" : `\n- **Closed:** duplicate of #${closedAsDuplicateOf}`}\n\n${result.summary}`,
+          `### Triage Summary\n\n- **Role:** \`${effectiveRole}\`${applied.isSpec ? "\n- **Spec:** yes (`to-tickets`)" : ""}${tierLabel ? `\n- **Tier:** \`${tierLabel.replace("tier:", "")}\`` : ""}${heldAsDuplicate ? `\n- **Held:** likely duplicate of ${likelyDuplicateOf.map((n) => `#${n}`).join(", ")}; confirm it is distinct (or close it) before re-labelling \`ready-for-agent\`` : ""}${closedAsDuplicateOf === undefined ? "" : `\n- **Closed:** duplicate of #${closedAsDuplicateOf}`}\n\n${result.summary}`,
         )),
       );
 
@@ -658,7 +665,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
         }
       }
 
-      return { issueNumber: issue.number, nextRole: effectiveRole, isSpec };
+      return { issueNumber: issue.number, nextRole: effectiveRole, isSpec: applied.isSpec };
     }),
   );
 }
