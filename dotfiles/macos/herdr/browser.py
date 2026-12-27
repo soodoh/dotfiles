@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Herdr terminal-browser launcher and Pi skill configuration."""
+"""Herdr terminal-browser launcher and Claude Code skill configuration."""
 
 from __future__ import annotations
 
@@ -152,15 +152,11 @@ def _configure_skill(env: Mapping[str, str], choice: Path, host: Host) -> int:
     else:
         skill = browser_path / "skills/default/terminal-browser"
     home = host.home()
-    targets = [
-        home / ".pi/agent/skills/terminal-browser",
-        home / ".claude/skills/terminal-browser",
-    ]
+    target = home / ".claude/skills/terminal-browser"
     if not (skill / "SKILL.md").is_file():
         raise BrowserError(f"Missing bundled skill: {skill}")
-    for target in targets:
-        if target.exists() and not target.is_symlink():
-            raise BrowserError(f"Refusing to replace {target}")
+    if target.exists() and not target.is_symlink():
+        raise BrowserError(f"Refusing to replace {target}")
     # The CLI otherwise installs into ~/.agents/skills on first use.
     if not choice.exists() and not choice.is_symlink():
         created = False
@@ -186,8 +182,7 @@ def _configure_skill(env: Mapping[str, str], choice: Path, host: Host) -> int:
         raise BrowserError(
             "Run terminal-browser setup and decline agent skill installation."
         )
-    for target in targets:
-        _atomic_symlink(target, skill)
+    _atomic_symlink(target, skill)
     return 0
 
 

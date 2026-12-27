@@ -172,14 +172,14 @@
       "command": "sh",
       "args": [
         "-c",
-        "h=$HOME; HOME=$h/.azure/prod AZURE_CONFIG_DIR=$h/.azure/prod/.azure GRAFANA_AZURE_TENANT=\"$AZURE_PROD_TENANT_ID\" GRAFANA_AZURE_RESOURCE=\"$GRAFANA_PROD_AZURE_RESOURCE\" GRAFANA_URL=\"$GRAFANA_PROD_URL\" exec node \"$h/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts\""
+        "h=$HOME; HOME=$h/.azure/prod AZURE_CONFIG_DIR=$h/.azure/prod/.azure GRAFANA_AZURE_TENANT=\"$AZURE_PROD_TENANT_ID\" GRAFANA_AZURE_RESOURCE=\"$GRAFANA_PROD_AZURE_RESOURCE\" GRAFANA_URL=\"$GRAFANA_PROD_URL\" exec node \"$h/.local/share/dotfiles/agent-tools/packages/grafana-bridge/index.ts\""
       ]
     },
     "grafana-dev": {
       "command": "sh",
       "args": [
         "-c",
-        "h=$HOME; HOME=$h/.azure/dev AZURE_CONFIG_DIR=$h/.azure/dev/.azure GRAFANA_AZURE_TENANT=\"$AZURE_DEV_TENANT_ID\" GRAFANA_AZURE_RESOURCE=\"$GRAFANA_DEV_AZURE_RESOURCE\" GRAFANA_URL=\"$GRAFANA_DEV_URL\" exec node \"$h/.local/share/dotfiles/pi-extensions/packages/grafana-bridge/index.ts\""
+        "h=$HOME; HOME=$h/.azure/dev AZURE_CONFIG_DIR=$h/.azure/dev/.azure GRAFANA_AZURE_TENANT=\"$AZURE_DEV_TENANT_ID\" GRAFANA_AZURE_RESOURCE=\"$GRAFANA_DEV_AZURE_RESOURCE\" GRAFANA_URL=\"$GRAFANA_DEV_URL\" exec node \"$h/.local/share/dotfiles/agent-tools/packages/grafana-bridge/index.ts\""
       ]
     },
     "azure-devops": {

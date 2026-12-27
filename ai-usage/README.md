@@ -2,7 +2,7 @@
 
 The one service that reads AI subscription usage, spends limit resets, and
 writes a credential-free snapshot. Sketchybar drives it and draws the bar and
-popovers; agent statuslines (Pi, Claude Code, or anything that can run a
+popovers; agent statuslines (Claude Code, agy, or anything that can run a
 command) only read the snapshot. No harness fetches, signs in, or coordinates
 with another session.
 
@@ -83,9 +83,9 @@ from the macOS Keychain):
 
 ## Configuration
 
-CLIProxyAPI comes from the mise environment shared with Pi and the work Claude
-launchers: `CLIPROXYAPI_BASE_URL`, `CLIPROXYAPI_MANAGEMENT_KEY`, and (for the
-model catalog) `CLIPROXYAPI_API_KEY`. Each profile links its own
+CLIProxyAPI comes from the mise environment: `CLIPROXYAPI_BASE_URL`,
+`CLIPROXYAPI_MANAGEMENT_KEY`, and (for the model catalog) `CLIPROXYAPI_API_KEY`,
+which Claude Code's `apiKeyHelper` also uses. Each profile links its own
 `~/.config/ai-usage/config.toml` (see `dotfiles/{personal,work}/ai-usage/config.toml`):
 
 ```toml
@@ -113,7 +113,7 @@ statuslines through the snapshot's `identities`.
 ## Which provider bills a harness
 
 A harness bills the provider whose `baseUrls` host matches its endpoint (LLM
-Hub, OpenRouter) or, for known Pi providers, the matching provider id. Pointed
+Hub, OpenRouter); agy always bills Antigravity. Pointed
 at CLIProxyAPI, the requested **model id** chooses the upstream account:
 CLIProxyAPI lists Copilot models only with a `copilot/` prefix, while Claude
 subscription models use Anthropic ids and ChatGPT models `gpt-*` ids. The

@@ -56,7 +56,7 @@ def plugin_servers(profile):
 
 class ClaudeSettingsTests(unittest.TestCase):
     def test_endpoint_is_the_cliproxyapi_mise_exports(self):
-        # Pi and ai-usage read mise's URL; Claude Code cannot expand it in settings.
+        # ai-usage reads mise's URL; Claude Code cannot expand it in settings.
         base = tomllib.loads((ROOT / "mise.toml").read_text())["env"]["CLIPROXYAPI_BASE_URL"]
         common = load(COMMON / "settings.json")
         self.assertEqual(common["env"]["ANTHROPIC_BASE_URL"], base.rstrip("/"))
