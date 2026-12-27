@@ -3953,6 +3953,46 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Flakes noted only in `runNotes` got no issue until they failed somewhere more costly (#782).
+  it("asks implement, fix, and review agents to report an unrelated flaky test as a new issue", () => {
+    for (const policy of MANAGED_REPOS) {
+      const implement = buildImplementBrief(policy, issue);
+      const fixes = (["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+        buildFixBrief(policy, pr, trigger, "details"),
+      );
+      const review = buildReviewBrief(policy, pr, [], "", false);
+      const renovateReview = buildReviewBrief(policy, { ...pr, author: "app/renovate" }, [], "", true);
+
+      for (const brief of [implement, ...fixes, review, renovateReview]) {
+        const rule = lineWith(brief, "fails and then passes without a code change") ?? "";
+        for (const part of [
+          /defect.*even when you cannot reproduce it/,
+          /this PR did not cause it.*`newIssues`/,
+          /test name.*failure message.*command or CI run.*commit.*how many reruns passed.*likely cause/,
+          /network or runner outage.*`runNotes`/,
+        ]) {
+          assert.match(rule, part, policy.id);
+        }
+      }
+      for (const brief of [implement, ...fixes]) {
+        assert.match(lineWith(brief, "flaky test this PR causes") ?? "", /fix it in this PR.*not report/, policy.id);
+        // A full run that passes on rerun must not send its tests to `runNotes` alone.
+        assert.match(lineWith(brief, "When a full run fails") ?? "", /`runNotes`.*`newIssues`/, policy.id);
+      }
+      // A reviewer cannot edit, so a flake the PR causes reaches a fix round as a finding.
+      for (const brief of [review, renovateReview]) {
+        assert.match(lineWith(brief, "flaky test this PR causes") ?? "", /`blocking` finding.*fixed in this PR/, policy.id);
+        assert.match(lineWith(brief, "only the PR description mentions") ?? "", /no open issue covers it/, policy.id);
+      }
+      for (const brief of [implement, ...fixes]) {
+        assert.doesNotMatch(brief, /only the PR description mentions/, policy.id);
+      }
+
+      const external = buildReviewBrief(policy, { ...pr, author: "outsider", isCrossRepository: true }, [], "", false);
+      assert.doesNotMatch(external, /newIssues|fails and then passes|flaky test this PR causes/, policy.id);
+    }
+  });
+
   // `test-slot.sh` can wait up to 5 minutes and full checks like `mise run check` can take up to 30 minutes (#767).
   it("gives implement and fix agents a 60-minute timeout and background-completion guidance for test-slot.sh checks", () => {
     const assertCompletionLine = (line: string, id: string, requireBackgroundTask: boolean) => {
