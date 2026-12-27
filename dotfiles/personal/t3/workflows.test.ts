@@ -2027,7 +2027,7 @@ process.exit(2);
 
     const briefs = [
       buildImplementBrief(openfit, issue),
-      ...(["ci", "review", "conflict"] as const).map((trigger) => buildFixBrief(openfit, pr, trigger, "details")),
+      ...(["ci", "review", "conflict", "owner"] as const).map((trigger) => buildFixBrief(openfit, pr, trigger, "details")),
     ];
     for (const brief of briefs) {
       assert.match(brief, /bun run test:coverage`/);
