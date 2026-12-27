@@ -31,12 +31,6 @@ Guidance:
 - Use fuzzy cross-product search when the page title, product, or location is
   uncertain.
 - Treat search results as candidates; fetch selected IDs or URLs natively.
-- Add `--excerpt` to `confluence search query` to triage candidates, and prefer
-  recent `lastModified`. With `siteSearch ~ "<term>"` the excerpt usually shows
-  the matched passage. With `text ~`, `title ~`, or `confluence search text` it is
-  the start of the page, not the match. Excerpts are often empty for folders
-  and spaces; fetch before relying on them.
-  Example: `twg confluence search query --cql 'siteSearch ~ "<term>" AND type=page' --excerpt --limit 10`
 - Verify author/creator metadata when the answer depends on who wrote content.
 - Bound broad content lists and state truncation.
 - Fetch full bodies only for the few pages central to the answer.

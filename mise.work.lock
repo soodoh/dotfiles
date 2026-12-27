@@ -244,24 +244,24 @@ checksum = "sha256:9929af02ef88f18d01edcd9a18c6151ccbce65540d0ae394611ebd7b76f07
 url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-596.0.2-darwin-x86_64.tar.gz"
 
 [[tools."http:twg"]]
-version = "1.6.2"
+version = "1.3.5"
 backend = "http:twg"
 
 [tools."http:twg"."platforms.linux-arm64"]
-checksum = "sha256:23f9e22680d9bc66de5e21e86f7e68a631cb9ac1104ac075ee6058cf8a55783c"
-url = "https://teamwork-graph.atlassian.com/cli/twg-linux-arm64-v1.6.2"
+checksum = "sha256:b226f6e52f8137a2a3562c172d3a8b608a72bbb9078af845c3618468ea1170f0"
+url = "https://teamwork-graph.atlassian.com/cli/twg-linux-arm64-v1.3.5"
 
 [tools."http:twg"."platforms.linux-x64"]
-checksum = "sha256:9a7c0bae2fb1f650c2ef85332fdc9e2e17df4131446961845c31965dd005b08e"
-url = "https://teamwork-graph.atlassian.com/cli/twg-linux-x64-v1.6.2"
+checksum = "sha256:d66d93220f440f006279c6687274ed4c924835da4ec205cc818bc17f6dd91c08"
+url = "https://teamwork-graph.atlassian.com/cli/twg-linux-x64-v1.3.5"
 
 [tools."http:twg"."platforms.macos-arm64"]
-checksum = "sha256:f627d13460244ab59ad2bf8e4a6dd93f5726d65fc3d1523733afd27e2fac9981"
-url = "https://teamwork-graph.atlassian.com/cli/twg-darwin-arm64-v1.6.2"
+checksum = "sha256:bc8d9e07ba9275c2dffeda555f301828782c4972a9387dc221fe3cd3e9e33098"
+url = "https://teamwork-graph.atlassian.com/cli/twg-darwin-arm64-v1.3.5"
 
 [tools."http:twg"."platforms.macos-x64"]
-checksum = "sha256:516c188fbb39be77989101353efa156386c3692d76c7c883301b8b37e905cea9"
-url = "https://teamwork-graph.atlassian.com/cli/twg-darwin-x64-v1.6.2"
+checksum = "sha256:11e7d286ebb2734ec2f4452b42b13754c5eb65b2fbaa8afe9c8a06cb1e9da08a"
+url = "https://teamwork-graph.atlassian.com/cli/twg-darwin-x64-v1.3.5"
 
 [[tools."npm:@azure-devops/mcp"]]
 version = "2.11.1"

@@ -1,16 +1,14 @@
 ---
 name: twg-confluence
 description: >
-  Use with root `twg` for Confluence pages, live docs, whiteboards, databases,
-  spaces, hierarchy, authoring, editing, comments, versions, permissions,
-  exports, and CQL. Applies Confluence semantics and safe write rules.
+  Use with root `twg` for Confluence content, spaces, hierarchy, authoring,
+  editing, comments, versions, permissions, exports, and CQL. Applies
+  Confluence semantics and safe write rules.
 ---
 
 # twg-confluence
 
 Use with root `twg` for Confluence-focused work. Live help owns command grammar.
-
-`twg skills list`: load active companions, otherwise use help.
 
 ## CLI launcher fallback
 
@@ -19,76 +17,50 @@ Run `twg <command>`. On shell `command not found`, use `$HOME/.local/bin/twg`
 tell user to add that directory to PATH. Do not treat auth or command errors as
 PATH failures.
 
-Agents: use host-set `TWG_AGENT_DEFAULTS=1` or `TWG_AGENT_DEFAULTS=1 twg <command>`. If assignments are blocked, pass `--mode agent` with explicit output flags. Respect host permissions. `--mode user` overrides the opt-in.
-
 ## First Route
 
 | Intent                           | Route                                                                                      |
 | -------------------------------- | ------------------------------------------------------------------------------------------ |
-| Access-link URL                  | [Access-link workflow](references/content.md#access-links)                                 |
 | Known content ID/URL             | `confluence content get`; [route embeds](references/content.md#embed-and-smart-link-reads) |
 | Several known pages              | One `confluence content get <id-or-url...>` for the selected set                           |
 | Exact Confluence filtering       | Confluence search with CQL                                                                 |
 | Date-filtered page/blogpost list | `confluence search query --cql` with `lastmodified`; `content list` has no date filter     |
 | Fuzzy page/topic discovery       | Cross-product search, then native get                                                      |
 | Create or update content         | Unified `confluence content` surface                                                       |
-| Current user's personal space    | `confluence space me`; reuse returned identity, never infer it from `accountId` or search  |
-| Read or write comments           | `confluence content comments`; [comment rules](references/content.md#comments)             |
 | Space metadata/lifecycle         | `confluence space`                                                                         |
 | Hierarchy                        | `confluence tree`                                                                          |
-| Export                           | `confluence content export`; [export workflow](references/content.md#exports)              |
+| Export                           | Word returns a download directly; PDF requires export-status polling                       |
 
-Pass supported references and known scope/bounds in the first native call.
-Use `--reference-space` for exact titles; avoid separate resolve.
-Required write/auth guidance applies.
+Use `twg help describe "<exact path>"` before an unfamiliar or consequential
+mutation.
 
 ## Confluence Semantics
 
 [Pagination](references/pagination.md).
 
-- Snippets are candidates: read before summarizing or editing. Add `--excerpt`
-  when choosing results (`siteSearch ~` usually shows matched text); prefer recent
-  `lastModified`.
-- Use CQL for metadata lists. Batch up to 25 known pages.
-  For prose-only reads, use
-  `confluence content get <id-or-url...> --detail full --format md -o json`.
-  For rich, mixed, unknown, or pre-edit content, use
-  `confluence content get <id-or-url...> --detail full --format html -o json`.
-  Before pre-edit reads, follow `references/editing.md` for draft and snapshot-token rules.
-
+- Search snippets are discovery candidates. Read the selected content before
+  summarizing or editing it.
+- Use CQL for metadata lists. Batch up to 25 known pages:
+  `confluence content get <id-or-url...> --detail full -o json`
   Singles return `data.body`; batches return ordered `data.items` with `input`,
   `ok`, and `data` or `error`. Check failures and conversion warnings.
   Read each `body.outputFile` when present, otherwise `body.value`; omitted
-  text is in `output_files.stdout`.
-
-  Search with surrounding lines for focused questions; read full bodies for
-  whole-page summaries.
+  text is in `output_files.stdout`. Search with surrounding lines for focused
+  questions; read full bodies for whole-page summaries. Reuse saved content.
   `--include-metadata` adds provenance. `--body-only` and version reads are single-page.
-
-- Read prose with `--format md`.
-  Use HTML for editing or required status markers, macros, and table details.
-  If `data.body.lossyConversion` is true and relevant details are missing,
-  fetch `--format html` once. Keep headings and table cells together.
-  Never infer missing status from prose.
+- Keep default HTML. Markdown can lose status markers, macros, and table
+  details. If `data.body.lossyConversion` is true and relevant details are
+  missing, fetch `--format html` once. Keep headings and table cells together
+  when reading HTML. Never infer missing status from prose.
 - `docs get` searches a user's document activity window, not page bodies;
-  may miss accessible pages.
-- Before writing any page or live doc body, run
-  `twg confluence content body-formats html` and follow it.
-- Titles are separate from bodies; do not repeat the title as the first heading.
-- Apply Remix/Maui ownership and embedding rules in `references/content.md`;
-  an asset ID/URL is not proof of a page embed.
-
-## Authority
-
-If live help advertises `confluence content authority`, use it when page choice can change the answer.
-
-- Keep relevance primary. Compare only pages providing equivalent evidence.
-- Prefer `VERY_HIGH`, then `HIGH`, `MEDIUM`, and `LOW`.
-- Reuse Authority categories supplied by other responses.
-- Batch up to 100 uncategorized canonical page ARIs per site.
-- Treat JSON/JSONL items lacking `authorityCategory` as neutral existing pages. Text reports `NOT_SCORED` for no Authority relationship, `UNSUPPORTED_CATEGORY` for unrecognized categories, and `NOT_FOUND` for pages omitted from JSON/JSONL.
-- Never remove a more relevant page for a higher-Authority one.
-- If unavailable, continue with current evidence; never retry via raw graph query.
+  it may miss accessible pages.
+- Page titles are supplied separately from bodies. Do not repeat the title as
+  the first body heading.
+- Remix create returns an asset, not a page embed. Embed via the loaded HTML
+  guide and read back the page; an ID/URL is not proof.
+- Maui create uses `--content-id` only for ownership/embedding, not page
+  reading. Read source first; include values, labels, narrative, and
+  visualization instructions in the prompt. "This page" is not enough.
 
 ## Safe Authoring And Editing
 
@@ -100,17 +72,17 @@ If live help advertises `confluence content authority`, use it when page choice 
   after a concrete list authorize execution without another confirmation. Vague
   language such as "clean up", "organize", or "take care of" does not authorize
   archive, trash, or purge.
-- If the mutation or targets were inferred, identify the proposed targets,
+- If the mutation or targets were inferred, resolve the proposed targets,
   present the exact action and bounded target list, and wait for the user to
   affirm it. Do not generalize approval from a similar prior action; `trash`
   does not authorize a permanent purge.
 - Before authoring, apply the target space's instructions once per space per
   session; see `references/spaces.md`. Empty instructions mean defaults.
-- Pick the type by job ([rules](references/content.md#choose-the-content-type)):
-  `whiteboard` for spatial/visual work (diagrams, flows, maps, brainstorms);
-  `database` for records to filter, sort, or track; `live_doc` for narrative
-  and bare "page"/"doc" asks; `page` for explicit classic intent or KB/help.
-  Explicit types win; preserve a target's type.
+- Prefer `live_doc` for collaborative internal content where supported. Bare
+  "page" or "doc" creation also defaults to live docs.
+- Use `page` for explicit classic/non-live intent, knowledge bases, customer
+  help, established classic-page spaces, or page-only operations. Preserve an
+  existing target's type; a classic parent does not set a child's type.
 - For non-trivial edits, read current content, save the body locally, edit the
   file, then update with the snapshot token.
 - Use the lossless HTML round trip when macros or exact storage matter.
@@ -128,8 +100,6 @@ If live help advertises `confluence content authority`, use it when page choice 
 - Load `twg-space-creation` to create or clone a whole space.
 
 ## References
-
-- `../twg/references/KNOWLEDGE-IDENTIFIERS.md` - native selectors and first-call scope
 
 - `references/content.md` - content types, reads, writes, and exports
 - `references/editing.md` - concurrency-safe body editing

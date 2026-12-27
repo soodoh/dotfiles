@@ -35,7 +35,7 @@ version_json_path = ".version"
 platforms= { linux-x64 = { url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-{{ version }}-linux-x86_64.tar.gz" }, linux-arm64 = { url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-{{ version }}-linux-arm.tar.gz" }, macos-x64 = { url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-{{ version }}-darwin-x86_64.tar.gz" }, macos-arm64 = { url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-{{ version }}-darwin-arm.tar.gz" } }
 
 [tools."http:twg"]
-version = "1.6.2"
+version = "1.3.5"
 bin = "twg"
 version_list_url = "https://teamwork-graph.atlassian.com/cli/manifest.json"
 version_json_path = ".version"
