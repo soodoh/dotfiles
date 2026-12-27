@@ -244,6 +244,22 @@ export function ownsWorkingClaim(
   });
 }
 
+/**
+ * True when no run holds the issue's claim. A claim is always stored before its `agent-working` label is
+ * added, so a label without one is left over from a server stop that lost the stored claim.
+ */
+export function isWorkingClaimMissing(
+  repo: string,
+  issueNumber: number,
+): T3WorkflowTypes.Effect<boolean> {
+  return Effect.gen(function* () {
+    const current = yield* T3.store
+      .entry(workingClaimKey(repo, issueNumber), WorkingClaimSchema())
+      .get;
+    return Option.isNone(current);
+  });
+}
+
 export function clearWorkingLabelIfOwned(
   repo: string,
   issueNumber: number,

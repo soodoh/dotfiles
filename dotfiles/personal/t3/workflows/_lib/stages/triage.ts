@@ -27,6 +27,7 @@ import {
   claimWorkingLabel,
   clearWorkingLabelIfOwned,
   clearWorkingLabelOnEnd,
+  isWorkingClaimMissing,
   type IssueTargetPayload,
   IssueTargetPayloadSchema,
   ownsWorkingClaim,
@@ -300,8 +301,13 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
                   if (!ownsClaim) {
                     const state = yield* loadLiveTriageState(policy.repo, payload.issueNumber);
                     const comments = yield* listIssueComments(policy.repo, payload.issueNumber);
+                    // Otherwise a replay takes its own leftover label for another run's, and the issue
+                    // keeps it for good: nothing starts work on an `agent-working` issue.
+                    const labels = (yield* isWorkingClaimMissing(policy.repo, payload.issueNumber))
+                      ? state.issue.labels.filter((l) => l !== WORKFLOW_LABELS.agentWorking)
+                      : state.issue.labels;
                     return {
-                      issue: { ...state.issue, comments },
+                      issue: { ...state.issue, labels, comments },
                       subIssueCount: state.subIssueCount,
                       ownsClaim: false,
                     };

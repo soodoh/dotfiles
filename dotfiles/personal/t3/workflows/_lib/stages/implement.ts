@@ -349,6 +349,8 @@ export function registerImplementWorkflow(
       );
 
       const tier = tierOfLabels(candidate.labels);
+      // A run of the full check alone can take 15 minutes, and large tickets need more than one.
+      const agentTimeout = tier === "strong" ? "90 minutes" : "60 minutes";
       let previousLaunchContentKey: string | null = null;
 
       const baseImplementAgent = {
@@ -371,7 +373,7 @@ export function registerImplementWorkflow(
         runtimeMode: "full-access" as const,
         interactionMode: "default" as const,
         title: `Implement ${policy.id}#${issue.number}: ${latestSnapshot.issue.title}`,
-        timeout: "60 minutes",
+        timeout: agentTimeout,
         longChecks: true,
       };
 
@@ -513,7 +515,7 @@ export function registerImplementWorkflow(
             threadProvider,
             brief: `Operator answered your question:\n\n> ${answer.value.reason}\n\nProceed with implementation on your current worktree branch, run verification checks to completion (awaiting any background task wakeups before calling \`t3_submit_output\`), commit locally (do NOT push), and return the structured outcome.`,
             returns: ImplementOutcomeSchema,
-            timeout: "60 minutes",
+            timeout: agentTimeout,
             longChecks: true,
           }),
         );
