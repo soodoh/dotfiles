@@ -110,13 +110,13 @@ export interface AttemptBudgets {
  * pool. Every run gets its own worktree and build output, so the cap is about AI quota, merge conflicts
  * between parallel PRs, and CI runners rather than safety.
  */
-export const REPO_WORK_LIMIT = 5;
+export const REPO_WORK_LIMIT = 8;
 
 /**
  * Coding agents working at once across every repo, on top of `REPO_WORK_LIMIT`: they all share one
  * machine's CPU. `test-slot.sh` separately caps how many of them run a full test suite at once.
  */
-export const TOTAL_WORK_LIMIT = 6;
+export const TOTAL_WORK_LIMIT = 9;
 
 /**
  * Coding slots, in each repo's pool and in the machine-wide one, that a new ticket never takes. PR fixes
