@@ -13,10 +13,10 @@ The common tool and dotfile layer must remain Linux-compatible. macOS packages, 
 ## Layout
 
 - `mise.toml`, `mise.{macos,linux}.toml`, `mise.{personal,work}.toml`, `mise*.lock` — tools, platforms, profiles, bootstrap, tasks, and locks
-- `dotfiles/common/` — portable Fish, Neovim, Herdr, Pi, and CLI configuration
+- `dotfiles/common/` — portable Fish, Neovim, Herdr, and CLI configuration
 - `dotfiles/macos/`, `dotfiles/linux/` — platform-only configuration (AeroSpace, SketchyBar, Colima, T3 platform settings)
-- `dotfiles/personal/`, `dotfiles/work/` — profile identity, Pi settings, complete agent catalogs, and work-only apps
-- `pi-extensions/` — local Pi package and Bun lock
+- `dotfiles/personal/`, `dotfiles/work/` — profile identity, complete agent catalogs, and work-only apps
+- `agent-tools/` — Claude Code and agy statuslines, the review model lister, and the work Grafana MCP bridge; runtime code needs no installed dependencies
 - `ai-usage/` — single-owner subscription usage service (usage and resets of CLIProxyAPI-held accounts, local Antigravity OAuth/transcripts, plus LLM Hub) that Sketchybar drives and agent statuslines only read
 - `docs/migration-parity.md` — parity ledger and accepted tradeoffs
 - `docs/cutover.md` — later manual workstation cutover
@@ -52,9 +52,9 @@ lazy.nvim is the sole Neovim plugin manager; `lazy-lock.json` is committed. Tree
 
 Fish configuration and vendored plugins are symlinked from `dotfiles/common`. Keep secrets only in local `~/.config/fish/conf.d/00-secrets.fish`.
 
-## Pi and agents
+## Agents
 
-Profile-specific complete skill catalogs point directly into the checkout. Pi, Claude Code, and agy settings are merged, not linked: tracked `settings.json` layers hold enforced keys (including each harness's default model), `settings.defaults.json` seeds preferences only where missing, and runtime state such as Pi's `lastChangelogVersion` and `deviceId` stays untracked. Preserve local Bun locks and explicit bundled resource paths.
+Profile-specific complete skill catalogs point directly into the checkout. Claude Code and agy settings are merged, not linked: tracked `settings.json` layers hold enforced keys (including each harness's default model), `settings.defaults.json` seeds preferences only where missing, and runtime state stays untracked. Preserve local Bun locks.
 
 ## Commit standards
 

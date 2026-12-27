@@ -86,7 +86,6 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "go:golang.org/x/tools/gopls" = "v0.25.0"
 "pipx:yamllint" = "1.38.0"
 "aqua:anthropics/claude-code" = "2.1.358"
-"npm:@earendil-works/pi-coding-agent" = "1.11.0"
 # agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
 "npm:@upstash/context7-mcp" = "4.9.19"
 "npm:awk-language-server" = "0.10.6"
@@ -161,15 +160,6 @@ fi
 "~/.config/nvim" = "dotfiles/common/nvim"
 "~/.config/starship.toml" = "dotfiles/common/starship.toml"
 "~/.config/yazi" = "dotfiles/common/yazi"
-"~/.pi/agent/keybindings.json" = "dotfiles/common/pi/agent/keybindings.json"
-"~/.pi/agent/models.json" = "dotfiles/common/pi/agent/models.json"
-"~/.pi/agent/web-search.json" = "dotfiles/common/pi/agent/web-search.json"
-"~/.pi/agent/extensions/subagent/config.json" = "dotfiles/common/pi/agent/extensions/subagent/config.json"
-"~/.pi/agent/pi-extensions" = "pi-extensions"
-# Pi rewrites settings.json at runtime (changelog marker, device id, /settings), so
-# mise merges the keys it owns; profiles add their model and enabled models.
-"~/.pi/agent/settings.json/common" = { source = "dotfiles/common/pi/agent/settings.json", merge = true }
-"~/.pi/agent/settings.json/defaults" = { source = "dotfiles/common/pi/agent/settings.defaults.json", merge = "missing" }
 "~/.config/claude-code/common" = "dotfiles/common/claude"
 # Every profile's Claude reaches models through CLIProxyAPI; profiles merge their
 # own keys into the same file (see their settings.json/shared entries).
@@ -182,7 +172,8 @@ fi
 "~/.gemini/config/mcp_config.json/common" = { source = "dotfiles/common/antigravity/mcp_config.json", merge = true }
 # T3 Code rewrites settings.json and client-settings.json atomically at runtime
 # (migration flags, redacted secrets, onboarding state), so mise merges only the
-# keys it owns; profiles add profile-specific provider or UI overrides.
+# keys it owns; profiles add provider overrides. Model order and visibility belong in
+# settings.json: T3 imports client-settings.json's copy once, then ignores it.
 # Environment theme files are opened with O_NOFOLLOW, so copy instead of symlink.
 "~/.t3/userdata/themes/tokyo-night.json" = { source = "dotfiles/common/t3/themes/tokyo-night.json", mode = "copy" }
 "~/.t3/userdata/settings.json/common" = { source = "dotfiles/common/t3/settings.json", merge = true }
@@ -192,8 +183,8 @@ fi
 [tasks.bootstrap]
 description = "Install repository dependencies and configure managed integrations"
 run = [
-  # Pi extension dependencies
-  "bun ci --cwd pi-extensions",
+  # Statusline and MCP launcher development dependencies
+  "bun ci --cwd agent-tools",
   # Neovim plugins from lazy-lock.json
   "nvim --headless '+Lazy! restore' +qa",
   # Herdr plugins pinned in vars and repository-local plugins
@@ -259,7 +250,6 @@ else
 fi
 '''
 
-# Pi reports Herdr state through pi-extensions/packages/agent-state.
 # Claude uses the vendor hook; the installer is idempotent. A turn that ends with
 # background work pending is not done, so Herdr's detection gets a background-shell rule.
 [tasks."configure:claude-hooks"]
@@ -285,7 +275,7 @@ python3 dotfiles/common/herdr/agent-detection.py agy
 '''
 
 [tasks."configure:terminal-browser-skill"]
-description = "Link terminal-browser's bundled skill into Pi and Claude Code on macOS"
+description = "Link terminal-browser's bundled skill into Claude Code on macOS"
 run = '[ "$(uname -s)" != Darwin ] || python3 dotfiles/macos/herdr/browser.py configure-skill'
 
 [tasks."update:herdr-plugins"]
@@ -335,7 +325,6 @@ depends = [
 description = "Run tests that launch external application runtimes"
 depends = [
   "validate:dotfiles:integration",
-  "validate:agents:integration",
   "validate:neovim",
 ]
 
@@ -377,7 +366,6 @@ bash dotfiles/work/gost-tailscale-control.test.sh
 python3 dotfiles/common/fish/config.test.py
 python3 dotfiles/common/claude/settings.test.py
 claude plugin test dotfiles/common/claude/mods/model-router
-python3 dotfiles/common/pi/settings.test.py
 python3 dotfiles/common/antigravity/settings.test.py
 if [ "$(uname -s)" = Darwin ]; then
   HERDR_CONFIG_PATH="$PWD/dotfiles/common/herdr/config.toml" herdr config check
@@ -388,17 +376,17 @@ fi
 run = "python3 dotfiles/common/yazi/copy-relative-path.test.py"
 
 [tasks."validate:agents:install"]
-description = "Install locked extension dependencies before either validation lane"
-run = "bun ci --cwd pi-extensions"
+description = "Install the locked agent-tools dependencies that validation uses"
+run = "bun ci --cwd agent-tools"
 
 [tasks."validate:agents:fast"]
 depends = ["validate:agents:install"]
-run = "bun run --cwd pi-extensions ci:fast"
+run = "bun run --cwd agent-tools ci"
 
 [tasks."validate:t3:fast"]
 description = "Typecheck the T3 Code workflows (tests alone miss names a path never runs)"
 depends = ["validate:agents:install"]
-run = "pi-extensions/node_modules/.bin/tsc -p dotfiles/personal/t3/workflows"
+run = "agent-tools/node_modules/.bin/tsc -p dotfiles/personal/t3/workflows"
 
 [tasks."validate:t3:workflows"]
 description = "Test the T3 Code workflows (Linux-only in CI, where they deploy)"
@@ -413,18 +401,6 @@ node --test dotfiles/personal/t3/workflows.test.ts
 [tasks."validate:usage:fast"]
 description = "Lint, typecheck, and test the dependency-free ai-usage service"
 run = ["bun ci --cwd ai-usage", "bun run --cwd ai-usage ci"]
-
-[tasks."validate:agents:integration"]
-depends = ["validate:agents:install"]
-run = [
-  'node pi-extensions/extensions-host.test.mjs "$(mise which pi)"',
-  'node pi-extensions/native-mcp-host.test.mjs "$(mise which pi)"',
-  'bun run --cwd pi-extensions test:host -- "$(mise which pi)"',
-  'node pi-extensions/packages/agent-state/integration-suite.test.mjs "$(mise which pi)"',
-  'node pi-extensions/packages/shared-prompt-history/integration-host.test.mjs "$(mise which pi)"',
-  'node pi-extensions/packages/auto-session-name/integration-host.test.mjs "$(mise which pi)"',
-  'node pi-extensions/packages/statusline/integration-host.test.mjs "$(mise which pi)"',
-]
 
 [tasks."validate:neovim"]
 run = "dotfiles/common/nvim/tests/validate.sh"
@@ -469,7 +445,7 @@ fi''',
 run = "python3 mise.lock.py update"
 
 [tasks."update:agents"]
-run = "bun update --cwd pi-extensions"
+run = "bun update --cwd agent-tools"
 
 [tasks."update:skills"]
 run = "npx --yes skills@{{ vars.skills_cli_version }} update --global --yes"

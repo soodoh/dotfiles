@@ -34,6 +34,12 @@ def settings(profile):
                  load(ROOT / f"dotfiles/{profile}/claude/settings.json"))
 
 
+def t3_model_preferences(profile):
+    """T3 Code's per-provider model order and hidden models for the profile."""
+    return merge(load(ROOT / "dotfiles/common/t3/settings.json"),
+                 load(ROOT / f"dotfiles/{profile}/t3/settings.json"))["providerModelPreferences"]
+
+
 def plugin_servers(profile):
     """{plugin name: server names} for checkout plugins the profile loads."""
     servers = {}
@@ -50,7 +56,7 @@ def plugin_servers(profile):
 
 class ClaudeSettingsTests(unittest.TestCase):
     def test_endpoint_is_the_cliproxyapi_mise_exports(self):
-        # Pi and ai-usage read mise's URL; Claude Code cannot expand it in settings.
+        # ai-usage reads mise's URL; Claude Code cannot expand it in settings.
         base = tomllib.loads((ROOT / "mise.toml").read_text())["env"]["CLIPROXYAPI_BASE_URL"]
         common = load(COMMON / "settings.json")
         self.assertEqual(common["env"]["ANTHROPIC_BASE_URL"], base.rstrip("/"))
@@ -120,6 +126,18 @@ class ClaudeSettingsTests(unittest.TestCase):
         subscription = [model for model in picker if "/" not in model]
         self.assertTrue(subscription)
         self.assertEqual(picker[:len(subscription)], subscription)
+
+    def test_t3_orders_the_picker_models_and_hides_none_of_them(self):
+        # T3 appends the picker to its own Claude catalog, so its order and hidden
+        # list are maintained separately and go stale when the picker changes.
+        for profile in PROFILES:
+            picker = [row["model"] for row in settings(profile)["modelPicker"]["options"]]
+            preferences = t3_model_preferences(profile)
+            with self.subTest(profile=profile):
+                self.assertEqual(preferences["claudeAgent"]["modelOrder"], picker)
+            for provider, models in preferences.items():
+                with self.subTest(profile=profile, provider=provider):
+                    self.assertFalse(set(models["modelOrder"]) & set(models["hiddenModels"]))
 
 
 if __name__ == "__main__":

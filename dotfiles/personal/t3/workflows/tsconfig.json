@@ -9,7 +9,7 @@
 		"skipLibCheck": true,
 		"strict": true,
 		"target": "ES2022",
-		"typeRoots": ["../../../../pi-extensions/node_modules/@types"],
+		"typeRoots": ["../../../../agent-tools/node_modules/@types"],
 		"types": ["node"]
 	},
 	"include": ["**/*.ts"]

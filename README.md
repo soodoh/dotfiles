@@ -155,49 +155,6 @@ no `MISE_GLOBAL_CONFIG_FILE` override or new GitHub token is needed. A fresh mac
 without `gh` may need to wait for the unauthenticated rate limit to reset before
 bootstrap can install it.
 
-### Pi models
-
-Each profile's `enabledModels` decides what Pi offers for startup, model cycling,
-session titles, and `review_loop_models`, and `subagents.modelScope`
-(`allow: ["scoped"]`, strict) rejects any subagent model outside that set.
-
-`~/.pi/agent/settings.json` is a regular file that Pi rewrites (its changelog marker,
-device id, and `/settings` choices), so mise merges keys into it rather than linking
-it. `dotfiles/common/pi/agent/settings.json` holds the provider, packages,
-extensions, compaction, and subagent scope; the profile's
-`dotfiles/{personal,work}/pi/agent/settings.json` adds its `defaultModel`,
-`enabledModels`, and skills. Both are enforced on every apply (objects merge; lists
-are replaced), so a `/model` choice lasts until the next apply, as in Claude Code and
-agy. `settings.defaults.json` seeds the thinking level, theme, and TUI preferences
-only where they are missing. Copy a runtime change into the tracked file to keep it.
-A machine whose `settings.json` still links into the checkout converts with
-`mise dot apply '~/.pi/agent/settings.json/shared'` before a full apply.
-
-Both profiles reach their models through CLIProxyAPI (`CLIPROXYAPI_BASE_URL` +
-`CLIPROXYAPI_API_KEY`), whose model id chooses the upstream account:
-
-| Profile  | Enabled models |
-| -------- | -------------- |
-| personal | ChatGPT subscription (`cliproxyapi/gpt-*`), GitHub Copilot (`cliproxyapi/copilot/*`, of Gemini only Neon and Helium), and OpenRouter (`cliproxyapi/openrouter/*`), including three open-weight models |
-| work     | GitHub Copilot seat: `cliproxyapi/copilot/*`, of Gemini only Neon and Helium |
-
-Neither profile enables the Claude subscription (unprefixed `claude-*` ids), which
-stays with Claude Code. `/fast` and `/ultrafast` request faster service tiers on
-models whose catalog entry lists them (ChatGPT's `gpt-*`); the statusline shows one or
-two bolts while a tier applies to the current model.
-
-The shared `dotfiles/common/pi/agent/models.json` corrects CLIProxyAPI's catalog. It
-caps Copilot models that bill input above a threshold at a higher
-rate (GPT-6.x above 272K, Haiku above 100K) at that threshold. It also lowers any
-other model whose CLIProxyAPI catalog window exceeds Copilot's reported prompt limit
-to that limit. Copilot reports current limits only to recent `X-GitHub-Api-Version`
-values; older versions return smaller, legacy limits. OpenRouter entries arrive with
-their ids as names, a 272K window, and a 16K output cap; their overrides use the
-models' published names and limits, with the same price-tier caps. ChatGPT and
-OpenRouter names carry their provider suffix, as Copilot's do. `/model` still lists
-every CLIProxyAPI model; only enabled ones are cycled or used by subagents.
-Run `/cliproxyapi-refresh` after adding accounts or models to CLIProxyAPI.
-
 ### Claude Code
 
 Both profiles install the same mise-pinned Claude Code. On an already configured
@@ -242,8 +199,11 @@ Bypass-permissions mode is each profile's default.
   hundreds of models (every OpenRouter and ChatGPT model, image models) and `/model`
   has no search. Add rows by their plain CLIProxyAPI ids (`copilot/<model>`)
   when providers ship newer models.
-  The common `modelSettings` give Copilot picker models the same `autoCompactWindow` caps
-  as Pi's `models.json`. Claude Code assumes 1M for ids it doesn't recognize
+  The common `modelSettings` cap Copilot picker models with `autoCompactWindow`.
+  Models that bill input above a threshold at a higher rate (GPT-6.x above 272K,
+  Haiku above 100K) are capped at that threshold; others are capped at Copilot's
+  reported prompt limit when it is lower than the catalog window. Copilot reports
+  current limits only to recent `X-GitHub-Api-Version` values. Claude Code assumes 1M for ids it doesn't recognize
   (GPT, Gemini), and those entries use the exact `copilot/…` id. Claude ids are
   recognized, and Claude Code resolves them to one canonical entry
   (`claude-haiku-5-5`) shared by the Copilot and subscription rows. So the Haiku
@@ -301,21 +261,19 @@ id decides which upstream account's icon and usage appear.
 Update Claude through mise, not its self-updater.
 Each profile’s tracked skills are linked into `~/.claude/skills` (check `/skills`),
 with a profile-specific rule under `~/.claude/rules/`. `dotfiles/{personal,work}/agents/skills`
-is the catalog both harnesses share (Pi reads it through `~/.agents`). A skill whose
-mechanics differ by harness keeps a Pi copy in `dotfiles/{personal,work}/pi/agent/skills`
-(linked into `~/.pi/agent/skills`) and a Claude Code copy in
-the profile's Claude Code plugin (`dotfiles/{personal,work}/claude/plugin/skills`,
+is the catalog Claude Code and agy share. A skill that depends on Claude Code's own
+tools lives in the profile's Claude Code plugin (`dotfiles/{personal,work}/claude/plugin/skills`,
 loaded from `~/.config/claude-code/profile/plugin` through `CLAUDE_CODE_PLUGIN_DIRS`,
 so a profile switch swaps it with the profile link). Its skills keep their bare names
 (`/review-and-fix`) unless another command takes one; `review-and-fix` and work's
-`heimdall-loop` are the current pairs. Claude's
+`heimdall-loop` are the current ones. Claude's
 `review-and-fix` runs its subagents through the shared `review-reader` and
 `review-writer` agents in `dotfiles/common/claude/agents` (linked into `~/.claude/agents`)
 and picks their models with the `model-router` mod in `dotfiles/common/claude/mods`, which
 each profile loads through `CLAUDE_CODE_PLUGIN_DIRS`. The Agent tool accepts only model
 aliases, so the mod runs a subagent whose prompt starts with `Model: <id>` on that exact
-id; `pi-extensions/packages/statusline/src/claude-review-models.ts` lists the ids the
-session's picker offers, gated by ai-usage like Pi's `review_loop_models`.
+id; `agent-tools/packages/statusline/src/claude-review-models.ts` lists the ids the
+session's picker offers, gated by ai-usage.
 Back up or move conflicting local skill files rather than applying with `--force`. Profile switches change the managed
 skills and rule, not Claude’s sign-in, session history, or plugin state in the
 same macOS user account.
@@ -324,14 +282,14 @@ Because the `apiKeyHelper` (or `ccl`'s token) outranks the claude.ai sign-in, Cl
 Code does not load claude.ai connectors or offer cloud sessions; MCP servers come
 from the profile plugins. Bootstrap and
 update install the native Herdr pane-state and Moshi notification hooks into
-`~/.claude`; Pi gets the same state from the local `agent-state` extension.
+`~/.claude`.
 
 **MCP access**
 
 - Both profiles reuse the Context7 key from mise. Personal also uses the pinned YNAB
   server, which only reads unless `YNAB_READ_ONLY` is `false`. The macOS-only
   `dotfiles/personal/mise-credentials.toml` sets that, so agents on the Linux server
-  can't change YNAB. On macOS all three harnesses share the write workflow in
+  can't change YNAB. On macOS both harnesses share the write workflow in
   `dotfiles/personal/agents/ynab.md` without harness-level `ask` prompts.
 - MCP servers ship in plugins loaded through `CLAUDE_CODE_PLUGIN_DIRS`: Context7 in
   `dotfiles/common/claude/plugin/.mcp.json`, the rest in each profile plugin's
@@ -341,15 +299,14 @@ update install the native Herdr pane-state and Moshi notification hooks into
 - On work, authenticate Glean and Slack from `/mcp`. Slack uses Docusign's approved
   Slack app (client ID and callback port 3881 in the plugin's `.mcp.json`). Mixpanel
   is temporarily disabled: `deniedMcpServers` (which needs the plugin-qualified
-  name `plugin:profile-skills:mixpanel`) keeps Claude from loading it, Pi has
-  `enabled: false`, and agy has `disabled: true`. To re-enable it, remove Pi's flag,
-  set Claude's list to `[]`, and set agy's flag to `false`. A merge never removes keys,
+  name `plugin:profile-skills:mixpanel`) keeps Claude from loading it, and
+  agy has `disabled: true`. To re-enable it, set Claude's list to `[]`, and set agy's flag to `false`. A merge never removes keys,
   so deleting Claude's or agy's entry would leave the old value in place. Azure and
   Azure Test retain separate logins and read-only mode; Grafana dev/prod retain
   their existing bridge and write access. Azure DevOps keeps the existing PAT
   and pipeline capabilities, and Figma uses the work API key.
 - Work settings use native Claude deny rules for [documented Mixpanel mutations](https://docs.mixpanel.com/docs/mcp#available-tools),
-  not Pi's tool allowlists. New tools can be available unless a deny rule or the
+  not an allowlist. New tools can be available unless a deny rule or the
   server's own access controls block them. These rules apply to the configured
   Mixpanel connector, not shell access. Both agents use the same work routing
   guidance in `dotfiles/work/agents/work-services.md`. ACM still owns native
@@ -431,13 +388,12 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   servers expand their own env vars (Azure, Grafana, Azure DevOps), and
   `mcp-remote` bridges Krew (`--no-oauth` + `Krew-Require-Approval: false`), direct
   Slack (`mcp.slack.com` on port 3881), and all five Google Workspace servers (port
-  8080, matching Pi and Claude's explicit OAuth scopes) while expanding `${VAR}`
+  8080, matching Claude's explicit OAuth scopes) while expanding `${VAR}`
   in-process. Because all five Google Workspace servers share callback port 8080,
   sign into them one at a time on a fresh machine (once tokens are cached under
   `~/.mcp-auth`, they start together cleanly). ACM owns the `1ds` Heimdall server
-  (`ds-heimdall-1ds`) for both Claude and agy; only Pi keeps a manual `heimdall`
-  entry pointing at the same `/heimdall-queries/mcp` endpoint. Azure and Azure Test
-  narrow `azmcp` via `--namespace` to the same six tools across all three harnesses.
+  (`ds-heimdall-1ds`) for both Claude and agy. Azure and Azure Test
+  narrow `azmcp` via `--namespace` to the same six tools across both harnesses.
 - **Skills and rules** are Claude's: the profile catalog is copied as regular files
   into `~/.gemini/config/skills` via `[dotfile_groups.agy-skills]` (agy blocks
   `read_file` on symlinks pointing outside `~/.gemini/`), and `~/.gemini/GEMINI.md`
@@ -452,7 +408,7 @@ Antigravity uses native Google OAuth directly (no CLIProxyAPI):
   Herdr entries into `~/.gemini/config/hooks.json` beside aidev-track's,
   and writes a local Herdr `agy.toml` detection override so pending background tasks
   and subagents keep the pane marked working.
-  The statusline (`pi-extensions/packages/statusline/src/agy-statusline.ts`)
+  The statusline (`agent-tools/packages/statusline/src/agy-statusline.ts`)
   reads `antigravity` usage from the `ai-usage` snapshot, strips the redundant
   effort suffix from the model name when `model.effort` is shown, and renders
   effort, Git, and context.
@@ -489,15 +445,13 @@ for installation and usage.
     - What is your preferred protocol for Git operations on this host? `SSH`
     - Generate a new SSH key to add to your GitHub account? `No`
     - How would you like to authenticate GitHub CLI? `Login with a web browser`
-- Open `pi` for the first time: no `/login` is needed. Pi reaches CLIProxyAPI through
-  the mise environment, and accounts are signed in at CLIProxyAPI's dashboard
-  (`<base>/management.html`).
+- Sign in to upstream accounts at CLIProxyAPI's dashboard (`<base>/management.html`).
 
 ### Manual steps for Work macOS
 
 - In Zen/Firefox, open **Settings > Network Settings > Settings**, select **Manual proxy configuration**, set **HTTP Proxy** to `127.0.0.1` port `1056`, enable **Also use this proxy for HTTPS**, and save.
 - Authenticate TWG: `twg login`
-- Create isolated Azure CLI profiles. Bare `az` and the read-only `azure-test` Pi MCP use the development profile; the read-only `azure` Pi MCP uses the production profile. Run these after bootstrap from a fresh work-profile shell so mise has decrypted `AZURE_DEV_TENANT_ID`, `AZURE_PROD_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID`:
+- Create isolated Azure CLI profiles. Bare `az` and the read-only `azure-test` MCP use the development profile; the read-only `azure` MCP uses the production profile. Run these after bootstrap from a fresh work-profile shell so mise has decrypted `AZURE_DEV_TENANT_ID`, `AZURE_PROD_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID`:
 
   ```bash
   mkdir -p ~/.azure/dev/.azure ~/.azure/prod/.azure
@@ -520,15 +474,6 @@ for installation and usage.
 ```bash
 mise --env work run update:acm
 ```
-
-- Open `pi` for the first time:
-    - `/mcp login glean`
-    - `/mcp login slack`
-    - `/mcp login gws-calendar`
-    - `/mcp login gws-gmail`
-    - `/mcp login gws-docs`
-    - `/mcp login gws-sheets`
-    - `/mcp login gws-slides`
 
 - The work profile includes Google Cloud CLI for MSF GKE authentication. Install the
   self-updating internal `msf-cli` if it is not already present, then authenticate it as needed:

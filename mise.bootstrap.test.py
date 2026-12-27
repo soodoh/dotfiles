@@ -149,7 +149,7 @@ class MiseConfigurationTests(unittest.TestCase):
         tasks = load_toml("mise.toml")["tasks"]
         installers = {
             name for name, task in tasks.items()
-            if "bun ci --cwd pi-extensions" in (
+            if "bun ci --cwd agent-tools" in (
                 task["run"] if isinstance(task.get("run"), list)
                 else [task.get("run")]
             )
@@ -164,7 +164,6 @@ class MiseConfigurationTests(unittest.TestCase):
 
         for name in (
             "validate:agents:fast",
-            "validate:agents:integration",
             "validate:macos:fast",
         ):
             with self.subTest(task=name):
@@ -429,27 +428,13 @@ class MiseConfigurationTests(unittest.TestCase):
             "Keep mise and fnm on the same Node LTS version",
         )
 
-    def test_pi_development_sdk_matches_the_installed_host_pin(self) -> None:
-        manifest = json.loads((ROOT / "pi-extensions/package.json").read_text())
-        host_version = tool_version(
-            self.base["tools"]["npm:@earendil-works/pi-coding-agent"]
-        )
-        for package in manifest["peerDependencies"]:
-            if package.startswith("@earendil-works/pi-"):
-                with self.subTest(package=package):
-                    self.assertEqual(
-                        manifest["devDependencies"][package],
-                        host_version,
-                        "Test extensions against the same Pi SDK as the mise host",
-                    )
-
     def test_azure_devops_mcp_allows_only_required_package_builds(self) -> None:
         tool = self.work["tools"]["npm:@azure-devops/mcp"]
         self.assertEqual(tool["allow_builds"], ["keytar"])
 
     def test_work_grafana_mcps_use_secure_azure_profiles(self) -> None:
         servers = json.loads(
-            (ROOT / "dotfiles/work/pi/agent/mcp.json").read_text()
+            (ROOT / "dotfiles/work/claude/plugin/.mcp.json").read_text()
         )["mcpServers"]
         for profile, azure_name in (("prod", "azure"), ("dev", "azure-test")):
             with self.subTest(profile=profile):
@@ -476,17 +461,10 @@ class MiseConfigurationTests(unittest.TestCase):
 
     def test_workspace_mcp_credentials_are_encrypted_and_work_only(self) -> None:
         servers = json.loads(
-            (ROOT / "dotfiles/work/pi/agent/mcp.json").read_text()
+            (ROOT / "dotfiles/work/claude/workspace-mcp.json").read_text()
         )["mcpServers"]
-        personal_servers = json.loads(
-            (ROOT / "dotfiles/personal/pi/agent/mcp.json").read_text()
-        )["mcpServers"]
-        workspace = {
-            name: server for name, server in servers.items() if name.startswith("gws-")
-        }
-        self.assertTrue(workspace)
-        self.assertTrue(workspace.keys().isdisjoint(personal_servers))
-        for name, server in workspace.items():
+        self.assertTrue(servers)
+        for name, server in servers.items():
             with self.subTest(server=name):
                 url = urlsplit(server["url"])
                 self.assertEqual(url.scheme, "https")
@@ -495,23 +473,22 @@ class MiseConfigurationTests(unittest.TestCase):
                     server["oauth"]["clientId"],
                     r"^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$",
                 )
-                reference = re.fullmatch(
-                    r"\$\{([A-Z_]+)\}", server["oauth"]["clientSecret"]
-                )
-                self.assertIsNotNone(reference)
-                variable = reference[1]
-                self.assertEqual(set(self.work_environment[variable]), {"age"})
-                self.assertNotIn(variable, self.shared_environment)
-                self.assertNotIn(variable, self.personal_environment)
-                self.assertTrue(server["oauth"].get("scope"))
+                # configure:claude-workspace passes the secret from the environment.
+                self.assertNotIn("clientSecret", server["oauth"])
+                self.assertTrue(server["oauth"].get("scopes"))
+        variable = "GWS_MCP_CLIENT_SECRET"
+        self.assertIn(variable, self.work["tasks"]["configure:claude-workspace"]["run"])
+        self.assertEqual(set(self.work_environment[variable]), {"age"})
+        self.assertNotIn(variable, self.shared_environment)
+        self.assertNotIn(variable, self.personal_environment)
         self.assertEqual(
-            servers["gws-gmail"]["oauth"]["scope"].split(),
+            servers["gws-gmail"]["oauth"]["scopes"].split(),
             ["https://www.googleapis.com/auth/gmail.readonly"],
         )
 
     def test_work_azure_profiles_are_isolated(self) -> None:
         mcp = json.loads(
-            (ROOT / "dotfiles/work/pi/agent/mcp.json").read_text()
+            (ROOT / "dotfiles/work/claude/plugin/.mcp.json").read_text()
         )["mcpServers"]
         azure = mcp["azure"]
         for variable in (
@@ -547,11 +524,16 @@ class MiseConfigurationTests(unittest.TestCase):
         )
         for server in (azure, azure_test):
             self.assertIn("--read-only", server["args"])
+        # The shell exports the production subscription; dev must not default to it.
+        self.assertEqual(
+            [azure_test["command"], *azure_test["args"][:3]],
+            ["/usr/bin/env", "-u", "AZURE_SUBSCRIPTION_ID", "azmcp"],
+        )
 
     def test_automation_can_generate_locks_without_age_keys(self) -> None:
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
-        tool = "npm:@earendil-works/pi-coding-agent"
+        tool = "npm:prettier"
         # An exactly pinned npm tool exercises real lock generation without downloads.
         # Neither trusted nor safe Renovate may need runner-specific overrides.
         for profile in (None, *PROFILES):
@@ -759,7 +741,7 @@ class MiseConfigurationTests(unittest.TestCase):
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
                         for destination, source in expected_dotfiles.items():
-                            if destination.startswith("~/.claude/") or destination == "~/.pi/agent/skills":
+                            if destination.startswith("~/.claude/"):
                                 continue  # Skill catalogs are tested separately against an existing home.
                             if destination == "~/.t3/workflows":
                                 continue  # T3 workflow symlink-each entries are tested separately against an existing home.
@@ -857,16 +839,12 @@ class MiseConfigurationTests(unittest.TestCase):
             local_skill = skills / "local-only/SKILL.md"
             local_skill.parent.mkdir(parents=True)
             local_skill.write_text("local instructions\n")
-            # Claude Code, Pi, and hook installers rewrite settings.json as a regular
+            # Claude Code and hook installers rewrite settings.json as a regular
             # file; applying a profile must neither refuse it nor drop their keys,
             # but it resets the default model to the profile's.
             settings = claude / "settings.json"
             runtime = {"effortLevel": "runtime-choice", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "installer"}]}]}}
             settings.write_text(json.dumps(runtime | {"model": "runtime-choice"}))
-            pi_settings = home / ".pi/agent/settings.json"
-            pi_settings.parent.mkdir(parents=True, exist_ok=True)
-            pi_runtime = {"lastChangelogVersion": "0.0.1", "deviceId": "device", "defaultThinkingLevel": "runtime-choice"}
-            pi_settings.write_text(json.dumps(pi_runtime | {"defaultModel": "runtime-choice"}))
             for profile, mise_env, config in (
                 ("work", "work", self.work),
                 ("personal", "personal", self.personal),
@@ -875,8 +853,7 @@ class MiseConfigurationTests(unittest.TestCase):
                     result = subprocess.run(
                         [mise, "--env", mise_env, "dot", "apply", "--yes",
                          "~/.claude/settings.json", "~/.claude/skills", "~/.claude/agents",
-                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents",
-                         "~/.pi/agent/skills", "~/.pi/agent/settings.json"],
+                         "~/.claude/rules/dotfiles-profile.md", "~/.config/claude-code/profile", "~/.agents"],
                         cwd=home,
                         env=environment | {"MISE_AGE_STRICT": "false"},
                         capture_output=True, text=True, timeout=30, check=False,
@@ -889,13 +866,6 @@ class MiseConfigurationTests(unittest.TestCase):
                     profile_claude = json.loads((ROOT / config["dotfiles"]["~/.claude/settings.json/shared"]["source"]).read_text())
                     self.assertEqual(applied["model"], profile_claude["model"])
                     self.assertTrue(applied["statusLine"]["command"])
-                    pi_applied = json.loads(pi_settings.read_text())
-                    self.assertEqual({key: pi_applied[key] for key in pi_runtime}, pi_runtime)
-                    profile_pi = json.loads((ROOT / config["dotfiles"]["~/.pi/agent/settings.json/shared"]["source"]).read_text())
-                    self.assertEqual(pi_applied["defaultModel"], profile_pi["defaultModel"])
-                    # Pi resolves the common layer's package paths from ~/.pi/agent.
-                    self.assertTrue(pi_applied["packages"])
-                    self.assertTrue(pi_applied["enabledModels"])
                     # The common layer (endpoint, key helper) and the profile's
                     # keys merge into one file without dropping each other's.
                     self.assertTrue(applied["apiKeyHelper"])
@@ -914,11 +884,6 @@ class MiseConfigurationTests(unittest.TestCase):
                         for path in skills.glob("*/SKILL.md") if path != local_skill
                     }
                     self.assertEqual(actual, expected)
-                    pi_only = ROOT / config["dotfiles"]["~/.pi/agent/skills"]["source"]
-                    self.assertEqual(
-                        {path.parent.name: path.resolve() for path in (home / ".pi/agent/skills").glob("*/SKILL.md")},
-                        {path.parent.name: path.resolve() for path in pi_only.glob("*/SKILL.md")},
-                    )
                     agents = ROOT / self.base["dotfiles"]["~/.claude/agents"]["source"]
                     for agent in agents.glob("*.md"):
                         self.assertEqual((claude / "agents" / agent.name).resolve(), agent.resolve())
@@ -1058,16 +1023,16 @@ class MiseConfigurationTests(unittest.TestCase):
                         )
                         self.assertEqual(applied_desktop["serverExposureMode"], "local-only")
                         self.assertIs(applied_desktop["tailscaleServeEnabled"], True)
-                    claude_prefs = applied_client["providerModelPreferences"]["claudeAgent"]
+                    claude_prefs = applied["providerModelPreferences"]["claudeAgent"]
                     self.assertEqual(
                         claude_prefs["hiddenModels"],
-                        common_client["providerModelPreferences"]["claudeAgent"]["hiddenModels"],
+                        common_settings["providerModelPreferences"]["claudeAgent"]["hiddenModels"],
                     )
                     if mise_env == "work":
                         self.assertTrue(claude_prefs["modelOrder"][0].startswith("copilot/"))
                         self.assertIn(
                             "claude-fable-5-2",
-                            applied_client["providerModelPreferences"]["claudeAgent-llm-hub"]["hiddenModels"],
+                            applied["providerModelPreferences"]["claudeAgent-llm-hub"]["hiddenModels"],
                         )
                     else:
                         self.assertTrue(claude_prefs["modelOrder"][0].startswith("claude-"))

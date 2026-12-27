@@ -81,25 +81,14 @@ class AgyMcpTests(unittest.TestCase):
                 with self.subTest(layer=layer, server=name):
                     self.assertFalse([value for value in literal if "$" in value])
 
-    def test_work_workspace_servers_match_claude_and_pi(self):
-        # All three harnesses share the same Google OAuth client, callback port,
+    def test_work_workspace_servers_match_claude(self):
+        # Both harnesses share the same Google OAuth client, callback port,
         # endpoints, and scopes for the five Workspace servers.
         claude = load(ROOT / "dotfiles/work/claude/workspace-mcp.json")["mcpServers"]
-        pi = {
-            name: server
-            for name, server in load(ROOT / "dotfiles/work/pi/agent/mcp.json")["mcpServers"].items()
-            if name.startswith("gws-")
-        }
         agy = {name: server for name, server in servers("work").items() if name.startswith("gws-")}
         self.assertEqual(set(agy), set(claude))
-        self.assertEqual(set(pi), set(claude))
         for name, expected in claude.items():
             with self.subTest(server=name):
-                self.assertEqual(pi[name]["url"], expected["url"])
-                self.assertEqual(pi[name]["oauth"]["clientId"], expected["oauth"]["clientId"])
-                self.assertEqual(pi[name]["oauth"]["callbackPort"], expected["oauth"]["callbackPort"])
-                self.assertEqual(pi[name]["oauth"]["scope"], expected["oauth"]["scopes"])
-
                 args = agy[name]["args"]
                 self.assertEqual(agy[name]["command"], "mcp-remote")
                 self.assertEqual(args[0], expected["url"])

@@ -218,7 +218,6 @@ export const DEFAULT_ELEVATED_PREFIXES: ReadonlyArray<string> = [
   ".agent-workflows/",
   ".claude/",
   ".codex/",
-  ".pi/",
   ".agents/",
 ];
 
@@ -253,7 +252,6 @@ const HARNESS_AUTOLOAD_BASENAMES: ReadonlyArray<string> = [
 const HARNESS_AUTOLOAD_ROOT_DIRS: ReadonlyArray<string> = [
   ".claude",
   ".codex",
-  ".pi",
   ".agents",
   ".agent",
   ".gemini",
@@ -442,7 +440,7 @@ function projectPath(name: string): string {
  * Merge gating is risk-assessed, not path-based. `extraElevatedPaths` (on top of the
  * `DEFAULT_ELEVATED_*` paths) marks files whose changes the reviewer must risk-assess
  * explicitly: for dotfiles that is the workflow's own source and every profile's and platform's
- * T3 settings, the agent skill catalogs, the Claude/Pi/agy harness configs and Pi extensions,
+ * T3 settings, the agent skill catalogs, the Claude/agy harness configs and agent tools,
  * the worker image, and the mise configs (they map `~/.t3/workflows` and the harness settings
  * to their checkout sources, define `validate:fast`, and with `mise.lock.py` hold the code the
  * write-token repository-updates workflow runs). `mise.toml` is elevated even though Renovate
@@ -644,15 +642,12 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
       "dotfiles/work/t3/",
       "dotfiles/macos/t3/",
       "dotfiles/linux/t3/",
-      "pi-extensions/",
+      "agent-tools/",
       "dotfiles/personal/agents/",
       "dotfiles/work/agents/",
       "dotfiles/common/claude/",
       "dotfiles/personal/claude/",
       "dotfiles/work/claude/",
-      "dotfiles/common/pi/",
-      "dotfiles/personal/pi/",
-      "dotfiles/work/pi/",
       "dotfiles/common/antigravity/",
       "dotfiles/personal/antigravity/",
       "dotfiles/work/antigravity/",
@@ -662,7 +657,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     trivialFiles: [
       "bun.lock",
       "ai-usage/bun.lock",
-      "pi-extensions/bun.lock",
+      "agent-tools/bun.lock",
       "mise.lock",
       "mise.personal.lock",
       "mise.work.lock",

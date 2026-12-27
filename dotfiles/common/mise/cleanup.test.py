@@ -220,7 +220,7 @@ class CleanupTests(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
 
     def test_mise_running_version_blocks_before_any_mutation(self):
-        preview = "mise npm:pi@1.0.0 is kept: still running as pid 123 (node)"
+        preview = "mise npm:agent@1.0.0 is kept: still running as pid 123 (node)"
         fake = FakeCleanupHost(
             self.root,
             commands={
@@ -837,7 +837,7 @@ class CleanupTests(unittest.TestCase):
             {"npm:@azure-devops/mcp": [{"version": "2.11.0", "install_path": str(old_install)}]}
         )
         ps_tree = (
-            "50 1 pi\n"
+            "50 1 agent\n"
             "101 50 node\n"
             "102 50 node\n"
             "103 50 node\n"
@@ -882,7 +882,7 @@ class CleanupTests(unittest.TestCase):
         self.assertNotIn(("mise", "prune", "--yes"), declined.calls)
         for pid in (101, 102, 103, 104):
             self.assertIn(
-                f"Terminate blocking process: node (PID {pid}, child of pi) — holds npm:@azure-devops/mcp@2.11.0",
+                f"Terminate blocking process: node (PID {pid}, child of agent) — holds npm:@azure-devops/mcp@2.11.0",
                 out.getvalue(),
             )
         self.assertNotIn("PID 200", out.getvalue())

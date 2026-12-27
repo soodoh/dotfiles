@@ -140,11 +140,7 @@ fi
 # Credentials are macOS workstation-only, like the platform's shared layer.
 "~/.config/mise/config.work.toml" = { source = "dotfiles/work/mise-credentials.toml", variants = [{ os = "macos" }] }
 "~/.gitconfig" = "dotfiles/work/gitconfig"
-# Merged over the common layer: the profile's model and enabled models win on every apply.
-"~/.pi/agent/settings.json/shared" = { source = "dotfiles/work/pi/agent/settings.json", merge = true }
 "~/.config/ai-usage/config.toml" = "dotfiles/work/ai-usage/config.toml"
-"~/.pi/agent/mcp.json" = "dotfiles/work/pi/agent/mcp.json"
-"~/.pi/agent/AGENTS.md" = "dotfiles/work/pi/agent/AGENTS.md"
 "~/.agents" = "dotfiles/work/agents"
 "~/.config/claude-code/profile" = "dotfiles/work/claude"
 "~/.local/bin/ccl" = "dotfiles/work/claude/ccl"
@@ -153,8 +149,6 @@ fi
 "~/.claude/settings.json/shared" = { source = "dotfiles/work/claude/settings.json", merge = true }
 "~/.claude/settings.json/defaults" = { source = "dotfiles/work/claude/settings.defaults.json", merge = "missing" }
 "~/.claude/skills" = { source = "dotfiles/work/agents/skills", mode = "symlink-each", manifest = "git" }
-# Pi-only skills; Claude-only ones ship in the profile's Claude plugin.
-"~/.pi/agent/skills" = { source = "dotfiles/work/pi/agent/skills", mode = "symlink-each", manifest = "git" }
 "~/.claude/rules/dotfiles-profile.md" = "dotfiles/work/agents/work-services.md"
 # agy: the profile's model catalog, default model, MCP servers, and permission rules
 # merge over the common layer; skills and global rules match Claude's, copied as
@@ -164,7 +158,6 @@ fi
 "~/.gemini/GEMINI.md" = { source = "dotfiles/work/agents/work-services.md", mode = "copy" }
 # T3 Code: profile overrides merge over the common layer.
 "~/.t3/userdata/settings.json/shared" = { source = "dotfiles/work/t3/settings.json", merge = true }
-"~/.t3/userdata/client-settings.json/shared" = { source = "dotfiles/work/t3/client-settings.json", merge = true }
 
 [dotfile_groups.agy-skills]
 root = "dotfiles/work/agents/skills"

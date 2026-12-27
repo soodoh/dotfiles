@@ -49,8 +49,6 @@ jobs:
             dotfiles/personal/miserc.toml
             dotfiles/personal/mise-credentials.toml
             ai-usage/src # SketchyBar's Swift tests run its CLI
-            pi-extensions/extensions-host.test.mjs
-            pi-extensions/test-support
           )
           # HEAD is the pull request's merge commit; its first parent is the base.
           # If Git fails, macOS runs.

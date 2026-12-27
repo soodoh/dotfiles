@@ -12,7 +12,7 @@ import icons
 
 SHELL = icons.ICONS["shell"]
 NEOVIM = icons.ICONS["neovim"]
-PI = icons.ICONS["pi"]
+CLAUDE = icons.ICONS["claude"]
 
 
 def process(pid, argv0, name=None):
@@ -28,10 +28,10 @@ def info(*processes, leader=None):
 
 class ClassifyTests(unittest.TestCase):
     def test_agent_tool_commands_do_not_replace_the_agent(self):
-        # Pi runs Node under its own argv0 and spawns tools into its process group.
+        # An agent can run Node under its own argv0 and spawn tools into its process group.
         tool = process(20, "bash")
-        agent = process(10, "pi", name="node")
-        self.assertEqual(icons.classify(info(tool, agent, leader=10)), PI)
+        agent = process(10, "claude", name="node")
+        self.assertEqual(icons.classify(info(tool, agent, leader=10)), CLAUDE)
 
     def test_login_and_versioned_names_resolve(self):
         self.assertEqual(icons.classify(info(process(1, "-fish"))), SHELL)
@@ -47,15 +47,15 @@ class ClassifyTests(unittest.TestCase):
 
 class LabelTests(unittest.TestCase):
     def test_idle_shells_are_hidden_beside_running_programs(self):
-        self.assertEqual(icons.tab_icons([NEOVIM, SHELL, PI, NEOVIM]), [NEOVIM, PI])
+        self.assertEqual(icons.tab_icons([NEOVIM, SHELL, CLAUDE, NEOVIM]), [NEOVIM, CLAUDE])
         self.assertEqual(icons.tab_icons([SHELL, SHELL]), [SHELL])
 
     def test_labels_replace_icons_and_keep_user_text(self):
         self.assertEqual(icons.compose_label("3", [NEOVIM]), NEOVIM)
-        named = icons.compose_label(f"{SHELL} api server", [NEOVIM, PI])
-        self.assertEqual(named, f"{NEOVIM} {PI} api server")
+        named = icons.compose_label(f"{SHELL} api server", [NEOVIM, CLAUDE])
+        self.assertEqual(named, f"{NEOVIM} {CLAUDE} api server")
         # Relabeling an already managed label must not accumulate icons.
-        self.assertEqual(icons.compose_label(named, [NEOVIM, PI]), named)
+        self.assertEqual(icons.compose_label(named, [NEOVIM, CLAUDE]), named)
 
 
 class FakeApi:
@@ -92,7 +92,7 @@ class LabelerTests(unittest.TestCase):
         self.api = FakeApi(
             {"w:t1": "1", "w:t2": "2"},
             {
-                "w:p2": ("w:t1", 40, info(process(2, "pi", name="node"))),
+                "w:p2": ("w:t1", 40, info(process(2, "claude", name="node"))),
                 "w:p1": ("w:t1", 0, info(process(1, "nvim"))),
                 "w:p3": ("w:t2", 0, info(process(3, "fish"))),
             },
@@ -106,7 +106,7 @@ class LabelerTests(unittest.TestCase):
     def test_changes_are_debounced_and_rechecked_for_late_execs(self):
         self.labeler.refresh({icons.ALL_TABS})
         self.assertEqual(
-            sorted(self.api.renames), [("w:t1", f"{NEOVIM} {PI}"), ("w:t2", SHELL)]
+            sorted(self.api.renames), [("w:t1", f"{NEOVIM} {CLAUDE}"), ("w:t2", SHELL)]
         )
         self.api.renames.clear()
         # Fish retitles before forking: the first check still sees the shell.

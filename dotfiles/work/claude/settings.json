@@ -33,7 +33,7 @@
   ],
   "statusLine": {
     "type": "command",
-    "command": "bun \"$HOME/.local/share/dotfiles/pi-extensions/packages/statusline/src/claude-statusline.ts\"",
+    "command": "bun \"$HOME/.local/share/dotfiles/agent-tools/packages/statusline/src/claude-statusline.ts\"",
     "hideVimModeIndicator": true
   },
   "enabledPlugins": {

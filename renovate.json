@@ -46,27 +46,6 @@
       "rangeStrategy": "bump"
     },
     {
-      "description": "Isolate Pi extension updates from unrelated tools",
-      "matchFileNames": ["pi-extensions/package.json"],
-      "matchDepTypes": ["dependencies"],
-      "groupName": "Pi extensions",
-      "groupSlug": "pi-extensions",
-      "separateMajorMinor": true
-    },
-    {
-      "description": "Upgrade the Pi host and development SDK together",
-      "matchPackageNames": [
-        "@earendil-works/pi-agent-core",
-        "@earendil-works/pi-ai",
-        "@earendil-works/pi-coding-agent",
-        "@earendil-works/pi-tui",
-        "npm:@earendil-works/pi-coding-agent"
-      ],
-      "groupName": "Pi host and SDK",
-      "groupSlug": "pi-host-and-sdk",
-      "separateMajorMinor": true
-    },
-    {
       "description": "Isolate Python updates and allow time for standalone binaries to be published",
       "matchManagers": ["mise"],
       "matchDepNames": ["python"],

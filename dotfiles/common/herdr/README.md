@@ -4,7 +4,6 @@
 
 ```sh
 mise install aqua:herdrdev/herdr
-bun ci --cwd pi-extensions
 ```
 
 The declared Aqua registry backend is `aqua:herdrdev/herdr`; `mise.toml` owns its
@@ -19,20 +18,6 @@ are runtime data. The existing native cwd policy is `follow`. Native restoration
 and 10,000,000-byte scrollback defaults remain; optional `experimental.pane_history`
 is disabled by default. Restored layouts/native agent conversations do **not**
 mean arbitrary old processes survive a server restart.
-
-The locally maintained [`agent-state`](../../../pi-extensions/packages/agent-state/README.md)
-extension owns Pi lifecycle reporting to Herdr. The Herdr adapter derives
-from the official revision **8** reporter, with its license and provenance retained;
-it is no longer an unmodified vendored asset. Both profiles deploy it through the
-existing Pi-package symlink. An ownership-safe adapter consumes upstream's
-versioned host-liveness protocol independently of Herdr, without a dependency patch.
-
-Both profiles exclude `extensions/herdr-agent-state.ts`.
-This prevents generated hooks from reporting alongside our adapter without
-removing that file or affecting unrelated extensions. Reconcile dependencies
-with `bun install --cwd pi-extensions --frozen-lockfile`, then `/reload`. Do not run
-a workstation bootstrap or upstream integration installer for this change.
-`herdr integration status` checks the excluded standalone path, not our package.
 
 Claude Code and Antigravity CLI (`agy`) state both come from Herdr's screen
 manifests; their hooks only report session identity.
@@ -59,7 +44,7 @@ override once upstream matches the same signals or the manifest changes shape.
 ## Browser panes (macOS)
 
 Renovate updates the mise-pinned browser release and archive checksums.
-Bootstrap and the grouped update link the bundled skill into Pi and Claude
+Bootstrap and the grouped update link the bundled skill into Claude
 Code, so it follows the browser rather than the separate `npx skills` catalog.
 
 On an existing workstation, run these from the checkout with the installed
@@ -77,7 +62,7 @@ repo-managed symlink before applying with `--force`. The skill task opts out of
 upstream's automatic installer on first use to keep it out of the tracked
 profile catalog. If you previously opted in, run `terminal-browser setup` and
 answer **n** to installing agent skills, then rerun the skill task. Use
-`/skill:terminal-browser` in Pi or `/terminal-browser` in Claude Code. The task
+`/terminal-browser` in Claude Code. The task
 refuses to replace an existing real skill directory. No upstream Herdr plugin
 is needed.
 
@@ -241,7 +226,7 @@ single watcher, elected by a lock per server socket, subscribes over the API. Th
 startup hook and `tab.focused`/`tab.created`/`pane.created` hooks only start it
 when none is running. Each change is checked after 150 ms and again after 1 s,
 because Fish retitles a pane before forking and wrappers can exec later.
-It classifies the foreground process-group leader, so Pi's tool commands keep the Pi icon.
+It classifies the foreground process-group leader, so an agent's tool commands keep the agent's icon.
 
 `bootstrap` and `update:herdr-plugins` relink it in place on macOS,
 which refreshes Herdr's cached manifest. Disabled or differently sourced
@@ -322,43 +307,11 @@ changed. Mac input-source shortcut entries 60/61 were inspected and both disable
 physical Ghostty/Blink key delivery still needs a human check. Do not change OS
 hotkeys automatically on another machine.
 
-## Pi behavior and compatibility
+## Notifications
 
-Both profile `tuiMode: "fullscreen"` overrides and the four fullscreen-only viewport
-key overrides were removed. The shared keybinding file stays a valid `{}`.
-The installed Pi 0.85.1 documentation confirms omission defaults to regular.
-Visual acceptance is **not** a gate for this decision. Rendering-only fallback:
-
-```sh
-pi --tui-mode fullscreen
-```
-
-The shared [`agent-state`](../../../pi-extensions/packages/agent-state/README.md)
-extension reports parent activity, pending continuations, subagent liveness and
-completion delivery, native prompt spans, and independent counted external
-busy contributions. Its Herdr adapter requires `HERDR_ENV=1`, a socket and
-pane ID. Native parent prompts take
-precedence over work. Missing subagent evidence retains working
-state instead of guessing completion. Initial idle waits for all restoration
-handlers; teardown never manufactures completion.
-
-The former `herdr-ui-prompts` companion is consolidated here. Native spans include
-the question tool's `ui.custom` and custom loaders/inspectors. Arbitrary
-shell/browser input and uninstrumented built-in UI are not covered. The adapter
-does not send prompt titles or sibling labels. Anonymous `herdr:blocked` events
-are ignored, including third-party legacy blockers. A child asks its supervisor;
-only when the parent opens a native prompt does the adapter signal human input.
-The notification plugin's explicit `blocked`/`done` filter is unchanged.
-The macOS notification plugin supplies app activation and Herdr-pane focus, not
-exact parity with the old terminal-notifier/Ghostty-window AppleScript bridge.
-
-A `ctx.mode === "tui"` gate keeps fresh RPC/JSON/print instances harmless even
-when they inherit Herdr variables (RPC's `hasUI=true` alone is not a safe guard).
-The committed pi.nvim pin `aa80d385471226ebfefffc44248f3e5a4149c7e7` was independently
-retrieved: it launches `pi --mode rpc --no-session` via `vim.system`, with no tmux
-dependency. This corrects the handoff's JSON description. The plugin, its mappings,
-and lazy lock remain unchanged. Auto-session-name, statusline, all independent
-and all independent packages remain.
+The macOS notification plugin filters on Herdr's `blocked` and `done` states. It
+supplies app activation and Herdr-pane focus, not exact parity with the old
+terminal-notifier/Ghostty-window AppleScript bridge.
 
 ## Manual validation
 
@@ -371,9 +324,8 @@ routing, or live session restoration. After relevant changes:
   Neovim insert mode and key delivery in Blink when used.
 - Test copy/search/clipboard, single g/G, v/y, Ctrl+U/D outside copy mode, and
   history while output continues.
-- Run a regular Pi session; check streaming, tool output, resizing, and supported
-  agent state transitions and notification focus. Compare rendering with
-  `pi --tui-mode fullscreen` if needed; prior fixtures do not prove flashing fixed.
+- Run a Claude Code session; check streaming, tool output, resizing, agent state
+  transitions, and notification focus.
 - Detach and reattach with a harmless job. Test server restoration only in a
   separately named scratch runtime, never by stopping the user's server.
 - On an explicitly authorized SSH host, check keys, clipboard/OSC52 limitations,
@@ -398,6 +350,5 @@ Check the release declared in `mise.toml` before relying on those details:
 - [Herdr v0.8.2 release](https://github.com/herdrdev/herdr/releases/tag/v0.8.2), annotated tag resolving to commit `9eb521456ac0d19d3ab3d9d7cea3cca10baa8a4c`.
 - [Config model/defaults](https://github.com/herdrdev/herdr/blob/v0.8.2/src/config/model.rs) and [binding resolution](https://github.com/herdrdev/herdr/blob/v0.8.2/src/config/keybinds.rs).
 - [Pane environment](https://github.com/herdrdev/herdr/blob/v0.8.2/src/pane.rs) and [nesting guard](https://github.com/herdrdev/herdr/blob/v0.8.2/src/main.rs).
-- [Official installer](https://github.com/herdrdev/herdr/blob/v0.8.2/src/integration/targets.rs) and [Pi integration](https://github.com/herdrdev/herdr/blob/v0.8.2/src/integration/assets/pi/herdr-agent-state.ts).
+- [Official installer](https://github.com/herdrdev/herdr/blob/v0.8.2/src/integration/targets.rs).
 - [Native key actions/closing](https://github.com/herdrdev/herdr/blob/v0.8.2/src/app/input/navigate.rs) and [copy mode](https://github.com/herdrdev/herdr/blob/v0.8.2/src/app/input/copy_mode.rs).
-- [Committed pi.nvim RPC launch](https://github.com/pablopunk/pi.nvim/blob/aa80d385471226ebfefffc44248f3e5a4149c7e7/lua/pi/init.lua).

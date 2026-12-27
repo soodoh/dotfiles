@@ -11,19 +11,14 @@ __pycache__/
 *.py[cod]
 
 # Generated agent and evaluation artifacts
-.pi/
-**/.pi-subagents/
 **/coverage/
 **/evals/
 # Keep Heimdall evaluation definitions; generated outputs remain ignored.
 !dotfiles/work/agents/skills/resolve-heimdall/evals/
-!dotfiles/work/pi/agent/skills/heimdall-loop/evals/
 !dotfiles/work/claude/plugin/skills/heimdall-loop/evals/
 dotfiles/work/agents/skills/*/evals/*
-dotfiles/work/pi/agent/skills/*/evals/*
 dotfiles/work/claude/plugin/skills/*/evals/*
 !dotfiles/work/agents/skills/resolve-heimdall/evals/evals.json
-!dotfiles/work/pi/agent/skills/heimdall-loop/evals/evals.json
 !dotfiles/work/claude/plugin/skills/heimdall-loop/evals/evals.json
 **/iteration-*/
 **/*.pid

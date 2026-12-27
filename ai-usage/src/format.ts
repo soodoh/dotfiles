@@ -68,7 +68,7 @@ export function quantity(value: number): string {
 
 export type Level = "ok" | "warn" | "error" | "dim";
 
-/** Warning above 70% used and error above 90%, matching Pi's context thresholds. */
+/** Warning above 70% used and error above 90%; the statuslines' context thresholds match. */
 export function levelForUsed(used: number): Level {
 	if (used > 90) return "error";
 	if (used > 70) return "warn";
