@@ -3239,7 +3239,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
 
     try {
       const empty = await runEffectAsync(loadLinkedIssuesForReview(openbudget, []));
-      assert.deepEqual(empty, { context: "", labels: [], numbers: [] });
+      assert.deepEqual(empty, { context: "", labels: [], linkedNumbers: [] });
       assert.equal(fs.existsSync(argsLogPath), false);
 
       const loaded = await runEffectAsync(loadLinkedIssuesForReview(openbudget, [298, 297]));
@@ -12525,6 +12525,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
           [...new Set(readGh().calls.flatMap((c) => (c.args[0] === "issue" && c.args[1] === action ? [c.args[2]] : [])))];
         assert.deepEqual(changed("close"), ["31", "32", "33", "34"]);
         assert.deepEqual(changed("edit"), ["31", "32", "33", "34"]);
+
+        // A pull request whose first read fails is still left out once the second one resolves it.
+        writeGh({ ...readGh(), flakyIssueViews: { "40": 1 } });
+        const openbudget = getRepoPolicy("openbudget")!;
+        const retried = await runRealEffect(() => loadLinkedIssuesForReview(openbudget, [40, 31]));
+        assert.deepEqual(retried.linkedNumbers, [31]);
       },
     );
   });

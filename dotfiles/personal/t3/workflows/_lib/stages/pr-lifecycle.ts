@@ -303,7 +303,7 @@ const MAX_REFERENCE_LOOKUPS = 10;
  * then, given `pr`, the issues its body only refers to and the referenced PRs still open. `labels` are
  * the closed issues' alone.
  *
- * `numbers` is `closingNumbers` without those that resolve to a pull request: prose such as "the
+ * `linkedNumbers` is `closingNumbers` without those that resolve to a pull request: prose such as "the
  * closed #40" names one, and it is no issue to review against or close. A number that can't be
  * resolved stays, so a GitHub failure never drops a ticket.
  *
@@ -317,23 +317,21 @@ export function loadLinkedIssuesForReview(
 ): T3WorkflowTypes.Effect<{
   readonly context: string;
   readonly labels: ReadonlyArray<string>;
-  readonly numbers: ReadonlyArray<number>;
+  readonly linkedNumbers: ReadonlyArray<number>;
 }> {
   return Effect.gen(function* () {
     const chunks: string[] = [];
     const closed: GhIssueWithComments[] = [];
     const labelSet = new Set<string>();
     const linkedNumbers: number[] = [];
-    const views = new Map<number, GhIssueWithComments>();
     for (const num of closingNumbers) {
-      const found = yield* tryViewIssueWithComments(policy.repo, num);
-      if (found?.url.includes("/pull/")) continue;
-      linkedNumbers.push(num);
-      if (found) views.set(num, found);
-    }
-    for (const num of linkedNumbers.slice(0, MAX_ISSUES_PER_KIND)) {
+      const inBrief = linkedNumbers.length < MAX_ISSUES_PER_KIND;
+      let issue = yield* tryViewIssueWithComments(policy.repo, num);
       // A second failed read fails the step, rather than review the PR without its ticket.
-      const issue = views.get(num) ?? (yield* viewIssueWithComments(policy.repo, num));
+      if (!issue && inBrief) issue = yield* viewIssueWithComments(policy.repo, num);
+      if (issue?.url.includes("/pull/")) continue;
+      linkedNumbers.push(num);
+      if (!issue || !inBrief) continue;
       closed.push(issue);
       chunks.push(formatLinkedIssueContext(policy, issue));
       for (const label of issue.labels) {
@@ -387,7 +385,7 @@ export function loadLinkedIssuesForReview(
     const linkedComments = yield* loadLinkedComments(policy, closed, [...chunks, ...referencedChunks].join("\n\n"));
     // After the short lists and before the background: they are spec, and a cut names the ones it drops.
     const context = [...chunks, linkedComments, ...referencedChunks].filter(Boolean).join("\n\n");
-    return { context, labels: [...labelSet], numbers: linkedNumbers };
+    return { context, labels: [...labelSet], linkedNumbers };
   });
 }
 
@@ -894,7 +892,7 @@ export function registerPrLifecycleWorkflow(
         Schema.Struct({
           context: Schema.String,
           labels: Schema.Array(Schema.String),
-          numbers: Schema.optional(Schema.Array(Schema.Number)),
+          linkedNumbers: Schema.optional(Schema.Array(Schema.Number)),
         }),
       ]);
 
@@ -909,8 +907,8 @@ export function registerPrLifecycleWorkflow(
         typeof linkedIssuesInfo === "string" ? linkedIssuesInfo : linkedIssuesInfo.context;
       let linkedIssueLabels =
         typeof linkedIssuesInfo === "string" ? [] : linkedIssuesInfo.labels;
-      // A result journaled without `numbers` keeps the unfiltered list its run started with.
-      if (typeof linkedIssuesInfo !== "string") linkedNumbers = linkedIssuesInfo.numbers ?? linkedNumbers;
+      // A result journaled without `linkedNumbers` keeps the unfiltered list its run started with.
+      if (typeof linkedIssuesInfo !== "string") linkedNumbers = linkedIssuesInfo.linkedNumbers ?? linkedNumbers;
 
       let activeThread: T3WorkflowTypes.AgentThread | undefined = payload.implementThreadId
         ? { threadId: payload.implementThreadId }
@@ -1807,7 +1805,7 @@ export function registerPrLifecycleWorkflow(
             typeof refreshedIssues === "string" ? refreshedIssues : refreshedIssues.context;
           linkedIssueLabels =
             typeof refreshedIssues === "string" ? [] : refreshedIssues.labels;
-          if (typeof refreshedIssues !== "string") linkedNumbers = refreshedIssues.numbers ?? linkedNumbers;
+          if (typeof refreshedIssues !== "string") linkedNumbers = refreshedIssues.linkedNumbers ?? linkedNumbers;
         }
 
         // 0. A PR whose net diff against base is empty (e.g. main already received the same work) has nothing
