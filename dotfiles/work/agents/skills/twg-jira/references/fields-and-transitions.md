@@ -10,7 +10,7 @@ Jira field configuration varies by project, work type, screen, and operation.
 Discover metadata before create or update:
 
 ```bash
-twg help jira custom fields
+twg help describe "jira workitem field"
 twg jira workitem field create-metadata --space <KEY> --type <TYPE>
 twg jira workitem field update-metadata --id <KEY>
 twg jira workitem field update-metadata --id <KEY> --include-system-fields

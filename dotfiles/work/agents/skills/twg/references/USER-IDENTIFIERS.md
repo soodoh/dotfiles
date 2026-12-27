@@ -4,7 +4,7 @@ description: Mixed-identity manager chains, direct reports, reporting peers, and
 
 # User Identifiers And Hierarchy Handoffs
 
-Resolve once; retain returned IDs, site, and time window. Replace placeholders
+Keep the IDs, site, and time window that a command returns, and reuse them. Replace placeholders
 with returned values. Check focused `twg help describe "<command>"` for availability.
 
 [Routes](#routes) · [Hierarchy](#hierarchy) · [Actor sets](#exact-actor-sets) ·
@@ -42,6 +42,11 @@ Org activity uses tree/batched rollups, not per-person activity loops.
   put 3P ARIs in `--account-id`; or substitute the caller.
 - `user get` has no `--identifier`; `user bulk-lookup` rejects 3P ARIs. Keep
   returned identities instead of naming them through unsupported profile lookups.
+
+## Ambiguous Names
+
+If a name matches several people and one of them is in `twg collaborators --limit 50`,
+do not stop to ask. Answer for that candidate, and list the others at the end.
 
 ## Hierarchy
 

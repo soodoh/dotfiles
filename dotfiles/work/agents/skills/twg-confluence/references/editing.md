@@ -46,7 +46,9 @@ body content.
 
 - A dry run validates one snapshot; it neither reserves nor refreshes it. For
   body-changing dry runs, add `-o json --output-file <path>` and read
-  `data.body.value` for the computed body.
+  `data.body.value`. For targeted edits, this is the resulting HTML. For
+  full-body replacement, it echoes the input; it does not preview converted or
+  persisted content.
 - On a missing, published-base or stale token, refetch the body and token
   (the draft for classic pages, `type=page`), then rebase the
   intended change. Never retry the stale payload with

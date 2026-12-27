@@ -613,6 +613,17 @@ isolated HOME and no credentials, and copies only the TWG skills into the work
 catalog. Machine-specific install metadata is discarded. The CLI bump and skills
 land in the same PR; bootstrap only deploys those committed files.
 
+The work profile deliberately carries only what that signed-out export provides;
+TWG installs its other skills only with saved Atlassian credentials. As of TWG
+1.6.2 the export holds `twg`, `twg-confluence`, `twg-jira`, and `twg-setup`, and
+drops `twg-agentic-search`, `twg-artifacts`, `twg-code-review`,
+`twg-context-discovery`, `twg-engineering-work`, `twg-jira-resolve-merged-work`,
+`twg-operational-health`, `twg-responsibility-routing`, `twg-space-creation`,
+and `twg-status-rollups`. The vendored skills still refer to them (and to
+`twg-loom`). Those references are expected, and the missing skills are not a
+defect in an update PR: leave the vendored files exactly as exported. The `twg`
+skill tells agents to load only listed companions and otherwise use `twg help`.
+
 `dotfiles/work/agents/twg-skills.json` records the exporting CLI version and a
 content digest. Validation detects version/content drift; unchanged snapshots
 are a no-op. Explicit work-profile grouped updates also reconcile this snapshot.

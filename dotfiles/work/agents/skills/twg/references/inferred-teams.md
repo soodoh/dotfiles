@@ -13,9 +13,11 @@ an inferred-team ID from a previous result.
 - Follow up on an inferred team: pass the returned `teamIdForFollowUp` to
   `twg teams get <teamIdForFollowUp> --include-inferred --site <site>` or
   `twg teams members list <teamIdForFollowUp> --include-inferred --site <site>`.
-- Follow-up IDs are first-class InferredTeam workspace ARIs:
-  `ari:cloud:graph-store::inferred-team/workspace/<workspaceId>/<teamId>`.
-  They require `--include-inferred` on `teams get` and `teams members list`.
+- Follow-up IDs are first-class InferredTeam workspace ARIs, in either
+  `ari:cloud:graph-store::inferred-team/workspace/<workspaceId>/<teamId>` or
+  `ari:cloud:graph::inferred-team/workspace/<activationId>/<teamId>`. Pass the
+  returned ID as is. They require `--include-inferred` on `teams get` and
+  `teams members list`.
 - Inferred teams are project/space-backed semantic handles (JiraProject or
   ConfluenceSpace), not canonical teams. Treat fields such as
   `semanticType: "inferred_team"`, `backingEntityType`, `backingEntityAri`,
