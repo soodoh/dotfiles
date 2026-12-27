@@ -10284,6 +10284,79 @@ describe("t3 workflow to-tickets & triage loop prevention", () => {
   });
 });
 
+describe("t3 workflows triage claim recovery", () => {
+  it("triages an issue whose claim a server stop lost after the label reached GitHub", async () => {
+    const repo = "soodoh/openbudget";
+    const launched: string[] = [];
+    let crash = true;
+    await withFakeWorkflowHarness(
+      {
+        nextIssueNumber: 500,
+        issues: {
+          "83": {
+            number: 83,
+            title: "Label without a claim",
+            body: "Issue body.",
+            url: `https://github.com/${repo}/issues/83`,
+            state: "OPEN",
+            author: "soodoh",
+            labels: ["needs-triage"],
+            updatedAt: "2026-12-25T20:14:00Z",
+            createdAt: "2026-12-25T20:12:00Z",
+          },
+        },
+        relations: { "83": { openBlockers: [], subIssueCount: 0 } },
+        comments: [],
+        calls: [],
+      },
+      {
+        onAgentTry: (name) => {
+          launched.push(name);
+          if (crash) throw new Error("Simulated server stop");
+          return {
+            outcome: "done",
+            thread: { threadId: "t-83" },
+            value: {
+              nextRole: "ready-for-agent",
+              likelyDuplicateOf: [],
+              isSpec: false,
+              needsStrongModel: false,
+              blockerIssueNumbers: [],
+              summary: "Clear.",
+              runNotes: "",
+            },
+          };
+        },
+      },
+      async ({ readGh, storeMap, runWorkflow }) => {
+        const triage = registerTriageWorkflow({});
+        const journal = new Map<string, unknown>();
+        await assert.rejects(
+          () =>
+            runWorkflow(triage, { repo, issueNumber: 83 }, "run-83", { journal, pauseOnThrow: true }),
+          /Simulated server stop/,
+        );
+        assert.equal(readGh().issues["83"]?.labels.includes("agent-working"), true);
+
+        // GitHub kept the label, but the server lost its last writes: the claim and the steps around it.
+        storeMap.delete(`working-claim/${repo}#83`);
+        for (const key of [...journal.keys()]) {
+          if (/recheck-live|mark-working/.test(key)) journal.delete(key);
+        }
+        crash = false;
+
+        const resumed = await runWorkflow(triage, { repo, issueNumber: 83 }, "run-83", { journal });
+        assert.equal(resumed.outcome, "completed");
+        assert.equal(launched.length, 2);
+        const labels = readGh().issues["83"]!.labels;
+        assert.equal(labels.includes("ready-for-agent"), true);
+        assert.equal(labels.includes("agent-working"), false);
+        assert.equal(storeMap.has(`working-claim/${repo}#83`), false);
+      },
+    );
+  });
+});
+
 function gitSync(cwd: string, args: ReadonlyArray<string>): string {
   return execFileSync("git", [...args], {
     cwd,
@@ -20520,6 +20593,30 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
               fallback.indexOf("## Unattended Execution Rules"),
           );
           assert.equal(titles.get("implement-agent-fallback"), "Implement openbudget#301: Ticket 301 revised (fallback)");
+        },
+      );
+    });
+
+    it("gives strong-tier tickets more time, on the first attempt and the fallback", async () => {
+      const timeouts = new Map<string, unknown>();
+      await withFakeWorkflowHarness(
+        ghState([
+          makeTicket(320, "Large.", ["ready-for-agent", "tier:strong"]),
+          makeTicket(321, "Normal."),
+        ]),
+        {
+          onAgentTry: (name, opts) => {
+            timeouts.set(`${/#(\d+)/.exec(String(opts.title))?.[1]} ${name}`, opts.timeout);
+            return { outcome: "failed", reason: "stop after recording the timeout" };
+          },
+        },
+        async ({ runWorkflow }) => {
+          const implement = registerImplementWorkflow({});
+          await runWorkflow(implement, { repo, issueNumber: 320 }, "run-320");
+          await runWorkflow(implement, { repo, issueNumber: 321 }, "run-321");
+          const minutes = (key: string) => Number.parseInt(String(timeouts.get(key)), 10);
+          assert.ok(minutes("320 implement-agent") > minutes("321 implement-agent"));
+          assert.equal(timeouts.get("320 implement-agent-fallback"), timeouts.get("320 implement-agent"));
         },
       );
     });
