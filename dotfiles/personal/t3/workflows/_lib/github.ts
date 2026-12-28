@@ -3390,6 +3390,11 @@ export function parentSpecDirFor(worktreePath: string): string {
   return `${path.resolve(worktreePath)}-parent-specs`;
 }
 
+/** Sibling of a review worktree that holds the PR's spec: its description and linked issue text. */
+export function reviewSpecFileFor(worktreePath: string): string {
+  return `${path.resolve(worktreePath)}-spec.md`;
+}
+
 /** Sibling of a review worktree that holds the defects recorded for the PR, with their bodies. */
 export function recordedIssuesFileFor(worktreePath: string): string {
   return `${path.resolve(worktreePath)}-recorded-issues.md`;
@@ -3514,6 +3519,7 @@ export function cleanupReviewWorktree(
       fs.rmSync(baseRubricDirFor(resolvedTarget), { recursive: true, force: true });
       fs.rmSync(parentSpecDirFor(resolvedTarget), { recursive: true, force: true });
       fs.rmSync(recordedIssuesFileFor(resolvedTarget), { force: true });
+      fs.rmSync(reviewSpecFileFor(resolvedTarget), { force: true });
     });
     yield* runGit(policy.projectPath, ["worktree", "prune"], { allowFailure: true });
   });

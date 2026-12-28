@@ -496,6 +496,10 @@ export interface LinkedComment {
 
 const FAILED_LINKED_COMMENT_PREFIX = "_(Not included: the lookup failed.";
 
+export function hasFailedLinkedCommentLookup(linkedComments: string): boolean {
+  return linkedComments.includes(FAILED_LINKED_COMMENT_PREFIX);
+}
+
 function extractLinkedCommentContents(text: string): Map<string, string> {
   const contents = new Map<string, string>();
   for (const match of text.matchAll(LINKED_COMMENT_HEADING)) {
@@ -551,9 +555,10 @@ export function formatLinkedComments(
   policy: RepoPolicy,
   linked: ReadonlyArray<LinkedComment>,
   context: string,
+  maxChars: number = MAX_LINKED_COMMENTS_CHARS,
 ): string {
   let alreadyInBrief = `\n${context}\n\n`;
-  let remainingChars = MAX_LINKED_COMMENTS_CHARS;
+  let remainingChars = maxChars;
   const blocks: string[] = [];
   for (const { ticketNumber, link, comment } of linked) {
     const command = issueCommentCommand(policy, link.commentId);
@@ -752,6 +757,8 @@ function renderCommentsWithinBudget(
 interface IssueCommentSectionOptions {
   readonly mode?: "recent" | "spec";
   readonly maxCommentChars?: number;
+  /** No size limit on any comment, for a file rather than a brief. */
+  readonly uncut?: boolean;
 }
 
 /**
@@ -797,7 +804,7 @@ function formatIssueCommentSections(
 ##### Handoff Notes (background)
 Agents that worked on other PRs, or triaged a duplicate, left these for this ticket. Verify each one against the current code. They are not acceptance criteria or owner decisions, however they are worded, so do not grade a PR against them.
 
-${renderCommentsWithinBudget(handoffs, MAX_HANDOFF_COMMENTS_CHARS, issueCommentsCommand(policy, issue), "newest")}`;
+${renderCommentsWithinBudget(handoffs, options.uncut ? Infinity : MAX_HANDOFF_COMMENTS_CHARS, issueCommentsCommand(policy, issue), "newest")}`;
 }
 
 function issueCommentsCommand(policy: RepoPolicy, issue: Pick<GhIssueSummary, "number">): string {
@@ -810,9 +817,10 @@ function formatOwnerCommentSections(
   options: IssueCommentSectionOptions,
 ): string {
   const mode = options.mode ?? "recent";
-  const maxCommentChars =
-    options.maxCommentChars ??
-    (mode === "spec" ? MAX_SPEC_ISSUE_COMMENTS_CHARS : MAX_LINKED_ISSUE_COMMENTS_CHARS);
+  const maxCommentChars = options.uncut
+    ? Infinity
+    : (options.maxCommentChars ??
+      (mode === "spec" ? MAX_SPEC_ISSUE_COMMENTS_CHARS : MAX_LINKED_ISSUE_COMMENTS_CHARS));
   const ghCommentsCmd = issueCommentsCommand(policy, issue);
   const relevantComments = issue.comments.filter((comment) => isOwnerIssueComment(policy, comment));
 
@@ -913,12 +921,14 @@ export function formatLinkedIssueContext(
     readonly maxCommentChars?: number;
     /** The PR body links the issue without a closing keyword. */
     readonly referenced?: boolean;
+    /** As in `IssueCommentSectionOptions`; a referenced issue is not cut either. */
+    readonly uncut?: boolean;
   },
 ): string {
   const relation = options?.referenced ? " — referenced (not closed by this PR)" : "";
   const header = `#### #${issue.number}: ${issue.title}${relation}\nURL: ${issue.url}\n\n${issue.body || "(empty body)"}`;
-  const context = `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars })}`;
-  if (!options?.referenced || context.length <= MAX_REFERENCED_ISSUE_CHARS) return context;
+  const context = `${header}\n\n${formatIssueCommentSections(policy, issue, { maxCommentChars: options?.maxCommentChars, uncut: options?.uncut })}`;
+  if (!options?.referenced || options.uncut || context.length <= MAX_REFERENCED_ISSUE_CHARS) return context;
   // The review cache is keyed on this text, so an edit inside the cut part must still change it.
   return truncateMiddleWithNotice(
     context.replace("\nURL: ", () => `\nFull-text version: ${reviewContextKey(context)}\nURL: `),
@@ -946,6 +956,8 @@ export function formatParentSpec(policy: RepoPolicy, issue: GhIssueWithComments)
 }
 
 export interface ReviewBriefExtras {
+  /** `formatReviewSpec`'s document, written beside the review worktree. */
+  readonly specFile?: string;
   /** The linked issues' parent specs, written beside the review worktree. */
   readonly parentSpecs?: ReviewParentSpecs;
   /** Elevated-Review Paths among the changed files; each needs an explicit risk assessment. */
@@ -1236,6 +1248,44 @@ export function buildReviewBrief(
   );
 }
 
+/** The context can hold only unmerged dependencies, which are no spec. */
+function hasLinkedIssue(linkedIssueContext: string): boolean {
+  return /^#### #\d+: /m.test(linkedIssueContext);
+}
+
+function formatPrDescriptionSection(pr: GhPrSummary, linkedIssueContext: string): string {
+  return `### PR Description\n${hasLinkedIssue(linkedIssueContext) ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}`;
+}
+
+/** A review's spec as a standalone document. `linkedIssueContext` is the uncut one. */
+export function formatReviewSpec(pr: GhPrSummary, linkedIssueContext: string): string {
+  return `${[
+    `# Spec of PR #${pr.number}: ${pr.title}`,
+    hasLinkedIssue(linkedIssueContext) ? "" : "There is no linked issue: the PR description is the whole spec.",
+    formatPrDescriptionSection(pr, linkedIssueContext),
+    linkedIssueContext ? `### Linked Issue Context\n${linkedIssueContext}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n")}\n`;
+}
+
+/** How the reviewer gets the spec to its sub-agents. */
+function buildReviewSpecStep(
+  specFile: string | undefined,
+  has: { readonly ciChecks: boolean; readonly ownerDecisions: boolean },
+): string {
+  const also = (section: string, why: string) =>
+    ` Also write the \`### ${section}\` section to \`REVIEW_DIR/spec.md\`, ${why}.`;
+  const extras = [
+    has.ciChecks ? also("CI Checks", "so the sub-agents see which checks already passed") : "",
+    has.ownerDecisions ? also("Owner Decisions", "so the sub-agents honor settled operator decisions") : "",
+  ].join("");
+  if (!specFile) {
+    return `Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${extras}`;
+  }
+  return `The workflow already wrote the PR description and the Linked Issue Context to \`${specFile}\`. Do not copy or rewrite it: give its path to every sub-agent. When a part of this brief's Linked Issue Context is cut short or left out for its size, \`${specFile}\` has the full text, so read it there instead of fetching it again.${extras}`;
+}
+
 function buildReviewOwnerDecisionsSection(extras: ReviewBriefExtras): string {
   const parts = [
     extras.operatorDecisions?.trim()
@@ -1262,8 +1312,6 @@ function renderReviewBrief(
   const renovateNote = isRenovate ? `\n${RENOVATE_REVIEW_NOTE}` : "";
   const rubric = buildBaseRubricGuidance(policy, pr.baseRefName, extras.baseRubric);
   const elevatedSection = buildElevatedPathsSection(extras.elevatedFiles ?? []);
-  // The context can hold only unmerged dependencies, which are no spec.
-  const hasLinkedIssue = /^#### #\d+: /m.test(linkedIssueContext);
   const historySection = buildReviewHistorySection(
     pr.baseRefName,
     extras.history,
@@ -1301,7 +1349,7 @@ Follow the base branch's \`code-review\` skill (see Review Rubric) to review thi
 - This worktree is checked out at the detached PR head (\`HEAD\` = \`${resolvedHeadSha.slice(0, 12)}\`, \`origin/pr-${pr.number}\`), so reading workspace paths via \`read_file\` (including from read-only \`research\` subagents) inspects the PR's files directly. Do NOT install packages or execute PR code in this read-only worktree.
 ${DEPENDENCY_SOURCE_NOTE}
 - Inspect \`git diff origin/${pr.baseRefName}...HEAD\` (or the base-branch \`${REVIEW_DIFF_SCRIPT}\`, see Review Rubric) against the base-branch repository standards and ticket requirements.
-- When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text.
+- When \`### Linked Issue Context\` includes a **Triage Agent Brief**, evaluate the Spec review axis against that brief as the authoritative contract (the original issue body is background context); linked issue comments are already inlined below so you do not need to re-fetch them with \`gh issue view\` unless a truncation or omission notice indicates missing text${extras.specFile ? " that the spec file (step 2 of Sub-agent Review Inputs) lacks too" : ""}.
 - ${REFERENCED_ISSUE_NOTE}
 
 ${REVIEW_SEVERITY_RUBRIC}${elevatedSection}${historySection}
@@ -1311,7 +1359,7 @@ ${rubric.section}
 ### Sub-agent Review Inputs
 Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or \`gh\`). They can still read files in this worktree, which is the PR head, but they cannot produce the diff or fetch the spec. Before starting any sub-agent, write those into one directory, \`REVIEW_DIR\`:
 1. **Diff.** ${diffStep}${isRenovate ? ` This is a Renovate PR: also write the lockfile changes (\`git diff origin/${pr.baseRefName}...HEAD -- <lockfile>\`) to \`REVIEW_DIR/lockfiles.diff\`, since \`review-diff.sh\` excludes them.` : ""}
-2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${ciChecksSection ? " Also write the `### CI Checks` section to `REVIEW_DIR/spec.md`, so the sub-agents see which checks already passed." : ""}${ownerDecisionsSection ? " Also write the `### Owner Decisions` section to `REVIEW_DIR/spec.md`, so the sub-agents honor settled operator decisions." : ""}
+2. **Spec.** ${buildReviewSpecStep(extras.specFile, { ciChecks: ciChecksSection !== "", ownerDecisions: ownerDecisionsSection !== "" })}
 3. **File listings.** Write \`git ls-files\` to \`REVIEW_DIR/files.txt\` (the files at the PR head) and \`git ls-tree -r --name-only origin/${pr.baseRefName}\` to \`REVIEW_DIR/base-files.txt\` (the files on the base branch). A sub-agent without a shell may have no way to list directories or search, so these are how it learns which files exist.
 4. **Hand-off.** Give every sub-agent (standards and spec) the \`REVIEW_DIR\` path, the list of files in it (including \`files.txt\` and \`base-files.txt\`), and the base-branch rubric paths (never the worktree copies of the skill or standards docs).${indexHandOff} Tell them to read changed files directly from this worktree (deleted files appear only in the diff, and the harness-loaded files reset to base, listed under Review Rubric, only in the diff). With a shell, a sub-agent may search and read using \`git grep\`, \`git show\`, \`git log\`, \`git diff\`, \`rg\`, and \`ls\`; \`git grep <pattern> HEAD\` searches the reset files as the PR has them. Without one, it uses \`REVIEW_DIR\` and the file listings. Tell every sub-agent to leave the worktree, index, and refs unchanged, to run no script, test, install, or build from the PR, and to start no nested agents just to list directories. Only a sub-agent with no way to search reports a repo-wide claim it cannot verify (such as "no X references remain") as a question for the main agent, in its final report instead of pausing to ask mid-run.
 From a sub-agent without a shell, do not accept claims that depend on one; re-check any claim you cannot trace to a file it could read. Remove \`REVIEW_DIR\` after aggregating the reports.${buildParentSpecSection(extras.parentSpecs)}${
@@ -1334,8 +1382,7 @@ Base: ${pr.baseRefName} <- Head: ${pr.headRefName} (${resolvedHeadSha.slice(0, 1
 Changed files (${changedFiles.length}):
 ${changedFiles.map((f) => `- ${f}`).join("\n")}${ciChecksSection}
 
-### PR Description
-${hasLinkedIssue ? `${STALE_DESCRIPTION_NOTE}\n\n` : ""}${pr.body || "(empty)"}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}${ownerDecisionsSection}`;
+${formatPrDescriptionSection(pr, linkedIssueContext)}${linkedIssueContext ? `\n\n### Linked Issue Context\n${linkedIssueContext}` : ""}${ownerDecisionsSection}`;
 }
 
 /**

@@ -8253,6 +8253,7 @@ async function withFakeWorkflowHarness<T>(
     onEnterWithin?: (pool: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
     onLeaveWithin?: (pool: string) => void;
     onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>, duration: string) => void;
+    onStep?: (name: string, stepOpts: Record<string, unknown>) => void;
     onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, askOpts: Record<string, unknown>) => unknown;
     initialUsagePercent?: number;
     existingRuns?: Array<T3WorkflowTypes.RunSummary>;
@@ -9056,8 +9057,9 @@ process.stdout.write("{}\\n");
 
   let activeJournal: Map<string, unknown> | null = null;
 
-  const stepFn = (name: string, _opts: unknown, effect: unknown) =>
+  const stepFn = (name: string, stepOpts: unknown, effect: unknown) =>
     wrapAsync(async () => {
+      options.onStep?.(name, stepOpts as Record<string, unknown>);
       if (activeJournal && activeJournal.has(`step:${name}`)) {
         return activeJournal.get(`step:${name}`);
       }
@@ -16732,6 +16734,173 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.deepEqual([...storeMap.keys()].filter((key) => key.startsWith("pr-follow-ups/")), []);
         },
       );
+    });
+
+    describe("the review's spec file", () => {
+      const issueLink = (issue: number, comment: number) =>
+        `https://github.com/${repo}/issues/${issue}#issuecomment-${comment}`;
+      const long = (name: string) => `Start ${name}. ${"y".repeat(15_000)} End ${name}.`;
+      const specPath = (brief: string) => /`(\/[^`]+-spec\.md)`/.exec(brief)?.[1];
+      const writeItYourself = /Write the `### PR Description` and `### Linked Issue Context` sections/;
+      const inlinedContext = (brief: string) => brief.split("\n\n### Linked Issue Context\n")[1]!;
+
+      /**
+       * PR #700 closes #176, whose body links two long comments, an outsider's, and one on #201. The PR
+       * also refers to the long #201 and the outsider's #202.
+       */
+      const specGh = (): FakeGhState => ({
+        ...ghWith([
+          ticket(176, {
+            labels: ["ready-for-agent"],
+            body: [
+              ...[1, 2, 3].map((id) => issueLink(177, id)),
+              issueLink(201, 6),
+              formatPlannedFiles(["feature.txt"]),
+            ].join("\n"),
+          }),
+          ticket(177),
+          ticket(201, { body: long("referenced") }),
+          ticket(202, { author: "outsider", body: "Outsider issue body." }),
+        ]),
+        comments: [
+          { issueNumber: 177, body: long("first") },
+          { issueNumber: 177, body: long("second") },
+          { issueNumber: 177, body: "Outsider linked comment.", author: "outsider" },
+          { issueNumber: 176, body: "Outsider ticket comment.", author: "outsider" },
+          { issueNumber: 201, body: "Outsider referenced comment.", author: "outsider" },
+          { issueNumber: 201, body: "Decided on the referenced issue." },
+        ],
+      });
+
+      type Context = Parameters<Parameters<typeof withFakeWorkflowHarness>[2]>[0];
+      /** Implements #176, then hands `drive` a lifecycle run of PR #700 and the brief of each review. */
+      const reviewSpecPr = async (
+        onReview: (brief: string) => void,
+        drive: (run: () => Promise<{ outcome: string }>, journal: Map<string, unknown>, ctx: Context) => Promise<void>,
+        options: Pick<Parameters<typeof withFakeWorkflowHarness>[1], "onStep"> = {},
+      ) => {
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          specGh(),
+          {
+            ...options,
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (!name.startsWith("review")) return implementedWith({})(agentOpts, readGh, writeGh);
+              onReview(String(agentOpts.brief));
+              return passingReview();
+            },
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async (ctx) => {
+            await implementPr700(ctx);
+            const state = ctx.readGh();
+            state.prs!["700"]!.body = "Closes #176. Background: #201 and #202.";
+            ctx.writeGh(state);
+            await drive(
+              () => ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal, pauseOnThrow: true }),
+              journal,
+              ctx,
+            );
+          },
+        );
+      };
+
+      it("holds the issue text the brief cuts, without untrusted text, until the review worktree goes", async () => {
+        let brief = "";
+        let spec = "";
+        await reviewSpecPr(
+          (reviewBrief) => {
+            brief = reviewBrief;
+            spec = fs.readFileSync(specPath(brief)!, "utf8");
+          },
+          async (run, _journal, { storeMap }) => {
+            assert.equal((await run()).outcome, "completed");
+            // The key stays on the cut text the brief inlines.
+            const ledger = storeMap.get("pr-review-ledger/openbudget/700") as { lastReview: { contextKey: string } };
+            assert.equal(ledger.lastReview.contextKey, reviewContextKey(inlinedContext(brief)));
+          },
+        );
+        assert.ok(!brief.includes(long("referenced")) && !brief.includes(long("second")), "the brief cuts them");
+        for (const name of ["referenced", "first", "second"]) {
+          assert.ok(spec.includes(long(name)), `the spec file lacks the whole ${name} text`);
+        }
+        assert.match(spec, /### PR Description\n[\s\S]*Closes #176\. Background: #201 and #202\./);
+        for (const text of [brief, spec]) {
+          assert.doesNotMatch(text, /Outsider (issue body|linked comment|ticket comment|referenced comment)/);
+        }
+        assert.match(spec, /untrusted author, so not spec\): #202/);
+        assert.match(spec, /its author is not trusted/);
+        // Spec, since the ticket links it, though the referenced issue's background holds it too.
+        assert.match(spec, new RegExp(`linked from #176's body: ${issueLink(201, 6)}\n.*\nDecided on the referenced issue\.`));
+        assert.doesNotMatch(brief, writeItYourself);
+        assert.ok(brief.includes(`\`${specPath(brief)}\` has the full text`), "says where the cut text is");
+        assert.ok(!fs.existsSync(specPath(brief)!), "removed with the review worktree");
+      });
+
+      it("leaves the reviewer to write the spec, with no earlier file, when a lookup fails", async () => {
+        let brief = "";
+        await reviewSpecPr(
+          (reviewBrief) => {
+            brief = reviewBrief;
+            throw new Error("server restarted");
+          },
+          async (run, journal, { readGh, writeGh }) => {
+            /** Prepares the review worktree again and returns the brief its review gets. */
+            const prepareAgain = async () => {
+              journal.delete("step:prepare-review-worktree-1");
+              brief = "";
+              await assert.rejects(run(), /server restarted/);
+              return brief;
+            };
+            const path = specPath(await prepareAgain())!;
+            assert.ok(path, "no spec file to lose");
+
+            const failViews = (failIssueViewFor: number[]) => writeGh({ ...readGh(), failIssueViewFor });
+            const assertFallback = (fallback: string) => {
+              assert.match(fallback, writeItYourself);
+              assert.equal(specPath(fallback), undefined);
+            };
+            // A referenced issue that cannot be read. The file from before must not survive either.
+            failViews([201]);
+            assertFallback(await prepareAgain());
+            assert.ok(!fs.existsSync(path));
+          },
+        );
+      });
+
+      it("replays a review worktree prepared before it had a spec file", async () => {
+        let brief = "";
+        let interrupted = false;
+        let schema: { fields: Record<string, { kind: string }> } | undefined;
+        await reviewSpecPr(
+          (reviewBrief) => {
+            if (!interrupted) {
+              interrupted = true;
+              throw new Error("server restarted");
+            }
+            brief = reviewBrief;
+          },
+          async (run, journal) => {
+            await assert.rejects(run(), /server restarted/);
+            const prepared = "step:prepare-review-worktree-1";
+            const { specFile, ...before } = journal.get(prepared) as Record<string, unknown>;
+            assert.equal(typeof specFile, "string");
+            journal.set(prepared, before);
+
+            assert.equal((await run()).outcome, "completed");
+            assert.match(brief, writeItYourself);
+            assert.equal(specPath(brief), undefined);
+          },
+          {
+            onStep: (name, stepOpts) => {
+              if (name === "prepare-review-worktree-1") schema = stepOpts.returns as typeof schema;
+            },
+          },
+        );
+        // The harness decodes nothing, so check that the saved result without the field would.
+        assert.equal(schema?.fields.specFile?.kind, "optional");
+      });
     });
 
     describe("from a CI fix", () => {

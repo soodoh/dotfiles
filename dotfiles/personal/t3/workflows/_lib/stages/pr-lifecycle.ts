@@ -73,6 +73,7 @@ import {
   prepareReviewWorktree,
   pushAndCreatePr,
   recordedIssuesFileFor,
+  reviewSpecFileFor,
   rerunAbandonedChecks,
   rerunFailedChecks,
   type ReviewCiCheck,
@@ -102,6 +103,8 @@ import {
   formatOperatorDecisions,
   formatOwnerPrComments,
   formatParentSpec,
+  formatReviewSpec,
+  hasFailedLinkedCommentLookup,
   issueViewCommand,
   type OperatorDecisionRecord,
   ownerPrCommentsContentKey,
@@ -321,6 +324,23 @@ export function loadLinkedIssuesForReview(
   readonly linkedNumbers: ReadonlyArray<number>;
 }> {
   return Effect.gen(function* () {
+    const { context, labels, linkedNumbers } = yield* collectLinkedIssues(policy, closingNumbers, pr);
+    return { context, labels, linkedNumbers };
+  });
+}
+
+/**
+ * `loadLinkedIssuesForReview`, also saying whether a lookup failed and left text out. `uncut` drops the
+ * size limits, and makes no lookup that can fail the caller.
+ */
+function collectLinkedIssues(
+  policy: RepoPolicy,
+  closingNumbers: ReadonlyArray<number>,
+  pr: Pick<GhPrSummary, "number" | "body" | "author"> | undefined,
+  { uncut = false }: { readonly uncut?: boolean } = {},
+) {
+  return Effect.gen(function* () {
+    let lookupFailed = false;
     const chunks: string[] = [];
     const closed: GhIssueWithComments[] = [];
     const labelSet = new Set<string>();
@@ -328,13 +348,19 @@ export function loadLinkedIssuesForReview(
     for (const num of closingNumbers) {
       const inBrief = linkedNumbers.length < MAX_ISSUES_PER_KIND;
       let issue = yield* tryViewIssueWithComments(policy.repo, num);
-      // A second failed read fails the step, rather than review the PR without its ticket.
-      if (!issue && inBrief) issue = yield* viewIssueWithComments(policy.repo, num);
+      // A second failed read fails the step, rather than review the PR without its ticket. The uncut
+      // text is only a copy, so it is given up instead.
+      if (!issue && inBrief) {
+        issue = uncut
+          ? yield* tryViewIssueWithComments(policy.repo, num)
+          : yield* viewIssueWithComments(policy.repo, num);
+        if (!issue) lookupFailed = true;
+      }
       if (issue?.url.includes("/pull/")) continue;
       linkedNumbers.push(num);
       if (!issue || !inBrief) continue;
       closed.push(issue);
-      chunks.push(formatLinkedIssueContext(policy, issue));
+      chunks.push(formatLinkedIssueContext(policy, issue, { uncut }));
       for (const label of issue.labels) {
         labelSet.add(label);
       }
@@ -360,6 +386,7 @@ export function loadLinkedIssuesForReview(
     for (const num of referenced.slice(0, MAX_REFERENCE_LOOKUPS)) {
       const found = yield* tryViewIssueWithComments(policy.repo, num);
       if (!found) {
+        lookupFailed = true;
         notLoaded.push(num);
       } else if (found.url.includes("/pull/")) {
         if (found.state !== "OPEN") continue;
@@ -368,7 +395,7 @@ export function loadLinkedIssuesForReview(
       } else if (!isTrustedIssueAuthor(found, policy)) {
         untrusted.push(num);
       } else if (referencedChunks.length < MAX_ISSUES_PER_KIND) {
-        referencedChunks.push(formatLinkedIssueContext(policy, found, { referenced: true }));
+        referencedChunks.push(formatLinkedIssueContext(policy, found, { referenced: true, uncut }));
       } else {
         notLoaded.push(num);
       }
@@ -383,10 +410,18 @@ export function loadLinkedIssuesForReview(
       chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
     // Read within the calling step: a new one would break the replay of in-flight runs.
-    const linkedComments = yield* loadLinkedComments(policy, closed, [...chunks, ...referencedChunks].join("\n\n"));
+    const linkedComments = yield* loadLinkedComments(
+      policy,
+      closed,
+      // Whole, a referenced issue can hold a comment the brief's cut copy drops. It is only background
+      // there, so the uncut text lists such a comment as linked too.
+      (uncut ? chunks : [...chunks, ...referencedChunks]).join("\n\n"),
+      uncut ? Infinity : undefined,
+    );
+    if (hasFailedLinkedCommentLookup(linkedComments)) lookupFailed = true;
     // After the short lists and before the background: they are spec, and a cut names the ones it drops.
     const context = [...chunks, linkedComments, ...referencedChunks].filter(Boolean).join("\n\n");
-    return { context, labels: [...labelSet], linkedNumbers };
+    return { context, labels: [...labelSet], linkedNumbers, lookupFailed };
   });
 }
 
@@ -483,6 +518,38 @@ function writeParentSpecsForReview(
       files.push({ number, path: file });
     }
     return { files, gaps };
+  });
+}
+
+/**
+ * Writes the PR's description and linked issue text, without the brief's size limits, beside the review
+ * worktree. Yields the file, or `undefined` when a lookup or the write fails: the reviewer then writes
+ * the spec itself, from the brief.
+ */
+function writeReviewSpecForReview(
+  policy: RepoPolicy,
+  pr: GhPrSummary,
+  worktreePath: string,
+): T3WorkflowTypes.Effect<string | undefined> {
+  return Effect.gen(function* () {
+    const { context, lookupFailed } = yield* collectLinkedIssues(
+      policy,
+      extractClosingIssueNumbers(policy, pr.body),
+      pr,
+      { uncut: true },
+    );
+    return yield* Effect.sync(() => {
+      const file = reviewSpecFileFor(worktreePath);
+      try {
+        // An earlier attempt's file must not pass for this one's.
+        fs.rmSync(file, { force: true });
+        if (lookupFailed) return undefined;
+        fs.writeFileSync(file, formatReviewSpec(pr, context));
+        return file;
+      } catch {
+        return undefined;
+      }
+    });
   });
 }
 
@@ -712,6 +779,7 @@ export function registerPrLifecycleWorkflow(
       }),
     ),
     recordedIssuesFile: Schema.optional(Schema.String),
+    specFile: Schema.optional(Schema.String),
   });
 
   const ReviewCiCheckSchema = Schema.Struct({
@@ -2484,7 +2552,8 @@ export function registerPrLifecycleWorkflow(
                         trustedAuthor || renovateAuthor
                           ? yield* writeRecordedNewIssuesForReview(policy, pr.number, worktree.worktreePath)
                           : undefined;
-                      return { ...worktree, parentSpecs, recordedIssuesFile };
+                      const specFile = yield* writeReviewSpecForReview(policy, pr, worktree.worktreePath);
+                      return { ...worktree, parentSpecs, recordedIssuesFile, specFile };
                     }),
                   );
 
@@ -2520,6 +2589,7 @@ export function registerPrLifecycleWorkflow(
                         recordedNewIssues,
                         recordedIssuesFile: reviewWorktree.recordedIssuesFile,
                         parentSpecs: reviewWorktree.parentSpecs,
+                        specFile: reviewWorktree.specFile,
                         ...(forwardOperatorDecisions
                           ? {
                               operatorDecisions: reviewOperatorDecisions,
