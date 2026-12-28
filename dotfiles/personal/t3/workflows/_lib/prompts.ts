@@ -1182,6 +1182,25 @@ done
 C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"
 \`\`\``;
 
+const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|vue|svelte|astro)$/;
+
+/** Review worktrees have no browser driver; the T3 worker caches Playwright's headless shell. */
+const LAYOUT_MEASUREMENT_NOTE = `
+
+### Measuring Layout Claims
+This PR changes UI files. When a layout claim decides a finding, measure it instead of reasoning from class names.
+- Write one small static replica of the element yourself, as \`replica.html\` in \`REVIEW_DIR\`, with the longest real labels and a script that prints the \`getBoundingClientRect()\` values you need into the page. Keep every replica file in \`REVIEW_DIR\`, and measure before you remove it.
+- Only you build a replica. In the sub-agent hand-off, tell them to build none and to report a layout claim they could not measure; share the replica and its results with any sub-agent that needs them.
+- The replica is your own HTML and CSS and loads nothing from the PR: PR code is still not run, and nothing gets installed.
+- Run it in the newest cached headless Chromium and read the values from the printed DOM. Fill in your \`REVIEW_DIR\` path on the first line, since shell variables do not carry over between tool calls:
+\`\`\`sh
+REVIEW_DIR=<review-dir>
+B=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell | sort -V | tail -1)
+timeout 30 "$B" --no-sandbox --window-size=320,800 --dump-dom "file://$REVIEW_DIR/replica.html" 2>/dev/null
+\`\`\`
+- Change the width in \`--window-size\` to sweep the widths around the wrap points, not only the smallest phone. To look at the page, use \`--screenshot="$REVIEW_DIR/replica.png"\` in place of \`--dump-dom\`.
+- WebKit can't be launched this way, so don't try: say in the review that the claim was not measured there. Do the same if no browser is cached.`;
+
 const REFERENCED_ISSUE_NOTE =
   "When the PR closes an issue, that issue's brief is the contract. An issue marked 'referenced (not closed by this PR)' is background: its unmet criteria are not findings unless the PR says it delivers or records that issue.";
 
@@ -1277,7 +1296,9 @@ Some providers' review sub-agents have no shell (no \`run_command\`, \`git\`, or
 2. **Spec.** Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${ciChecksSection ? " Also write the `### CI Checks` section to `REVIEW_DIR/spec.md`, so the sub-agents see which checks already passed." : ""}${ownerDecisionsSection ? " Also write the `### Owner Decisions` section to `REVIEW_DIR/spec.md`, so the sub-agents honor settled operator decisions." : ""}
 3. **File listings.** Write \`git ls-files\` to \`REVIEW_DIR/files.txt\` (the files at the PR head) and \`git ls-tree -r --name-only origin/${pr.baseRefName}\` to \`REVIEW_DIR/base-files.txt\` (the files on the base branch). A sub-agent without a shell may have no way to list directories or search, so these are how it learns which files exist.
 4. **Hand-off.** Give every sub-agent (standards and spec) the \`REVIEW_DIR\` path, the list of files in it (including \`files.txt\` and \`base-files.txt\`), and the base-branch rubric paths (never the worktree copies of the skill or standards docs).${indexHandOff} Tell them to read changed files directly from this worktree (deleted files appear only in the diff, and the harness-loaded files reset to base, listed under Review Rubric, only in the diff). With a shell, a sub-agent may search and read using \`git grep\`, \`git show\`, \`git log\`, \`git diff\`, \`rg\`, and \`ls\`; \`git grep <pattern> HEAD\` searches the reset files as the PR has them. Without one, it uses \`REVIEW_DIR\` and the file listings. Tell every sub-agent to leave the worktree, index, and refs unchanged, to run no script, test, install, or build from the PR, and to start no nested agents just to list directories. Only a sub-agent with no way to search reports a repo-wide claim it cannot verify (such as "no X references remain") as a question for the main agent, in its final report instead of pausing to ask mid-run.
-From a sub-agent without a shell, do not accept claims that depend on one; re-check any claim you cannot trace to a file it could read. Remove \`REVIEW_DIR\` after aggregating the reports.${buildParentSpecSection(extras.parentSpecs)}
+From a sub-agent without a shell, do not accept claims that depend on one; re-check any claim you cannot trace to a file it could read. Remove \`REVIEW_DIR\` after aggregating the reports.${buildParentSpecSection(extras.parentSpecs)}${
+  changedFiles.some((f) => UI_FILE.test(f)) ? LAYOUT_MEASUREMENT_NOTE : ""
+}
 
 ### Visual & Snapshot Diffs
 - When the PR includes updated screenshot/visual reference files (e.g. \`.png\` under \`__screenshots__/\`) or snapshot baselines, inspect the actual rendered images (compare base via \`git show "$(git merge-base origin/${pr.baseRefName} HEAD):<path>"\` against the PR file) rather than treating binary image diffs as opaque.
