@@ -3971,6 +3971,33 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // A branch that merges cleanly can still not compile on a base that moved while the agent worked (#804).
+  it("tells implement and fix agents to merge a moved base once, before the final full check", () => {
+    const stacked = { ...pr, baseRefName: "release" };
+    for (const policy of MANAGED_REPOS) {
+      const cases: Array<[brief: string, base: string]> = [
+        [buildImplementBrief({ ...policy, defaultBranch: "trunk" }, issue), "trunk"],
+        ...(["ci", "review", "conflict", "owner"] as const).map(
+          (trigger): [string, string] => [buildFixBrief(policy, stacked, trigger, "details"), "release"],
+        ),
+      ];
+      for (const [brief, base] of cases) {
+        const rule = lineWith(brief, "Just before the final full check") ?? "";
+        for (const part of [
+          new RegExp(`\`git fetch origin ${base}\``),
+          new RegExp(`\`git merge --no-edit origin/${base}\`.*never a rebase.*then run the final full check`),
+          /exception to verifying before you commit.*new commit, never an amend/,
+          /Do this once.*don't start over/,
+        ]) {
+          assert.match(rule, part, policy.id);
+        }
+      }
+      // A rerun request must leave the branch as it is, so it cannot merge the base first.
+      const ciFix = buildFixBrief(policy, pr, "ci", "details");
+      assert.match(lineWith(ciFix, "Leave the branch and worktree untouched") ?? "", /no .*base merge/, policy.id);
+    }
+  });
+
   // `tdd` waits for the user to confirm test seams, and an unattended implement run has none (#567).
   it("tells the implement agent how to choose test seams without a user", () => {
     for (const policy of MANAGED_REPOS) {
