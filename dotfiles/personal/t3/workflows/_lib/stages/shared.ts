@@ -165,12 +165,14 @@ export function canStartIssue(
 
 /**
  * The brief section for the comments the tickets' bodies link, or "". `context` is the issue text the
- * brief already holds. Links inside the fetched comments are not followed.
+ * brief already holds. Links inside the fetched comments are not followed. `maxChars` is
+ * `formatLinkedComments`'s.
  */
 export function loadLinkedComments(
   policy: RepoPolicy,
   tickets: ReadonlyArray<Pick<GhIssueWithComments, "number" | "body" | "comments">>,
   context: string,
+  maxChars?: number,
 ): T3WorkflowTypes.Effect<string> {
   return Effect.gen(function* () {
     const linked = new Map<string, LinkedComment>();
@@ -193,7 +195,7 @@ export function loadLinkedComments(
         found.push(each);
       }
     }
-    return formatLinkedComments(policy, found, context);
+    return formatLinkedComments(policy, found, context, maxChars);
   });
 }
 function workingClaimKey(repo: string, issueNumber: number): string {
