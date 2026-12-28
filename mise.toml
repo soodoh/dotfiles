@@ -62,7 +62,7 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:junegunn/fzf" = "0.76.0"
 "aqua:jdx/usage" = "7.7.0"
 "aqua:atuinsh/atuin" = "18.29.0"
-"aqua:jesseduffield/lazygit" = "0.68.0"
+"aqua:jesseduffield/lazygit" = "0.69.0"
 "aqua:starship/starship" = "1.28.1"
 "aqua:ajeetdsouza/zoxide" = "0.11.0"
 "aqua:herdrdev/herdr" = { version = "0.9.5", os = ["macos"] }
