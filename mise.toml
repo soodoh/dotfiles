@@ -78,6 +78,7 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "aqua:JohnnyMorganz/StyLua" = "2.7.0"
 "aqua:docker/cli" = "29.10.2"
 "aqua:docker/compose" = "5.8.1"
+"aqua:docker/buildx" = "0.39.1"
 # Upstream does not publish macOS binaries; Cargo works on all shared platforms.
 "cargo:eza" = "0.23.5"
 "cargo:tree-sitter-cli" = "0.27.3"
@@ -198,7 +199,7 @@ run = [
   { task = "configure:terminal-browser-skill" },
   { task = "configure:claude-hooks" },
   { task = "configure:agy-hooks" },
-  { task = "configure:docker-compose-plugin" },
+  { task = "configure:docker-cli-plugins" },
   { task = "configure:tailscale-operator" },
 ]
 
@@ -291,12 +292,16 @@ run = "python3 dotfiles/common/herdr/plugin.py update"
 description = "Refresh desired Herdr plugin SHAs from upstream main without installing them"
 run = "python3 dotfiles/common/herdr/plugin.py refresh-pin"
 
-[tasks."configure:docker-compose-plugin"]
-description = "Expose the mise-managed Compose binary as a Docker CLI plugin"
+[tasks."configure:docker-cli-plugins"]
+description = "Expose the mise-managed Compose and buildx binaries as Docker CLI plugins"
 run = '''
+set -e
 plugin_dir="${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins"
 mkdir -p "$plugin_dir"
-ln -sfn "$(mise which docker-cli-plugin-docker-compose)" "$plugin_dir/docker-compose"
+for plugin in compose buildx; do
+  binary="$(mise which "docker-cli-plugin-docker-$plugin")"
+  ln -sfn "$binary" "$plugin_dir/docker-$plugin"
+done
 '''
 
 [tasks.status]
@@ -435,7 +440,7 @@ esac''',
   '''if [ "$MISE_ENV" = work ]; then
   mise run update:twg-skills
 fi''',
-  { task = "configure:docker-compose-plugin" },
+  { task = "configure:docker-cli-plugins" },
   { task = "configure:terminal-browser-skill" },
   { task = "update:agents" },
   { task = "update:skills" },
