@@ -45,6 +45,7 @@ import {
 import {
   assessHeadChecks,
   findMergeBlocker,
+  findStuckJobs,
   cleanupReviewWorktree,
   cleanupRunReviewWorktrees,
   closesSameIssues,
@@ -14390,6 +14391,361 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.equal(run.asks.length, 1);
           assert.ok(run.waits.every((timeout) => timeout === "90 minutes"), run.waits.join());
         }
+      });
+
+      describe("when the repo's gateCheck passed in the same workflow run", () => {
+        const policy = { repo: "soodoh/openbudget", gateCheck: "CI gate" };
+        const passedGate = job("CI gate", 91, "SUCCESS", "pass");
+        const stuckCheck = job("Test scope", 88, "IN_PROGRESS", "pending");
+        const stuckRun = (
+          conclusion: string | null,
+          minutesAgo = 10,
+          status = "in_progress",
+        ) => ({
+          status,
+          conclusion,
+          completed_at: conclusion ? new Date(Date.now() - minutesAgo * 60_000).toISOString() : null,
+          head_sha: "abc123",
+        });
+
+        it("treats a stuck success job as passed and skips it in findStuckJobs", async () => {
+          await withFakeWorkflowHarness(
+            {
+              ...emptyGh({}),
+              prChecks: { "650": [stuckCheck, passedGate] },
+              checkRuns: { "88": stuckRun("success") },
+            },
+            {},
+            async () => {
+              const checks = await runRealEffect(() => getHeadChecks(policy, 650));
+              assert.deepEqual(checks, [
+                { ...stuckCheck, state: "SUCCESS", bucket: "pass" },
+                passedGate,
+              ]);
+              assert.equal(findMergeBlocker(checks, [], policy.gateCheck), null);
+              assert.deepEqual(
+                await runRealEffect(() =>
+                  findStuckJobs(policy.repo, [stuckCheck, passedGate], policy.gateCheck),
+                ),
+                [],
+              );
+            },
+          );
+        });
+
+        it("keeps a stuck job pending when the gate is unconfigured, absent, non-passing, or in another run", async () => {
+          const cases = [
+            { label: "unconfigured", gateCheck: undefined, checks: [stuckCheck, passedGate] },
+            { label: "absent", gateCheck: "CI gate", checks: [stuckCheck] },
+            {
+              label: "pending",
+              gateCheck: "CI gate",
+              checks: [stuckCheck, job("CI gate", 91, "IN_PROGRESS", "pending")],
+            },
+            {
+              label: "failing",
+              gateCheck: "CI gate",
+              checks: [stuckCheck, job("CI gate", 91, "FAILURE", "fail")],
+            },
+            {
+              label: "skipped",
+              gateCheck: "CI gate",
+              checks: [stuckCheck, job("CI gate", 91, "SKIPPED", "skipping")],
+            },
+            {
+              label: "other run",
+              gateCheck: "CI gate",
+              checks: [
+                stuckCheck,
+                {
+                  ...passedGate,
+                  link: "https://github.com/soodoh/openbudget/actions/runs/99/job/91",
+                },
+              ],
+            },
+            {
+              label: "duplicate failing gate in same run",
+              gateCheck: "CI gate",
+              checks: [stuckCheck, passedGate, job("CI gate", 92, "FAILURE", "fail")],
+            },
+          ] as const;
+
+          for (const scenario of cases) {
+            await withFakeWorkflowHarness(
+              {
+                ...emptyGh({}),
+                prChecks: { "650": [...scenario.checks] },
+                checkRuns: { "88": stuckRun("success") },
+              },
+              {},
+              async () => {
+                const checks = await runRealEffect(() =>
+                  getHeadChecks({ repo: policy.repo, gateCheck: scenario.gateCheck }, 650),
+                );
+                assert.deepEqual(checks, scenario.checks, scenario.label);
+                assert.notEqual(
+                  findMergeBlocker(checks, [], scenario.gateCheck),
+                  null,
+                  scenario.label,
+                );
+                assert.deepEqual(
+                  await runRealEffect(() =>
+                    findStuckJobs(policy.repo, scenario.checks, scenario.gateCheck),
+                  ),
+                  [{ jobId: "88", headSha: "abc123" }],
+                  scenario.label,
+                );
+              },
+            );
+          }
+        });
+
+        it("keeps a stuck job pending for any conclusion other than success or when lookup fails", async () => {
+          for (const conclusion of ["failure", "cancelled", "timed_out", "neutral", "skipped", null] as const) {
+            await withFakeWorkflowHarness(
+              {
+                ...emptyGh({}),
+                prChecks: { "650": [stuckCheck, passedGate] },
+                checkRuns: { "88": stuckRun(conclusion) },
+              },
+              {},
+              async () => {
+                const checks = await runRealEffect(() => getHeadChecks(policy, 650));
+                assert.deepEqual(checks, [stuckCheck, passedGate], String(conclusion));
+                assert.deepEqual(
+                  findMergeBlocker(checks, [], policy.gateCheck),
+                  { kind: "pending", names: ["Test scope"] },
+                  String(conclusion),
+                );
+                assert.deepEqual(
+                  await runRealEffect(() =>
+                    findStuckJobs(policy.repo, [stuckCheck, passedGate], policy.gateCheck),
+                  ),
+                  conclusion === null ? [] : [{ jobId: "88", headSha: "abc123" }],
+                  String(conclusion),
+                );
+              },
+            );
+          }
+
+          await withFakeWorkflowHarness(
+            {
+              ...emptyGh({}),
+              prChecks: { "650": [stuckCheck, passedGate] },
+              checkRuns: {},
+            },
+            {},
+            async () => {
+              const checks = await runRealEffect(() => getHeadChecks(policy, 650));
+              assert.deepEqual(checks, [stuckCheck, passedGate]);
+              assert.deepEqual(
+                await runRealEffect(() =>
+                  findStuckJobs(policy.repo, [stuckCheck, passedGate], policy.gateCheck),
+                ),
+                [],
+              );
+            },
+          );
+        });
+
+        it("waits past the stuck limit, ignores completed runs, and never rewrites the gate check itself", async () => {
+          const pendingGate = job("CI gate", 88, "IN_PROGRESS", "pending");
+          const cases = [
+            {
+              label: "under stuck limit",
+              checks: [stuckCheck, passedGate],
+              run: stuckRun("success", 2),
+              expectedStuck: [],
+            },
+            {
+              label: "already completed",
+              checks: [stuckCheck, passedGate],
+              run: stuckRun("success", 10, "completed"),
+              expectedStuck: [],
+            },
+            {
+              label: "gate check itself",
+              checks: [pendingGate, passedGate],
+              run: stuckRun("success", 10),
+              expectedStuck: [{ jobId: "88", headSha: "abc123" }],
+            },
+          ] as const;
+
+          for (const scenario of cases) {
+            await withFakeWorkflowHarness(
+              {
+                ...emptyGh({}),
+                prChecks: { "650": [...scenario.checks] },
+                checkRuns: { "88": scenario.run },
+              },
+              {},
+              async () => {
+                const checks = await runRealEffect(() => getHeadChecks(policy, 650));
+                assert.deepEqual(checks, scenario.checks, scenario.label);
+                assert.deepEqual(
+                  await runRealEffect(() =>
+                    findStuckJobs(policy.repo, scenario.checks, policy.gateCheck),
+                  ),
+                  scenario.expectedStuck,
+                  scenario.label,
+                );
+              },
+            );
+          }
+        });
+
+        const driveWithGate = async (scenario: {
+          readonly version?: 19;
+          readonly required: boolean;
+          readonly gate?: ReadonlyArray<ReturnType<typeof job>>;
+          readonly conclusion?: string;
+          readonly journal?: Map<string, unknown>;
+          readonly answer?: string;
+        }) => {
+          const repoPolicy = getRepoPolicy("openbudget")! as { gateCheck?: string };
+          repoPolicy.gateCheck = "CI gate";
+          const asks: string[] = [];
+          const waits: string[] = [];
+          let now = 0;
+          let reruns = 0;
+          const jobMinutes = 1;
+          let attemptSince = 0;
+          const conclusion = scenario.conclusion ?? "success";
+          const extraChecks = scenario.gate ?? [passedGate];
+          const passes = () => reruns >= 1 && now - attemptSince >= jobMinutes;
+          const refresh = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+            const state = readGh();
+            const head = state.prs!["650"]!.headRefOid;
+            if ((state.rerunJobs?.length ?? 0) > reruns) {
+              reruns = state.rerunJobs!.length;
+              attemptSince = now;
+            }
+            const id = 88 + reruns;
+            state.prChecks = {
+              "650": [
+                pass("Lint"),
+                passes()
+                  ? job("Test scope", id, "SUCCESS", "pass")
+                  : job("Test scope", id, "IN_PROGRESS", "pending"),
+                ...extraChecks,
+              ],
+            };
+            const ended = now - attemptSince - jobMinutes;
+            state.checkRuns = {
+              [id]: {
+                status: "in_progress",
+                conclusion: ended >= 0 ? conclusion : null,
+                completed_at:
+                  ended >= 0 ? new Date(Date.now() - ended * 60_000).toISOString() : null,
+                head_sha: head,
+              },
+            };
+            writeGh(state);
+          };
+          const spend = (duration: string) => {
+            const [amount, unit] = duration.split(" ");
+            now += unit!.startsWith("second") ? Number(amount) / 60 : Number(amount);
+            assert.ok(now < 1000, "unbounded wait");
+          };
+          try {
+            let outcome = "";
+            let merged = false;
+            let rerunJobs: ReadonlyArray<string> = [];
+            await withFakeWorkflowHarness(
+              { ...emptyGh({}), prChecks: { "650": [pass("Lint"), ...extraChecks] } },
+              {
+                onPrWait: (readGh, writeGh, timeout) => {
+                  waits.push(timeout);
+                  refresh(readGh, writeGh);
+                  const waiting = () => readGh().prChecks!["650"]!.some((c) => c.bucket === "pending");
+                  if (scenario.required && waiting()) {
+                    spend(timeout);
+                    refresh(readGh, writeGh);
+                    if (waiting()) return null;
+                  }
+                  return { state: "open", checks: "passing", mergeability: "mergeable" };
+                },
+                onSleep: (_name, readGh, writeGh, _setUsage, _store, duration) => {
+                  spend(duration);
+                  refresh(readGh, writeGh);
+                },
+                onAgentTry: (name) => ({
+                  outcome: "done",
+                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                }),
+                onAsk: (name) => {
+                  asks.push(name);
+                  return scenario.answer
+                    ? { _tag: "Some", value: { choice: scenario.answer } }
+                    : { _tag: "None" };
+                },
+              },
+              async ({ readGh, writeGh, runWorkflow }) => {
+                prRepo(readGh, writeGh).publishPrHead();
+                const result = await runWorkflow(
+                  registerPrLifecycleWorkflow({}, scenario.version),
+                  { repo: "soodoh/openbudget", prNumber: 650 },
+                  "run-1",
+                  scenario.journal ? { journal: scenario.journal } : undefined,
+                );
+                outcome = result.outcome === "completed" ? "completed" : result.reason;
+                merged = readGh().prs!["650"]!.state === "MERGED";
+                rerunJobs = readGh().rerunJobs ?? [];
+              },
+            );
+            return { outcome, merged, asks, waits, rerunJobs };
+          } finally {
+            delete repoPolicy.gateCheck;
+          }
+        };
+
+        for (const required of [false, true]) {
+          it(`merges without re-running a stuck success job once the same run's gate passed (${required ? "wait times out" : "wait reports passing"})`, async () => {
+            const run = await driveWithGate({ required });
+            assert.equal(run.outcome, "completed");
+            assert.equal(run.merged, true);
+            assert.deepEqual(run.asks, []);
+            assert.deepEqual(run.rerunJobs, []);
+          });
+        }
+
+        it("still re-runs a stuck job when the passing gate belongs to another run or the conclusion is not success", async () => {
+          const otherRunGate = {
+            ...passedGate,
+            link: "https://github.com/soodoh/openbudget/actions/runs/99/job/91",
+          };
+          const otherRun = await driveWithGate({ required: true, gate: [otherRunGate] });
+          assert.equal(otherRun.merged, true);
+          assert.deepEqual(otherRun.rerunJobs, ["88"]);
+
+          const failedConclusion = await driveWithGate({ required: true, conclusion: "failure" });
+          assert.equal(failedConclusion.merged, true);
+          assert.deepEqual(failedConclusion.rerunJobs, ["88"]);
+        });
+
+        it("keeps version 19 replay unchanged and skips re-running a stuck success job in a journaled check read", async () => {
+          const waitReplay = await driveWithGate({
+            version: 19,
+            required: true,
+            journal: new Map<string, unknown>([
+              ["step:read-settle-checks-1-0", [pass("Lint"), passedGate]],
+            ]),
+          });
+          assert.ok(
+            waitReplay.waits.includes("3 minutes"),
+            `expected v19 replay to keep waiting after journaled read, waits=${JSON.stringify(waitReplay.waits)}`,
+          );
+
+          const liveRerun = await driveWithGate({
+            version: 19,
+            required: false,
+            journal: new Map<string, unknown>([
+              ["step:read-settle-checks-1-0", [pass("Lint"), stuckCheck, passedGate]],
+            ]),
+          });
+          assert.deepEqual(liveRerun.rerunJobs, []);
+        });
       });
     });
 
