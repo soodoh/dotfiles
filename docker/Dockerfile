@@ -40,6 +40,7 @@ RUN apt-get update \
       locales \
       node-gyp \
       openssh-client \
+      openssh-server \
       pkg-config \
       procps \
       python3 \
@@ -50,6 +51,7 @@ RUN apt-get update \
       zstd \
     && sed -i '/^# *en_US.UTF-8 UTF-8/s/^# *//' /etc/locale.gen \
     && locale-gen \
+    && rm -f /etc/ssh/ssh_host_* \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 dev \
