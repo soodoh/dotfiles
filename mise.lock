@@ -678,6 +678,64 @@ url = "https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_am
 url_api = "https://api.github.com/repos/cli/cli/releases/assets/892606430"
 provenance = "github-attestations"
 
+[[tools."aqua:docker/buildx"]]
+version = "0.39.1"
+backend = "aqua:docker/buildx"
+
+[tools."aqua:docker/buildx"."platforms.linux-arm64"]
+checksum = "sha256:05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769011475"
+provenance = "cosign"
+
+[tools."aqua:docker/buildx"."platforms.linux-arm64-musl"]
+checksum = "sha256:05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769011475"
+provenance = "cosign"
+
+[tools."aqua:docker/buildx"."platforms.linux-x64"]
+checksum = "sha256:903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769011482"
+provenance = "cosign"
+
+[tools."aqua:docker/buildx"."platforms.linux-x64-baseline"]
+checksum = "sha256:903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769011482"
+provenance = "cosign"
+
+[tools."aqua:docker/buildx"."platforms.linux-x64-musl"]
+checksum = "sha256:903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769011482"
+provenance = "cosign"
+
+[tools."aqua:docker/buildx"."platforms.linux-x64-musl-baseline"]
+checksum = "sha256:903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769011482"
+provenance = "cosign"
+
+[tools."aqua:docker/buildx"."platforms.macos-arm64"]
+checksum = "sha256:7a7f10602f0826d36b046e8db012b4cbfaa4ba56f9d2a5d374fe5bb7ae864fc4"
+checksum_source = "mise-versions"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.darwin-arm64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769871902"
+
+[tools."aqua:docker/buildx"."platforms.macos-x64"]
+checksum = "sha256:52f6c18ba57d1d103aaaecd9c38087af124909c83aa8aa66fd6f130fc6c0619d"
+checksum_source = "mise-versions"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.darwin-amd64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769871908"
+
+[tools."aqua:docker/buildx"."platforms.macos-x64-baseline"]
+checksum = "sha256:52f6c18ba57d1d103aaaecd9c38087af124909c83aa8aa66fd6f130fc6c0619d"
+checksum_source = "mise-versions"
+url = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.darwin-amd64"
+url_api = "https://api.github.com/repos/docker/buildx/releases/assets/769871908"
+
 [[tools."aqua:docker/cli"]]
 version = "29.10.2"
 backend = "aqua:docker/cli"
