@@ -2,6 +2,10 @@
 # the selected profile in precedence. Declare tools in mise.toml with an os filter
 # instead: platform files have no lockfiles.
 
+[env]
+# Picked up immediately by mise-activated Linux shells without waiting for bootstrap.
+NEXTEST_USER_CONFIG_FILE = "{{ config_source | canonicalize | dirname }}/dotfiles/linux/nextest/config.toml"
+
 [bootstrap.packages]
 "apt:fish" = "latest"
 "apt:git" = "latest"
@@ -13,3 +17,5 @@
 # Unattended agents run there, so YNAB is read-only. Claude reads the unset variable;
 # agy needs the value, because a merge never removes a "false" applied earlier.
 "~/.gemini/config/mcp_config.json/platform" = { source = "dotfiles/linux/antigravity/mcp_config.json", merge = true }
+# Headless Linux PTYs suppress default nextest progress output and lack less for paging.
+"~/.config/nextest/config.toml" = "dotfiles/linux/nextest/config.toml"
