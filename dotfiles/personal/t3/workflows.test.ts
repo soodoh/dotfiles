@@ -2233,6 +2233,64 @@ process.exit(2);
     }
   });
 
+  const layoutReviewBrief = (files: string[]) => {
+    const pr = {
+      number: 788,
+      title: "feat: tighten the toolbar",
+      body: "",
+      url: "https://github.com/soodoh/openfit/pull/788",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/788",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-27T00:00:00Z",
+      labels: [],
+    };
+    return buildReviewBrief(getRepoPolicy("openfit")!, pr, files, "", false);
+  };
+
+  it("tells reviewers to measure a layout replica only when the PR changes UI files", () => {
+    for (const file of ["apps/web/src/toolbar.tsx", "apps/web/src/styles.css"]) {
+      const brief = layoutReviewBrief(["apps/server/src/api.ts", file]);
+      assert.match(brief, /chrome-headless-shell/, file);
+      assert.match(brief, /PR code is still not run/, file);
+    }
+    const withoutUi = layoutReviewBrief(["docs/css-and-tsx.md", "apps/server/src/api.ts", "e2e/__screenshots__/add.png"]);
+    assert.doesNotMatch(withoutUi, /chrome-headless-shell/);
+  });
+
+  const hasTimeout = spawnSync("sh", ["-c", "command -v timeout"]).status === 0; // absent on stock macOS
+
+  it("gives reviewers a measuring command that runs the newest cached headless shell on the replica in REVIEW_DIR", { skip: !hasTimeout }, () => {
+    const brief = layoutReviewBrief(["apps/web/src/toolbar.tsx"]);
+    const command = [...brief.matchAll(/```sh\n([\s\S]*?)```/g)].map((m) => m[1]!).find((b) => b.includes("--dump-dom"))!;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "layout-brief-"));
+    try {
+      // Stand-ins that report which build ran: revision 999 sorts after 1260 as text.
+      for (const revision of ["999", "1255", "1260"]) {
+        const dir = path.join(home, `.cache/ms-playwright/chromium_headless_shell-${revision}/chrome-headless-shell-linux64`);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "chrome-headless-shell"), `#!/bin/sh\necho ${revision}\nprintf '%s\\n' "$@"\n`, { mode: 0o755 });
+      }
+      const reviewDir = path.join(home, "code-review.abc123");
+      const out = execFileSync("bash", ["-c", command.replace("<review-dir>", reviewDir)], {
+        cwd: home,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: home },
+      });
+
+      const [revision, ...args] = out.trim().split("\n");
+      assert.equal(revision, "1260");
+      assert.equal(args.at(-1), `file://${reviewDir}/replica.html`);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("gives shell-less review sub-agents the PR-head diff and spec, adding lockfile changes only for Renovate PRs", () => {
     const pr = {
       number: 177,
