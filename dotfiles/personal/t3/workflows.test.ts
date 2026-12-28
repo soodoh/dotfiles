@@ -4255,7 +4255,7 @@ describe("t3 workflow prompt skill references", () => {
         }
         continue;
       }
-      const notes = new Set(briefs.map((brief) => /For a change to rendered UI[^\n]*?would alter\./.exec(brief)?.[0]));
+      const notes = new Set(briefs.map((brief) => /For a change to rendered UI[^\n]*?would need to update\./.exec(brief)?.[0]));
       assert.equal(notes.size, 1, policy.id);
       const [note] = notes;
       for (const part of [
@@ -4263,6 +4263,7 @@ describe("t3 workflow prompt skill references", () => {
         /the docs that describe those captures/,
         /search the visual suites .*for each changed component and for the screens that show it/,
         /only the reference images the change would alter/i,
+        /only the docs it would need to update/,
         ...policy.visualTesting.referencePaths.map((referencePath) => new RegExp(`\`${referencePath}\``)),
       ]) {
         assert.match(note ?? "", part, policy.id);

@@ -267,7 +267,7 @@ const PLANNED_FILES_USE =
 function visualPlannedFilesNote(policy: RepoPolicy): string {
   if (!policy.visualTesting) return "";
   const folders = policy.visualTesting.referencePaths.map((folder) => `\`${folder}\``).join(", ");
-  return ` For a change to rendered UI, also list the visual test files and reference images that render it, and the docs that describe those captures: search the visual suites (reference images are under ${folders}) for each changed component and for the screens that show it. List only the reference images the change would alter.`;
+  return ` For a change to rendered UI, also list the visual test files and reference images that render it, and the docs that describe those captures: search the visual suites (reference images are under ${folders}) for each changed component and for the screens that show it. List only the reference images the change would alter, and only the docs it would need to update.`;
 }
 
 /** For a ticket with no planned files, about to start. `issueContext` is its text and its parent spec's. */
