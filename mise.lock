@@ -1776,7 +1776,7 @@ version = "2.6.12"
 backend = "npm:@biomejs/biome"
 
 [[tools."npm:@upstash/context7-mcp"]]
-version = "4.9.19"
+version = "4.9.20"
 backend = "npm:@upstash/context7-mcp"
 
 [[tools."npm:awk-language-server"]]
