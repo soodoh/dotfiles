@@ -6120,6 +6120,7 @@ describe("test-slot.sh", () => {
           ...triggers.map((trigger) => buildFixBrief(policy, pr, trigger, "details")),
         ];
         for (const brief of briefs) {
+          assert.match(brief, /Read the result from the `test-slot:` line/);
           const commands = [...brief.matchAll(pattern)].map((match) => match[1]!);
           assert.equal(commands.length, count, label);
           for (const command of commands) assert.match(command, /^\S+\/test-slot\.sh /);
@@ -6152,7 +6153,7 @@ describe("test-slot.sh", () => {
       assert.equal(failing.status, 7);
       const next = spawnSync(script, ["true"], { env: one, encoding: "utf8" });
       assert.equal(next.status, 0);
-      assert.equal(next.stderr, "", "the slot must be free right away");
+      assert.equal(next.stderr, "test-slot: passed (exit 0)\n", "the slot must be free right away");
     });
   });
 
@@ -6161,11 +6162,36 @@ describe("test-slot.sh", () => {
       const one = { ...env, T3_TEST_SLOTS: "1", T3_TEST_SLOT_MAX_WAIT: "30" };
       const nested = spawnSync(script, [script, "echo", "inner"], { env: one, encoding: "utf8", timeout: 10_000 });
       assert.equal(nested.stdout, "inner\n");
+      assert.equal(nested.stderr, "test-slot: passed (exit 0)\n", "one result line per check");
 
       const noWait = { ...one, T3_TEST_SLOT_MAX_WAIT: "0" };
       const late = spawnSync(script, ["echo", "ran"], { env: noWait, encoding: "utf8" });
       assert.equal(late.stdout, "ran\n");
       assert.match(late.stderr, /running anyway/);
+      assert.match(late.stderr, /\ntest-slot: passed \(exit 0\)\n$/);
+      const lateFailure = spawnSync(script, ["sh", "-c", "exit 3"], { env: noWait, encoding: "utf8" });
+      assert.equal(lateFailure.status, 3);
+      assert.match(lateFailure.stderr, /\ntest-slot: FAILED \(exit 3\)\n$/);
+    });
+  });
+
+  it("ends with the command's result on stderr, so a pipe can't hide a failure", async () => {
+    await withSlotDir(async (dir, env) => {
+      const command = ["sh", "-c", "echo out; echo err >&2; exit 3"];
+      // The second environment can't create its slot directory, so it runs without a slot.
+      fs.writeFileSync(path.join(dir, "file"), "");
+      for (const runEnv of [env, { ...env, T3_TEST_SLOT_DIR: path.join(dir, "file", "slots") }]) {
+        const failed = spawnSync(script, command, { env: runEnv, encoding: "utf8" });
+        assert.equal(failed.status, 3);
+        assert.equal(failed.stdout, "out\n");
+        assert.match(failed.stderr, /(^|\n)err\ntest-slot: FAILED \(exit 3\)\n$/);
+
+        const piped = spawnSync("sh", ["-c", `"$0" "$@" 2>&1 | tail -1`, script, ...command], {
+          env: runEnv,
+          encoding: "utf8",
+        });
+        assert.equal(piped.stdout, "test-slot: FAILED (exit 3)\n");
+      }
     });
   });
 });
