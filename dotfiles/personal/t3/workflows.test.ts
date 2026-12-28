@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -71,7 +72,20 @@ import {
   pushAndCreatePr,
   rerunFailedChecks,
   scanConflictMarkers,
+  tryListOpenDependents,
 } from "./workflows/_lib/github.ts";
+import {
+  applyAcquireMergeTurn,
+  applyReleaseMergeTurn,
+  countWaitingTickets,
+  EMPTY_MERGE_QUEUE_STATE,
+  MAX_MERGE_PASS_OVERS,
+  releaseMergeTurnInStore,
+  selectNextMergeWaiter,
+  signalMergeTurnHolder,
+  tryAcquireMergeTurn,
+  type MergeQueueWaiter,
+} from "./workflows/_lib/merge-queue.ts";
 import {
   buildArchScanBrief,
   buildArchSpecBrief,
@@ -163,6 +177,7 @@ import {
   triageFailureKey,
 } from "./workflows/_lib/stages/triage.ts";
 import { registerRetroWorkflow } from "./workflows/_lib/stages/retro.ts";
+import { createStartCheck, listStartHolds } from "./workflows/_lib/start-check.ts";
 import {
   findingFingerprint,
   isDismissedActive,
@@ -6369,8 +6384,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 33);
-      assert.equal(mod.default.length, 33);
+      assert.equal(registered.length, 34);
+      assert.equal(mod.default.length, 34);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6402,6 +6417,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6411,9 +6427,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 33);
+      assert.equal(keys.size, 34);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -8217,6 +8233,8 @@ interface FakeGhState {
   staleListStates?: Record<string, string>;
   /** Failed GraphQL lookups by issue number; `times` limits how many fail, else all do. */
   graphqlErrors?: Record<string, { partialIssueNullFields?: boolean; message: string; times?: number }>;
+  /** Page size for GraphQL `blocking` pagination; omitted returns all nodes in one page. */
+  blockingPageSize?: number;
   failBlockedByFor?: number[];
   /** Native sub-issue parents: child issue number to parent issue number. */
   parents?: Record<string, number>;
@@ -8286,25 +8304,38 @@ async function withFakeWorkflowHarness<T>(
   initialGh: FakeGhState,
   options: {
     onAgentTry?: (name: string, agentOpts: Record<string, unknown>, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => unknown;
-    onEnterWithin?: (pool: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => void;
-    onLeaveWithin?: (pool: string) => void;
+    onEnterWithin?: (pool: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, runId: string) => void | Promise<void>;
+    onLeaveWithin?: (pool: string, runId: string) => void;
     onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>, duration: string) => void;
     onStep?: (name: string, stepOpts: Record<string, unknown>) => void;
     onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, askOpts: Record<string, unknown>) => unknown;
+    onWait?: (
+      name: string,
+      ctx: {
+        readonly runId: string;
+        readonly timeout?: string;
+        readonly waitForSignal: () => Promise<T3WorkflowTypes.Option<unknown>>;
+      },
+    ) => Promise<T3WorkflowTypes.Option<unknown>> | T3WorkflowTypes.Option<unknown>;
+    realWaits?: boolean;
+    trackActiveRuns?: boolean;
     initialUsagePercent?: number;
     existingRuns?: Array<T3WorkflowTypes.RunSummary>;
     /** What `pullRequests.wait` yields: the PR's standing, or null for a timeout. */
-    onPrWait?: (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, timeout: string) => unknown;
+    onPrWait?: (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, timeout: string, runId: string) => unknown;
   },
   fn: (ctx: {
     readGh: () => FakeGhState;
     writeGh: (next: FakeGhState) => void;
     setUsagePercent: (pct: number) => void;
     storeMap: Map<string, unknown>;
+    allRuns: Array<T3WorkflowTypes.RunSummary>;
     startedRuns: Array<{ workflow: string; payload: unknown; key: string; subject?: unknown }>;
     forgetStartedRuns: () => void;
     cancelledRuns: Array<{ runId: string; reason: string }>;
+    sentSignals: Array<{ address: unknown; value: unknown; options?: unknown }>;
     originDir: string;
+    runEffect: <A>(eff: T3WorkflowTypes.Effect<A>) => Promise<A>;
     runWorkflow: <P, R>(
       def: unknown,
       payload: P,
@@ -8355,12 +8386,36 @@ async function withFakeWorkflowHarness<T>(
   const ghScript = `#!/usr/bin/env node
 const fs = require("node:fs");
 const stateFile = ${JSON.stringify(statePath)};
+const lockDir = stateFile + ".lock";
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+const lockDeadline = Date.now() + 10000;
+let lockHeld = false;
+while (!lockHeld) {
+  try {
+    fs.mkdirSync(lockDir);
+    lockHeld = true;
+  } catch (err) {
+    if (err && err.code === "EEXIST" && Date.now() < lockDeadline) {
+      Atomics.wait(sleepBuf, 0, 0, 2);
+      continue;
+    }
+    throw err;
+  }
+}
+process.on("exit", () => {
+  if (lockHeld) {
+    try { fs.rmdirSync(lockDir); } catch {}
+    lockHeld = false;
+  }
+});
 const args = process.argv.slice(2);
 const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 state.calls.push({ args });
 
 function save() {
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  const tmpFile = stateFile + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2));
+  fs.renameSync(tmpFile, stateFile);
 }
 
 function getFlagValues(flag) {
@@ -8775,15 +8830,32 @@ if (args[0] === "api" && args[1] === "graphql") {
     process.exit(1);
   }
   const rel = state.relations[num] || { openBlockers: [], subIssueCount: 0 };
+  const allBlocking = Object.entries(state.relations)
+    .filter(([n, r]) => state.issues[n] && r.openBlockers.includes(Number(num)))
+    .map(([n]) => ({ number: Number(n), title: state.issues[n].title, state: state.issues[n].state }))
+    .sort((a, b) => a.number - b.number);
+  const fStrVals = getFlagValues("-f");
+  const afterArg = fStrVals.find((v) => v.startsWith("after=")) || fVals.find((v) => v.startsWith("after="));
+  const afterCursor = afterArg ? afterArg.slice("after=".length) : "";
+  let blockingNodes = allBlocking;
+  let blockingPageInfo = undefined;
+  if (state.blockingPageSize && state.blockingPageSize > 0) {
+    const offset = afterCursor.startsWith("cursor-") ? Number(afterCursor.slice("cursor-".length)) : 0;
+    blockingNodes = allBlocking.slice(offset, offset + state.blockingPageSize);
+    const nextOffset = offset + state.blockingPageSize;
+    blockingPageInfo = {
+      hasNextPage: nextOffset < allBlocking.length,
+      endCursor: nextOffset < allBlocking.length ? "cursor-" + nextOffset : null,
+    };
+  }
   save();
   process.stdout.write(JSON.stringify({
     data: {
       repository: {
         issue: {
           blocking: {
-            nodes: Object.entries(state.relations)
-              .filter(([n, r]) => state.issues[n] && r.openBlockers.includes(Number(num)))
-              .map(([n]) => ({ number: Number(n), title: state.issues[n].title, state: state.issues[n].state })),
+            nodes: blockingNodes,
+            ...(blockingPageInfo ? { pageInfo: blockingPageInfo } : {}),
           },
           blockedBy: {
             nodes: rel.openBlockers.map((n) => ({ number: n, state: "OPEN" })),
@@ -9091,27 +9163,80 @@ process.stdout.write("{}\\n");
       }),
   };
 
-  let activeJournal: Map<string, unknown> | null = null;
+  const runCtxStorage = new AsyncLocalStorage<{
+    readonly runId: string;
+    readonly journal: Map<string, unknown> | null;
+  }>();
+  const currentJournal = () => runCtxStorage.getStore()?.journal ?? null;
+  const currentRunId = () => runCtxStorage.getStore()?.runId ?? "run-test-1";
+
+  let txTail: Promise<void> = Promise.resolve();
+  const runInTransaction = async (effect: unknown): Promise<unknown> => {
+    const prev = txTail;
+    let release!: () => void;
+    txTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await runEffect(effect);
+    } finally {
+      release();
+    }
+  };
+
+  const poolSemaphores = new Map<string, { active: number; waiters: Array<() => void> }>();
+  const enterPool = async (pool: string, limit: number): Promise<void> => {
+    let sem = poolSemaphores.get(pool);
+    if (!sem) {
+      sem = { active: 0, waiters: [] };
+      poolSemaphores.set(pool, sem);
+    }
+    if (sem.active >= limit) {
+      await new Promise<void>((resolve) => sem!.waiters.push(resolve));
+    }
+    sem.active++;
+  };
+  const leavePool = (pool: string): void => {
+    const sem = poolSemaphores.get(pool);
+    if (!sem) return;
+    sem.active--;
+    const next = sem.waiters.shift();
+    if (next) next();
+  };
+
+  const sentSignals: Array<{ address: unknown; value: unknown; options?: unknown }> = [];
+  const bufferedSignals = new Map<string, unknown>();
+  const pendingWaits = new Map<string, (opt: T3WorkflowTypes.Option<unknown>) => void>();
+  const signalKey = (runId: string, waitName: string) => `${runId}::${waitName}`;
+
+  const setTrackedRunStatus = (runId: string, status: T3WorkflowTypes.RunSummary["status"]) => {
+    if (!options.trackActiveRuns) return;
+    const found = allRuns.find((r) => r.id === runId);
+    if (found) (found as { status: T3WorkflowTypes.RunSummary["status"] }).status = status;
+  };
 
   const stepFn = (name: string, stepOpts: unknown, effect: unknown) =>
     wrapAsync(async () => {
       options.onStep?.(name, stepOpts as Record<string, unknown>);
-      if (activeJournal && activeJournal.has(`step:${name}`)) {
-        return activeJournal.get(`step:${name}`);
+      const journal = currentJournal();
+      if (journal && journal.has(`step:${name}`)) {
+        return journal.get(`step:${name}`);
       }
       const val = await runEffect(effect);
-      activeJournal?.set(`step:${name}`, val);
+      journal?.set(`step:${name}`, val);
       return val;
     });
   const stepTryFn = (name: string, _opts: unknown, effect: unknown) =>
     wrapAsync(async () => {
-      if (activeJournal && activeJournal.has(`step.try:${name}`)) {
-        return activeJournal.get(`step.try:${name}`);
+      const journal = currentJournal();
+      if (journal && journal.has(`step.try:${name}`)) {
+        return journal.get(`step.try:${name}`);
       }
       try {
         const value = await runEffect(effect);
         const res = { outcome: "done" as const, value };
-        activeJournal?.set(`step.try:${name}`, res);
+        journal?.set(`step.try:${name}`, res);
         return res;
       } catch (err) {
         if (err instanceof ControlSignal) throw err;
@@ -9119,7 +9244,7 @@ process.stdout.write("{}\\n");
           outcome: "failed" as const,
           reason: err instanceof Error ? err.message : String(err),
         };
-        activeJournal?.set(`step.try:${name}`, res);
+        journal?.set(`step.try:${name}`, res);
         return res;
       }
     });
@@ -9136,41 +9261,85 @@ process.stdout.write("{}\\n");
     agent: {
       try: (name: string, agentOpts: Record<string, unknown>) =>
         wrapAsync(async () => {
-          if (activeJournal && activeJournal.has(`agent:${name}`)) {
-            return activeJournal.get(`agent:${name}`);
+          const journal = currentJournal();
+          if (journal && journal.has(`agent:${name}`)) {
+            return journal.get(`agent:${name}`);
           }
           if (!options.onAgentTry) {
             throw new Error(`Unexpected agent.try(${name})`);
           }
           const res = options.onAgentTry(name, agentOpts, readGh, writeGh);
-          activeJournal?.set(`agent:${name}`, res);
+          journal?.set(`agent:${name}`, res);
           return res;
         }),
     },
     ask: (name: string, askOpts: Record<string, unknown>) =>
       wrapAsync(async () => {
-        if (activeJournal && activeJournal.has(`ask:${name}`)) {
-          return activeJournal.get(`ask:${name}`);
+        const journal = currentJournal();
+        if (journal && journal.has(`ask:${name}`)) {
+          return journal.get(`ask:${name}`);
         }
         const res = options.onAsk
           ? options.onAsk(name, readGh, writeGh, askOpts)
           : { _tag: "None" };
-        activeJournal?.set(`ask:${name}`, res);
+        journal?.set(`ask:${name}`, res);
         return res;
       }),
-    wait: () => wrapAsync(async () => ({ _tag: "None" })),
+    wait: (name: string, waitOpts?: { readonly timeout?: string }) =>
+      wrapAsync(async () => {
+        const journal = currentJournal();
+        if (journal && journal.has(`wait:${name}`)) {
+          return journal.get(`wait:${name}`);
+        }
+        const runId = currentRunId();
+        const key = signalKey(runId, name);
+        const waitForSignal = (): Promise<T3WorkflowTypes.Option<unknown>> => {
+          if (bufferedSignals.has(key)) {
+            const value = bufferedSignals.get(key);
+            bufferedSignals.delete(key);
+            return Promise.resolve({ _tag: "Some", value });
+          }
+          return new Promise((resolve) => {
+            pendingWaits.set(key, resolve);
+          });
+        };
+        setTrackedRunStatus(runId, "waiting");
+        try {
+          let res: T3WorkflowTypes.Option<unknown>;
+          if (options.onWait) {
+            res = await options.onWait(name, { runId, timeout: waitOpts?.timeout, waitForSignal });
+          } else if (options.realWaits) {
+            res = await waitForSignal();
+          } else if (bufferedSignals.has(key)) {
+            const value = bufferedSignals.get(key);
+            bufferedSignals.delete(key);
+            res = { _tag: "Some", value };
+          } else {
+            res = { _tag: "None" };
+          }
+          journal?.set(`wait:${name}`, res);
+          return res;
+        } finally {
+          pendingWaits.delete(key);
+          setTrackedRunStatus(runId, "running");
+        }
+      }),
     sleep: (name: string, duration: string) =>
       wrapAsync(async () => {
         options.onSleep?.(name, readGh, writeGh, setUsagePercent, storeMap, duration);
         return undefined;
       }),
-    within: (pool: string, _opts: unknown, body: unknown) =>
+    within: (pool: string, withinOpts: { readonly limit?: number } | undefined, body: unknown) =>
       wrapAsync(async () => {
-        options.onEnterWithin?.(pool, readGh, writeGh);
+        const runId = currentRunId();
+        const limit = withinOpts?.limit ?? 1;
+        await enterPool(pool, limit);
         try {
+          await options.onEnterWithin?.(pool, readGh, writeGh, runId);
           return await runEffect(body);
         } finally {
-          options.onLeaveWithin?.(pool);
+          options.onLeaveWithin?.(pool, runId);
+          leavePool(pool);
         }
       }),
     title: () => wrapAsync(async () => undefined),
@@ -9232,6 +9401,27 @@ process.stdout.write("{}\\n");
         const run = allRuns.find((r) => r.id === runId);
         if (run) (run as { status: string }).status = "cancelled";
       }),
+    signal: (
+      address: { readonly runId: string; readonly wait: string } | { readonly workflow: unknown; readonly channel: string },
+      value: unknown,
+      signalOpts?: unknown,
+    ) =>
+      wrapAsync(async () => {
+        sentSignals.push({ address, value, options: signalOpts });
+        if ("runId" in address) {
+          const key = signalKey(address.runId, address.wait);
+          const resolver = pendingWaits.get(key);
+          if (resolver) {
+            pendingWaits.delete(key);
+            resolver({ _tag: "Some", value });
+            return "delivered";
+          }
+          bufferedSignals.set(key, value);
+          return "buffered";
+        }
+        return "buffered";
+      }),
+    signalAll: () => wrapAsync(async () => 0),
     store: {
       entry: (key: string) => ({
         get: wrapAsync(async () =>
@@ -9253,6 +9443,7 @@ process.stdout.write("{}\\n");
             .filter(([k]) => k.startsWith(prefix))
             .map(([key, value]) => ({ key, value })),
         ),
+      transaction: (effect: unknown) => wrapAsync(() => runInTransaction(effect)),
     },
     every: (interval: string) => ({ kind: "every", interval }),
     daily: (time: string) => ({ kind: "daily", time }),
@@ -9261,7 +9452,7 @@ process.stdout.write("{}\\n");
     pullRequests: {
       wait: (_name: string, _ref: unknown, waitOpts: { timeout: string }) =>
         wrapAsync(async () => {
-          const standing = options.onPrWait?.(readGh, writeGh, waitOpts.timeout);
+          const standing = options.onPrWait?.(readGh, writeGh, waitOpts.timeout, currentRunId());
           return standing ? { _tag: "Some", value: standing } : { _tag: "None" };
         }),
       // PR comments land in `comments` under the PR number, like `gh pr comment` would.
@@ -9304,33 +9495,50 @@ process.stdout.write("{}\\n");
     | { outcome: "skipped" | "stopped"; reason: string }
   > => {
     const wf = def as {
+      name: string;
       options: {
         onEnd?: (payload: P, end: T3WorkflowTypes.WorkflowEndInfo) => unknown;
       };
       body: (payload: P, ctx: { id: string }) => unknown;
     };
-    const prevJournal = activeJournal;
-    activeJournal = runOpts?.journal ?? null;
-    let endInfo: T3WorkflowTypes.WorkflowEndInfo = { id: runId, outcome: "completed" };
-    let paused = false;
-    try {
-      const value = (await runEffect(wf.body(payload, { id: runId }))) as R;
-      return { outcome: "completed", value };
-    } catch (err) {
-      if (err instanceof ControlSignal) {
-        endInfo = { id: runId, outcome: err.kind, reason: err.reason };
-        return { outcome: err.kind, reason: err.reason };
-      }
-      if (runOpts?.pauseOnThrow) {
-        paused = true;
-      }
-      throw err;
-    } finally {
-      activeJournal = prevJournal;
-      if (!paused && wf.options.onEnd) {
-        await runEffect(wf.options.onEnd(payload, endInfo));
-      }
+    if (options.trackActiveRuns && !allRuns.some((r) => r.id === runId)) {
+      allRuns.push({
+        id: runId,
+        workflow: wf.name,
+        key: `${wf.name}/${runId}`,
+        title: wf.name,
+        status: "running",
+        detail: null,
+        tags: [],
+        subject: null,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+      });
+    } else {
+      setTrackedRunStatus(runId, "running");
     }
+    return await runCtxStorage.run({ runId, journal: runOpts?.journal ?? null }, async () => {
+      let endInfo: T3WorkflowTypes.WorkflowEndInfo = { id: runId, outcome: "completed" };
+      let paused = false;
+      try {
+        const value = (await runEffect(wf.body(payload, { id: runId }))) as R;
+        return { outcome: "completed", value };
+      } catch (err) {
+        if (err instanceof ControlSignal) {
+          endInfo = { id: runId, outcome: err.kind, reason: err.reason };
+          return { outcome: err.kind, reason: err.reason };
+        }
+        if (runOpts?.pauseOnThrow) {
+          paused = true;
+        }
+        throw err;
+      } finally {
+        setTrackedRunStatus(runId, paused ? "paused" : endInfo.outcome);
+        if (!paused && wf.options.onEnd) {
+          await runEffect(wf.options.onEnd(payload, endInfo));
+        }
+      }
+    });
   };
 
   // Lets the next starter choose from the same issues, as if nothing had been started yet.
@@ -9340,7 +9548,20 @@ process.stdout.write("{}\\n");
   };
 
   try {
-    return await fn({ readGh, writeGh, setUsagePercent, storeMap, startedRuns, forgetStartedRuns, cancelledRuns, originDir, runWorkflow });
+    return await fn({
+      readGh,
+      writeGh,
+      setUsagePercent,
+      storeMap,
+      allRuns,
+      startedRuns,
+      forgetStartedRuns,
+      cancelledRuns,
+      sentSignals,
+      originDir,
+      runEffect: <A>(eff: T3WorkflowTypes.Effect<A>) => runEffect(eff) as Promise<A>,
+      runWorkflow,
+    });
   } finally {
     Object.assign(g, prevGlobals);
     if (prevPath === undefined) delete process.env.PATH;
@@ -23191,5 +23412,1002 @@ describe("t3 workflows arch-review issue filing", () => {
       );
     assert.deepEqual(await startedWith({}), [700]);
     assert.deepEqual(await startedWith({ "600": pr }), []);
+  });
+});
+
+describe("t3 workflows priority merge queue", () => {
+  const openbudget = getRepoPolicy("soodoh/openbudget")!;
+  const repo = openbudget.repo;
+  const at = "2026-12-28T12:00:00Z";
+
+  const makeIssue = (
+    number: number,
+    overrides: Partial<FakeGhIssueState> = {},
+  ): FakeGhIssueState => ({
+    number,
+    title: `Ticket ${number}`,
+    body: "Details.",
+    url: `https://github.com/${repo}/issues/${number}`,
+    state: "OPEN",
+    author: "soodoh",
+    labels: ["ready-for-agent"],
+    updatedAt: at,
+    createdAt: at,
+    ...overrides,
+  });
+
+  const makePr = (
+    number: number,
+    closes: number,
+    files: FakeGhPrState["files"] = [],
+    overrides: Partial<FakeGhPrState> = {},
+  ): FakeGhPrState => ({
+    number,
+    title: `PR ${number}`,
+    body: closes > 0 ? `Closes #${closes}` : "",
+    url: `https://github.com/${repo}/pull/${number}`,
+    state: "OPEN",
+    headRefName: closes > 0 ? `t3/issue-${closes}-work` : `pr-${number}`,
+    headRefOid: `sha-${number}`,
+    baseRefName: "main",
+    author: "soodoh",
+    files,
+    ...overrides,
+  });
+
+  it("persists structured file-overlap holders and remains compatible with legacy start-hold entries", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "70": makeIssue(70, { body: formatPlannedFiles(["src/shared.ts"]), labels: ["ready-for-agent", "agent-working"] }),
+        "80": makeIssue(80, { body: formatPlannedFiles(["src/pr.ts", "src/shared.ts"]) }),
+      },
+      prs: {
+        "600": makePr(600, 60, ["src/pr.ts"]),
+      },
+      relations: {},
+      comments: [],
+      calls: [],
+    };
+    const runningTicket: T3WorkflowTypes.RunSummary = {
+      id: "run-implement-70",
+      workflow: "implement",
+      key: `implement/${repo}#70/${at}`,
+      title: "Implement openbudget#70",
+      status: "running",
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: at,
+      endedAt: null,
+    };
+
+    await withFakeWorkflowHarness(state, { existingRuns: [runningTicket] }, async (ctx) => {
+      // Pre-seed two legacy entries lacking optional `holders`: one formatted hold comment, one minimal legacy entry.
+      ctx.storeMap.set(`start-hold/${repo}#81`, {
+        commentId: 101,
+        body: `${WORKFLOW_COMMENT_PREFIXES.startHeld} this ticket must not start on these files yet. It waits for:\n\n- PR #601, which changes \`src/a.ts\`\n- #71, which goes first because other tickets wait for it, and plans to change \`src/b.ts\`\n- #72, which is running and plans to change \`src/c.ts\`\n\nIt starts on its own once nothing holds it.`,
+      });
+      ctx.storeMap.set(`start-hold/${repo}#82`, {
+        commentId: 102,
+        body: "legacy hold entry without structured holders",
+      });
+
+      const isHeld = createStartCheck(openbudget);
+      assert.equal(await ctx.runEffect(isHeld(state.issues["80"]!)), true);
+
+      const holds = await ctx.runEffect(listStartHolds(openbudget));
+      const byIssue = new Map(holds.map((entry) => [entry.issueNumber, entry.holders]));
+      assert.deepEqual(byIssue.get(80), [
+        { kind: "PR", number: 600 },
+        { kind: "ticket", number: 70 },
+      ]);
+      assert.deepEqual(byIssue.get(81), [
+        { kind: "PR", number: 601 },
+        { kind: "reservation", number: 71 },
+        { kind: "ticket", number: 72 },
+      ]);
+      assert.deepEqual(byIssue.get(82), []);
+
+      // Backfilling a legacy entry whose body matches the current holders writes no new GitHub comment.
+      const saved80 = ctx.storeMap.get(`start-hold/${repo}#80`) as { commentId: number; body: string; holders?: unknown };
+      ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: saved80.commentId, body: saved80.body });
+      const commentCallsBefore = ctx.readGh().calls.filter(({ args }) => args.includes("--method")).length;
+      assert.equal(await ctx.runEffect(createStartCheck(openbudget)(state.issues["80"]!)), true);
+      const commentCallsAfter = ctx.readGh().calls.filter(({ args }) => args.includes("--method")).length;
+      assert.equal(commentCallsAfter, commentCallsBefore);
+      assert.deepEqual(
+        (ctx.storeMap.get(`start-hold/${repo}#80`) as { holders?: unknown }).holders,
+        [
+          { kind: "PR", number: 600 },
+          { kind: "ticket", number: 70 },
+        ],
+      );
+    });
+  });
+
+  it("paginates tryListOpenDependents across pages with a hard page bound and excludes milestone gates", async () => {
+    const issues: Record<string, FakeGhIssueState> = {
+      "10": makeIssue(10),
+      "11": makeIssue(11),
+      "12": makeIssue(12, { title: "M2 accepted: ship local daily driver" }),
+      "13": makeIssue(13, { state: "CLOSED" }),
+      "14": makeIssue(14),
+      "15": makeIssue(15),
+      "16": makeIssue(16),
+      "17": makeIssue(17),
+      "18": makeIssue(18),
+      "19": makeIssue(19),
+    };
+    const relations: FakeGhState["relations"] = Object.fromEntries(
+      [11, 12, 13, 14, 15, 16, 17, 18, 19].map((n) => [String(n), { openBlockers: [10], subIssueCount: 0 }]),
+    );
+
+    // Page size 2 across 9 nodes: 4-page cap reads first 8 nodes (#11..#18), excluding #12 (gate) & #13 (closed).
+    await withFakeWorkflowHarness(
+      { nextIssueNumber: 900, issues, relations, blockingPageSize: 2, comments: [], calls: [] },
+      {},
+      async (ctx) => {
+        const deps = await ctx.runEffect(tryListOpenDependents(repo, 10));
+        assert.deepEqual(deps, [11, 14, 15, 16, 17, 18]);
+      },
+    );
+  });
+
+  it("counts distinct transitive open waiting tickets across blocked_by links and file-overlap holds", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "10": makeIssue(10), // linked closing issue of PR #650
+        "20": makeIssue(20), // blocked by #10
+        "30": makeIssue(30), // blocked by #20; cycles back to #20 and #10
+        "40": makeIssue(40, { title: "M2 accepted" }), // milestone gate blocked by #10 -> excluded (and not traversed)
+        "41": makeIssue(41), // blocked only by milestone gate #40 -> excluded
+        "50": makeIssue(50, { state: "CLOSED" }), // closed issue blocked by #10 -> excluded
+        "60": makeIssue(60), // held by PR #650 via start-hold
+        "61": makeIssue(61), // blocked by #60
+        "62": makeIssue(62), // held by ticket #10 and reservation #60 -> counted once
+        "63": makeIssue(63, { state: "CLOSED" }), // stale closed start-hold -> excluded
+        "64": makeIssue(64), // both held by PR #650 and blocked by #60 -> counted once (diamond)
+        "65": makeIssue(65), // held by reservation #62 -> transitive hold
+        "66": makeIssue(66, { title: "M3 accepted" }), // milestone gate in start-hold -> excluded
+      },
+      relations: {
+        "10": { openBlockers: [30], subIssueCount: 0 }, // cycle back to root
+        "20": { openBlockers: [10, 30], subIssueCount: 0 }, // cycle 20 <-> 30
+        "30": { openBlockers: [20], subIssueCount: 0 },
+        "40": { openBlockers: [10], subIssueCount: 0 },
+        "41": { openBlockers: [40], subIssueCount: 0 },
+        "50": { openBlockers: [10], subIssueCount: 0 },
+        "61": { openBlockers: [60], subIssueCount: 0 },
+        "64": { openBlockers: [60], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(state, {}, async (ctx) => {
+      ctx.storeMap.set(`start-hold/${repo}#60`, {
+        commentId: 1,
+        body: "held",
+        holders: [{ kind: "PR", number: 650 }],
+      });
+      ctx.storeMap.set(`start-hold/${repo}#62`, {
+        commentId: 2,
+        body: "held",
+        holders: [
+          { kind: "ticket", number: 10 },
+          { kind: "reservation", number: 60 },
+        ],
+      });
+      ctx.storeMap.set(`start-hold/${repo}#63`, {
+        commentId: 3,
+        body: "held",
+        holders: [{ kind: "PR", number: 650 }],
+      });
+      ctx.storeMap.set(`start-hold/${repo}#64`, {
+        commentId: 4,
+        body: "held",
+        holders: [{ kind: "PR", number: 650 }],
+      });
+      ctx.storeMap.set(`start-hold/${repo}#65`, {
+        commentId: 5,
+        body: "held",
+        holders: [{ kind: "reservation", number: 62 }],
+      });
+      ctx.storeMap.set(`start-hold/${repo}#66`, {
+        commentId: 6,
+        body: "held",
+        holders: [{ kind: "PR", number: 650 }],
+      });
+
+      // Distinct open non-gate waiting tickets: #20, #30, #60, #61, #62, #64, #65 = 7.
+      assert.equal(await ctx.runEffect(countWaitingTickets(openbudget, 650, [10])), 7);
+    });
+  });
+
+  it("treats waiting-ticket count as 0 when dependent lookups fail", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "10": makeIssue(10),
+        "20": makeIssue(20),
+        "60": makeIssue(60),
+      },
+      relations: {
+        "20": { openBlockers: [10], subIssueCount: 0 },
+      },
+      graphqlErrors: {
+        "10": { message: "HTTP 502" },
+      },
+      failIssueViewFor: [60],
+      comments: [],
+      calls: [],
+    };
+
+    await withFakeWorkflowHarness(state, {}, async (ctx) => {
+      ctx.storeMap.set(`start-hold/${repo}#60`, {
+        commentId: 1,
+        body: "held",
+        holders: [{ kind: "PR", number: 650 }],
+      });
+      assert.equal(await ctx.runEffect(countWaitingTickets(openbudget, 650, [10])), 0);
+    });
+  });
+
+  it("orders waiters by starvation limit, then waiting tickets, then oldest enqueue, then lowest PR number", () => {
+    const waiter = (
+      prNumber: number,
+      waitingTickets: number,
+      passedOver: number,
+      enqueuedAt: number,
+    ): MergeQueueWaiter => ({
+      runId: `run-${prNumber}`,
+      prNumber,
+      waitingTickets,
+      passedOver,
+      enqueuedAt,
+      waitName: `wait-${prNumber}`,
+    });
+
+    // Highest waiting tickets wins when nobody hit MAX_MERGE_PASS_OVERS.
+    assert.equal(
+      selectNextMergeWaiter([
+        waiter(10, 1, MAX_MERGE_PASS_OVERS - 1, 100),
+        waiter(20, 5, 0, 200),
+        waiter(30, 5, 0, 150),
+      ])?.prNumber,
+      30,
+    );
+    // Equal waiting tickets and equal enqueuedAt break ties by lowest PR number.
+    assert.equal(
+      selectNextMergeWaiter([
+        waiter(30, 4, 0, 100),
+        waiter(12, 4, 0, 100),
+      ])?.prNumber,
+      12,
+    );
+    // Once a waiter reaches MAX_MERGE_PASS_OVERS, it beats higher-dependent waiters below the limit.
+    assert.equal(
+      selectNextMergeWaiter([
+        waiter(10, 0, MAX_MERGE_PASS_OVERS, 300),
+        waiter(20, 99, MAX_MERGE_PASS_OVERS - 1, 100),
+      ])?.prNumber,
+      10,
+    );
+    // Multiple starving waiters break ties by oldest enqueue, then lowest PR number (not waitingTickets).
+    assert.equal(
+      selectNextMergeWaiter([
+        waiter(10, 50, MAX_MERGE_PASS_OVERS, 200),
+        waiter(30, 0, MAX_MERGE_PASS_OVERS, 100),
+        waiter(20, 0, MAX_MERGE_PASS_OVERS, 100),
+      ])?.prNumber,
+      20,
+    );
+  });
+
+  it("increments passedOver for older skipped waiters without double-counting on repeated polls", () => {
+    const nonePruned = { deadHolder: null, deadWaiterKeys: new Set<string>() };
+    // Holder H1 takes the turn on an empty queue.
+    let state = applyAcquireMergeTurn(
+      EMPTY_MERGE_QUEUE_STATE,
+      { runId: "h1", prNumber: 1, waitingTickets: 0, waitName: "w-h1-0" },
+      nonePruned,
+      1000,
+    ).state;
+    assert.equal(state.holder?.runId, "h1");
+
+    // Low-priority PR #10 enqueues first, then high-priority PR #20, then low-priority PR #30.
+    const r10 = applyAcquireMergeTurn(
+      state,
+      { runId: "r10", prNumber: 10, waitingTickets: 0, waitName: "w-10-0" },
+      nonePruned,
+      1001,
+    );
+    assert.equal(r10.acquired, false);
+    state = r10.state;
+
+    const r20 = applyAcquireMergeTurn(
+      state,
+      { runId: "r20", prNumber: 20, waitingTickets: 5, waitName: "w-20-0" },
+      nonePruned,
+      1002,
+    );
+    assert.equal(r20.acquired, false);
+    state = r20.state;
+
+    const r30 = applyAcquireMergeTurn(
+      state,
+      { runId: "r30", prNumber: 30, waitingTickets: 0, waitName: "w-30-0" },
+      nonePruned,
+      1003,
+    );
+    assert.equal(r30.acquired, false);
+    state = r30.state;
+
+    // Repeated polling while H1 still holds the turn preserves enqueuedAt, updates waitName, and does not increment passedOver.
+    const repoll10 = applyAcquireMergeTurn(
+      state,
+      { runId: "r10", prNumber: 10, waitingTickets: 0, waitName: "w-10-1" },
+      nonePruned,
+      2000,
+    );
+    assert.equal(repoll10.acquired, false);
+    state = repoll10.state;
+    assert.equal(state.waiters.find((w) => w.runId === "r10")?.enqueuedAt, 1001);
+    assert.equal(state.waiters.find((w) => w.runId === "r10")?.waitName, "w-10-1");
+    assert.equal(state.waiters.find((w) => w.runId === "r10")?.passedOver, 0);
+
+    // H1 releases -> PR #20 wins; older PR #10 gets passedOver = 1, newer PR #30 stays at passedOver = 0.
+    const rel1 = applyReleaseMergeTurn(state, "h1", nonePruned);
+    assert.equal(rel1.wakeTarget?.runId, "r20");
+    assert.equal(rel1.wakeTarget?.waitName, "w-20-0");
+    state = rel1.state;
+    assert.equal(state.holder?.runId, "r20");
+    assert.equal(state.waiters.find((w) => w.runId === "r10")?.passedOver, 1);
+    assert.equal(state.waiters.find((w) => w.runId === "r30")?.passedOver, 0);
+
+    // Polling again while PR #20 still holds the turn does NOT double-count passedOver.
+    state = applyAcquireMergeTurn(
+      state,
+      { runId: "r10", prNumber: 10, waitingTickets: 0, waitName: "w-10-2" },
+      nonePruned,
+      3000,
+    ).state;
+    assert.equal(state.waiters.find((w) => w.runId === "r10")?.passedOver, 1);
+
+    // Another high-priority PR #25 arrives while PR #20 holds the turn.
+    // PR #10 has passedOver = 1 (< MAX_MERGE_PASS_OVERS = 2), so PR #25 still passes it over!
+    state = applyAcquireMergeTurn(
+      state,
+      { runId: "r25", prNumber: 25, waitingTickets: 4, waitName: "w-25-0" },
+      nonePruned,
+      3001,
+    ).state;
+    const rel2 = applyReleaseMergeTurn(state, "r20", nonePruned);
+    assert.equal(rel2.wakeTarget?.runId, "r25");
+    state = rel2.state;
+    assert.equal(state.waiters.find((w) => w.runId === "r10")?.passedOver, MAX_MERGE_PASS_OVERS);
+    assert.equal(state.waiters.find((w) => w.runId === "r30")?.passedOver, 1);
+
+    // Now an even higher-priority PR #40 arrives; PR #10 has hit MAX_MERGE_PASS_OVERS so PR #10 goes next!
+    state = applyAcquireMergeTurn(
+      state,
+      { runId: "r40", prNumber: 40, waitingTickets: 99, waitName: "w-40-0" },
+      nonePruned,
+      4000,
+    ).state;
+    const rel3 = applyReleaseMergeTurn(state, "r25", nonePruned);
+    assert.equal(rel3.wakeTarget?.runId, "r10");
+    assert.equal(rel3.wakeTarget?.waitName, "w-10-2");
+    assert.equal(rel3.state.holder?.runId, "r10");
+    // PR #30 and PR #40 were newer than PR #10, so neither gets passedOver incremented.
+    assert.equal(rel3.state.waiters.find((w) => w.runId === "r30")?.passedOver, 1);
+    assert.equal(rel3.state.waiters.find((w) => w.runId === "r40")?.passedOver, 0);
+  });
+
+  it("prunes stopped, cancelled, paused, and missing holders/waiters via T3.runs without deadlocking", async () => {
+    const prRun = (id: string, status: T3WorkflowTypes.RunSummary["status"]): T3WorkflowTypes.RunSummary => ({
+      id,
+      workflow: "pr-lifecycle",
+      key: `pr/${repo}#1/${id}`,
+      title: `PR ${id}`,
+      status,
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: at,
+      endedAt: null,
+    });
+
+    await withFakeWorkflowHarness(
+      { nextIssueNumber: 900, issues: {}, relations: {}, comments: [], calls: [] },
+      {
+        existingRuns: [
+          prRun("run-holder-stopped", "stopped"),
+          prRun("run-waiter-cancelled", "cancelled"),
+          prRun("run-waiter-paused", "paused"),
+          prRun("run-waiter-live", "waiting"),
+          prRun("run-caller", "running"),
+        ],
+      },
+      async (ctx) => {
+        // Seed queue with a stopped holder, cancelled/paused/unknown waiters, and one live waiter with higher priority.
+        ctx.storeMap.set(`merge-queue/${openbudget.id}`, {
+          lastEnqueuedAt: 105,
+          turnSeq: 1,
+          holder: { runId: "run-holder-stopped", prNumber: 1, turnSeq: 1 },
+          waiters: [
+            { runId: "run-waiter-cancelled", prNumber: 2, waitingTickets: 50, passedOver: 0, enqueuedAt: 101, waitName: "w2" },
+            { runId: "run-waiter-paused", prNumber: 3, waitingTickets: 40, passedOver: 0, enqueuedAt: 102, waitName: "w3" },
+            { runId: "run-waiter-missing", prNumber: 4, waitingTickets: 30, passedOver: 0, enqueuedAt: 103, waitName: "w4" },
+            { runId: "run-waiter-live", prNumber: 5, waitingTickets: 10, passedOver: 0, enqueuedAt: 104, waitName: "w5" },
+          ],
+        });
+
+        // Caller (waitingTickets: 1) arrives: prunes dead holder and all 3 inactive waiters, promotes live waiter #5, and returns wakeTarget.
+        const claim = await ctx.runEffect(
+          tryAcquireMergeTurn(openbudget, {
+            runId: "run-caller",
+            prNumber: 6,
+            waitingTickets: 1,
+            waitName: "w6",
+          }),
+        );
+        assert.equal(claim.acquired, false);
+        assert.deepEqual(claim.wakeTarget, { runId: "run-waiter-live", waitName: "w5", turnSeq: 2 });
+
+        await ctx.runEffect(signalMergeTurnHolder(claim.wakeTarget!));
+        assert.equal(ctx.sentSignals.length, 1);
+        assert.deepEqual(ctx.sentSignals[0]!.address, { runId: "run-waiter-live", wait: "w5" });
+
+        // Live waiter #5 re-checks and immediately acquires without re-promoting.
+        const liveClaim = await ctx.runEffect(
+          tryAcquireMergeTurn(openbudget, {
+            runId: "run-waiter-live",
+            prNumber: 5,
+            waitingTickets: 10,
+            waitName: "w5-next",
+          }),
+        );
+        assert.equal(liveClaim.acquired, true);
+        assert.equal(liveClaim.wakeTarget, null);
+
+        // Live waiter #5 releases -> promotes run-caller and wakes it.
+        const nextWake = await ctx.runEffect(releaseMergeTurnInStore(openbudget, "run-waiter-live"));
+        assert.deepEqual(nextWake, { runId: "run-caller", waitName: "w6", turnSeq: 3 });
+
+        // Releasing a second time is an idempotent no-op.
+        assert.equal(await ctx.runEffect(releaseMergeTurnInStore(openbudget, "run-waiter-live")), null);
+
+        // Pruning only removes the exact observed dead (runId, turnSeq) / waiter identity, never a newer live run.
+        const freshQueue = applyReleaseMergeTurn(
+          {
+            lastEnqueuedAt: 202,
+            turnSeq: 3,
+            holder: { runId: "run-new-holder", prNumber: 7, turnSeq: 3 },
+            waiters: [
+              { runId: "run-new-waiter", prNumber: 8, waitingTickets: 2, passedOver: 0, enqueuedAt: 202, waitName: "w8" },
+            ],
+          },
+          "run-unrelated",
+          {
+            deadHolder: { runId: "run-old-holder", turnSeq: 2 },
+            deadWaiterKeys: new Set(["run-old-waiter:200:w0"]),
+          },
+        );
+        assert.equal(freshQueue.changed, false);
+        assert.equal(freshQueue.state.holder?.runId, "run-new-holder");
+        assert.equal(freshQueue.state.waiters.length, 1);
+      },
+    );
+  });
+
+  const deferred = <T = void>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  const realSetTimeout = globalThis.setTimeout;
+  const withTimeout = async <T>(promise: Promise<T>, label: string, ms = 15_000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = realSetTimeout(
+            () => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)),
+            ms,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const publishPrs = (
+    readGh: () => FakeGhState,
+    writeGh: (next: FakeGhState) => void,
+    entries: ReadonlyArray<{ readonly prNumber: number; readonly closes: number }>,
+  ) => {
+    const projectDir = openbudget.projectPath;
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        ["-C", projectDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+        { encoding: "utf8" },
+      ).trim();
+    const state = readGh();
+    state.prs = state.prs ?? {};
+    state.prChecks = state.prChecks ?? {};
+    for (const { prNumber, closes } of entries) {
+      const branch = `t3/issue-${closes}-pr-${prNumber}`;
+      git("fetch", "-q", "origin", "main");
+      git("checkout", "-q", "-B", branch, "origin/main");
+      const file = `feature-${prNumber}.txt`;
+      fs.writeFileSync(path.join(projectDir, file), `pr ${prNumber}\n`);
+      git("add", file);
+      git("commit", "-q", "-m", `feat: pr ${prNumber}`);
+      const head = git("rev-parse", "HEAD");
+      git("push", "-q", "-f", "origin", `HEAD:refs/heads/${branch}`, `HEAD:refs/pull/${prNumber}/head`);
+      state.prs[String(prNumber)] = makePr(prNumber, closes, [file], {
+        headRefName: branch,
+        headRefOid: head,
+      });
+      state.prChecks[String(prNumber)] = [{ name: "CI gate", state: "SUCCESS", bucket: "pass" }];
+    }
+    git("checkout", "-q", "main");
+    writeGh(state);
+  };
+
+  it("grants the merge turn first to the PR with more transitive waiting tickets across blocked_by and start-hold", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "201": makeIssue(201),
+        "202": makeIssue(202),
+        "203": makeIssue(203),
+        "301": makeIssue(301), // blocked by #203
+        "302": makeIssue(302), // held by PR #653 via start-hold
+        "303": makeIssue(303, { title: "M2 accepted" }), // milestone gate blocked by #202 -> excluded
+      },
+      relations: {
+        "301": { openBlockers: [203], subIssueCount: 0 },
+        "303": { openBlockers: [202], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+    const enteredMergeOrder: number[] = [];
+    const holderEntered = deferred();
+    const releaseHolder = deferred();
+    const waitStarted = new Map<string, ReturnType<typeof deferred>>();
+    const prByRun: Record<string, number> = { "run-651": 651, "run-652": 652, "run-653": 653 };
+
+    await withFakeWorkflowHarness(
+      state,
+      {
+        trackActiveRuns: true,
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onEnterWithin: async (pool, _readGh, _writeGh, runId) => {
+          if (pool !== `merge:${openbudget.id}`) return;
+          enteredMergeOrder.push(prByRun[runId]!);
+          if (runId === "run-651") {
+            holderEntered.resolve();
+            await releaseHolder.promise;
+          }
+        },
+        onWait: async (_name, { runId, waitForSignal }) => {
+          waitStarted.get(runId)?.resolve();
+          return await waitForSignal();
+        },
+      },
+      async (ctx) => {
+        publishPrs(ctx.readGh, ctx.writeGh, [
+          { prNumber: 651, closes: 201 },
+          { prNumber: 652, closes: 202 },
+          { prNumber: 653, closes: 203 },
+        ]);
+        ctx.storeMap.set(`start-hold/${repo}#302`, {
+          commentId: 1,
+          body: "held",
+          holders: [{ kind: "PR", number: 653 }],
+        });
+
+        const wf = registerPrLifecycleWorkflow({});
+        const p1 = ctx.runWorkflow(wf, { repo, prNumber: 651 }, "run-651");
+        await withTimeout(holderEntered.promise, "PR #651 merge turn");
+
+        // Low-dependent PR #652 enqueues first; high-dependent PR #653 enqueues second.
+        waitStarted.set("run-652", deferred());
+        const p2 = ctx.runWorkflow(wf, { repo, prNumber: 652 }, "run-652");
+        await withTimeout(waitStarted.get("run-652")!.promise, "PR #652 wait");
+
+        waitStarted.set("run-653", deferred());
+        const p3 = ctx.runWorkflow(wf, { repo, prNumber: 653 }, "run-653");
+        await withTimeout(waitStarted.get("run-653")!.promise, "PR #653 wait");
+
+        releaseHolder.resolve();
+        const outcomes = await Promise.all([p1, p2, p3]);
+        assert.deepEqual(
+          outcomes.map((o) => o.outcome),
+          ["completed", "completed", "completed"],
+        );
+        assert.deepEqual(enteredMergeOrder, [651, 653, 652]);
+      },
+    );
+  });
+
+  it("promotes a PR passed over MAX_MERGE_PASS_OVERS times ahead of higher-dependent waiters, while still allowing pass-overs below the limit", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "201": makeIssue(201),
+        "202": makeIssue(202),
+        "203": makeIssue(203),
+        "204": makeIssue(204),
+        "205": makeIssue(205),
+        // Dependents: #203 has 3, #204 has 2, #205 has 5.
+        "311": makeIssue(311),
+        "312": makeIssue(312),
+        "313": makeIssue(313),
+        "321": makeIssue(321),
+        "322": makeIssue(322),
+        "331": makeIssue(331),
+        "332": makeIssue(332),
+        "333": makeIssue(333),
+        "334": makeIssue(334),
+        "335": makeIssue(335),
+      },
+      relations: {
+        "311": { openBlockers: [203], subIssueCount: 0 },
+        "312": { openBlockers: [203], subIssueCount: 0 },
+        "313": { openBlockers: [203], subIssueCount: 0 },
+        "321": { openBlockers: [204], subIssueCount: 0 },
+        "322": { openBlockers: [204], subIssueCount: 0 },
+        "331": { openBlockers: [205], subIssueCount: 0 },
+        "332": { openBlockers: [205], subIssueCount: 0 },
+        "333": { openBlockers: [205], subIssueCount: 0 },
+        "334": { openBlockers: [205], subIssueCount: 0 },
+        "335": { openBlockers: [205], subIssueCount: 0 },
+      },
+      comments: [],
+      calls: [],
+    };
+    const enteredMergeOrder: number[] = [];
+    const prByRun: Record<string, number> = {
+      "run-651": 651,
+      "run-652": 652,
+      "run-653": 653,
+      "run-654": 654,
+      "run-655": 655,
+    };
+    const gates = {
+      "run-651": { entered: deferred(), release: deferred() },
+      "run-653": { entered: deferred(), release: deferred() },
+      "run-654": { entered: deferred(), release: deferred() },
+    };
+    const waitStarted = new Map<string, ReturnType<typeof deferred>>();
+
+    await withFakeWorkflowHarness(
+      state,
+      {
+        trackActiveRuns: true,
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onEnterWithin: async (pool, _readGh, _writeGh, runId) => {
+          if (pool !== `merge:${openbudget.id}`) return;
+          enteredMergeOrder.push(prByRun[runId]!);
+          const gate = gates[runId as keyof typeof gates];
+          if (gate) {
+            gate.entered.resolve();
+            await gate.release.promise;
+          }
+        },
+        onWait: async (_name, { runId, waitForSignal }) => {
+          waitStarted.get(runId)?.resolve();
+          return await waitForSignal();
+        },
+      },
+      async (ctx) => {
+        publishPrs(ctx.readGh, ctx.writeGh, [
+          { prNumber: 651, closes: 201 },
+          { prNumber: 652, closes: 202 },
+          { prNumber: 653, closes: 203 },
+          { prNumber: 654, closes: 204 },
+          { prNumber: 655, closes: 205 },
+        ]);
+        const wf = registerPrLifecycleWorkflow({});
+
+        // 1. PR #651 holds the turn.
+        const p1 = ctx.runWorkflow(wf, { repo, prNumber: 651 }, "run-651");
+        await withTimeout(gates["run-651"].entered.promise, "PR #651 merge turn");
+
+        // 2. PR #652 (0 dependents) enqueues first, then PR #653 (3 dependents).
+        waitStarted.set("run-652", deferred());
+        const p2 = ctx.runWorkflow(wf, { repo, prNumber: 652 }, "run-652");
+        await withTimeout(waitStarted.get("run-652")!.promise, "PR #652 wait");
+
+        waitStarted.set("run-653", deferred());
+        const p3 = ctx.runWorkflow(wf, { repo, prNumber: 653 }, "run-653");
+        await withTimeout(waitStarted.get("run-653")!.promise, "PR #653 wait");
+
+        // Release #651 -> #653 passes #652 over (pass-over #1 of 2).
+        gates["run-651"].release.resolve();
+        await withTimeout(gates["run-653"].entered.promise, "PR #653 merge turn");
+
+        // 3. While #653 holds the turn, #654 (2 dependents) arrives. #652 has passedOver = 1 (< 2), so #654 still passes it over!
+        waitStarted.set("run-654", deferred());
+        const p4 = ctx.runWorkflow(wf, { repo, prNumber: 654 }, "run-654");
+        await withTimeout(waitStarted.get("run-654")!.promise, "PR #654 wait");
+
+        gates["run-653"].release.resolve();
+        await withTimeout(gates["run-654"].entered.promise, "PR #654 merge turn");
+
+        // 4. While #654 holds the turn, #655 (5 dependents!) arrives. #652 now has passedOver = 2 (>= MAX_MERGE_PASS_OVERS) and goes BEFORE #655!
+        waitStarted.set("run-655", deferred());
+        const p5 = ctx.runWorkflow(wf, { repo, prNumber: 655 }, "run-655");
+        await withTimeout(waitStarted.get("run-655")!.promise, "PR #655 wait");
+
+        gates["run-654"].release.resolve();
+        const outcomes = await Promise.all([p1, p2, p3, p4, p5]);
+        assert.deepEqual(
+          outcomes.map((o) => o.outcome),
+          ["completed", "completed", "completed", "completed", "completed"],
+          JSON.stringify(outcomes),
+        );
+        assert.deepEqual(enteredMergeOrder, [651, 653, 654, 652, 655]);
+      },
+    );
+  });
+
+  it("merges even when dependent lookups fail, and recovers from a dead holder without deadlocking", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "201": makeIssue(201),
+      },
+      relations: {},
+      graphqlErrors: {
+        "201": { message: "HTTP 502" },
+      },
+      comments: [],
+      calls: [],
+    };
+    const crashedHolder: T3WorkflowTypes.RunSummary = {
+      id: "run-crashed-holder",
+      workflow: "pr-lifecycle",
+      key: `pr/${repo}#999/dead`,
+      title: "PR 999",
+      status: "cancelled",
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: at,
+      endedAt: at,
+    };
+
+    await withFakeWorkflowHarness(
+      state,
+      {
+        trackActiveRuns: true,
+        existingRuns: [crashedHolder],
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+      },
+      async (ctx) => {
+        publishPrs(ctx.readGh, ctx.writeGh, [{ prNumber: 651, closes: 201 }]);
+        ctx.storeMap.set(`merge-queue/${openbudget.id}`, {
+          lastEnqueuedAt: 100,
+          turnSeq: 1,
+          holder: { runId: "run-crashed-holder", prNumber: 999, turnSeq: 1 },
+          waiters: [],
+        });
+
+        const res = await ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 651 }, "run-651");
+        assert.equal(res.outcome, "completed");
+        assert.equal(ctx.readGh().prs!["651"]!.state, "MERGED");
+        // Queue is cleanly empty after completion.
+        const queue = ctx.storeMap.get(`merge-queue/${openbudget.id}`) as { holder: unknown; waiters: unknown[] };
+        assert.equal(queue.holder, null);
+        assert.deepEqual(queue.waiters, []);
+      },
+    );
+  });
+
+  it("recovers via bounded wait timeout when a live holder stops mid-wait without running onEnd", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: { "201": makeIssue(201) },
+      relations: {},
+      comments: [],
+      calls: [],
+    };
+    const activeHolder: T3WorkflowTypes.RunSummary = {
+      id: "run-live-then-dead",
+      workflow: "pr-lifecycle",
+      key: `pr/${repo}#998/live`,
+      title: "PR 998",
+      status: "running",
+      detail: null,
+      tags: [],
+      subject: null,
+      startedAt: at,
+      endedAt: null,
+    };
+    let waitPolls = 0;
+
+    await withFakeWorkflowHarness(
+      state,
+      {
+        trackActiveRuns: true,
+        existingRuns: [activeHolder],
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onWait: (_name) => {
+          waitPolls++;
+          // Holder crashes without running onEnd during the waiter's first bounded wait timeout.
+          (activeHolder as { status: T3WorkflowTypes.RunSummary["status"] }).status = "stopped";
+          return { _tag: "None" };
+        },
+      },
+      async (ctx) => {
+        publishPrs(ctx.readGh, ctx.writeGh, [{ prNumber: 651, closes: 201 }]);
+        ctx.storeMap.set(`merge-queue/${openbudget.id}`, {
+          lastEnqueuedAt: 100,
+          turnSeq: 1,
+          holder: { runId: "run-live-then-dead", prNumber: 998, turnSeq: 1 },
+          waiters: [],
+        });
+
+        const res = await ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 651 }, "run-651");
+        assert.equal(res.outcome, "completed");
+        assert.equal(waitPolls, 1);
+        assert.equal(ctx.readGh().prs!["651"]!.state, "MERGED");
+      },
+    );
+  });
+
+  it("releases a stopped holder's queue entry in onEnd and stays mutually exclusive with v20 via within", async () => {
+    const state: FakeGhState = {
+      nextIssueNumber: 900,
+      issues: {
+        "201": makeIssue(201),
+        "202": makeIssue(202),
+      },
+      relations: {},
+      comments: [],
+      calls: [],
+    };
+    let activeInsideMerge = 0;
+    let maxConcurrentInsideMerge = 0;
+    const v20Entered = deferred();
+    const releaseV20 = deferred();
+    const v20Steps: string[] = [];
+
+    await withFakeWorkflowHarness(
+      state,
+      {
+        trackActiveRuns: true,
+        realWaits: true,
+        onStep: (name) => {
+          if (name.includes("merge-turn") || name.includes("waiting-tickets")) {
+            v20Steps.push(name);
+          }
+        },
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name) => ({
+          outcome: "done",
+          value: { verdict: "pass", summary: "Reviewed.", findings: [], runNotes: "" },
+          thread: { threadId: `t-${name}` },
+        }),
+        onEnterWithin: async (pool, _readGh, _writeGh, runId) => {
+          if (pool !== `merge:${openbudget.id}`) return;
+          activeInsideMerge++;
+          maxConcurrentInsideMerge = Math.max(maxConcurrentInsideMerge, activeInsideMerge);
+          if (runId === "run-v20") {
+            v20Entered.resolve();
+            await releaseV20.promise;
+          }
+        },
+        onLeaveWithin: (pool) => {
+          if (pool === `merge:${openbudget.id}`) activeInsideMerge--;
+        },
+      },
+      async (ctx) => {
+        publishPrs(ctx.readGh, ctx.writeGh, [
+          { prNumber: 651, closes: 201 },
+          { prNumber: 652, closes: 202 },
+        ]);
+
+        // Run v20 first so it holds `within("merge:openbudget")`.
+        const p20 = ctx.runWorkflow(registerPrLifecycleWorkflow({}, 20), { repo, prNumber: 651 }, "run-v20");
+        await v20Entered.promise;
+        // v20 must not journal any v21 merge-queue steps.
+        assert.deepEqual(v20Steps, []);
+
+        // Start v21 while v20 still holds `within("merge:openbudget")`; v21 must wait for `within`.
+        const p21 = ctx.runWorkflow(registerPrLifecycleWorkflow({}, 21), { repo, prNumber: 652 }, "run-v21");
+        // Yield microtasks so v21 acquires the priority queue and hits `within`.
+        await new Promise((r) => setTimeout(r, 50));
+        assert.equal(ctx.readGh().prs!["652"]!.state, "OPEN");
+        assert.equal(maxConcurrentInsideMerge, 1);
+
+        releaseV20.resolve();
+        const [r20, r21] = await Promise.all([p20, p21]);
+        assert.equal(r20.outcome, "completed");
+        assert.equal(r21.outcome, "completed");
+        assert.equal(maxConcurrentInsideMerge, 1);
+        assert.equal(ctx.readGh().prs!["651"]!.state, "MERGED");
+        assert.equal(ctx.readGh().prs!["652"]!.state, "MERGED");
+
+        // Verify `onEnd` releases a holder even when a run stops before its normal release step.
+        ctx.storeMap.set(`merge-queue/${openbudget.id}`, {
+          lastEnqueuedAt: 500,
+          turnSeq: 5,
+          holder: { runId: "run-stopped-early", prNumber: 653, turnSeq: 5 },
+          waiters: [
+            { runId: "run-waiting-next", prNumber: 654, waitingTickets: 2, passedOver: 0, enqueuedAt: 501, waitName: "w-next" },
+          ],
+        });
+        ctx.allRuns.push({
+          id: "run-waiting-next",
+          workflow: "pr-lifecycle",
+          key: `pr/${repo}#654/sha`,
+          title: "PR 654",
+          status: "waiting",
+          detail: null,
+          tags: [],
+          subject: null,
+          startedAt: at,
+          endedAt: null,
+        });
+        // Trigger `onEnd` via a closed PR stop on v21.
+        const st = ctx.readGh();
+        st.prs!["653"] = makePr(653, 203, [], { state: "CLOSED" });
+        ctx.writeGh(st);
+        const stopped = await ctx.runWorkflow(
+          registerPrLifecycleWorkflow({}, 21),
+          { repo, prNumber: 653 },
+          "run-stopped-early",
+        );
+        assert.equal(stopped.outcome, "skipped");
+        const afterEnd = ctx.storeMap.get(`merge-queue/${openbudget.id}`) as {
+          holder: { runId: string } | null;
+          waiters: unknown[];
+        };
+        assert.equal(afterEnd.holder?.runId, "run-waiting-next");
+        assert.deepEqual(afterEnd.waiters, []);
+        assert.ok(
+          ctx.sentSignals.some(
+            (s) =>
+              typeof s.address === "object" &&
+              s.address !== null &&
+              (s.address as { runId?: string }).runId === "run-waiting-next",
+          ),
+        );
+      },
+    );
   });
 });
