@@ -2420,18 +2420,31 @@ function isStuckCheckRun(run: CheckRunState | null): run is CheckRunState & {
   return Date.now() - Date.parse(run.completed_at ?? "") >= STUCK_JOB_LIMIT_MS;
 }
 
-/** Whether `gateCheck` passed in `runId`, excluding checks named `gateCheck` themselves. */
-function hasPassingGateInRun(
+function checksInRun(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  runId: string,
+): ReadonlyArray<ReviewCiCheck> {
+  return checks.filter((c) => parseGitHubActionsJobLink(c.link)?.runId === runId);
+}
+
+/** Whether at least one check named `gateCheck` is present and every one of them passed. */
+export function hasPassingGate(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  gateCheck: string,
+): boolean {
+  const gates = checks.filter((c) => c.name === gateCheck);
+  return gates.length > 0 && gates.every((gate) => gate.bucket === "pass");
+}
+
+/** Whether `gateCheck` passed in `runId` and may waive `check` (never the gate check itself). */
+function isWaivedByPassingGateInRun(
   gateCheck: string | undefined,
   checks: ReadonlyArray<ReviewCiCheck>,
   check: ReviewCiCheck,
   runId: string,
 ): boolean {
   if (!gateCheck || check.name === gateCheck) return false;
-  const gates = checks.filter(
-    (c) => parseGitHubActionsJobLink(c.link)?.runId === runId && c.name === gateCheck,
-  );
-  return gates.length > 0 && gates.every((gate) => gate.bucket === "pass");
+  return hasPassingGate(checksInRun(checks, runId), gateCheck);
 }
 
 /**
@@ -2458,7 +2471,7 @@ function applyGateCheck(
         continue;
       }
       if (pending) {
-        if (hasPassingGateInRun(policy.gateCheck, checks, check, job.runId)) {
+        if (isWaivedByPassingGateInRun(policy.gateCheck, checks, check, job.runId)) {
           const run = yield* tryGetCheckRun(policy.repo, job.jobId);
           if (isStuckCheckRun(run) && run.conclusion === "success") {
             result.push({ ...check, state: "SUCCESS", bucket: "pass" });
@@ -2468,7 +2481,7 @@ function applyGateCheck(
         result.push(check);
         continue;
       }
-      const inRun = checks.filter((c) => parseGitHubActionsJobLink(c.link)?.runId === job.runId);
+      const inRun = checksInRun(checks, job.runId);
       const gate = inRun.find((c) => c.name === policy.gateCheck);
       if (
         check === gate ||
@@ -2597,7 +2610,10 @@ export function findStuckJobs(
       if (!job || !isPendingCheck(check)) continue;
       const run = yield* tryGetCheckRun(repo, job.jobId);
       if (!isStuckCheckRun(run)) continue;
-      if (run.conclusion === "success" && hasPassingGateInRun(gateCheck, checks, check, job.runId)) {
+      if (
+        run.conclusion === "success" &&
+        isWaivedByPassingGateInRun(gateCheck, checks, check, job.runId)
+      ) {
         continue;
       }
       stuck.push({ jobId: job.jobId, headSha: run.head_sha });

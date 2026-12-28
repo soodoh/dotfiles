@@ -57,6 +57,7 @@ import {
   getPrMergeCommitSha,
   getPrState,
   hasJobWithoutRunner,
+  hasPassingGate,
   inspectPrDiff,
   isCleanBaseMerge,
   type HeadChecksAssessment,
@@ -1564,11 +1565,16 @@ export function registerPrLifecycleWorkflow(
                   if (
                     settleOnPassingGate &&
                     policy.gateCheck &&
-                    unfinished.some((c) => c.name === policy.gateCheck && c.bucket === "pass") &&
+                    hasPassingGate(unfinished, policy.gateCheck) &&
                     findMergeBlocker(unfinished, overridden, policy.gateCheck) === null
                   ) {
                     return {
-                      standing: { state: "open", checks: "passing", mergeability: "unknown", url: pr.url } as const,
+                      standing: {
+                        state: "open",
+                        checks: failedCheckNames(unfinished).length > 0 ? "failing" : "passing",
+                        mergeability: "unknown",
+                        url: pr.url,
+                      } as const,
                       assessment: "settled" as HeadChecksAssessment,
                     };
                   }
