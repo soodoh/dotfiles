@@ -1071,9 +1071,13 @@ export function isMilestoneGateTitle(title: string): boolean {
   return /^M\d+ accepted\b/i.test(title);
 }
 
+const DEPENDENTS_PAGE_SIZE = 50;
+const MAX_DEPENDENTS_PAGES = 4;
+
 /**
  * Open issues that wait for this one through a `blocked_by` link, without milestone gates, which wait
- * for every ticket of their milestone. Null when GitHub could not be read.
+ * for every ticket of their milestone. Paginates up to `MAX_DEPENDENTS_PAGES` pages. Null when GitHub
+ * could not be read.
  */
 export function tryListOpenDependents(
   repo: string,
@@ -1082,48 +1086,66 @@ export function tryListOpenDependents(
   return Effect.gen(function* () {
     const [owner, name] = repo.split("/");
     if (!owner || !name) return null;
-    const res = yield* runGh(
-      [
+    const dependents = new Set<number>();
+    let after: string | undefined;
+    for (let page = 0; page < MAX_DEPENDENTS_PAGES; page++) {
+      const args = [
         "api",
         "graphql",
         "-H",
         "GraphQL-Features: issue_dependencies, sub_issues",
         "-f",
-        "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { blocking(first: 50) { nodes { number title state } } } } }",
+        `query=query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { issue(number: $number) { blocking(first: ${DEPENDENTS_PAGE_SIZE}, after: $after) { nodes { number title state } pageInfo { hasNextPage endCursor } } } } }`,
         "-F",
         `owner=${owner}`,
         "-F",
         `name=${name}`,
         "-F",
         `number=${number}`,
-      ],
-      { allowFailure: true },
-    );
-    if (res.exitCode !== 0) return null;
-    try {
-      const parsed = JSON.parse(res.stdout) as {
-        readonly data?: {
-          readonly repository?: {
-            readonly issue?: {
-              readonly blocking?: {
-                readonly nodes?: ReadonlyArray<{
-                  readonly number: number;
-                  readonly title: string;
-                  readonly state: string;
-                }>;
+      ];
+      if (after) args.push("-f", `after=${after}`);
+      const res = yield* runGh(args, { allowFailure: true });
+      if (res.exitCode !== 0) return null;
+      try {
+        const parsed = JSON.parse(res.stdout) as {
+          readonly data?: {
+            readonly repository?: {
+              readonly issue?: {
+                readonly blocking?: {
+                  readonly nodes?: ReadonlyArray<{
+                    readonly number: number;
+                    readonly title: string;
+                    readonly state: string;
+                  }>;
+                  readonly pageInfo?: {
+                    readonly hasNextPage?: boolean;
+                    readonly endCursor?: string | null;
+                  } | null;
+                } | null;
               } | null;
             } | null;
-          } | null;
+          };
+          readonly errors?: ReadonlyArray<unknown>;
         };
-      };
-      const nodes = parsed.data?.repository?.issue?.blocking?.nodes;
-      if (!nodes) return null;
-      return nodes
-        .filter((n) => n.state === "OPEN" && !isMilestoneGateTitle(n.title))
-        .map((n) => n.number);
-    } catch {
-      return null;
+        if ((parsed.errors?.length ?? 0) > 0) return null;
+        const blocking = parsed.data?.repository?.issue?.blocking;
+        const nodes = blocking?.nodes;
+        if (!nodes) return null;
+        for (const n of nodes) {
+          if (n.state === "OPEN" && !isMilestoneGateTitle(n.title)) {
+            dependents.add(n.number);
+          }
+        }
+        const pageInfo = blocking.pageInfo;
+        if (!pageInfo?.hasNextPage || !pageInfo.endCursor || pageInfo.endCursor === after) {
+          break;
+        }
+        after = pageInfo.endCursor;
+      } catch {
+        return null;
+      }
     }
+    return [...dependents];
   });
 }
 

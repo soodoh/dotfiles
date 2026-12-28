@@ -96,6 +96,7 @@ import {
   type GhIssueSummary,
   type GhIssueWithComments,
 } from "../github.ts";
+import { releaseMergeTurnOnEnd, withPriorityMergeTurn } from "../merge-queue.ts";
 import {
   buildFixBrief,
   buildReviewBrief,
@@ -605,13 +606,17 @@ function writeRecordedNewIssuesForReview(
  * that would file them, and keeps the findings of a fix that needs the owner or asked for a rerun it
  * may not have. Version 20 settles checks (or reports an uncovered failure) after a wait timeout
  * when a workflow run's configured `gateCheck` passed (so a stuck job with conclusion `success` that
- * T3's wait still treats as pending does not wait 90 minutes). Earlier versions stay registered
+ * T3's wait still treats as pending does not wait 90 minutes). Version 21 coordinates a repo's merge
+ * turn in `T3.store` ahead of `within("merge:<policy.id>", { limit: 1 }, ...)` by transitive open
+ * waiting tickets across `blocked_by` links and file-overlap holds, with starvation protection
+ * (`MAX_MERGE_PASS_OVERS`), durable `T3.wait`/`T3.signal` wake-ups, and inactive-run pruning /
+ * `onEnd` cleanup. Earlier versions stay registered
  * until their runs finish: T3 replays a run from the top, so a check read its journal never
  * recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 = 20,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 = 21,
 ) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -632,6 +637,7 @@ export function registerPrLifecycleWorkflow(
   const splitFlakeReruns = version >= 18;
   const fileCiIssuesAtOnce = version >= 19;
   const settleOnPassingGate = version >= 20;
+  const prioritizeMergeTurn = version >= 21;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -888,6 +894,9 @@ export function registerPrLifecycleWorkflow(
           const policy = getRepoPolicy(payload.repo);
           if (!policy) return;
           yield* cleanupRunReviewWorktrees(policy, payload.prNumber, end.id);
+          if (prioritizeMergeTurn) {
+            yield* releaseMergeTurnOnEnd(policy, end.id);
+          }
           if (end.outcome !== "stopped") return;
           // The dispatcher leaves an executing run's issues alone, and by the time the run stops (often
           // after a long agent step) its closed PR may have aged out of the dispatcher's window. So any
@@ -3344,17 +3353,24 @@ export function registerPrLifecycleWorkflow(
           ): T3WorkflowTypes.Effect<MergeResult> =>
             Effect.gen(function* () {
               if (holdMergeTurn) {
-                return yield* within(
+                const mergeInTurn = within(
                   `merge:${policy.id}`,
                   { limit: 1 },
                   Effect.gen(function* () {
-                    const result = yield* attemptMergeOnce(stepName, updateGranted);
-                    if (result.outcome !== "next_round" || !result.updatedBranch) return result;
+                    const once = yield* attemptMergeOnce(stepName, updateGranted);
+                    if (once.outcome !== "next_round" || !once.updatedBranch) return once;
                     return (yield* mergeUpdatedHead(stepName))
                       ? ({ outcome: "merged" } satisfies MergeResult)
-                      : result;
+                      : once;
                   }),
                 );
+                return yield* prioritizeMergeTurn
+                  ? withPriorityMergeTurn(
+                      policy,
+                      { runId: run.id, prNumber: pr.number, linkedNumbers, stepName },
+                      mergeInTurn,
+                    )
+                  : mergeInTurn;
               }
               return yield* attemptMergeOnce(stepName, updateGranted);
             });

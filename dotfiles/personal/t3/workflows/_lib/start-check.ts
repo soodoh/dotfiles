@@ -57,9 +57,7 @@ export interface StartCandidate {
  * What holds a ticket: work in progress, or a held ticket's reservation. `files` is null when its files
  * could not be read.
  */
-interface Holder {
-  readonly kind: "PR" | "ticket" | "reservation";
-  readonly number: number;
+interface Holder extends HolderRef {
   readonly files: ReadonlyArray<string> | null;
 }
 
@@ -307,10 +305,71 @@ function lastPassedRun(policy: RepoPolicy, issueNumber: number) {
 // A ticket has at most one hold comment. It is edited when what holds the ticket changes, and the
 // store remembers its text, so a poll that finds no change neither reads nor writes comments.
 
+export interface HolderRef {
+  readonly kind: "PR" | "ticket" | "reservation";
+  readonly number: number;
+}
+
+export interface StartHoldEntry {
+  readonly issueNumber: number;
+  readonly holders: ReadonlyArray<HolderRef>;
+}
+
 const holdPrefix = (policy: RepoPolicy) => `start-hold/${policy.repo}#`;
 
 // A function, because `Schema` is not there yet when T3 loads this file.
-const HoldSchema = () => Schema.Struct({ commentId: Schema.Number, body: Schema.String });
+const HolderRefSchema = () =>
+  Schema.Struct({
+    kind: Schema.Literals(["PR", "ticket", "reservation"]),
+    number: Schema.Number,
+  });
+
+const HoldSchema = () =>
+  Schema.Struct({
+    commentId: Schema.Number,
+    body: Schema.String,
+    holders: Schema.optional(Schema.Array(HolderRefSchema())),
+  });
+
+function parseHoldersFromBody(body: string): ReadonlyArray<HolderRef> {
+  const holders: HolderRef[] = [];
+  for (const line of body.split("\n")) {
+    const match = /^- (PR )?#(\d+),\s*(.*)$/.exec(line.trim());
+    if (!match) continue;
+    const number = Number(match[2]);
+    if (!Number.isInteger(number) || number <= 0) continue;
+    const kind: HolderRef["kind"] = match[1]
+      ? "PR"
+      : match[3]?.startsWith("which goes first")
+        ? "reservation"
+        : "ticket";
+    holders.push({ kind, number });
+  }
+  return holders;
+}
+
+/**
+ * All tickets currently held by file overlap in `policy`, with what holds each one.
+ * Legacy entries lacking structured `holders` remain readable and fall back to parsing `body`.
+ */
+export function listStartHolds(
+  policy: RepoPolicy,
+): T3WorkflowTypes.Effect<ReadonlyArray<StartHoldEntry>> {
+  return Effect.gen(function* () {
+    const prefix = holdPrefix(policy);
+    const entries = yield* T3.store.entries(prefix, HoldSchema());
+    const holds: StartHoldEntry[] = [];
+    for (const { key, value } of entries) {
+      const issueNumber = Number(key.slice(prefix.length));
+      if (!Number.isInteger(issueNumber) || issueNumber <= 0) continue;
+      holds.push({
+        issueNumber,
+        holders: value.holders ?? parseHoldersFromBody(value.body),
+      });
+    }
+    return holds;
+  });
+}
 
 /** Exists while a ticket is held, so `loadReservations` also finds held tickets by it. */
 function holdComment(policy: RepoPolicy, issueNumber: number) {
@@ -346,9 +405,18 @@ function showHolders(
   return Effect.gen(function* () {
     if (holders.length === 0) return;
     const body = formatHolders(holders);
+    const structuredHolders: ReadonlyArray<HolderRef> = holders.map(({ kind, number }) => ({
+      kind,
+      number,
+    }));
     const entry = holdComment(policy, issueNumber);
     const saved = yield* entry.get;
-    if (Option.isSome(saved) && saved.value.body === body) return;
+    if (Option.isSome(saved) && saved.value.body === body) {
+      if (saved.value.holders === undefined) {
+        yield* entry.set({ commentId: saved.value.commentId, body, holders: structuredHolders });
+      }
+      return;
+    }
 
     let commentId: number | null = Option.isSome(saved) ? saved.value.commentId : null;
     if (commentId === null) {
@@ -373,7 +441,7 @@ function showHolders(
       yield* entry.delete;
       return;
     }
-    if (commentId !== null) yield* entry.set({ commentId, body });
+    if (commentId !== null) yield* entry.set({ commentId, body, holders: structuredHolders });
   });
 }
 
