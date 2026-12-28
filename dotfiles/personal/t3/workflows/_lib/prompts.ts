@@ -379,6 +379,13 @@ const TEST_SLOT_NOTE = `- Start every full test suite and visual test run throug
 const outdatedDocsRule = (quoteIn: string) =>
   `- When your change makes a statement in \`GLOSSARY.md\` or an ADR untrue or incomplete, and the ticket or an owner decision already settles the new behaviour, correct that statement in this PR: the ticket requires it, even when the document is an Elevated-Review Path, and the reviewer assesses the risk. Change only that statement. When nothing settles it, leave the document and quote the outdated line in ${quoteIn} as a question for the owner.`;
 
+/**
+ * For implement and fix briefs: CI tests a PR merged with its base, which can have moved during a long
+ * run, and a change that merges cleanly can still fail to compile there (#804).
+ */
+const mergeBaseBeforeFinalCheckRule = (baseRefName: string) =>
+  `- Just before the final full check, run \`git fetch origin ${baseRefName}\`. If \`origin/${baseRefName}\` has commits your branch lacks, commit your own work, run \`git merge --no-edit origin/${baseRefName}\` (a merge, never a rebase), resolve and commit any conflicts, then run the final full check on the result. Make those commits before that check, even where this brief says to pass checks before committing; put what it finds in a new commit, never an amend. Do this once: if the base moves again during that check, don't start over.`;
+
 export function buildImplementBrief(
   policy: RepoPolicy,
   issue: GhIssueSummary,
@@ -407,6 +414,7 @@ ${readSkill(policy, "implement")}, plus the \`tdd\` skill, to implement this iss
 ### Critical Publishing Contract
 - Commit your changes locally on the current worktree branch ONLY.
 - **NEVER run \`git push\`, \`gh pr create\`, or \`gh pr merge\`.** The workflow runs deterministic pre-publish guards and pushes/opens the PR for you.
+${mergeBaseBeforeFinalCheckRule(policy.defaultBranch)}
 - Before finishing, run all verification checks to completion ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
@@ -1360,7 +1368,7 @@ const CI_FIX_SECTION = (baseRefName: string, sharedRerunBudget: boolean, filesIs
 - Before editing anything, verify whether the failing check is caused by this PR's diff using \`Linked Issue Context\` below and \`git diff origin/${baseRefName}...HEAD\`.
 - Only edit files inside this PR's scope to fix failures caused by this PR or its base-branch merge. Do not edit unrelated files or implement another open issue or PR to work around an unrelated failure.
 - When the failure is an unrelated pre-existing flake (especially one that passes locally or is already covered by another open issue or PR):
-  - Leave the branch and worktree untouched (make no edits or commits).
+  - Leave the branch and worktree untouched (make no edits, commits, or base merge).
   - Record it in \`newIssues\` if no open issue covers it, or in \`followUps\` if an open issue covers it and you have useful evidence to add.${
     filesIssuesAtOnce
       ? " The workflow files it at once, since the flake can keep this PR from merging. So when the flake is already recorded for this PR but has no open issue yet, return it again with the title exactly as listed."
@@ -1593,6 +1601,7 @@ Resolve the specific \`${trigger}\` issue for PR head \`${pr.headRefName}\` on t
 - Add new commits on top of the PR head. To bring in \`${pr.baseRefName}\` changes, run \`git merge origin/${pr.baseRefName}\`; don't rebase, amend, or squash commits that are already on the PR.
 - Keep the fix narrowly scoped to the reported issue without reverting intentional earlier work.
 ${outdatedDocsRule(canCorrectPrDescription(policy, pr) ? "the description you return as `prBody`" : "`runNotes`")}
+${mergeBaseBeforeFinalCheckRule(pr.baseRefName)}
 - Ensure zero merge-conflict markers remain and verify locally to completion before committing ${WAIT_FOR_CHECKS_NOTE}:
 ${checks}
 ${TEST_SLOT_NOTE}
