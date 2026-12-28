@@ -6,7 +6,8 @@
  * A held ticket that other tickets wait for also reserves its planned files: a ticket that nothing waits
  * for may not start on them first. Otherwise a stream of small fixes to the same files can hold it for
  * good. A reservation never holds a ticket that others wait for, so two held tickets can't wait for each
- * other.
+ * other. A small ticket may pass a reservation while larger work holds the reserved ticket, which could
+ * not start yet anyway. Once only small work holds it, no more small tickets pass, so it gets its turn.
  *
  * Every path that starts `implement` asks `createStartCheck` first, so a held ticket costs no run.
  * `implement` asks again with `holdOverlappingRun`, which settles two paths starting overlapping
@@ -18,6 +19,7 @@ import {
   isTrustedOperator,
   parseIssueNumberFromRunKey,
   type RepoPolicy,
+  SMALL_WORK_MAX_FILES,
   WORKFLOW_LABELS,
 } from "./config.ts";
 import {
@@ -35,7 +37,7 @@ import {
   tryListPrFiles,
   tryViewIssue,
 } from "./github.ts";
-import { extractPlannedFiles, findFileOverlap } from "./planned-files.ts";
+import { countNonTrivialFiles, extractPlannedFiles, findFileOverlap } from "./planned-files.ts";
 import { WORKFLOW_COMMENT_PREFIXES } from "./prompts.ts";
 import {
   canStartIssue,
@@ -136,11 +138,24 @@ function createHolderFinder(policy: RepoPolicy) {
         if (ticket !== issue.number && !ticketsWithPr.has(ticket)) addIfOverlapping("ticket", ticket, files);
       }
 
+      const isSmall = (files: ReadonlyArray<string>) =>
+        countNonTrivialFiles(files, policy) <= SMALL_WORK_MAX_FILES;
+      // Work whose files could not be read is left out, so it lets nothing pass a reservation.
+      const largerWork = [
+        ...openPrs.map(({ files }) => files),
+        ...[...plannedByTicket]
+          .filter(([ticket]) => ticket !== issue.number && !ticketsWithPr.has(ticket))
+          .map(([, files]) => files),
+      ].filter((files) => files !== null && !isSmall(files));
+      const mayPass = (reserved: ReadonlyArray<string>) =>
+        isSmall(planned) &&
+        largerWork.some((files) => files && findFileOverlap(reserved, files, policy).length > 0);
+
       const overlapping: Holder[] = [];
       for (const [ticket, files] of (reservations ??= yield* loadReservations(policy, openPrs))) {
         if (ticket === issue.number || plannedByTicket.has(ticket) || ticketsWithPr.has(ticket)) continue;
         const shared = findFileOverlap(planned, files, policy);
-        if (shared.length > 0) overlapping.push({ kind: "reservation", number: ticket, files: shared });
+        if (shared.length > 0 && !mayPass(files)) overlapping.push({ kind: "reservation", number: ticket, files: shared });
       }
       // Only priority is at stake here, so a ticket whose dependents can't be read is not held.
       if (overlapping.length > 0) {

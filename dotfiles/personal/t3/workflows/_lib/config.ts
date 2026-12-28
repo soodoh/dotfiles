@@ -125,6 +125,12 @@ export const TOTAL_WORK_LIMIT = 6;
 export const SLOTS_KEPT_FOR_FIXES = 1;
 
 /**
+ * Work that touches at most this many files, not counting `trivialFiles`, is small: such a ticket may
+ * pass a held ticket's reservation while larger work holds that ticket anyway (see `start-check.ts`).
+ */
+export const SMALL_WORK_MAX_FILES = 3;
+
+/**
  * No new agent starts while the worktrees' disk has less free space than this. A full disk cuts off
  * every running agent, and builds already under way keep growing: a stead worktree's build output is
  * usually 7-11 GB and has reached 21 GB.
