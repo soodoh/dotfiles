@@ -1182,19 +1182,21 @@ done
 C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"
 \`\`\``;
 
-const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|html|vue|svelte|astro)$/;
+const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|vue|svelte|astro)$/;
 
 /** Review worktrees have no browser driver; the T3 worker caches Playwright's headless shell. */
 const LAYOUT_MEASUREMENT_NOTE = `
 
 ### Measuring Layout Claims
 This PR changes UI files. When a layout claim decides a finding, measure it instead of reasoning from class names.
-- Write one small static replica of the element yourself, as \`replica.html\` in \`REVIEW_DIR\`, with the longest real labels and a script that prints the \`getBoundingClientRect()\` values you need into the page. Share it with the sub-agents and tell them not to build their own. Keep every replica file in \`REVIEW_DIR\`, and measure before you remove it.
+- Write one small static replica of the element yourself, as \`replica.html\` in \`REVIEW_DIR\`, with the longest real labels and a script that prints the \`getBoundingClientRect()\` values you need into the page. Keep every replica file in \`REVIEW_DIR\`, and measure before you remove it.
+- Only you build a replica. In the sub-agent hand-off, tell them to build none and to report a layout claim they could not measure; share the replica and its results with any sub-agent that needs them.
 - The replica is your own HTML and CSS and loads nothing from the PR: PR code is still not run, and nothing gets installed.
-- Run it in the newest cached headless Chromium and read the values from the printed DOM. Set \`REVIEW_DIR\` in the same command, since shell variables do not carry over between tool calls:
+- Run it in the newest cached headless Chromium and read the values from the printed DOM. Fill in your \`REVIEW_DIR\` path on the first line, since shell variables do not carry over between tool calls:
 \`\`\`sh
+REVIEW_DIR=<review-dir>
 B=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell | sort -V | tail -1)
-timeout 30 "$B" --no-sandbox --window-size=320,800 --dump-dom "file://\${REVIEW_DIR:?}/replica.html" 2>/dev/null
+timeout 30 "$B" --no-sandbox --window-size=320,800 --dump-dom "file://$REVIEW_DIR/replica.html" 2>/dev/null
 \`\`\`
 - Change the width in \`--window-size\` to sweep the widths around the wrap points, not only the smallest phone. To look at the page, use \`--screenshot="$REVIEW_DIR/replica.png"\` in place of \`--dump-dom\`.
 - WebKit can't be launched this way, so don't try: say in the review that the claim was not measured there. Do the same if no browser is cached.`;

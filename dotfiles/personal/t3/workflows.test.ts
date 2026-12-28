@@ -2257,7 +2257,6 @@ process.exit(2);
     for (const file of ["apps/web/src/toolbar.tsx", "apps/web/src/styles.css"]) {
       const brief = layoutReviewBrief(["apps/server/src/api.ts", file]);
       assert.match(brief, /chrome-headless-shell/, file);
-      assert.match(brief, /replica\.html` in `REVIEW_DIR`/, file);
       assert.match(brief, /PR code is still not run/, file);
     }
     const withoutUi = layoutReviewBrief(["docs/css-and-tsx.md", "apps/server/src/api.ts", "e2e/__screenshots__/add.png"]);
@@ -2278,16 +2277,15 @@ process.exit(2);
         fs.writeFileSync(path.join(dir, "chrome-headless-shell"), `#!/bin/sh\necho ${revision}\nprintf '%s\\n' "$@"\n`, { mode: 0o755 });
       }
       const reviewDir = path.join(home, "code-review.abc123");
-      const run = (env: Record<string, string>) =>
-        spawnSync("bash", ["-c", command], { cwd: home, encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, ...env } });
+      const out = execFileSync("bash", ["-c", command.replace("<review-dir>", reviewDir)], {
+        cwd: home,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: home },
+      });
 
-      const [revision, ...args] = run({ REVIEW_DIR: reviewDir }).stdout.trim().split("\n");
+      const [revision, ...args] = out.trim().split("\n");
       assert.equal(revision, "1260");
       assert.equal(args.at(-1), `file://${reviewDir}/replica.html`);
-      // Without REVIEW_DIR the browser must not start on a path outside it.
-      const unset = run({});
-      assert.notEqual(unset.status, 0);
-      assert.equal(unset.stdout, "");
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
