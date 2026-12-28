@@ -58,4 +58,4 @@ Profile-specific complete skill catalogs point directly into the checkout. Claud
 
 ## Commit standards
 
-Commits use `type(scope): message` with scopes `root`, `mise`, `agents`, `nvim`, `mac`, `shell`, or `tmux`.
+Commits use `type(scope): message` with scopes `root`, `mise`, `agents`, `nvim`, `mac`, `shell`, or `herdr`.
