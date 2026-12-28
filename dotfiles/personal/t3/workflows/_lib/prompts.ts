@@ -384,7 +384,7 @@ const outdatedDocsRule = (quoteIn: string) =>
  * run, and a change that merges cleanly can still fail to compile there (#804).
  */
 const mergeBaseBeforeFinalCheckRule = (baseRefName: string) =>
-  `- Just before the final full check, run \`git fetch origin ${baseRefName}\`. If \`origin/${baseRefName}\` has commits your branch lacks, commit your own work, run \`git merge --no-edit origin/${baseRefName}\` (a merge, never a rebase), resolve and commit any conflicts, then run the final full check on the result. Those commits may come before that check (the one exception to verifying before you commit); put what it finds in a new commit, never an amend. Do this once: if the base moves again during that check, don't start over.`;
+  `- Just before the final full check, run \`git fetch origin ${baseRefName}\`. If \`origin/${baseRefName}\` has commits your branch lacks, commit your own work, run \`git merge --no-edit origin/${baseRefName}\` (a merge, never a rebase), resolve and commit any conflicts, then run the final full check on the result. Make those commits before that check, even where this brief says to pass checks before committing; put what it finds in a new commit, never an amend. Do this once: if the base moves again during that check, don't start over.`;
 
 export function buildImplementBrief(
   policy: RepoPolicy,

@@ -3986,7 +3986,7 @@ describe("t3 workflow prompt skill references", () => {
         for (const part of [
           new RegExp(`\`git fetch origin ${base}\``),
           new RegExp(`\`git merge --no-edit origin/${base}\`.*never a rebase.*then run the final full check`),
-          /exception to verifying before you commit.*new commit, never an amend/,
+          /even where this brief says to pass checks before committing.*new commit, never an amend/,
           /Do this once.*don't start over/,
         ]) {
           assert.match(rule, part, policy.id);
