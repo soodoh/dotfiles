@@ -17844,6 +17844,46 @@ describe("t3 workflows PR review convergence and budgets", () => {
         });
       }
 
+      const large = ["src/a.ts", "src/c.ts", "src/d.ts", "src/e.ts"];
+      const larger: Record<string, (state: FakeGhState) => void> = {
+        "a larger PR": (state) => (state.prs!["600"]!.files = large),
+        "a larger running ticket": (state) => {
+          state.prs!["600"]!.state = "CLOSED";
+          state.issues["60"] = ticket(60, large, { labels: ["ready-for-agent", "agent-working"] });
+        },
+      };
+      for (const [name, edit] of Object.entries(larger)) {
+        it(`lets a small ticket pass while ${name} holds the held ticket, but not a larger ticket`, async () => {
+          const start = async (files: string[]) => {
+            const state = reserved();
+            state.issues["70"] = ticket(70, files);
+            edit(state);
+            const existingRuns = state.issues["60"] ? [implementRun(60)] : [];
+            let started: ReadonlyArray<number> = [];
+            await withFakeWorkflowHarness(state, { existingRuns }, async (ctx) => {
+              ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+              await poll(ctx);
+              started = takeStarted(ctx);
+            });
+            return started;
+          };
+          assert.deepEqual(await start(["src/b.ts", "src/f.ts", "src/g.ts", "bun.lock"]), [70]);
+          assert.deepEqual(await start(["src/b.ts", "src/f.ts", "src/g.ts", "src/h.ts"]), []);
+        });
+      }
+
+      it("does not let a small ticket pass once the larger work is gone and small work holds the held ticket", async () => {
+        const state = reserved();
+        state.issues["70"]!.labels.push("ready-for-agent");
+        // Larger, but it shares nothing with the held ticket.
+        state.prs!["601"] = openPr(601, 61, ["src/p.ts", "src/q.ts", "src/r.ts", "src/s.ts"]);
+        await withFakeWorkflowHarness(state, {}, async (ctx) => {
+          ctx.storeMap.set(`start-hold/${repo}#80`, { commentId: 1, body: "held" });
+          await poll(ctx);
+          assert.deepEqual(takeStarted(ctx), []);
+        });
+      });
+
       it("does not hold the other ticket when the held ticket's last run failed before the overlap check", async () => {
         const state = reserved();
         state.issues["70"]!.labels.push("ready-for-agent");

@@ -53,3 +53,11 @@ export function findFileOverlap(
     (file) => other.has(file) && !matchesRepoPath(file, policy.trivialFiles),
   );
 }
+
+/** How many different files the list names, apart from the repo's `trivialFiles`. */
+export function countNonTrivialFiles(
+  files: ReadonlyArray<string>,
+  policy: Pick<RepoPolicy, "trivialFiles">,
+): number {
+  return normalizeRepoPaths(files).filter((file) => !matchesRepoPath(file, policy.trivialFiles)).length;
+}
