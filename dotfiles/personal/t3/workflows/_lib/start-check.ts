@@ -57,9 +57,7 @@ export interface StartCandidate {
  * What holds a ticket: work in progress, or a held ticket's reservation. `files` is null when its files
  * could not be read.
  */
-interface Holder {
-  readonly kind: "PR" | "ticket" | "reservation";
-  readonly number: number;
+interface Holder extends HolderRef {
   readonly files: ReadonlyArray<string> | null;
 }
 
@@ -307,20 +305,20 @@ function lastPassedRun(policy: RepoPolicy, issueNumber: number) {
 // A ticket has at most one hold comment. It is edited when what holds the ticket changes, and the
 // store remembers its text, so a poll that finds no change neither reads nor writes comments.
 
-export interface HoldTarget {
+export interface HolderRef {
   readonly kind: "PR" | "ticket" | "reservation";
   readonly number: number;
 }
 
 export interface StartHoldEntry {
   readonly issueNumber: number;
-  readonly holders: ReadonlyArray<HoldTarget>;
+  readonly holders: ReadonlyArray<HolderRef>;
 }
 
 const holdPrefix = (policy: RepoPolicy) => `start-hold/${policy.repo}#`;
 
 // A function, because `Schema` is not there yet when T3 loads this file.
-const HoldTargetSchema = () =>
+const HolderRefSchema = () =>
   Schema.Struct({
     kind: Schema.Literals(["PR", "ticket", "reservation"]),
     number: Schema.Number,
@@ -330,24 +328,24 @@ const HoldSchema = () =>
   Schema.Struct({
     commentId: Schema.Number,
     body: Schema.String,
-    holders: Schema.optional(Schema.Array(HoldTargetSchema())),
+    holders: Schema.optional(Schema.Array(HolderRefSchema())),
   });
 
-function parseHoldTargetsFromBody(body: string): ReadonlyArray<HoldTarget> {
-  const targets: HoldTarget[] = [];
+function parseHoldersFromBody(body: string): ReadonlyArray<HolderRef> {
+  const holders: HolderRef[] = [];
   for (const line of body.split("\n")) {
     const match = /^- (PR )?#(\d+),\s*(.*)$/.exec(line.trim());
     if (!match) continue;
     const number = Number(match[2]);
     if (!Number.isInteger(number) || number <= 0) continue;
-    const kind: HoldTarget["kind"] = match[1]
+    const kind: HolderRef["kind"] = match[1]
       ? "PR"
       : match[3]?.startsWith("which goes first")
         ? "reservation"
         : "ticket";
-    targets.push({ kind, number });
+    holders.push({ kind, number });
   }
-  return targets;
+  return holders;
 }
 
 /**
@@ -366,7 +364,7 @@ export function listStartHolds(
       if (!Number.isInteger(issueNumber) || issueNumber <= 0) continue;
       holds.push({
         issueNumber,
-        holders: value.holders ?? parseHoldTargetsFromBody(value.body),
+        holders: value.holders ?? parseHoldersFromBody(value.body),
       });
     }
     return holds;
@@ -407,7 +405,7 @@ function showHolders(
   return Effect.gen(function* () {
     if (holders.length === 0) return;
     const body = formatHolders(holders);
-    const structuredHolders: ReadonlyArray<HoldTarget> = holders.map(({ kind, number }) => ({
+    const structuredHolders: ReadonlyArray<HolderRef> = holders.map(({ kind, number }) => ({
       kind,
       number,
     }));

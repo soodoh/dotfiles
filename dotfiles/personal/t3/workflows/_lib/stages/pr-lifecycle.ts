@@ -96,15 +96,7 @@ import {
   type GhIssueSummary,
   type GhIssueWithComments,
 } from "../github.ts";
-import {
-  countWaitingTickets,
-  MERGE_TURN_WAIT_TIMEOUT,
-  MergeQueueClaimResultSchema,
-  MergeQueueWakeTargetSchema,
-  releaseMergeTurnInStore,
-  signalMergeTurnHolder,
-  tryAcquireMergeTurn,
-} from "../merge-queue.ts";
+import { releaseMergeTurnOnEnd, withPriorityMergeTurn } from "../merge-queue.ts";
 import {
   buildFixBrief,
   buildReviewBrief,
@@ -652,7 +644,6 @@ export function registerPrLifecycleWorkflow(
     workflow,
     step,
     ask,
-    wait,
     within,
     title,
     tags,
@@ -903,31 +894,27 @@ export function registerPrLifecycleWorkflow(
           const policy = getRepoPolicy(payload.repo);
           if (!policy) return;
           yield* cleanupRunReviewWorktrees(policy, payload.prNumber, end.id);
-          const nextHolder = prioritizeMergeTurn
-            ? yield* releaseMergeTurnInStore(policy, end.id)
-            : null;
-          if (end.outcome === "stopped") {
-            // The dispatcher leaves an executing run's issues alone, and by the time the run stops (often
-            // after a long agent step) its closed PR may have aged out of the dispatcher's window. So any
-            // stop with the PR closed hands its issues to a human here, best-effort like the dispatcher.
-            const endedPr = yield* tryViewPr(policy.repo, payload.prNumber);
-            if (endedPr?.state === "CLOSED") {
-              yield* releaseLinkedIssuesOfEndedPr(policy, endedPr, "CLOSED");
-            }
-            yield* recordRunNote(policy.id, {
-              runId: end.id,
-              repo: policy.repo,
-              stage: "pr",
-              targetRef: `PR #${payload.prNumber}`,
-              outcome: "stopped",
-              notes: end.reason || "PR lifecycle stopped before merge",
-              fixRounds: 0,
-            });
-            yield* maybeStartRetroIfDue(registry.retro, policy);
+          if (prioritizeMergeTurn) {
+            yield* releaseMergeTurnOnEnd(policy, end.id);
           }
-          if (nextHolder) {
-            yield* signalMergeTurnHolder(nextHolder);
+          if (end.outcome !== "stopped") return;
+          // The dispatcher leaves an executing run's issues alone, and by the time the run stops (often
+          // after a long agent step) its closed PR may have aged out of the dispatcher's window. So any
+          // stop with the PR closed hands its issues to a human here, best-effort like the dispatcher.
+          const endedPr = yield* tryViewPr(policy.repo, payload.prNumber);
+          if (endedPr?.state === "CLOSED") {
+            yield* releaseLinkedIssuesOfEndedPr(policy, endedPr, "CLOSED");
           }
+          yield* recordRunNote(policy.id, {
+            runId: end.id,
+            repo: policy.repo,
+            stage: "pr",
+            targetRef: `PR #${payload.prNumber}`,
+            outcome: "stopped",
+            notes: end.reason || "PR lifecycle stopped before merge",
+            fixRounds: 0,
+          });
+          yield* maybeStartRetroIfDue(registry.retro, policy);
         }),
     },
     Effect.fn(function* (payload: PrTargetPayload, run) {
@@ -3366,43 +3353,7 @@ export function registerPrLifecycleWorkflow(
           ): T3WorkflowTypes.Effect<MergeResult> =>
             Effect.gen(function* () {
               if (holdMergeTurn) {
-                if (prioritizeMergeTurn) {
-                  const waiting = yield* step.try(
-                    `count-waiting-tickets-${stepName}`,
-                    { returns: Schema.Number },
-                    countWaitingTickets(policy, pr.number, linkedNumbers),
-                  );
-                  const waitingTickets = waiting.outcome === "done" ? waiting.value : 0;
-                  for (let poll = 0; ; poll++) {
-                    const waitName = `wait-merge-turn-${stepName}-${poll}`;
-                    const claim = yield* step(
-                      `acquire-merge-turn-${stepName}-${poll}`,
-                      {
-                        returns: MergeQueueClaimResultSchema(),
-                        retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
-                      },
-                      tryAcquireMergeTurn(policy, {
-                        runId: run.id,
-                        prNumber: pr.number,
-                        waitingTickets,
-                        waitName,
-                      }),
-                    );
-                    if (claim.wakeTarget) {
-                      yield* step.try(
-                        `signal-merge-turn-${stepName}-${poll}`,
-                        { returns: Schema.Void },
-                        signalMergeTurnHolder(claim.wakeTarget),
-                      );
-                    }
-                    if (claim.acquired) break;
-                    yield* wait(waitName, {
-                      returns: Schema.Unknown,
-                      timeout: MERGE_TURN_WAIT_TIMEOUT,
-                    });
-                  }
-                }
-                const result = yield* within(
+                const mergeInTurn = within(
                   `merge:${policy.id}`,
                   { limit: 1 },
                   Effect.gen(function* () {
@@ -3413,24 +3364,13 @@ export function registerPrLifecycleWorkflow(
                       : once;
                   }),
                 );
-                if (prioritizeMergeTurn) {
-                  const wakeTarget = yield* step(
-                    `release-merge-turn-${stepName}`,
-                    {
-                      returns: Schema.NullOr(MergeQueueWakeTargetSchema()),
-                      retry: { times: 2, schedule: Schedule.exponential("2 seconds") },
-                    },
-                    releaseMergeTurnInStore(policy, run.id),
-                  );
-                  if (wakeTarget) {
-                    yield* step.try(
-                      `signal-merge-turn-release-${stepName}`,
-                      { returns: Schema.Void },
-                      signalMergeTurnHolder(wakeTarget),
-                    );
-                  }
-                }
-                return result;
+                return yield* prioritizeMergeTurn
+                  ? withPriorityMergeTurn(
+                      policy,
+                      { runId: run.id, prNumber: pr.number, linkedNumbers, stepName },
+                      mergeInTurn,
+                    )
+                  : mergeInTurn;
               }
               return yield* attemptMergeOnce(stepName, updateGranted);
             });
