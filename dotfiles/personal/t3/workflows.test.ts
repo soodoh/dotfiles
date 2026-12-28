@@ -5818,8 +5818,9 @@ describe("t3 workflows routing & usage caps", () => {
         assert.equal(recordedCalls[0]?.options.project, undefined);
       }
 
-      // 4. Coding stages (`longChecks: true`) extend quiet grace up to 15 minutes on both Claude and Antigravity
-      //    (fresh and continued), still clamped to `timeout / 4` (e.g. 675 seconds for 45-minute runs).
+      // 4. Coding stages (`longChecks: true`) extend quiet grace up to 30 minutes on both Claude and Antigravity
+      //    (fresh and continued), enough for a 22-minute full check after a 5-minute slot wait. It stays
+      //    clamped to `timeout / 4` (e.g. 675 seconds for 45-minute runs).
       nextRoute = {
         primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
         fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
@@ -5834,17 +5835,19 @@ describe("t3 workflows routing & usage caps", () => {
           project: "/repo/stead",
           brief: "implement",
           returns: stringCodec,
-          timeout: "60 minutes",
+          timeout: "120 minutes",
           longChecks: true,
         }),
       );
       assert.equal(longCheckFallbackRes.outcome, "done");
       assert.equal(recordedCalls.length, 2);
-      assert.equal(recordedCalls[0]?.options.quiet, "15 minutes");
-      assert.equal(recordedCalls[1]?.options.quiet, "15 minutes");
+      assert.equal(recordedCalls[0]?.options.quiet, "30 minutes");
+      assert.equal(recordedCalls[1]?.options.quiet, "30 minutes");
 
       for (const [timeout, expectedQuiet] of [
-        ["80 minutes", "15 minutes"],
+        ["150 minutes", "30 minutes"],
+        ["120 minutes", "30 minutes"],
+        ["80 minutes", "20 minutes"],
         ["60 minutes", "15 minutes"],
         ["45 minutes", "675 seconds"],
         ["20 minutes", "5 minutes"],
@@ -5878,12 +5881,12 @@ describe("t3 workflows routing & usage caps", () => {
             threadProvider,
             brief: "resume",
             returns: stringCodec,
-            timeout: "60 minutes",
+            timeout: "120 minutes",
             longChecks: true,
           }),
         );
         assert.equal(resumed.outcome, "done");
-        assert.equal(recordedCalls[0]?.options.quiet, "15 minutes");
+        assert.equal(recordedCalls[0]?.options.quiet, "30 minutes");
         assert.equal(recordedCalls[0]?.options.model, undefined);
         assert.equal(recordedCalls[0]?.options.project, undefined);
       }
@@ -8074,8 +8077,8 @@ assert.equal(mergeCalls[0][mergeCalls[0].indexOf("--match-head-commit") + 1], re
 assert.notEqual(reviewedHead, ${JSON.stringify(driftedPrSha)});
 assert.equal(countWorktrees(), 1);
 assert.equal(launches.find((l) => l.name === "fix-ci-1")?.workspace?.type, "existing_worktree");
-assert.equal(launches.find((l) => l.name === "fix-ci-1")?.timeout, "60 minutes");
-assert.equal(launches.find((l) => l.name === "fix-ci-1")?.quiet, "15 minutes");
+assert.equal(launches.find((l) => l.name === "fix-ci-1")?.timeout, "120 minutes");
+assert.equal(launches.find((l) => l.name === "fix-ci-1")?.quiet, "30 minutes");
 const review2Launch = launches.find((l) => l.name === "review-2");
 const review2Workspace = review2Launch?.workspace;
 assert.equal(review2Workspace?.type, "existing_worktree");
@@ -8086,8 +8089,8 @@ assert.equal(
 );
 assert.equal(launches.find((l) => l.name === "fix-review-2")?.workspace, undefined);
 assert.deepEqual(launches.find((l) => l.name === "fix-review-2")?.thread, { threadId: "thread-fix-ci-1" });
-assert.equal(launches.find((l) => l.name === "fix-review-2")?.timeout, "60 minutes");
-assert.equal(launches.find((l) => l.name === "fix-review-2")?.quiet, "15 minutes");
+assert.equal(launches.find((l) => l.name === "fix-review-2")?.timeout, "120 minutes");
+assert.equal(launches.find((l) => l.name === "fix-review-2")?.quiet, "30 minutes");
 
 // 3. implement permanent provisioning failure (broken bun.lock on origin/main) escalates to ready-for-human via step.try instead of pausing!
 execFileSync("git", ["-C", ${JSON.stringify(seedDir)}, "checkout", "main"]);
@@ -21159,7 +21162,7 @@ describe("t3 workflows issue-path retries and routing", () => {
             return { outcome: "done", thread, value: { prTitle: scenario.retitle! } };
           }
           implementInstanceByIssue.set(current, (opts.model as { instanceId: string }).instanceId);
-          assert.equal(opts.quiet, "15 minutes");
+          assert.equal(opts.quiet, "30 minutes");
           const { worktreePath, branch } = opts.workspace as { worktreePath: string; branch: string };
           const git = (...args: string[]) =>
             execFileSync("git", ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8" }).trim();
@@ -21436,7 +21439,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         {
           onAgentTry: (name, opts) => {
             if (name === "implement-agent") {
-              assert.equal(opts.quiet, "15 minutes");
+              assert.equal(opts.quiet, "30 minutes");
               const ws = opts.workspace as { worktreePath: string; branch: string };
               worktreePath = ws.worktreePath;
               branch = ws.branch;
@@ -21455,7 +21458,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
               };
             }
             assert.equal(name, "implement-resume");
-            assert.equal(opts.quiet, "15 minutes");
+            assert.equal(opts.quiet, "30 minutes");
             const headSha = commitIn(worktreePath, "feature.txt", "feat(core): add feature");
             return {
               outcome: "done",
@@ -21763,6 +21766,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
 
     it("gives strong-tier tickets more time, on the first attempt and the fallback", async () => {
       const timeouts = new Map<string, unknown>();
+      const quiets: unknown[] = [];
       await withFakeWorkflowHarness(
         ghState([
           makeTicket(320, "Large.", ["ready-for-agent", "tier:strong"]),
@@ -21771,6 +21775,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         {
           onAgentTry: (name, opts) => {
             timeouts.set(`${/#(\d+)/.exec(String(opts.title))?.[1]} ${name}`, opts.timeout);
+            quiets.push(opts.quiet);
             return { outcome: "failed", reason: "stop after recording the timeout" };
           },
         },
@@ -21781,6 +21786,8 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
           const minutes = (key: string) => Number.parseInt(String(timeouts.get(key)), 10);
           assert.ok(minutes("320 implement-agent") > minutes("321 implement-agent"));
           assert.equal(timeouts.get("320 implement-agent-fallback"), timeouts.get("320 implement-agent"));
+          // Both tiers' timeouts leave the full grace unclamped, on the first attempt and the fallback.
+          assert.deepEqual(quiets, Array(4).fill("30 minutes"));
         },
       );
     });
