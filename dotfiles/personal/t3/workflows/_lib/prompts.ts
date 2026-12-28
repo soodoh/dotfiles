@@ -1274,8 +1274,10 @@ function buildReviewSpecStep(
   specFile: string | undefined,
   has: { readonly ciChecks: boolean; readonly ownerDecisions: boolean },
 ): string {
+  // Named apart from `spec.md` when the spec is elsewhere, so no sub-agent takes these for it.
+  const extrasFile = specFile ? "REVIEW_DIR/spec-extras.md" : "REVIEW_DIR/spec.md";
   const also = (section: string, why: string) =>
-    ` Also write the \`### ${section}\` section to \`REVIEW_DIR/spec.md\`, ${why}.`;
+    ` Also write the \`### ${section}\` section to \`${extrasFile}\`, ${why}.`;
   const extras = [
     has.ciChecks ? also("CI Checks", "so the sub-agents see which checks already passed") : "",
     has.ownerDecisions ? also("Owner Decisions", "so the sub-agents honor settled operator decisions") : "",

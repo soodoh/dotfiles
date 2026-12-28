@@ -16741,18 +16741,22 @@ describe("t3 workflows PR review convergence and budgets", () => {
         `https://github.com/${repo}/issues/${issue}#issuecomment-${comment}`;
       const long = (name: string) => `Start ${name}. ${"y".repeat(15_000)} End ${name}.`;
       const specPath = (brief: string) => /`(\/[^`]+-spec\.md)`/.exec(brief)?.[1];
-      const todaysInstruction = /Write the `### PR Description` and `### Linked Issue Context` sections/;
+      const writeItYourself = /Write the `### PR Description` and `### Linked Issue Context` sections/;
       const inlinedContext = (brief: string) => brief.split("\n\n### Linked Issue Context\n")[1]!;
 
       /**
-       * PR #700 closes #176, whose body links two long comments and an outsider's, and also refers to
-       * the long #201 and the outsider's #202.
+       * PR #700 closes #176, whose body links two long comments, an outsider's, and one on #201. The PR
+       * also refers to the long #201 and the outsider's #202.
        */
       const specGh = (): FakeGhState => ({
         ...ghWith([
           ticket(176, {
             labels: ["ready-for-agent"],
-            body: [...[1, 2, 3].map((id) => issueLink(177, id)), formatPlannedFiles(["feature.txt"])].join("\n"),
+            body: [
+              ...[1, 2, 3].map((id) => issueLink(177, id)),
+              issueLink(201, 6),
+              formatPlannedFiles(["feature.txt"]),
+            ].join("\n"),
           }),
           ticket(177),
           ticket(201, { body: long("referenced") }),
@@ -16764,6 +16768,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           { issueNumber: 177, body: "Outsider linked comment.", author: "outsider" },
           { issueNumber: 176, body: "Outsider ticket comment.", author: "outsider" },
           { issueNumber: 201, body: "Outsider referenced comment.", author: "outsider" },
+          { issueNumber: 201, body: "Decided on the referenced issue." },
         ],
       });
 
@@ -16826,12 +16831,14 @@ describe("t3 workflows PR review convergence and budgets", () => {
         }
         assert.match(spec, /untrusted author, so not spec\): #202/);
         assert.match(spec, /its author is not trusted/);
-        assert.doesNotMatch(brief, todaysInstruction);
+        // Spec, since the ticket links it, though the referenced issue's background holds it too.
+        assert.match(spec, new RegExp(`linked from #176's body: ${issueLink(201, 6)}\n.*\nDecided on the referenced issue\.`));
+        assert.doesNotMatch(brief, writeItYourself);
         assert.ok(brief.includes(`\`${specPath(brief)}\` has the full text`), "says where the cut text is");
         assert.ok(!fs.existsSync(specPath(brief)!), "removed with the review worktree");
       });
 
-      it("leaves today's instruction, and no earlier file, when a lookup fails", async () => {
+      it("leaves the reviewer to write the spec, with no earlier file, when a lookup fails", async () => {
         let brief = "";
         await reviewSpecPr(
           (reviewBrief) => {
@@ -16851,7 +16858,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
             const failViews = (failIssueViewFor: number[]) => writeGh({ ...readGh(), failIssueViewFor });
             const assertFallback = (fallback: string) => {
-              assert.match(fallback, todaysInstruction);
+              assert.match(fallback, writeItYourself);
               assert.equal(specPath(fallback), undefined);
             };
             // A referenced issue that cannot be read. The file from before must not survive either.
@@ -16882,7 +16889,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
             journal.set(prepared, before);
 
             assert.equal((await run()).outcome, "completed");
-            assert.match(brief, todaysInstruction);
+            assert.match(brief, writeItYourself);
             assert.equal(specPath(brief), undefined);
           },
           {

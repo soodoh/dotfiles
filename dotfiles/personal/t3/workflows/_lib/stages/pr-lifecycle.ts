@@ -337,7 +337,7 @@ function collectLinkedIssues(
   policy: RepoPolicy,
   closingNumbers: ReadonlyArray<number>,
   pr: Pick<GhPrSummary, "number" | "body" | "author"> | undefined,
-  uncut = false,
+  { uncut = false }: { readonly uncut?: boolean } = {},
 ) {
   return Effect.gen(function* () {
     let lookupFailed = false;
@@ -413,7 +413,9 @@ function collectLinkedIssues(
     const linkedComments = yield* loadLinkedComments(
       policy,
       closed,
-      [...chunks, ...referencedChunks].join("\n\n"),
+      // Whole, a referenced issue can hold a comment the brief's cut copy drops. It is only background
+      // there, so the uncut text lists such a comment as linked too.
+      (uncut ? chunks : [...chunks, ...referencedChunks]).join("\n\n"),
       uncut ? Infinity : undefined,
     );
     if (hasFailedLinkedCommentLookup(linkedComments)) lookupFailed = true;
@@ -534,7 +536,7 @@ function writeReviewSpecForReview(
       policy,
       extractClosingIssueNumbers(policy, pr.body),
       pr,
-      true,
+      { uncut: true },
     );
     return yield* Effect.sync(() => {
       const file = reviewSpecFileFor(worktreePath);
