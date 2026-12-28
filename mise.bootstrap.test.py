@@ -814,6 +814,10 @@ class MiseConfigurationTests(unittest.TestCase):
                         timeout=30, check=False,
                     )
                     self.assertEqual(env_result.returncode, 0, env_result.stderr)
+                    self.assertEqual(
+                        json.loads(env_result.stdout).get("NEXTEST_USER_CONFIG_FILE"),
+                        str((ROOT / "dotfiles/linux/nextest/config.toml").resolve()),
+                    )
                     tools_result = subprocess.run(
                         [mise, "ls", "--current", "--json"],
                         cwd=cwd, env=environment, capture_output=True, text=True,
@@ -1681,6 +1685,25 @@ class MiseConfigurationTests(unittest.TestCase):
     def test_worker_dockerfile_sets_nextest_show_progress_counter(self) -> None:
         # TERM=dumb PTYs suppress cargo nextest output under the default auto progress bar.
         self.assertEqual(self._parse_worker_dockerfile_env().get("NEXTEST_SHOW_PROGRESS"), "counter")
+
+    def test_linux_nextest_user_config_disables_pager_and_uses_counter_progress(self) -> None:
+        config_rel = "dotfiles/linux/nextest/config.toml"
+        nextest = load_toml(config_rel)
+        self.assertEqual(nextest["ui"]["show-progress"], "counter")
+        self.assertEqual(nextest["ui"]["paginate"], "never")
+        self.assertEqual(self.linux["dotfiles"]["~/.config/nextest/config.toml"], config_rel)
+        self.assertEqual(
+            self.linux["env"]["NEXTEST_USER_CONFIG_FILE"],
+            f"{{{{ config_source | canonicalize | dirname }}}}/{config_rel}",
+        )
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                self.assertNotIn(
+                    "~/.config/nextest/config.toml",
+                    self.profile_dotfiles(profile, "macos"),
+                )
+                for config in self.profile_configs(profile, "macos"):
+                    self.assertNotIn("NEXTEST_USER_CONFIG_FILE", config.get("env", {}))
 
 
 if __name__ == "__main__":

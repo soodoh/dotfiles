@@ -1,0 +1,3 @@
+[ui]
+show-progress = "counter"
+paginate = "never"
