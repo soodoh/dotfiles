@@ -74,6 +74,7 @@ import {
 import {
   buildArchScanBrief,
   buildArchSpecBrief,
+  buildFileEstimateBrief,
   buildFixBrief,
   buildImplementBrief,
   buildReviewBrief,
@@ -4232,6 +4233,42 @@ describe("t3 workflow prompt skill references", () => {
     assert.match(uninstalled, /`export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/);
     assert.doesNotMatch(uninstalled, /MISE_BUN_VERSION=1\.6\.0/);
     assert.ok(uninstalled.endsWith("\n\nbase brief"));
+  });
+
+  // UI tickets listed the component but not its captures, so overlapping tickets ran at once (#801).
+  it("asks every planned-file writer for a UI change's visual tests, references and docs, only where the repo has visual testing", () => {
+    for (const policy of MANAGED_REPOS) {
+      const briefs = [
+        buildFileEstimateBrief(policy, issue.number, "Ticket text"),
+        buildToTicketsPlanBrief(policy, issue),
+        buildArchSpecBrief(policy, {
+          draftId: "A1",
+          title: "t",
+          files: ["a.ts"],
+          problem: "p",
+          proposedDeepening: "d",
+        }),
+      ];
+      if (!policy.visualTesting) {
+        for (const brief of briefs) {
+          assert.doesNotMatch(brief, /visual test|reference image|captures/i, policy.id);
+        }
+        continue;
+      }
+      const notes = new Set(briefs.map((brief) => /For a change to rendered UI[^\n]*?would need to update\./.exec(brief)?.[0]));
+      assert.equal(notes.size, 1, policy.id);
+      const [note] = notes;
+      for (const part of [
+        /also list the visual test files and reference images that render it/,
+        /the docs that describe those captures/,
+        /search the visual suites .*for each changed component and for the screens that show it/,
+        /only the reference images the change would alter/i,
+        /only the docs it would need to update/,
+        ...policy.visualTesting.referencePaths.map((referencePath) => new RegExp(`\`${referencePath}\``)),
+      ]) {
+        assert.match(note ?? "", part, policy.id);
+      }
+    }
   });
 
   function assertSkillReferences(policy: RepoPolicy) {
