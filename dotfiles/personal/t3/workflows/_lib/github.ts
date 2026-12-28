@@ -2428,12 +2428,29 @@ function checksInRun(
 }
 
 /** Whether at least one check named `gateCheck` is present and every one of them passed. */
-export function hasPassingGate(
+function hasPassingGate(
   checks: ReadonlyArray<ReviewCiCheck>,
   gateCheck: string,
 ): boolean {
   const gates = checks.filter((c) => c.name === gateCheck);
   return gates.length > 0 && gates.every((gate) => gate.bucket === "pass");
+}
+
+/** Whether any Actions workflow run in `checks` has a passing `gateCheck` (with no non-passing duplicate in that run). */
+export function hasPassingGateInRun(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  gateCheck: string,
+): boolean {
+  const runIds = new Set<string>();
+  for (const check of checks) {
+    if (check.name !== gateCheck) continue;
+    const runId = parseGitHubActionsJobLink(check.link)?.runId;
+    if (runId) runIds.add(runId);
+  }
+  for (const runId of runIds) {
+    if (hasPassingGate(checksInRun(checks, runId), gateCheck)) return true;
+  }
+  return false;
 }
 
 /** Whether `gateCheck` passed in `runId` and may waive `check` (never the gate check itself). */

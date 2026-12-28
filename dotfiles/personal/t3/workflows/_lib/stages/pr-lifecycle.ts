@@ -57,7 +57,7 @@ import {
   getPrMergeCommitSha,
   getPrState,
   hasJobWithoutRunner,
-  hasPassingGate,
+  hasPassingGateInRun,
   inspectPrDiff,
   isCleanBaseMerge,
   type HeadChecksAssessment,
@@ -603,8 +603,8 @@ function writeRecordedNewIssuesForReview(
  * CI fix can still rerun a head the workflow already reran. Version 19 files the new issues of a CI
  * fix that asks for a rerun or for the owner at once, since the flake they describe can block the merge
  * that would file them, and keeps the findings of a fix that needs the owner or asked for a rerun it
- * may not have. Version 20 settles checks after a wait timeout when the repo's configured
- * `gateCheck` passed and no merge blocker remains (so a stuck job with conclusion `success` that
+ * may not have. Version 20 settles checks (or reports an uncovered failure) after a wait timeout
+ * when a workflow run's configured `gateCheck` passed (so a stuck job with conclusion `success` that
  * T3's wait still treats as pending does not wait 90 minutes). Earlier versions stay registered
  * until their runs finish: T3 replays a run from the top, so a check read its journal never
  * recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
@@ -1565,18 +1565,25 @@ export function registerPrLifecycleWorkflow(
                   if (
                     settleOnPassingGate &&
                     policy.gateCheck &&
-                    hasPassingGate(unfinished, policy.gateCheck) &&
-                    findMergeBlocker(unfinished, overridden, policy.gateCheck) === null
+                    hasPassingGateInRun(unfinished, policy.gateCheck)
                   ) {
-                    return {
-                      standing: {
-                        state: "open",
-                        checks: failedCheckNames(unfinished).length > 0 ? "failing" : "passing",
-                        mergeability: "unknown",
-                        url: pr.url,
-                      } as const,
-                      assessment: "settled" as HeadChecksAssessment,
-                    };
+                    const blocker = findMergeBlocker(unfinished, overridden, policy.gateCheck);
+                    if (blocker === null || blocker.kind === "failing") {
+                      return {
+                        standing: {
+                          state: "open",
+                          checks:
+                            blocker?.kind === "failing" || failedCheckNames(unfinished).length > 0
+                              ? "failing"
+                              : "passing",
+                          mergeability: "unknown",
+                          url: pr.url,
+                        } as const,
+                        assessment: (blocker?.kind === "failing"
+                          ? "failing"
+                          : "settled") as HeadChecksAssessment,
+                      };
+                    }
                   }
                   if (!ranOut) {
                     // The time limit bounds these waits, not the poll limit.

@@ -14165,14 +14165,20 @@ describe("t3 workflows PR review convergence and budgets", () => {
         /** T3 reads the checks as failing while the job is unfinished. */
         readonly readsFailing?: boolean;
         readonly answer?: string;
+        /** Override the verdict returned by review agents (e.g. "human" to trigger merge approval). */
+        readonly reviewVerdict?: "pass" | "human";
+        /** Extra checks added once the review agent finishes (e.g. a sibling failure before merge approval). */
+        readonly checksAfterReview?: ReadonlyArray<ReturnType<typeof job>>;
+        readonly askChoices?: Readonly<Record<string, string>>;
         /** The job shows up only as GitHub refuses the merge, which it does until the job passes. */
         readonly startsAtMerge?: boolean;
       }) => {
         const asks: string[] = [];
         const waits: string[] = [];
+        const agents: string[] = [];
         const jobMinutes = scenario.jobMinutes ?? 1;
         const jobName = scenario.jobName ?? "Vendored Skills";
-        const extraChecks = scenario.extraChecks ?? [];
+        let extraChecks: ReadonlyArray<ReturnType<typeof job>> = scenario.extraChecks ?? [];
         const unfinished =
           scenario.unfinished === undefined
             ? { status: "in_progress", conclusion: "success" }
@@ -14229,6 +14235,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
           assert.ok(now < 1000, "unbounded wait");
         };
         const repoPolicy = getRepoPolicy("openbudget")! as { gateCheck?: string };
+        const previousGateCheck = repoPolicy.gateCheck;
         if (scenario.gateCheck !== undefined) repoPolicy.gateCheck = scenario.gateCheck;
         try {
           await withFakeWorkflowHarness(
@@ -14260,18 +14267,32 @@ describe("t3 workflows PR review convergence and budgets", () => {
                 spend(duration);
                 refresh(readGh, writeGh);
               },
-              onAgentTry: (name) => {
+              onAgentTry: (name, _opts, readGh, writeGh) => {
+                agents.push(name);
+                if (name.startsWith("fix-ci")) {
+                  return { outcome: "failed", reason: "routed to fix-ci" };
+                }
                 if (scenario.onUpdatedHead) repo.advanceMain("src/ledger.ts");
+                if (scenario.checksAfterReview) {
+                  extraChecks = [...extraChecks, ...scenario.checksAfterReview];
+                  refresh(readGh, writeGh);
+                }
                 return {
                   outcome: "done",
-                  value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+                  value: {
+                    verdict: scenario.reviewVerdict ?? "pass",
+                    summary: "Clean.",
+                    findings: [],
+                    runNotes: "",
+                  },
                   thread: { threadId: `t-${name}` },
                 };
               },
               onAsk: (name) => {
                 asks.push(name);
                 assert.ok(asks.length <= 2, "repeated asks");
-                return scenario.answer ? { _tag: "Some", value: { choice: scenario.answer } } : { _tag: "None" };
+                const choice = scenario.askChoices?.[name] ?? scenario.answer;
+                return choice ? { _tag: "Some", value: { choice } } : { _tag: "None" };
               },
             },
             async ({ readGh, writeGh, runWorkflow }) => {
@@ -14290,9 +14311,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
             },
           );
         } finally {
-          if (scenario.gateCheck !== undefined) delete repoPolicy.gateCheck;
+          if (scenario.gateCheck !== undefined) {
+            if (previousGateCheck === undefined) delete repoPolicy.gateCheck;
+            else repoPolicy.gateCheck = previousGateCheck;
+          }
         }
-        return { outcome, merged, asks, waits, rerunJobs, rerunAfterMinutes, checkRunLookups };
+        return { outcome, merged, asks, waits, agents, rerunJobs, rerunAfterMinutes, checkRunLookups };
       };
 
       for (const required of [false, true]) {
@@ -14414,6 +14438,18 @@ describe("t3 workflows PR review convergence and budgets", () => {
       describe("when the repo's gateCheck passed in the same workflow run", () => {
         const policy = { repo: "soodoh/openbudget", gateCheck: "CI gate" };
         const passedGate = job("CI gate", 91, "SUCCESS", "pass");
+        const otherRunGate = {
+          ...passedGate,
+          link: "https://github.com/soodoh/openbudget/actions/runs/99/job/91",
+        };
+        const skippedOtherRunGate = {
+          ...job("CI gate", 95, "SKIPPED", "skipping"),
+          link: "https://github.com/soodoh/openbudget/actions/runs/99/job/95",
+        };
+        const failingSibling = {
+          ...job("PR title", 92, "FAILURE", "fail"),
+          link: "https://github.com/soodoh/openbudget/actions/runs/99/job/92",
+        };
         const stuckCheck = job("Test scope", 88, "IN_PROGRESS", "pending");
         const stuckRun = (
           conclusion: string | null,
@@ -14425,30 +14461,44 @@ describe("t3 workflows PR review convergence and budgets", () => {
           completed_at: conclusion ? new Date(Date.now() - minutesAgo * 60_000).toISOString() : null,
           head_sha: "abc123",
         });
-
-        it("treats a stuck success job as passed and skips it in findStuckJobs", async () => {
+        const inspectGateChecks = async (
+          inputChecks: ReadonlyArray<ReturnType<typeof job>>,
+          checkRun: ReturnType<typeof stuckRun> | null,
+          gateCheck: string | undefined,
+        ) => {
+          let headChecks: ReadonlyArray<ReturnType<typeof job>> = [];
+          let stuckJobs: ReadonlyArray<{ readonly jobId: string; readonly headSha: string }> = [];
           await withFakeWorkflowHarness(
             {
               ...emptyGh({}),
-              prChecks: { "650": [stuckCheck, passedGate] },
-              checkRuns: { "88": stuckRun("success") },
+              prChecks: { "650": [...inputChecks] },
+              checkRuns: checkRun ? { "88": checkRun } : {},
             },
             {},
             async () => {
-              const checks = await runRealEffect(() => getHeadChecks(policy, 650));
-              assert.deepEqual(checks, [
-                { ...stuckCheck, state: "SUCCESS", bucket: "pass" },
-                passedGate,
-              ]);
-              assert.equal(findMergeBlocker(checks, [], policy.gateCheck), null);
-              assert.deepEqual(
-                await runRealEffect(() =>
-                  findStuckJobs(policy.repo, [stuckCheck, passedGate], policy.gateCheck),
-                ),
-                [],
+              headChecks = await runRealEffect(() =>
+                getHeadChecks({ repo: policy.repo, gateCheck }, 650),
+              );
+              stuckJobs = await runRealEffect(() =>
+                findStuckJobs(policy.repo, inputChecks, gateCheck),
               );
             },
           );
+          return { headChecks, stuckJobs };
+        };
+
+        it("treats a stuck success job as passed and skips it in findStuckJobs", async () => {
+          const { headChecks, stuckJobs } = await inspectGateChecks(
+            [stuckCheck, passedGate],
+            stuckRun("success"),
+            policy.gateCheck,
+          );
+          assert.deepEqual(headChecks, [
+            { ...stuckCheck, state: "SUCCESS", bucket: "pass" },
+            passedGate,
+          ]);
+          assert.equal(findMergeBlocker(headChecks, [], policy.gateCheck), null);
+          assert.deepEqual(stuckJobs, []);
         });
 
         it("keeps a stuck job pending when the gate is unconfigured, absent, non-passing, or in another run", async () => {
@@ -14470,17 +14520,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
               gateCheck: "CI gate",
               checks: [stuckCheck, job("CI gate", 91, "SKIPPED", "skipping")],
             },
-            {
-              label: "other run",
-              gateCheck: "CI gate",
-              checks: [
-                stuckCheck,
-                {
-                  ...passedGate,
-                  link: "https://github.com/soodoh/openbudget/actions/runs/99/job/91",
-                },
-              ],
-            },
+            { label: "other run", gateCheck: "CI gate", checks: [stuckCheck, otherRunGate] },
             {
               label: "duplicate failing gate in same run",
               gateCheck: "CI gate",
@@ -14489,81 +14529,48 @@ describe("t3 workflows PR review convergence and budgets", () => {
           ] as const;
 
           for (const scenario of cases) {
-            await withFakeWorkflowHarness(
-              {
-                ...emptyGh({}),
-                prChecks: { "650": [...scenario.checks] },
-                checkRuns: { "88": stuckRun("success") },
-              },
-              {},
-              async () => {
-                const checks = await runRealEffect(() =>
-                  getHeadChecks({ repo: policy.repo, gateCheck: scenario.gateCheck }, 650),
-                );
-                assert.deepEqual(checks, scenario.checks, scenario.label);
-                assert.notEqual(
-                  findMergeBlocker(checks, [], scenario.gateCheck),
-                  null,
-                  scenario.label,
-                );
-                assert.deepEqual(
-                  await runRealEffect(() =>
-                    findStuckJobs(policy.repo, scenario.checks, scenario.gateCheck),
-                  ),
-                  [{ jobId: "88", headSha: "abc123" }],
-                  scenario.label,
-                );
-              },
+            const { headChecks, stuckJobs } = await inspectGateChecks(
+              scenario.checks,
+              stuckRun("success"),
+              scenario.gateCheck,
             );
+            assert.deepEqual(headChecks, scenario.checks, scenario.label);
+            assert.notEqual(
+              findMergeBlocker(headChecks, [], scenario.gateCheck),
+              null,
+              scenario.label,
+            );
+            assert.deepEqual(stuckJobs, [{ jobId: "88", headSha: "abc123" }], scenario.label);
           }
         });
 
         it("keeps a stuck job pending for any conclusion other than success or when lookup fails", async () => {
           for (const conclusion of ["failure", "cancelled", "timed_out", "neutral", "skipped", null] as const) {
-            await withFakeWorkflowHarness(
-              {
-                ...emptyGh({}),
-                prChecks: { "650": [stuckCheck, passedGate] },
-                checkRuns: { "88": stuckRun(conclusion) },
-              },
-              {},
-              async () => {
-                const checks = await runRealEffect(() => getHeadChecks(policy, 650));
-                assert.deepEqual(checks, [stuckCheck, passedGate], String(conclusion));
-                assert.deepEqual(
-                  findMergeBlocker(checks, [], policy.gateCheck),
-                  { kind: "pending", names: ["Test scope"] },
-                  String(conclusion),
-                );
-                assert.deepEqual(
-                  await runRealEffect(() =>
-                    findStuckJobs(policy.repo, [stuckCheck, passedGate], policy.gateCheck),
-                  ),
-                  conclusion === null ? [] : [{ jobId: "88", headSha: "abc123" }],
-                  String(conclusion),
-                );
-              },
+            const { headChecks, stuckJobs } = await inspectGateChecks(
+              [stuckCheck, passedGate],
+              stuckRun(conclusion),
+              policy.gateCheck,
+            );
+            assert.deepEqual(headChecks, [stuckCheck, passedGate], String(conclusion));
+            assert.deepEqual(
+              findMergeBlocker(headChecks, [], policy.gateCheck),
+              { kind: "pending", names: ["Test scope"] },
+              String(conclusion),
+            );
+            assert.deepEqual(
+              stuckJobs,
+              conclusion === null ? [] : [{ jobId: "88", headSha: "abc123" }],
+              String(conclusion),
             );
           }
 
-          await withFakeWorkflowHarness(
-            {
-              ...emptyGh({}),
-              prChecks: { "650": [stuckCheck, passedGate] },
-              checkRuns: {},
-            },
-            {},
-            async () => {
-              const checks = await runRealEffect(() => getHeadChecks(policy, 650));
-              assert.deepEqual(checks, [stuckCheck, passedGate]);
-              assert.deepEqual(
-                await runRealEffect(() =>
-                  findStuckJobs(policy.repo, [stuckCheck, passedGate], policy.gateCheck),
-                ),
-                [],
-              );
-            },
+          const failedLookup = await inspectGateChecks(
+            [stuckCheck, passedGate],
+            null,
+            policy.gateCheck,
           );
+          assert.deepEqual(failedLookup.headChecks, [stuckCheck, passedGate]);
+          assert.deepEqual(failedLookup.stuckJobs, []);
         });
 
         it("waits past the stuck limit, ignores completed runs, and never rewrites the gate check itself", async () => {
@@ -14590,25 +14597,13 @@ describe("t3 workflows PR review convergence and budgets", () => {
           ] as const;
 
           for (const scenario of cases) {
-            await withFakeWorkflowHarness(
-              {
-                ...emptyGh({}),
-                prChecks: { "650": [...scenario.checks] },
-                checkRuns: { "88": scenario.run },
-              },
-              {},
-              async () => {
-                const checks = await runRealEffect(() => getHeadChecks(policy, 650));
-                assert.deepEqual(checks, scenario.checks, scenario.label);
-                assert.deepEqual(
-                  await runRealEffect(() =>
-                    findStuckJobs(policy.repo, scenario.checks, policy.gateCheck),
-                  ),
-                  scenario.expectedStuck,
-                  scenario.label,
-                );
-              },
+            const { headChecks, stuckJobs } = await inspectGateChecks(
+              scenario.checks,
+              scenario.run,
+              policy.gateCheck,
             );
+            assert.deepEqual(headChecks, scenario.checks, scenario.label);
+            assert.deepEqual(stuckJobs, scenario.expectedStuck, scenario.label);
           }
         });
 
@@ -14627,11 +14622,56 @@ describe("t3 workflows PR review convergence and budgets", () => {
           });
         }
 
+        it("routes an uncovered failing sibling check immediately when wait times out on a waived stuck job", async () => {
+          const run = await drive({
+            gateCheck: "CI gate",
+            jobName: "Test scope",
+            extraChecks: [passedGate, failingSibling],
+            initialAgeMinutes: 10,
+            required: true,
+          });
+          assert.ok(run.agents.some((name) => name.startsWith("fix-ci")));
+          assert.equal(run.waits.length, 1);
+          assert.deepEqual(run.rerunJobs, []);
+          assert.ok(
+            !run.asks.some((name) => name.startsWith("escalate-checks-")),
+            `unexpected check-timeout ask: ${JSON.stringify(run.asks)}`,
+          );
+        });
+
+        it("settles on a wait timeout when another run on the same head has a skipped gate check", async () => {
+          const run = await drive({
+            gateCheck: "CI gate",
+            jobName: "Test scope",
+            extraChecks: [passedGate, skippedOtherRunGate],
+            initialAgeMinutes: 10,
+            required: true,
+          });
+          assert.equal(run.outcome, "completed");
+          assert.equal(run.merged, true);
+          assert.equal(run.waits.length, 2);
+          assert.deepEqual(run.asks, []);
+          assert.deepEqual(run.rerunJobs, []);
+        });
+
+        it("settles on a wait timeout when an overridden failing sibling check accompanies a waived stuck job", async () => {
+          const run = await drive({
+            gateCheck: "CI gate",
+            jobName: "Test scope",
+            extraChecks: [passedGate],
+            initialAgeMinutes: 10,
+            required: true,
+            reviewVerdict: "human",
+            checksAfterReview: [failingSibling],
+            askChoices: { "approve-merge-1": "merge_failed_checks" },
+          });
+          assert.equal(run.outcome, "completed");
+          assert.equal(run.merged, true);
+          assert.deepEqual(run.asks, ["approve-merge-1"]);
+          assert.deepEqual(run.rerunJobs, []);
+        });
+
         it("still re-runs a stuck job when the passing gate belongs to another run or the conclusion is not success", async () => {
-          const otherRunGate = {
-            ...passedGate,
-            link: "https://github.com/soodoh/openbudget/actions/runs/99/job/91",
-          };
           const otherRun = await drive({
             gateCheck: "CI gate",
             jobName: "Test scope",
@@ -14668,6 +14708,9 @@ describe("t3 workflows PR review convergence and budgets", () => {
             `expected v19 replay to keep waiting after journaled read, waits=${JSON.stringify(waitReplay.waits)}`,
           );
 
+          const liveJournal = new Map<string, unknown>([
+            ["step:read-settle-checks-1-0", [pass("Lint"), stuckCheck, passedGate]],
+          ]);
           const liveRerun = await drive({
             gateCheck: "CI gate",
             jobName: "Test scope",
@@ -14675,14 +14718,11 @@ describe("t3 workflows PR review convergence and budgets", () => {
             version: 19,
             required: false,
             initialAgeMinutes: 10,
-            journal: new Map<string, unknown>([
-              ["step:read-settle-checks-1-0", [pass("Lint"), stuckCheck, passedGate]],
-            ]),
+            journal: liveJournal,
           });
-          assert.ok(
-            liveRerun.checkRunLookups > 0,
-            "expected live rerun-stuck step to inspect the stuck check run on poll 0",
-          );
+          assert.equal(liveJournal.get("step:rerun-stuck-1-0"), false);
+          assert.equal(liveRerun.outcome, "completed");
+          assert.equal(liveRerun.merged, true);
           assert.deepEqual(liveRerun.rerunJobs, []);
         });
       });
