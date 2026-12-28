@@ -814,10 +814,6 @@ class MiseConfigurationTests(unittest.TestCase):
                         timeout=30, check=False,
                     )
                     self.assertEqual(env_result.returncode, 0, env_result.stderr)
-                    self.assertEqual(
-                        json.loads(env_result.stdout).get("NEXTEST_USER_CONFIG_FILE"),
-                        str((ROOT / "dotfiles/linux/nextest/config.toml").resolve()),
-                    )
                     tools_result = subprocess.run(
                         [mise, "ls", "--current", "--json"],
                         cwd=cwd, env=environment, capture_output=True, text=True,
@@ -1692,9 +1688,8 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertEqual(nextest["ui"]["show-progress"], "counter")
         self.assertEqual(nextest["ui"]["paginate"], "never")
         self.assertEqual(self.linux["dotfiles"]["~/.config/nextest/config.toml"], config_rel)
-        self.assertEqual(
-            self.linux["env"]["NEXTEST_USER_CONFIG_FILE"],
-            f"{{{{ config_source | canonicalize | dirname }}}}/{config_rel}",
+        self.assertTrue(
+            self.linux["env"]["NEXTEST_USER_CONFIG_FILE"].endswith(f"/{config_rel}")
         )
         for profile in PROFILES:
             with self.subTest(profile=profile):
@@ -1704,6 +1699,23 @@ class MiseConfigurationTests(unittest.TestCase):
                 )
                 for config in self.profile_configs(profile, "macos"):
                     self.assertNotIn("NEXTEST_USER_CONFIG_FILE", config.get("env", {}))
+        if HOST_OS == "linux":
+            mise = shutil.which("mise")
+            self.assertIsNotNone(mise)
+            expected_path = str((ROOT / config_rel).resolve())
+            with self.workstation_home("personal") as (home, environment):
+                for cwd in (home, ROOT):
+                    with self.subTest(cwd=cwd):
+                        result = subprocess.run(
+                            [mise, "env", "--json"],
+                            cwd=cwd, env=environment, capture_output=True, text=True,
+                            timeout=30, check=False,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(
+                            json.loads(result.stdout).get("NEXTEST_USER_CONFIG_FILE"),
+                            expected_path,
+                        )
 
 
 if __name__ == "__main__":
