@@ -2396,10 +2396,81 @@ export interface ReviewCiCheck {
   readonly link?: string;
 }
 
+/** How long past its completion time a job may stay unfinished before it counts as stuck. */
+const STUCK_JOB_LIMIT_MS = 5 * 60_000;
+
+interface CheckRunState {
+  readonly status?: string;
+  readonly conclusion?: string | null;
+  readonly completed_at?: string | null;
+  readonly head_sha?: string;
+}
+
+function tryGetCheckRun(repo: string, jobId: string): T3WorkflowTypes.Effect<CheckRunState | null> {
+  // An Actions job and its check run share one id.
+  return tryGhJson(["api", `repos/${repo}/check-runs/${jobId}`], (raw: CheckRunState) => raw);
+}
+
+function isStuckCheckRun(run: CheckRunState | null): run is CheckRunState & {
+  readonly head_sha: string;
+  readonly conclusion: string;
+} {
+  if (!run?.head_sha || run.status === "completed" || !run.conclusion) return false;
+  // A missing completion time parses as NaN, which is never past the limit.
+  return Date.now() - Date.parse(run.completed_at ?? "") >= STUCK_JOB_LIMIT_MS;
+}
+
+function checksInRun(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  runId: string,
+): ReadonlyArray<ReviewCiCheck> {
+  return checks.filter((c) => parseGitHubActionsJobLink(c.link)?.runId === runId);
+}
+
+/** Whether at least one check named `gateCheck` is present and every one of them passed. */
+function hasPassingGate(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  gateCheck: string,
+): boolean {
+  const gates = checks.filter((c) => c.name === gateCheck);
+  return gates.length > 0 && gates.every((gate) => gate.bucket === "pass");
+}
+
+/** Whether any Actions workflow run in `checks` has a passing `gateCheck` (with no non-passing duplicate in that run). */
+export function hasPassingGateInRun(
+  checks: ReadonlyArray<ReviewCiCheck>,
+  gateCheck: string,
+): boolean {
+  const runIds = new Set<string>();
+  for (const check of checks) {
+    if (check.name !== gateCheck) continue;
+    const runId = parseGitHubActionsJobLink(check.link)?.runId;
+    if (runId) runIds.add(runId);
+  }
+  for (const runId of runIds) {
+    if (hasPassingGate(checksInRun(checks, runId), gateCheck)) return true;
+  }
+  return false;
+}
+
+/** Whether `gateCheck` passed in `runId` and may waive `check` (never the gate check itself). */
+function isWaivedByPassingGateInRun(
+  gateCheck: string | undefined,
+  checks: ReadonlyArray<ReviewCiCheck>,
+  check: ReviewCiCheck,
+  runId: string,
+): boolean {
+  if (!gateCheck || check.name === gateCheck) return false;
+  return hasPassingGate(checksInRun(checks, runId), gateCheck);
+}
+
 /**
- * Applies the repo's `gateCheck` to jobs that never got a runner: skipped once the gate of their
- * workflow run passed, and pending while that run may still register or finish it. They stay failed
- * when the gate ended any other way, or their run completed without one.
+ * Applies the repo's `gateCheck`:
+ * - jobs that never got a runner are skipped once the gate of their workflow run passed, and
+ *   pending while that run may still register or finish it (staying failed when the gate ended any
+ *   other way, or their run completed without one);
+ * - stuck pending jobs with conclusion `success` are treated as passed once the gate of their
+ *   workflow run passed (never rewriting the gate check itself).
  */
 function applyGateCheck(
   policy: Pick<RepoPolicy, "repo" | "gateCheck">,
@@ -2411,11 +2482,23 @@ function applyGateCheck(
     const result: ReviewCiCheck[] = [];
     for (const check of checks) {
       const job = parseGitHubActionsJobLink(check.link);
-      if (!job || !isFailedCheck(check)) {
+      const pending = isPendingCheck(check);
+      if (!job || (!isFailedCheck(check) && !pending)) {
         result.push(check);
         continue;
       }
-      const inRun = checks.filter((c) => parseGitHubActionsJobLink(c.link)?.runId === job.runId);
+      if (pending) {
+        if (isWaivedByPassingGateInRun(policy.gateCheck, checks, check, job.runId)) {
+          const run = yield* tryGetCheckRun(policy.repo, job.jobId);
+          if (isStuckCheckRun(run) && run.conclusion === "success") {
+            result.push({ ...check, state: "SUCCESS", bucket: "pass" });
+            continue;
+          }
+        }
+        result.push(check);
+        continue;
+      }
+      const inRun = checksInRun(checks, job.runId);
       const gate = inRun.find((c) => c.name === policy.gateCheck);
       if (
         check === gate ||
@@ -2527,37 +2610,30 @@ export function hasJobWithoutRunner(
   });
 }
 
-/** How long past its completion time a job may stay unfinished before it counts as stuck. */
-const STUCK_JOB_LIMIT_MS = 5 * 60_000;
-
 /**
  * The Actions jobs behind `checks` that GitHub has left unfinished for about 5 minutes after they got a
- * conclusion and a completion time, each with the head it ran on. Best effort: a failed lookup finds none.
+ * conclusion and a completion time, each with the head it ran on. Excludes a stuck job with conclusion
+ * `success` when `gateCheck` passed in the same workflow run. Best effort: a failed lookup finds none.
  */
 export function findStuckJobs(
   repo: string,
   checks: ReadonlyArray<ReviewCiCheck>,
+  gateCheck?: string,
 ): T3WorkflowTypes.Effect<ReadonlyArray<{ readonly jobId: string; readonly headSha: string }>> {
   return Effect.gen(function* () {
     const stuck: Array<{ jobId: string; headSha: string }> = [];
     for (const check of checks) {
-      const jobId = extractGitHubActionsJobId(check.link);
-      if (!jobId || !isPendingCheck(check)) continue;
-      // An Actions job and its check run share one id.
-      const run = yield* tryGhJson(
-        ["api", `repos/${repo}/check-runs/${jobId}`],
-        (raw: {
-          readonly status?: string;
-          readonly conclusion?: string | null;
-          readonly completed_at?: string | null;
-          readonly head_sha?: string;
-        }) => raw,
-      );
-      if (!run?.head_sha || run.status === "completed" || !run.conclusion) continue;
-      // A missing completion time parses as NaN, which is never past the limit.
-      if (Date.now() - Date.parse(run.completed_at ?? "") >= STUCK_JOB_LIMIT_MS) {
-        stuck.push({ jobId, headSha: run.head_sha });
+      const job = parseGitHubActionsJobLink(check.link);
+      if (!job || !isPendingCheck(check)) continue;
+      const run = yield* tryGetCheckRun(repo, job.jobId);
+      if (!isStuckCheckRun(run)) continue;
+      if (
+        run.conclusion === "success" &&
+        isWaivedByPassingGateInRun(gateCheck, checks, check, job.runId)
+      ) {
+        continue;
       }
+      stuck.push({ jobId: job.jobId, headSha: run.head_sha });
     }
     return stuck;
   });
