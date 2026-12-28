@@ -4172,6 +4172,36 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Retro issues frequently follow up on open PRs whose artifacts are not on the default branch yet (#811).
+  it("tells triage agents how to verify retro artifacts added by an open PR only for retro issues", () => {
+    for (const policy of MANAGED_REPOS) {
+      const escapedRepo = policy.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const plainBrief = buildTriageBrief(policy, issue, true);
+      assert.doesNotMatch(plainBrief, /### Retro premise check/, policy.id);
+
+      const retroBrief = buildTriageBrief(policy, { ...issue, labels: ["retro"] }, true);
+      const start = retroBrief.indexOf("### Retro premise check");
+      const end = retroBrief.indexOf("\n\n### Issue #", start);
+      assert.ok(start >= 0 && end > start, `${policy.id}: missing retro premise check section`);
+      const section = retroBrief.slice(start, end);
+
+      for (const part of [
+        new RegExp(`this worktree is its default branch, or use \`gh api repos/${escapedRepo}/contents/<path>\``),
+        new RegExp(`open PR in \`${escapedRepo}\``),
+        new RegExp(`\`gh pr diff <pr> -R ${escapedRepo}\``),
+        new RegExp(`\`gh api repos/${escapedRepo}/contents/<path>\\?ref=<headSha>\``),
+        /open closing issue's number.*never the PR number.*`blocked_by` rejects.*`blockerIssueNumbers`/,
+        /assign the role normally/,
+        new RegExp(
+          `\`nextRole: "needs-info"\`[\\s\\S]*missing from both the default branch and any open PR in \`${escapedRepo}\`[\\s\\S]*closes no open issue`,
+        ),
+      ]) {
+        assert.match(section, part, policy.id);
+      }
+    }
+  });
+
   // Implementers read the path limit as "leave it alone" and skipped edits AGENTS.md asked for (#665).
   it("counts an edit that AGENTS.md requires as part of the ticket, also on an Elevated-Review Path", () => {
     for (const policy of MANAGED_REPOS) {

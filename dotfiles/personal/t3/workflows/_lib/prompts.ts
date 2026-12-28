@@ -190,7 +190,10 @@ function buildRetroPremiseCheck(policy: RepoPolicy, issue: GhIssueSummary): stri
   return `
 
 ### Retro premise check (required: this issue was filed by \`retro\`)
-Retro findings are inferred from run notes and can rest on a wrong premise. Before any role but \`needs-info\` or \`wontfix\`, list every file, config, and runtime artifact the finding depends on and verify each one exists in \`${policy.repo}\` (this worktree is its default branch, or use \`gh api repos/${policy.repo}/contents/<path>\`). If any is missing, for example a Docker Compose file or service config that lives outside this repo, return \`nextRole: "needs-info"\` and name each missing artifact in \`summary\`.`;
+Retro findings are inferred from run notes and can rest on a wrong premise. Before any role but \`needs-info\` or \`wontfix\`, list every file, config, and runtime artifact the finding depends on and verify each one exists in \`${policy.repo}\`:
+- For artifacts expected to exist today, check the default branch (this worktree is its default branch, or use \`gh api repos/${policy.repo}/contents/<path>\`).
+- If an artifact is absent from the default branch because an open PR in \`${policy.repo}\` adds it (such as an open PR the issue names), verify the artifact in that PR with \`gh pr diff <pr> -R ${policy.repo}\` or \`gh api repos/${policy.repo}/contents/<path>?ref=<headSha>\`. If verified and that PR closes an open issue, include that open closing issue's number—never the PR number, which \`blocked_by\` rejects—in \`blockerIssueNumbers\` and assign the role normally.
+- Return \`nextRole: "needs-info"\` and name each missing artifact (or open PR with no open closing issue) in \`summary\` if any artifact is missing from both the default branch and any open PR in \`${policy.repo}\` (for example a Docker Compose file or service config that lives outside this repo), or if the open PR closes no open issue that can block this ticket until the PR merges.`;
 }
 
 const SMALL_TIER_CRITERIA =
