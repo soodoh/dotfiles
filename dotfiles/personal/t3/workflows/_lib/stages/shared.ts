@@ -338,7 +338,7 @@ export const WORKFLOW_RESUME_AFTER: ReadonlyArray<string> = [
 const MAX_RATE_LIMIT_AGENT_RETRIES = 2;
 const DEFAULT_AGENT_TIMEOUT = "45 minutes";
 const DEFAULT_ANTIGRAVITY_QUIET_MS = 5 * 60_000;
-const LONG_CHECK_QUIET_MS = 15 * 60_000;
+const LONG_CHECK_QUIET_MS = 30 * 60_000;
 
 function parseDurationMs(duration: string): number | null {
   const match =
@@ -377,8 +377,10 @@ function providerRouteIdOf(model: T3WorkflowTypes.AgentModel): ProviderRouteId |
  * runs omit `quiet` (both fresh and continued threads tagged `claudeAgent`) so genuinely idle
  * turns receive immediate correction prompts. Coding stages that run long verification checks
  * opt in with `longChecks: true` (for Claude's 10-minute foreground Bash limit as well as
- * Antigravity), extending the cap to 15 minutes on both providers. Clamp `quiet <= timeout / 4`
- * so both correction retries still fit comfortably inside cumulative step `timeout`.
+ * Antigravity), extending the cap to 30 minutes on both providers: a full check can take 22
+ * minutes after waiting 5 for a test slot. `quiet` is clamped to `timeout / 4`, so the three quiet
+ * periods around two correction prompts fit inside the cumulative step `timeout`. A coding stage
+ * therefore needs a timeout of at least 120 minutes to get the full grace.
  */
 export function resolveAgentQuiet(options: {
   readonly timeout?: string;
@@ -546,8 +548,9 @@ export interface RunAgentBaseInput<A> {
   readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
   readonly timeout?: string;
   /**
-   * Extends `quiet` grace up to 15 minutes (still clamped to `timeout / 4`) and enables it on
-   * Claude as well as Antigravity so backgrounded verification checks finish without reminders.
+   * Extends `quiet` grace up to 30 minutes (still clamped to `timeout / 4`, so it takes a timeout
+   * of 120 minutes) and enables it on Claude as well as Antigravity so backgrounded verification
+   * checks finish without reminders.
    */
   readonly longChecks?: boolean;
   /**
