@@ -11561,6 +11561,7 @@ describe("t3 workflows detached PR head review worktrees", () => {
               sleep: () => Eff.succeed(undefined),
               start: () => Eff.succeed({ runId: "started-1" }),
               runs: () => Eff.succeed([]),
+              signal: () => Eff.succeed("buffered"),
               store: {
                 entry: (key: string) => ({
                   get: Eff.sync(() =>
@@ -11577,6 +11578,7 @@ describe("t3 workflows detached PR head review worktrees", () => {
                   }),
                 }),
                 entries: () => Eff.succeed([]),
+                transaction: (effect: T3WorkflowTypes.Effect<unknown>) => effect,
               },
               pullRequests: {
                 wait: () =>
@@ -11604,6 +11606,7 @@ describe("t3 workflows detached PR head review worktrees", () => {
               } catch (err) {
                 if (!(err instanceof StopSignal)) throw err;
               }
+              const mockT3 = g.T3;
               return {
                 observedWorkspace,
                 observedFileDuringReview,
@@ -11611,7 +11614,26 @@ describe("t3 workflows detached PR head review worktrees", () => {
                 observedAbbrevRefDuringReview,
                 observedBrief,
                 stoppedReason,
-                capturedOnEnd,
+                runCapturedOnEnd: async (
+                  payload: { readonly repo: string; readonly prNumber: number },
+                  end: T3WorkflowTypes.WorkflowEndInfo,
+                ) => {
+                  const prev = { T3: g.T3, Schema: g.Schema, Option: g.Option, Schedule: g.Schedule };
+                  try {
+                    return await runRealEffect(() => {
+                      g.T3 = mockT3;
+                      g.Schema = schemaStub;
+                      g.Option = {
+                        isNone: (opt: { readonly _tag: string }) => opt._tag === "None",
+                        isSome: (opt: { readonly _tag: string }) => opt._tag === "Some",
+                      };
+                      g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+                      return capturedOnEnd!(payload, end);
+                    });
+                  } finally {
+                    Object.assign(g, prev);
+                  }
+                },
               };
             });
           });
@@ -11660,11 +11682,9 @@ describe("t3 workflows detached PR head review worktrees", () => {
         }),
       );
       assert.equal(fs.existsSync(cancelledWt.worktreePath), true);
-      await runRealEffect(() =>
-        passRun.capturedOnEnd!(
-          { repo: "soodoh/openbudget", prNumber: 88 },
-          { id: "run-cancelled-mid-flight", outcome: "cancelled", reason: "superseded" },
-        ),
+      await passRun.runCapturedOnEnd(
+        { repo: "soodoh/openbudget", prNumber: 88 },
+        { id: "run-cancelled-mid-flight", outcome: "cancelled", reason: "superseded" },
       );
       assert.equal(fs.existsSync(cancelledWt.worktreePath), false);
     } finally {
