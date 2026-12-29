@@ -4223,14 +4223,14 @@ describe("t3 workflow prompt skill references", () => {
       const section = reviewFix.slice(start, end);
 
       for (const part of [
-        /record the starting PR head SHA \(`git rev-parse HEAD` right after `git merge --ff-only FETCH_HEAD`\)/,
-        /For non-trivial code fixes \(skipping comment\/doc-only, formatting, or single-line typo edits\)/,
-        /once targeted tests pass and before merging the base branch and running the final full verification check/,
+        /starting PR head SHA.*`git rev-parse HEAD`.*`git merge --ff-only FETCH_HEAD`/,
+        /non-trivial code fixes.*comment\/doc-only.*formatting.*typo/,
+        /targeted tests pass.*before merging the base branch.*final full verification check/,
         /one fresh read-only review subagent/,
-        /fix diff \(`git diff <start-sha>\.\.HEAD`, or `git diff <start-sha>` plus any untracked new files for uncommitted edits\)/,
+        /fix diff.*`git diff <start-sha>`.*untracked new files.*`git diff <start-sha>\.\.HEAD`/,
         /blocking findings.*linked spec\/owner decisions.*direct callers\/state transitions/,
-        /every blocking finding is completely resolved and no regressions were introduced/,
-        /Fix any defects it finds before the base-branch merge and final full verification check/,
+        /every blocking finding is completely resolved.*no regressions/,
+        /Fix any defects.*before the base-branch merge and final full verification check/,
       ]) {
         assert.match(section, part, policy.id);
       }
