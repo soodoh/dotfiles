@@ -1004,13 +1004,13 @@ function buildCiChecksSection(headSha: string, checks: ReadonlyArray<ReviewCiChe
   const lines = checks.map(
     (c) => `- ${c.name}: ${c.state}${c.bucket ? ` (${c.bucket})` : ""}${c.link ? ` (${c.link})` : ""}`,
   );
-  const intro = checks.some(isPendingCheck)
-    ? "Where CI stood on the reviewed head when this review started. Some checks still run: do not wait for them, and do not raise a finding that one is unfinished or might fail. The workflow waits for every check before it merges and sends a failed one to its own fix."
-    : "CI already ran these checks on the reviewed head.";
+  const guidance = checks.some(isPendingCheck)
+    ? "Where CI stood on the reviewed head when this review started. Some checks still run: do not wait for them, and do not raise a finding that one is unfinished or might fail. The workflow waits for every check before it merges and sends a failed one to its own fix. A passing check settles claims about whether its command succeeds, and a running check will settle its own command before merge: do not re-run or doubt a passing check or raise a finding that it would fail, and do not write scripts or manual bulk audits to replay mechanical rules that a passing or running check enforces (lint, typecheck, schema/catalog/asset validators, or test execution). Spend review effort on what CI does not verify: changed logic, spec and approval compliance, standards, test coverage, visual quality, and changes to validator or test code itself. Only a failed or missing check leaves whether its command succeeds open."
+    : "CI already ran these checks on the reviewed head. A passing check settles claims about whether its command succeeds: do not re-run it or doubt it, and do not raise a finding that it would fail. Only a failed or missing check leaves that open.";
   return `
 
 ### CI Checks (head ${headSha.slice(0, 12)})
-${intro} A passing check settles claims about whether its command succeeds: do not re-run it or doubt it, and do not raise a finding that it would fail. Only a failed or missing check leaves that open.
+${guidance}
 ${lines.join("\n")}`;
 }
 
@@ -1290,7 +1290,7 @@ function buildReviewSpecStep(
   const also = (section: string, why: string) =>
     ` Also write the \`### ${section}\` section to \`REVIEW_DIR/spec.md\`, ${why}.`;
   const extras = [
-    has.ciChecks ? also("CI Checks", "so the sub-agents see which checks already passed") : "",
+    has.ciChecks ? also("CI Checks", "so the sub-agents see which checks passed or are still running") : "",
     has.ownerDecisions ? also("Owner Decisions", "so the sub-agents honor settled operator decisions") : "",
   ].join("");
   if (!specFile) {
