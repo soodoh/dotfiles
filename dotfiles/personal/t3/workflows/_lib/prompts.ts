@@ -340,6 +340,15 @@ ${specSection}`;
   );
 }
 
+/** Worker shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
+const pngDimensionsCmd = (png: string, separator?: string) =>
+  `ffprobe -v error -show_entries stream=width,height -of csv=${separator ? `s=${separator}:` : ""}p=0 ${png}`;
+const PNG_RGBA_BBOX_FILTER =
+  "[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0";
+const pngBboxDiffCmd = (expected: string, actual: string) =>
+  `ffmpeg -hide_banner -nostdin -i ${expected} -i ${actual} -lavfi '${PNG_RGBA_BBOX_FILTER}' -f null - 2>&1`;
+const PNG_CROP_CMD = 'C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"';
+
 function buildVisualTestingGuidance(
   policy: RepoPolicy,
   stage: "implement" | "fix",
@@ -356,6 +365,7 @@ function buildVisualTestingGuidance(
 - ${triggerNote}
 ${compareList}
 - On any screenshot mismatch, inspect the diff evidence (\`*-expected.png\`, \`*-actual.png\`, \`*-diff.png\`, or Vitest attachments) to determine whether the delta is an intentional, reasonable consequence of this ticket or an unintentional regression.
+- Worker shells lack \`file\`, ImageMagick, and PIL; use \`ffprobe\` and \`ffmpeg\` for PNG inspection. Dimensions: \`${pngDimensionsCmd("<png>")}\`. Exact RGBA diff bbox (check dimensions match first; \`crop=w:h:x:y\` covers every changed pixel, alpha included, and no \`crop=\` on exit 0 means identical): \`${pngBboxDiffCmd("<expected.png>", "<actual.png>")}\`. Crop a changed region for full-size inspection: \`${PNG_CROP_CMD}\`.
 - If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${verificationCommand(policy.visualTesting.updateHint)}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
 - If **unintentional or defective** (layout break, clipping, overlap, wrong theme/contrast, or an unrelated screen changed): fix the code instead of updating the reference.
 - Never modify visual-harness configs, tolerances, masks, or base images to make a visual check pass unless the ticket explicitly asks for it.`;
@@ -1181,8 +1191,8 @@ ${lines.join("\n")}${scopeNote}`;
 const STALE_DESCRIPTION_NOTE =
   "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
-/** Review shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
-const pngReviewTools = (baseRef: string) => `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>\`
+/** Multi-file review PNG helpers; reuses the shared `ffprobe`/`ffmpeg` commands above. */
+const pngReviewTools = (baseRef: string) => `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`${pngDimensionsCmd("<png>")}\`
 - For many PNGs, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file first, because tiling mixed sizes drops images, and prints each tile's number (from 0, left to right, then top to bottom):
 \`\`\`sh
 T=$(mktemp -d); i=0
@@ -1197,12 +1207,12 @@ ls "$T"/sheet-*.png
 - To find what changed in each modified PNG, compare it with its base version. Do not judge this by eye or by dimensions:
 \`\`\`sh
 B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d)
-size() { ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$1"; }
+size() { ${pngDimensionsCmd('"$1"', "x")}; }
 git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png' | while IFS= read -r f; do
   git show "$B:$f" > "$T/base.png"
   a=$(size "$T/base.png"); b=$(size "$f")
   if [ "$a" != "$b" ]; then r="size $a -> $b"
-  elif out=$(ffmpeg -hide_banner -nostdin -i "$T/base.png" -i "$f" -lavfi '[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0' -f null - 2>&1); then
+  elif out=$(${pngBboxDiffCmd('"$T/base.png"', '"$f"')}); then
     r=$(printf '%s\\n' "$out" | grep -o 'crop=[0-9:]*') || r=identical
   else r='NOT COMPARED'
   fi
@@ -1212,7 +1222,7 @@ done
 - \`crop=w:h:x:y\` is the box around every changed pixel, alpha included, so two distant changes give one large box. Only \`identical\` means the pixels match: \`size …\` and \`NOT COMPARED\` images have not been compared.
 - To view a box at full size, or any part of a tall capture (\`iw:900:0:1800\` is 900px starting 1800px down; a window that runs past the bottom is silently moved up to fit), crop it and open the printed file. For the base version, crop the file written by \`git show "$(git merge-base origin/${baseRef} HEAD):<png>" > <base.png>\`:
 \`\`\`sh
-C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"
+${PNG_CROP_CMD}
 \`\`\``;
 
 const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|vue|svelte|astro)$/;
