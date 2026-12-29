@@ -2721,6 +2721,65 @@ process.exit(2);
     assert.doesNotMatch(empty, /### CI Checks/);
   });
 
+  it("tells reviewers not to replay rules enforced by pending CI checks while preserving settled guidance", () => {
+    const policy = getRepoPolicy("dotfiles")!;
+    const pr = {
+      number: 823,
+      title: "fix(agents): clarify pending CI checks in review brief",
+      body: "Closes #823",
+      url: "https://github.com/soodoh/dotfiles/pull/823",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh-agent[bot]",
+      isCrossRepository: false,
+      headRefName: "t3/823",
+      headRefOid: "0123456789abcdef0123456789abcdef01234567",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-28T00:00:00Z",
+      labels: [],
+    };
+    const ciChecksSection = (brief: string) => {
+      const start = brief.indexOf("### CI Checks (head 0123456789ab)");
+      return brief.slice(start, brief.indexOf("\n### PR Description\n", start));
+    };
+    const pendingBrief = buildReviewBrief(policy, pr, ["README.md"], "", false, pr.headRefOid, {
+      ciChecks: [
+        { name: "Lint", state: "SUCCESS", bucket: "pass" },
+        { name: "Unit Tests", state: "QUEUED", bucket: "pending" },
+      ],
+    });
+    const pendingSection = ciChecksSection(pendingBrief);
+    assert.match(pendingSection, /- Lint: SUCCESS \(pass\)/);
+    assert.match(pendingSection, /- Unit Tests: QUEUED \(pending\)/);
+    assert.doesNotMatch(pendingSection, /CI already ran these checks/);
+    assert.match(pendingSection, /passing check settles/);
+    assert.match(pendingSection, /running check will settle its own command before merge/);
+    assert.match(pendingSection, /do not write scripts or manual bulk audits/i);
+    assert.match(pendingSection, /validator or test code itself/i);
+    assert.match(pendingSection, /failed or missing check/i);
+    assert.match(
+      pendingBrief,
+      /`### CI Checks` section[^\n]*`REVIEW_DIR\/spec\.md`[^\n]*passed or are still running/,
+    );
+
+    const settledBrief = buildReviewBrief(policy, pr, ["README.md"], "", false, pr.headRefOid, {
+      ciChecks: [
+        { name: "Lint", state: "SUCCESS", bucket: "pass" },
+        { name: "Unit Tests", state: "SUCCESS", bucket: "pass" },
+      ],
+    });
+    const settledSection = ciChecksSection(settledBrief);
+    assert.match(settledSection, /CI already ran these checks/);
+    assert.match(settledSection, /passing check settles/);
+    assert.match(settledSection, /failed or missing check/i);
+    assert.doesNotMatch(settledSection, /Some checks still run|bulk audits/i);
+    assert.match(
+      settledBrief,
+      /`### CI Checks` section[^\n]*`REVIEW_DIR\/spec\.md`[^\n]*passed or are still running/,
+    );
+  });
+
   it("tells the reviewer the PR description may be stale only when a linked issue is the spec", () => {
     const policy = getDotfilesRepoPolicy();
     const pr = {
