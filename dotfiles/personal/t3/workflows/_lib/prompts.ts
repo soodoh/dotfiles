@@ -347,8 +347,7 @@ const PNG_RGBA_BBOX_FILTER =
   "[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0";
 const pngBboxDiffCmd = (expected: string, actual: string) =>
   `ffmpeg -hide_banner -nostdin -i ${expected} -i ${actual} -lavfi '${PNG_RGBA_BBOX_FILTER}' -f null - 2>&1`;
-const pngCropCmd = (png: string, crop: string) =>
-  `C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i ${png} -vf crop=${crop} "$C" && echo "$C"`;
+const PNG_CROP_CMD = 'C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"';
 
 function buildVisualTestingGuidance(
   policy: RepoPolicy,
@@ -366,7 +365,7 @@ function buildVisualTestingGuidance(
 - ${triggerNote}
 ${compareList}
 - On any screenshot mismatch, inspect the diff evidence (\`*-expected.png\`, \`*-actual.png\`, \`*-diff.png\`, or Vitest attachments) to determine whether the delta is an intentional, reasonable consequence of this ticket or an unintentional regression.
-- Worker shells lack \`file\`, ImageMagick, and PIL; use \`ffprobe\` and \`ffmpeg\` for PNG inspection. Dimensions: \`${pngDimensionsCmd("<png>")}\`. Exact RGBA diff bbox (check dimensions match first; \`crop=w:h:x:y\` covers every changed pixel, alpha included, and no \`crop=\` on exit 0 means identical): \`${pngBboxDiffCmd("<expected.png>", "<actual.png>")}\`. Crop a changed region for full-size inspection: \`${pngCropCmd("<png>", "<w:h:x:y>")}\`.
+- Worker shells lack \`file\`, ImageMagick, and PIL; use \`ffprobe\` and \`ffmpeg\` for PNG inspection. Dimensions: \`${pngDimensionsCmd("<png>")}\`. Exact RGBA diff bbox (check dimensions match first; \`crop=w:h:x:y\` covers every changed pixel, alpha included, and no \`crop=\` on exit 0 means identical): \`${pngBboxDiffCmd("<expected.png>", "<actual.png>")}\`. Crop a changed region for full-size inspection: \`${PNG_CROP_CMD}\`.
 - If **intentional and clean**: regenerate references **only** for the affected test file(s) using \`${verificationCommand(policy.visualTesting.updateHint)}\` (do not set \`CI=true\`), visually inspect the updated PNGs, rerun compare mode to verify green, commit the updated PNGs in this PR, and briefly note the expected visual change in your summary.
 - If **unintentional or defective** (layout break, clipping, overlap, wrong theme/contrast, or an unrelated screen changed): fix the code instead of updating the reference.
 - Never modify visual-harness configs, tolerances, masks, or base images to make a visual check pass unless the ticket explicitly asks for it.`;
@@ -1223,7 +1222,7 @@ done
 - \`crop=w:h:x:y\` is the box around every changed pixel, alpha included, so two distant changes give one large box. Only \`identical\` means the pixels match: \`size …\` and \`NOT COMPARED\` images have not been compared.
 - To view a box at full size, or any part of a tall capture (\`iw:900:0:1800\` is 900px starting 1800px down; a window that runs past the bottom is silently moved up to fit), crop it and open the printed file. For the base version, crop the file written by \`git show "$(git merge-base origin/${baseRef} HEAD):<png>" > <base.png>\`:
 \`\`\`sh
-${pngCropCmd("<png>", "<w:h:x:y>")}
+${PNG_CROP_CMD}
 \`\`\``;
 
 const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|vue|svelte|astro)$/;

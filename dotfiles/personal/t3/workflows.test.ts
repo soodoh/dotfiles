@@ -1939,6 +1939,10 @@ process.exit(2);
     });
   });
 
+  const PNG_DIMS_RE = /ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>/;
+  const PNG_DIFF_RE = /ffmpeg -hide_banner -nostdin -i <expected\.png> -i <actual\.png> -lavfi '[^']*bbox=min_val=0' -f null - 2>&1/;
+  const PNG_CROP_RE = /C=\$\(mktemp -d\)\/crop\.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "\$C" && echo "\$C"/;
+
   it("wires visual-baseline guidance into implement, fix, and review briefs across repos", () => {
     const openfit = getRepoPolicy("openfit")!;
     const openbudget = getRepoPolicy("openbudget")!;
@@ -1985,9 +1989,9 @@ process.exit(2);
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
       // Server-only work must not pay for the container run.
       assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
-      assert.match(brief, /ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>/);
-      assert.match(brief, /ffmpeg -hide_banner -nostdin -i <expected\.png> -i <actual\.png> -lavfi '[^']*bbox=min_val=0' -f null - 2>&1/);
-      assert.match(brief, /ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y>/);
+      assert.match(brief, PNG_DIMS_RE);
+      assert.match(brief, PNG_DIFF_RE);
+      assert.match(brief, PNG_CROP_RE);
       assert.doesNotMatch(brief, /tile=5x4|sheet-%d\.png|core\.quotePath=false diff/);
     }
     assert.doesNotMatch(buildFixBrief(openbudget, samplePr, "owner", "details"), /ffprobe|ffmpeg/);
@@ -2179,6 +2183,30 @@ process.exit(2);
   });
 
   const hasFfmpeg = spawnSync("sh", ["-c", "command -v ffmpeg && command -v ffprobe"]).status === 0;
+  const runInTempDir = (cwd: string, script: string) =>
+    execFileSync("bash", ["-c", script], {
+      cwd,
+      encoding: "utf8",
+      stdio: "pipe",
+      env: { ...process.env, TMPDIR: cwd }, // the commands' `mktemp -d` output goes with the temp dir
+    });
+  // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
+  const writeSyntheticRgbaPng = (
+    dir: string,
+    name: string,
+    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
+    height = 48,
+    level = 6,
+  ) => {
+    const pixels = Buffer.alloc(64 * height * 4, 100);
+    for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
+    execFileSync(
+      "ffmpeg",
+      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
+        "-compression_level", String(level), path.join(dir, name)],
+      { input: pixels },
+    );
+  };
 
   it("gives reviewers PNG commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
     const pr = {
@@ -2203,45 +2231,28 @@ process.exit(2);
     const crop = blocks.find((b) => b.includes("-vf crop="))!;
 
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "png-brief-"));
-    const run = (script: string) => execFileSync("bash", ["-c", script], {
-        cwd: repo,
-        encoding: "utf8",
-        stdio: "pipe",
-        env: { ...process.env, TMPDIR: repo }, // the commands' `mktemp -d` output goes with the repo
-      });
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
-    // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
-    const writePng = (name: string, edits: ReadonlyArray<[x: number, y: number, channel: number]> = [], height = 48, level = 6) => {
-      const pixels = Buffer.alloc(64 * height * 4, 100);
-      for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
-      execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
-          "-compression_level", String(level), path.join(repo, name)],
-        { input: pixels },
-      );
-    };
     try {
       const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
-      for (const name of names) writePng(name);
+      for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
       git("update-ref", "refs/remotes/origin/release", "HEAD");
-      writePng("red.png", [[7, 5, 0]]);
-      writePng("green.png", [[7, 5, 1]]);
-      writePng("blue.png", [[7, 5, 2]]);
-      writePng("alpha.png", [[7, 5, 3]]);
-      writePng("two spots.png", [[3, 1, 0], [60, 40, 2]]);
-      writePng("same.png", [], 48, 0); // new bytes, same pixels
-      writePng("taller.png", [], 50);
+      writeSyntheticRgbaPng(repo, "red.png", [[7, 5, 0]]);
+      writeSyntheticRgbaPng(repo, "green.png", [[7, 5, 1]]);
+      writeSyntheticRgbaPng(repo, "blue.png", [[7, 5, 2]]);
+      writeSyntheticRgbaPng(repo, "alpha.png", [[7, 5, 3]]);
+      writeSyntheticRgbaPng(repo, "two spots.png", [[3, 1, 0], [60, 40, 2]]);
+      writeSyntheticRgbaPng(repo, "same.png", [], 48, 0); // new bytes, same pixels
+      writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
       git("commit", "-qam", "head");
 
-      assert.deepEqual(run(compare).trim().split("\n").sort(), [
+      assert.deepEqual(runInTempDir(repo, compare).trim().split("\n").sort(), [
         "alpha.png crop=1:1:7:5",
         "blue.png crop=1:1:7:5",
         "broken.png size 64x48 -> 0x0",
@@ -2254,7 +2265,7 @@ process.exit(2);
       ]);
 
       // Odd offsets and sizes: the crop must be exactly the reported box.
-      const out = run(crop.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
+      const out = runInTempDir(repo, crop.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
       const size = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", out], {
         encoding: "utf8",
       });
@@ -2300,43 +2311,26 @@ process.exit(2);
       assert.ok(match, `expected command matching ${pattern}`);
       return match[0];
     };
-    const dimsCmd = extract(implBrief, /ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>/);
-    const diffCmd = extract(implBrief, /ffmpeg -hide_banner -nostdin -i <expected\.png> -i <actual\.png> -lavfi '[^']*bbox=min_val=0' -f null - 2>&1/);
-    const cropCmd = extract(implBrief, /C=\$\(mktemp -d\)\/crop\.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "\$C" && echo "\$C"/);
+    const dimsCmd = extract(implBrief, PNG_DIMS_RE);
+    const diffCmd = extract(implBrief, PNG_DIFF_RE);
+    const cropCmd = extract(implBrief, PNG_CROP_RE);
     assert.ok(fixBrief.includes(dimsCmd));
     assert.ok(fixBrief.includes(diffCmd));
     assert.ok(fixBrief.includes(cropCmd));
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "png-pair-"));
-    const run = (script: string) =>
-      execFileSync("bash", ["-c", script], {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: "pipe",
-        env: { ...process.env, TMPDIR: dir },
-      });
-    const writePng = (name: string, edits: ReadonlyArray<[x: number, y: number, channel: number]> = [], height = 48, level = 6) => {
-      const pixels = Buffer.alloc(64 * height * 4, 100);
-      for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
-      execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
-          "-compression_level", String(level), path.join(dir, name)],
-        { input: pixels },
-      );
-    };
     const diffPair = (expected: string, actual: string) =>
-      run(diffCmd.replace("<expected.png>", expected).replace("<actual.png>", actual)).match(/crop=[0-9:]*/)?.[0] ?? "identical";
+      runInTempDir(dir, diffCmd.replace("<expected.png>", expected).replace("<actual.png>", actual)).match(/crop=[0-9:]*/)?.[0] ?? "identical";
 
     try {
-      writePng("expected.png");
-      writePng("red.png", [[7, 5, 0]]);
-      writePng("green.png", [[7, 5, 1]]);
-      writePng("blue.png", [[7, 5, 2]]);
-      writePng("alpha.png", [[7, 5, 3]]);
-      writePng("two spots.png", [[3, 1, 0], [60, 40, 2]]);
-      writePng("same.png", [], 48, 0);
-      writePng("taller.png", [], 50);
+      writeSyntheticRgbaPng(dir, "expected.png");
+      writeSyntheticRgbaPng(dir, "red.png", [[7, 5, 0]]);
+      writeSyntheticRgbaPng(dir, "green.png", [[7, 5, 1]]);
+      writeSyntheticRgbaPng(dir, "blue.png", [[7, 5, 2]]);
+      writeSyntheticRgbaPng(dir, "alpha.png", [[7, 5, 3]]);
+      writeSyntheticRgbaPng(dir, "two spots.png", [[3, 1, 0], [60, 40, 2]]);
+      writeSyntheticRgbaPng(dir, "same.png", [], 48, 0);
+      writeSyntheticRgbaPng(dir, "taller.png", [], 50);
 
       assert.equal(diffPair("expected.png", "red.png"), "crop=1:1:7:5");
       assert.equal(diffPair("expected.png", "green.png"), "crop=1:1:7:5");
@@ -2347,9 +2341,9 @@ process.exit(2);
       // Mismatched dimensions must fail rather than silently report identical.
       assert.throws(() => diffPair("expected.png", "taller.png"));
 
-      assert.equal(run(dimsCmd.replace("<png>", "taller.png")).trim(), "64,50");
-      const cropped = run(cropCmd.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
-      assert.equal(run(dimsCmd.replace("<png>", cropped)).trim(), "58,40");
+      assert.equal(runInTempDir(dir, dimsCmd.replace("<png>", "taller.png")).trim(), "64,50");
+      const cropped = runInTempDir(dir, cropCmd.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
+      assert.equal(runInTempDir(dir, dimsCmd.replace("<png>", cropped)).trim(), "58,40");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
