@@ -1985,7 +1985,12 @@ process.exit(2);
       assert.match(brief, /bash apps\/web\/scripts\/visual-test\.sh \{components\|app\} --update <filter>`/);
       // Server-only work must not pay for the container run.
       assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
+      assert.match(brief, /ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>/);
+      assert.match(brief, /ffmpeg -hide_banner -nostdin -i <expected\.png> -i <actual\.png> -lavfi '[^']*bbox=min_val=0' -f null - 2>&1/);
+      assert.match(brief, /ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y>/);
+      assert.doesNotMatch(brief, /tile=5x4|sheet-%d\.png|core\.quotePath=false diff/);
     }
+    assert.doesNotMatch(buildFixBrief(openbudget, samplePr, "owner", "details"), /ffprobe|ffmpeg/);
 
     const openstudyImpl = buildImplementBrief(openstudy, sampleIssue);
     const openstudyFixes = (["ci", "review", "conflict"] as const).map((trigger) =>
@@ -1998,8 +2003,17 @@ process.exit(2);
       assert.match(brief, /affect rendered UI, styles, or visual tests, run the visual compare checks/);
     }
 
-    const unconfiguredImpl = buildImplementBrief({ ...openbudget, visualTesting: undefined }, sampleIssue);
+    const unconfiguredPolicy = { ...openbudget, visualTesting: undefined };
+    const unconfiguredImpl = buildImplementBrief(unconfiguredPolicy, sampleIssue);
     assert.match(unconfiguredImpl, /Visual & Snapshot Baselines/);
+    for (const brief of [
+      unconfiguredImpl,
+      ...(["ci", "review", "conflict", "owner"] as const).map((trigger) =>
+        buildFixBrief(unconfiguredPolicy, samplePr, trigger, "details"),
+      ),
+    ]) {
+      assert.doesNotMatch(brief, /ffprobe|ffmpeg/);
+    }
 
     const openfitCiFix = buildFixBrief(openfit, samplePr, "ci", "- Visual / app: FAILURE");
     assert.match(openfitCiFix, /apps\/openfit\/scripts\/visual-test\.sh app/);
@@ -2247,6 +2261,97 @@ process.exit(2);
       assert.equal(size.trim(), "58,40");
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("gives implement and fix briefs two-file PNG bbox and crop commands that detect exact RGBA diffs", { skip: !hasFfmpeg }, () => {
+    const policy = getRepoPolicy("openbudget")!;
+    const issue = {
+      number: 824,
+      title: "feat: update screenshot",
+      body: "Update the screenshot baseline.",
+      url: "https://github.com/soodoh/openbudget/issues/824",
+      state: "OPEN",
+      author: "soodoh",
+      labels: ["ready-for-agent"],
+      updatedAt: "2026-12-28T00:00:00Z",
+      createdAt: "2026-12-28T00:00:00Z",
+    };
+    const pr = {
+      number: 825,
+      title: "feat: update screenshot",
+      body: "Closes #824",
+      url: "https://github.com/soodoh/openbudget/pull/825",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/824",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-28T00:00:00Z",
+      labels: [],
+    };
+    const implBrief = buildImplementBrief(policy, issue);
+    const fixBrief = buildFixBrief(policy, pr, "ci", "Visual check failed");
+    const extract = (brief: string, pattern: RegExp) => {
+      const match = brief.match(pattern);
+      assert.ok(match, `expected command matching ${pattern}`);
+      return match[0];
+    };
+    const dimsCmd = extract(implBrief, /ffprobe -v error -show_entries stream=width,height -of csv=p=0 <png>/);
+    const diffCmd = extract(implBrief, /ffmpeg -hide_banner -nostdin -i <expected\.png> -i <actual\.png> -lavfi '[^']*bbox=min_val=0' -f null - 2>&1/);
+    const cropCmd = extract(implBrief, /C=\$\(mktemp -d\)\/crop\.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "\$C" && echo "\$C"/);
+    assert.ok(fixBrief.includes(dimsCmd));
+    assert.ok(fixBrief.includes(diffCmd));
+    assert.ok(fixBrief.includes(cropCmd));
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "png-pair-"));
+    const run = (script: string) =>
+      execFileSync("bash", ["-c", script], {
+        cwd: dir,
+        encoding: "utf8",
+        stdio: "pipe",
+        env: { ...process.env, TMPDIR: dir },
+      });
+    const writePng = (name: string, edits: ReadonlyArray<[x: number, y: number, channel: number]> = [], height = 48, level = 6) => {
+      const pixels = Buffer.alloc(64 * height * 4, 100);
+      for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
+      execFileSync(
+        "ffmpeg",
+        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
+          "-compression_level", String(level), path.join(dir, name)],
+        { input: pixels },
+      );
+    };
+    const diffPair = (expected: string, actual: string) =>
+      run(diffCmd.replace("<expected.png>", expected).replace("<actual.png>", actual)).match(/crop=[0-9:]*/)?.[0] ?? "identical";
+
+    try {
+      writePng("expected.png");
+      writePng("red.png", [[7, 5, 0]]);
+      writePng("green.png", [[7, 5, 1]]);
+      writePng("blue.png", [[7, 5, 2]]);
+      writePng("alpha.png", [[7, 5, 3]]);
+      writePng("two spots.png", [[3, 1, 0], [60, 40, 2]]);
+      writePng("same.png", [], 48, 0);
+      writePng("taller.png", [], 50);
+
+      assert.equal(diffPair("expected.png", "red.png"), "crop=1:1:7:5");
+      assert.equal(diffPair("expected.png", "green.png"), "crop=1:1:7:5");
+      assert.equal(diffPair("expected.png", "blue.png"), "crop=1:1:7:5");
+      assert.equal(diffPair("expected.png", "alpha.png"), "crop=1:1:7:5");
+      assert.equal(diffPair("expected.png", "'two spots.png'"), "crop=58:40:3:1");
+      assert.equal(diffPair("expected.png", "same.png"), "identical");
+      // Mismatched dimensions must fail rather than silently report identical.
+      assert.throws(() => diffPair("expected.png", "taller.png"));
+
+      assert.equal(run(dimsCmd.replace("<png>", "taller.png")).trim(), "64,50");
+      const cropped = run(cropCmd.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
+      assert.equal(run(dimsCmd.replace("<png>", cropped)).trim(), "58,40");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
