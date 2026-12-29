@@ -4399,8 +4399,12 @@ describe("t3 workflow prompt skill references", () => {
         new RegExp(
           `open PR in \`${escapedRepo}\` listed under \`Open PRs\` above adds it \\(never inspect PRs outside that list\\)`,
         ),
-        new RegExp(`\`gh pr diff <pr> -R ${escapedRepo}\``),
-        new RegExp(`\`gh api repos/${escapedRepo}/contents/<path>\\?ref=<headSha>\``),
+        new RegExp(`\`gh api --paginate repos/${escapedRepo}/pulls/<pr>/files --jq '\\.\\[\\]\\.filename'\``),
+        new RegExp(
+          `handles files >1 MB without base64 decoding.*\`gh api -H 'Accept: application/vnd\\.github\\.raw\\+json' repos/${escapedRepo}/contents/<path>\\?ref=<headSha>\``,
+        ),
+        /PR's `head` SHA.*`<headSha>`/,
+        new RegExp(`\`gh pr diff <pr> -R ${escapedRepo}\` \\(accepts only the PR number, not path arguments\\)`),
         new RegExp(
           `closes an open issue in \`${escapedRepo}\`.*open closing issue's number.*never the PR number.*\`blocked_by\` rejects.*\`blockerIssueNumbers\``,
         ),
@@ -4868,12 +4872,26 @@ describe("t3 workflows duplicate-ticket guards", () => {
 
     const triageBrief = buildTriageBrief(policy, { ...issue(426, "Slice 1 dup", "x"), comments: [] }, true, {
       siblings: [{ number: 421, title: "Slice 1" }],
-      openPrs: [{ number: 435, title: "feat: slice 1" }],
+      openPrs: [
+        { number: 435, title: "feat: slice 1" },
+        { number: 436, title: "feat: slice 2", headRefOid: "abc123def" },
+      ],
       parentSpec: 419,
     });
     assert.match(triageBrief, /\nOpen tickets with the same parent spec \(#419\):\n/);
     assert.match(triageBrief, /- #421: Slice 1/);
     assert.match(triageBrief, /- #435: feat: slice 1/);
+    assert.match(triageBrief, /- #436 \(head abc123def\): feat: slice 2/);
+    const dupStart = triageBrief.indexOf("### Duplicate check");
+    const dupEnd = triageBrief.indexOf("\nOpen tickets", dupStart);
+    assert.ok(dupStart >= 0 && dupEnd > dupStart, "missing Duplicate check section");
+    const dupSection = triageBrief.slice(dupStart, dupEnd);
+    assert.match(dupSection, /`gh api --paginate repos\/soodoh\/openbudget\/pulls\/<pr>\/files --jq '\.\[\]\.filename'`/);
+    assert.match(
+      dupSection,
+      /handles files >1 MB without base64 decoding.*`gh api -H 'Accept: application\/vnd\.github\.raw\+json' repos\/soodoh\/openbudget\/contents\/<path>\?ref=<headSha>`/,
+    );
+    assert.match(dupSection, /`gh pr diff <pr> -R soodoh\/openbudget` \(accepts only the PR number, not path arguments\)/);
 
     const standaloneBrief = buildTriageBrief(policy, { ...issue(427, "Standalone dup", "x"), comments: [] }, true, {
       siblings: [{ number: 422, title: "Existing standalone" }],
@@ -21422,6 +21440,14 @@ describe("t3 workflows issue-path retries and routing", () => {
         { prs },
       ),
       {
+        onStep: (name, stepOpts) => {
+          if (name !== "load-overlap-context") return;
+          // Results journaled before headRefOid was added lack it.
+          const returns = stepOpts.returns as {
+            fields: { openPrs: { item: { fields: Record<string, { kind: string }> } } };
+          };
+          assert.equal(returns.fields.openPrs.item.fields.headRefOid?.kind, "optional");
+        },
         onAgentTry: (_name, agentOpts) => {
           const title = String(agentOpts.title);
           const issueNumber = Number(/#(\d+):/.exec(title)?.[1]);
@@ -21450,8 +21476,8 @@ describe("t3 workflows issue-path retries and routing", () => {
         for (const excluded of ["#601", "#602", "#603"]) {
           assert.equal(offeredFor96.includes(excluded), false, `expected ${excluded} omitted from Open PRs`);
         }
-        assert.match(offeredFor96, /- #604: Trusted author PR/);
-        assert.match(offeredFor96, /- #605: Same-repo Renovate PR/);
+        assert.match(offeredFor96, /- #604 \(head sha-604\): Trusted author PR/);
+        assert.match(offeredFor96, /- #605 \(head sha-605\): Same-repo Renovate PR/);
         assert.equal(readGh().issues["96"]!.labels.includes("ready-for-agent"), true);
         assert.equal(readGh().issues["96"]!.labels.includes("needs-info"), false);
         assert.equal(
