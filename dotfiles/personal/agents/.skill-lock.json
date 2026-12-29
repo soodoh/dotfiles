@@ -110,9 +110,9 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/mattpocock/skills.git",
       "skillPath": "skills/engineering/implement/SKILL.md",
-      "skillFolderHash": "13f634ff0bde6f39cc7dc02bd775e9b685b70178",
+      "skillFolderHash": "7e91e521b65ef16ac637c5010151da9bf1f3ff72",
       "installedAt": "2026-12-12T20:07:52.380Z",
-      "updatedAt": "2026-12-27T07:04:44.355Z"
+      "updatedAt": "2026-12-29T00:10:53.090Z"
     },
     "implement-spec": {
       "source": "mattpocock/skills",
@@ -129,9 +129,9 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/mattpocock/skills.git",
       "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md",
-      "skillFolderHash": "613f044467ff738b3478f4bf1cdd876f34db7f74",
+      "skillFolderHash": "6fd33fb3ca9ce1aaad77dcd78dad6de1dd22a92c",
       "installedAt": "2026-12-12T20:07:52.380Z",
-      "updatedAt": "2026-12-27T07:04:45.657Z"
+      "updatedAt": "2026-12-29T00:10:54.275Z"
     },
     "pr": {
       "source": "mattpocock/skills",
