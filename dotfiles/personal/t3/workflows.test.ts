@@ -4213,6 +4213,40 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Reused review-fix threads introduced regressions in 12/17 rounds before any fresh review ran (#828).
+  it("asks only review-fix briefs for a fresh read-only self-review before the base merge and final check", () => {
+    for (const policy of MANAGED_REPOS) {
+      const reviewFix = buildFixBrief(policy, pr, "review", "R1-1: fix it");
+      const start = reviewFix.indexOf("### Review Findings Contract");
+      const end = reviewFix.indexOf("\n\n### ", start + 1);
+      assert.ok(start >= 0 && end > start, `${policy.id}: missing Review Findings Contract section`);
+      const section = reviewFix.slice(start, end);
+
+      for (const part of [
+        /starting PR head SHA.*`git rev-parse HEAD`.*`git merge --ff-only FETCH_HEAD`/,
+        /non-trivial code fixes.*comment\/doc-only.*formatting.*typo/,
+        /targeted tests pass.*before merging the base branch.*final full verification check/,
+        /one fresh read-only review subagent/,
+        /fix diff.*`git diff <start-sha>`.*untracked new files.*`git diff <start-sha>\.\.HEAD`/,
+        /blocking findings.*linked spec\/owner decisions.*direct callers\/state transitions/,
+        /every blocking finding is completely resolved.*no regressions/,
+        /Fix any defects.*before the base-branch merge and final full verification check/,
+      ]) {
+        assert.match(section, part, policy.id);
+      }
+      assert.doesNotMatch(section, /\b(?:invoke_subagent|delegate_task|spawn_agent)\b|`Agent`/, policy.id);
+
+      for (const trigger of ["ci", "conflict", "owner"] as const) {
+        const brief = buildFixBrief(policy, pr, trigger, "details");
+        assert.doesNotMatch(
+          brief,
+          /### Review Findings Contract|fresh read-only review subagent|starting PR head SHA|git diff <start-sha>/,
+          `${policy.id} (${trigger})`,
+        );
+      }
+    }
+  });
+
   // Flakes noted only in `runNotes` got no issue until they failed somewhere more costly (#782).
   it("asks implement, fix, and review agents to report an unrelated flaky test as a new issue", () => {
     for (const policy of MANAGED_REPOS) {
