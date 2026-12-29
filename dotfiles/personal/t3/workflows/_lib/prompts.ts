@@ -167,9 +167,13 @@ interface TicketRef {
   readonly title: string;
 }
 
+interface OpenPrRef extends TicketRef {
+  readonly headRefOid?: string;
+}
+
 export interface TriageOverlapContext {
   readonly siblings: ReadonlyArray<TicketRef>;
-  readonly openPrs: ReadonlyArray<TicketRef>;
+  readonly openPrs: ReadonlyArray<OpenPrRef>;
   readonly parentSpec: number | null;
 }
 
@@ -178,6 +182,19 @@ function formatTicketList(items: ReadonlyArray<TicketRef>): string {
     ? items.map((i) => `- #${i.number}: ${i.title}`).join("\n")
     : "- (none)";
 }
+
+function formatOpenPrList(items: ReadonlyArray<OpenPrRef>): string {
+  return items.length > 0
+    ? items
+        .map((i) => (i.headRefOid ? `- #${i.number} (head ${i.headRefOid}): ${i.title}` : `- #${i.number}: ${i.title}`))
+        .join("\n")
+    : "- (none)";
+}
+
+const prFilesCmd = (repo: string) => `gh api --paginate repos/${repo}/pulls/<pr>/files --jq '.[].filename'`;
+const prHeadFileCmd = (repo: string) =>
+  `gh api -H 'Accept: application/vnd.github.raw+json' repos/${repo}/contents/<path>?ref=<headSha>`;
+const prFullDiffCmd = (repo: string) => `gh pr diff <pr> -R ${repo}`;
 
 /**
  * Soft size target for one ticket's PR. Oversized PRs rarely pass review within budget, so
@@ -192,7 +209,7 @@ function buildRetroPremiseCheck(policy: RepoPolicy, issue: GhIssueSummary): stri
 ### Retro premise check (required: this issue was filed by \`retro\`)
 Retro findings are inferred from run notes and can rest on a wrong premise. Before any role but \`needs-info\` or \`wontfix\`, list every file, config, and runtime artifact the finding depends on and verify each one exists in \`${policy.repo}\`:
 - For artifacts expected to exist today, check the default branch (this worktree is its default branch, or use \`gh api repos/${policy.repo}/contents/<path>\`).
-- If an artifact is absent from the default branch because an open PR in \`${policy.repo}\` listed under \`Open PRs\` above adds it (never inspect PRs outside that list), verify the artifact in that PR with \`gh pr diff <pr> -R ${policy.repo}\` or \`gh api repos/${policy.repo}/contents/<path>?ref=<headSha>\`. If verified and that PR closes an open issue in \`${policy.repo}\`, include that open closing issue's number—never the PR number, which \`blocked_by\` rejects—in \`blockerIssueNumbers\`. Once every required artifact is verified, assign the role normally.
+- If an artifact is absent from the default branch because an open PR in \`${policy.repo}\` listed under \`Open PRs\` above adds it (never inspect PRs outside that list), inspect that PR: list changed files with \`${prFilesCmd(policy.repo)}\`, read one file at the PR head (handles files >1 MB without base64 decoding) with \`${prHeadFileCmd(policy.repo)}\` (using the PR's \`head\` SHA as \`<headSha>\`), or read the full PR diff only when needed with \`${prFullDiffCmd(policy.repo)}\` (accepts only the PR number, not path arguments). If verified and that PR closes an open issue in \`${policy.repo}\`, include that open closing issue's number—never the PR number, which \`blocked_by\` rejects—in \`blockerIssueNumbers\`. Once every required artifact is verified, assign the role normally.
 - Return \`nextRole: "needs-info"\` and name each missing artifact (or open PR with no open closing issue in \`${policy.repo}\`) in \`summary\` if any artifact is missing from both the default branch and the \`Open PRs\` listed above (for example a Docker Compose file or service config that lives outside this repo), or if any such open PR closes no open issue in \`${policy.repo}\` that can block this ticket until the PR merges.`;
 }
 
@@ -240,11 +257,16 @@ ${DEPENDENCY_SOURCE_NOTE}
 ### Duplicate check (required before \`ready-for-agent\`)
 Compare this issue's title and acceptance criteria against the open tickets and open PRs below (open the bodies with \`gh issue view\` / \`gh pr view\` when titles are not enough). If any of them describes the same behaviour or slice, list its number in \`likelyDuplicateOf\` (otherwise return \`[]\`) and name it in \`summary\` with the reason. The workflow will then apply \`needs-info\` instead of releasing this ticket, so do not also pick \`ready-for-agent\`.
 
+To inspect an open PR's files (using the PR's \`head\` SHA from \`Open PRs\` as \`<headSha>\`):
+- list changed files: \`${prFilesCmd(policy.repo)}\`
+- read one file at the PR head (handles files >1 MB without base64 decoding): \`${prHeadFileCmd(policy.repo)}\`
+- read a full PR diff only when needed: \`${prFullDiffCmd(policy.repo)}\` (accepts only the PR number, not path arguments)
+
 Open tickets${overlap.parentSpec === null ? " (this issue has no parent spec)" : ` with the same parent spec (#${overlap.parentSpec})`}:
 ${formatTicketList(overlap.siblings)}
 
 Open PRs:
-${formatTicketList(overlap.openPrs)}${buildFullCoverCheck(issue, authorTrusted)}${buildRetroPremiseCheck(policy, issue)}
+${formatOpenPrList(overlap.openPrs)}${buildFullCoverCheck(issue, authorTrusted)}${buildRetroPremiseCheck(policy, issue)}
 
 ### Issue #${issue.number}: ${issue.title}
 URL: ${issue.url}

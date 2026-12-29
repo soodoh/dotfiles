@@ -177,7 +177,14 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
 
   const OverlapContextSchema = Schema.Struct({
     siblings: Schema.Array(TicketRefSchema),
-    openPrs: Schema.Array(TicketRefSchema),
+    openPrs: Schema.Array(
+      Schema.Struct({
+        number: Schema.Number,
+        title: Schema.String,
+        // Optional so results journaled before this field still decode.
+        headRefOid: Schema.optional(Schema.String),
+      }),
+    ),
     parentSpec: Schema.NullOr(Schema.Number),
   });
 
@@ -303,6 +310,7 @@ export function registerTriageWorkflow(registry: WorkflowRegistry) {
             .map((p) => ({
               number: p.number,
               title: p.title,
+              headRefOid: p.headRefOid,
             }));
           return { siblings, openPrs, parentSpec };
         }),
