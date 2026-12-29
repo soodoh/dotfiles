@@ -1408,7 +1408,7 @@ const RENOVATE_REVIEW_NOTE = `- This is a Renovate dependency update PR. Review 
 - Return blocking findings (\`verdict: "changes"\`) with concrete adoption steps a fix agent can make: migrations, config or schema updates, code changes for removed or renamed APIs, lockfile regeneration, or fixes for failing checks. Never ask to downgrade, pin back, or drop the update.
 - Return \`verdict: "human"\` only for a decision no fix can make: a removed capability with no replacement, a license change, or a runtime major that changes workstation behavior CI cannot exercise. A bump whose changes do not affect this repo's usage passes.`;
 
-/** Review-fix rules: fix blocking findings minimally, dispute wrong ones, never touch the spec. */
+/** Review-fix rules: fix blocking findings minimally, dispute wrong ones, self-review non-trivial fixes, never touch the spec. */
 const REVIEW_FIX_SECTION = `
 
 ### Review Findings Contract
@@ -1416,6 +1416,7 @@ const REVIEW_FIX_SECTION = `
 - When a finding is one case of a set, repeat its search and fix every member that fails in the code this PR adds or changes. That counts as the smallest change. List the members you checked in the finding's \`evidence\`.
 - When a finding is wrong, change no code for it: dispute it with file:line evidence (code, tests, or docs) that shows why. Use \`out_of_scope\` only when fixing it needs work outside this PR's ticket, and say where it belongs.
 - Return \`dispositions\`: one \`{ id, status: "fixed" | "disputed" | "out_of_scope", evidence }\` for every blocking finding id. The next review checks each claim.
+- Before changing files, record the starting PR head SHA (\`git rev-parse HEAD\` right after \`git merge --ff-only FETCH_HEAD\`). For non-trivial code fixes (skipping comment/doc-only, formatting, or single-line typo edits), once targeted tests pass and before merging the base branch and running the final full verification check, run one fresh read-only review subagent against the fix diff (\`git diff <start-sha>..HEAD\`, or \`git diff <start-sha>\` plus any untracked new files for uncommitted edits), the blocking findings, the linked spec/owner decisions, and direct callers/state transitions to verify every blocking finding is completely resolved and no regressions were introduced. Fix any defects it finds before the base-branch merge and final full verification check.
 - Run every verification check above and make sure each one passes before you commit (the rerun rule above says when a failed full run still passes). Never commit with a failing check, and never skip, delete, or weaken tests, lint rules, or CI gates to get there.`;
 
 /**
