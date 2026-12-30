@@ -310,14 +310,16 @@ run = "mise bootstrap status --missing"
 
 # The lock tasks must start while a pin has no lock entry, which locked mode
 # refuses for any task that loads config tools. That also rules out the `python3`
-# shim, so use the system Python, or an installed mise one where (as on macOS)
-# the system Python is too old for tomllib.
+# shim, so use the system Python, or an already-installed mise one offline
+# (bypassing lockfiles so uninstalled profile/bumped pins do not block lookup)
+# where, as on macOS, the system Python is too old for tomllib.
 [tasks.lock]
 description = "Refresh shared and profile-specific mise lockfiles"
 enable_tools = []
 run = '''
+set -eu
 py=/usr/bin/python3
-"$py" -c 'import tomllib' 2>/dev/null || py="$(mise where python@3)/bin/python3"
+"$py" -c 'import tomllib' 2>/dev/null || py="$(MISE_LOCKFILE=0 MISE_LOCKED=0 MISE_OFFLINE=1 mise where python@3)/bin/python3"
 "$py" mise.lock.py refresh
 '''
 
@@ -375,8 +377,9 @@ run = [
 description = "Validate committed mise locks offline without refreshing artifacts"
 enable_tools = []
 run = '''
+set -eu
 py=/usr/bin/python3
-"$py" -c 'import tomllib' 2>/dev/null || py="$(mise where python@3)/bin/python3"
+"$py" -c 'import tomllib' 2>/dev/null || py="$(MISE_LOCKFILE=0 MISE_LOCKED=0 MISE_OFFLINE=1 mise where python@3)/bin/python3"
 "$py" mise.lock.py check
 '''
 
