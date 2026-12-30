@@ -7,6 +7,7 @@ RUN apt-get update \
       build-essential \
       ca-certificates \
       curl \
+      dbus-daemon \
       ffmpeg \
       fish \
       fonts-liberation \
