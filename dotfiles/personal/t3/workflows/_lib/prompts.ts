@@ -34,7 +34,7 @@ import {
 import { formatLedger, reviewContextKey, type ReviewLedger } from "./pr-review-state.ts";
 import { PR_TITLE_LINT_COMMAND } from "./pr-title.ts";
 import type { RunNoteRecord } from "./run-notes.ts";
-import type { StaleBun } from "./worktree.ts";
+import type { StaleBun, StaleRust } from "./worktree.ts";
 
 const UNATTENDED_PREAMBLE = `## Unattended Execution Rules
 - You are running inside an unattended T3 Code workflow. Do not poll, sleep, or wait for human replies.
@@ -118,6 +118,21 @@ ${brief}`;
   }
   return `## Stale Bun on PATH
 \`bun --version\` gives ${staleBun.actual} on the PATH your shell inherited, but the repository pins ${staleBun.pinned}. Start every shell command that runs a verification check or the PR title lint with \`export MISE_BUN_VERSION=${staleBun.pinned} PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`MISE_BUN_VERSION=… PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
+
+${brief}`;
+}
+
+/** Leads an implement or fix brief when its agent would run a Rust toolchain the repo does not pin. */
+export function withStaleRustNotice(brief: string, staleRust: StaleRust | undefined): string {
+  if (!staleRust) return brief;
+  if (staleRust.pinnedInstalled === false) {
+    return `## Stale Rust on PATH
+\`rustc --version\` gives ${staleRust.actual} in the environment your shell inherited, and the repository pins ${staleRust.pinned}, which is not installed under rustup locally. Mixing bare \`cargo\` with \`mise run\` invalidates Cargo's fingerprint cache and rebuilds \`target/\`. Run Rust/Cargo commands through \`mise exec -- <cmd>\` or \`mise run ...\`, or clear the inherited toolchain by starting every shell command with \`unset RUSTUP_TOOLCHAIN; export PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare prefix misses whatever follows a pipe or \`&&\`).
+
+${brief}`;
+  }
+  return `## Stale Rust on PATH
+\`rustc --version\` gives ${staleRust.actual} in the environment your shell inherited, but the repository pins ${staleRust.pinned}. Mixing bare \`cargo\` with \`mise run\` invalidates Cargo's fingerprint cache and rebuilds \`target/\`. Run Rust/Cargo commands through \`mise exec -- <cmd>\` or \`mise run ...\`, or start every shell command with \`export RUSTUP_TOOLCHAIN=${staleRust.pinned} PATH="$HOME/.local/share/mise/shims:$PATH";\` (a bare \`RUSTUP_TOOLCHAIN=… PATH=… command\` prefix misses whatever follows a pipe or \`&&\`).
 
 ${brief}`;
 }

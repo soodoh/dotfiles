@@ -29,10 +29,19 @@ export interface StaleBun {
   readonly pinnedInstalled?: boolean;
 }
 
+/** The `rustc` in the server's inherited environment differs from the version the repo pins. */
+export interface StaleRust {
+  readonly pinned: string;
+  readonly actual: string;
+  /** False when `<RUSTUP_HOME>/toolchains` has no `<pinned>` or `<pinned>-*` directory locally; omitted on legacy journals. */
+  readonly pinnedInstalled?: boolean;
+}
+
 export interface ProvisionedWorktree extends WorktreeBinding {
   readonly baseCommit: string;
   readonly bunInstalled: boolean;
   readonly staleBun?: StaleBun;
+  readonly staleRust?: StaleRust;
 }
 
 function normalizeRemoteBaseBranch(baseRef: string): string {
@@ -160,6 +169,178 @@ export function buildBunPathEnv(
   };
 }
 
+function resolveRustupHomeDir(env: Record<string, string | undefined>): string {
+  const home = resolveHomeDir(env);
+  const raw = env.RUSTUP_HOME?.trim() || process.env.RUSTUP_HOME?.trim();
+  return raw ? expandHomePath(raw, home) : path.join(home, ".rustup");
+}
+
+export function isPinnedRustInstalled(
+  env: Record<string, string | undefined>,
+  pinnedRust: string | undefined,
+): boolean {
+  if (!pinnedRust || !SAFE_RUST_VERSION_RE.test(pinnedRust)) return false;
+  const toolchainsDir = path.join(resolveRustupHomeDir(env), "toolchains");
+  try {
+    for (const entry of fs.readdirSync(toolchainsDir)) {
+      if (entry !== pinnedRust && !entry.startsWith(`${pinnedRust}-`)) continue;
+      try {
+        if (fs.statSync(path.join(toolchainsDir, entry)).isDirectory()) return true;
+      } catch {
+        // Ignore dangling symlinks or entries that vanished during the scan.
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const RUST_SEMVER_PATTERN = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
+const SAFE_RUST_VERSION_RE = new RegExp(`^${RUST_SEMVER_PATTERN}$`);
+const RUSTC_VERSION_RE = new RegExp(`^rustc\\s+(${RUST_SEMVER_PATTERN})(?:\\s|$)`);
+
+function parseTomlQuotedString(rhs: string): string | undefined {
+  const match = /^(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/.exec(rhs.trimStart());
+  return match ? (match[1] ?? match[2]) : undefined;
+}
+
+function extractInlineTableVersion(rhs: string): string | undefined {
+  const text = rhs.trimStart();
+  if (!text.startsWith("{")) return undefined;
+  const commaIndices: number[] = [];
+  let quote: '"' | "'" | null = null;
+  let depth = 0;
+  let closeIndex = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (quote === '"' && ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0) {
+        closeIndex = i;
+        break;
+      }
+    } else if (ch === "," && depth === 1) {
+      commaIndices.push(i);
+    }
+  }
+  if (closeIndex === -1 || !/^\s*(?:#.*)?$/.test(text.slice(closeIndex + 1))) return undefined;
+
+  let start = 1;
+  for (const end of [...commaIndices, closeIndex]) {
+    const match = /^\s*(?:version|"version"|'version')\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$/.exec(
+      text.slice(start, end),
+    );
+    if (match) return match[1] ?? match[2];
+    start = end + 1;
+  }
+  return undefined;
+}
+
+function updateMultilineDelimiter(
+  line: string,
+  current: '"""' | "'''" | null,
+): '"""' | "'''" | null {
+  let active = current;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (active !== null) {
+      if (active === '"""' && ch === "\\") {
+        i++;
+      } else if (line.startsWith(active, i)) {
+        active = null;
+        i += 2;
+      }
+      continue;
+    }
+    if (quote !== null) {
+      if (quote === '"' && ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "#") break;
+    if (line.startsWith('"""', i)) {
+      active = '"""';
+      i += 2;
+    } else if (line.startsWith("'''", i)) {
+      active = "'''";
+      i += 2;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+  }
+  return active;
+}
+
+function readTomlSectionKey(
+  filePath: string,
+  targetSection: string,
+  key: string,
+  allowInlineVersion: boolean,
+): { readonly found: boolean; readonly value?: string } {
+  let content: string;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return { found: false };
+  }
+  const keyRe = new RegExp(`^(?:${key}|"${key}"|'${key}')\\s*=\\s*(.+)$`);
+  let section = "";
+  let multiline: '"""' | "'''" | null = null;
+  for (const line of content.split(/\r?\n/)) {
+    if (multiline !== null) {
+      multiline = updateMultilineDelimiter(line, multiline);
+      continue;
+    }
+    const header = /^\s*(?:\[([^\[\]]+)\]|(\[\[[^\[\]]+\]\]))\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      section = header[1] ? header[1].trim() : "";
+      continue;
+    }
+    if (section === targetSection) {
+      const match = keyRe.exec(line.trim());
+      if (match) {
+        const rhs = match[1]!;
+        const value =
+          parseTomlQuotedString(rhs) ??
+          (allowInlineVersion ? extractInlineTableVersion(rhs) : undefined);
+        return { found: true, value };
+      }
+    }
+    multiline = updateMultilineDelimiter(line, null);
+  }
+  return { found: false };
+}
+
+export function readPinnedRustVersion(worktreePath: string): string | undefined {
+  const miseEntry = readTomlSectionKey(path.join(worktreePath, "mise.toml"), "tools", "rust", true);
+  const candidate = miseEntry.found
+    ? miseEntry.value
+    : readTomlSectionKey(
+        path.join(worktreePath, "rust-toolchain.toml"),
+        "toolchain",
+        "channel",
+        false,
+      ).value;
+  return candidate && SAFE_RUST_VERSION_RE.test(candidate) ? candidate : undefined;
+}
+
 export function readPinnedBunVersion(worktreePath: string): string | undefined {
   try {
     const manifest = JSON.parse(
@@ -188,6 +369,24 @@ async function findStaleBunAsync(
   const actual = res.stdout.trim();
   if (res.exitCode !== 0 || actual === pinned) return undefined;
   return { pinned, actual, pinnedInstalled: isPinnedBunInstalled(env ?? {}, pinned) };
+}
+
+/** Agent shells inherit the server's `RUSTUP_TOOLCHAIN` and `PATH`, so this probes without mise overrides. */
+export async function findStaleRustAsync(
+  worktreePath: string,
+  env: Record<string, string | undefined> | undefined,
+  pinned: string | undefined,
+): Promise<StaleRust | undefined> {
+  if (!pinned) return undefined;
+  const res = await runCommandAsync("rustc", ["--version"], {
+    cwd: worktreePath,
+    env,
+    allowFailure: true,
+  });
+  if (res.exitCode !== 0) return undefined;
+  const actual = RUSTC_VERSION_RE.exec(res.stdout.trim())?.[1];
+  if (!actual || actual === pinned) return undefined;
+  return { pinned, actual, pinnedInstalled: isPinnedRustInstalled(env ?? {}, pinned) };
 }
 
 export async function removeWritableWorktreeAsync(
@@ -358,11 +557,14 @@ export async function provisionWritableWorktreeAsync(
 
     const pinnedBun = readPinnedBunVersion(canonicalWorktreePath);
     const staleBun = await findStaleBunAsync(canonicalWorktreePath, input.env, pinnedBun);
+    const pinnedRust = readPinnedRustVersion(canonicalWorktreePath);
+    const staleRust = await findStaleRustAsync(canonicalWorktreePath, input.env, pinnedRust);
     const provisioned = {
       worktreePath: canonicalWorktreePath,
       branch,
       baseCommit,
       ...(staleBun ? { staleBun } : {}),
+      ...(staleRust ? { staleRust } : {}),
     };
 
     const bunLockPath = path.join(canonicalWorktreePath, "bun.lock");
@@ -416,19 +618,24 @@ export async function provisionWritableWorktreeAsync(
   }
 }
 
+function optionalStaleToolchainSchema() {
+  return Schema.optional(
+    Schema.Struct({
+      pinned: Schema.String,
+      actual: Schema.String,
+      pinnedInstalled: Schema.optional(Schema.Boolean),
+    }),
+  );
+}
+
 export function ProvisionedWorktreeSchema() {
   return Schema.Struct({
     worktreePath: Schema.String,
     branch: Schema.String,
     baseCommit: Schema.String,
     bunInstalled: Schema.Boolean,
-    staleBun: Schema.optional(
-      Schema.Struct({
-        pinned: Schema.String,
-        actual: Schema.String,
-        pinnedInstalled: Schema.optional(Schema.Boolean),
-      }),
-    ),
+    staleBun: optionalStaleToolchainSchema(),
+    staleRust: optionalStaleToolchainSchema(),
   });
 }
 

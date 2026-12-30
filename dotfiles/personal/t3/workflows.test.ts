@@ -105,6 +105,7 @@ import {
   ownerPrCommentsContentKey,
   skillPath,
   withStaleBunNotice,
+  withStaleRustNotice,
   WORKFLOW_COMMENT_PREFIXES,
 } from "./workflows/_lib/prompts.ts";
 import {
@@ -187,8 +188,12 @@ import {
 import {
   buildBunPathEnv,
   discardFailedWorktreeAsync,
+  findStaleRustAsync,
+  isPinnedRustInstalled,
+  ProvisionedWorktreeSchema,
   provisionWritableWorktreeAsync,
   readPinnedBunVersion,
+  readPinnedRustVersion,
   removeWritableWorktreeAsync,
 } from "./workflows/_lib/worktree.ts";
 import {
@@ -4508,6 +4513,41 @@ describe("t3 workflow prompt skill references", () => {
     assert.ok(uninstalled.endsWith("\n\nbase brief"));
   });
 
+  it("instructs agents with a stale Rust toolchain to use mise exec or export RUSTUP_TOOLCHAIN only when installed", () => {
+    assert.equal(withStaleRustNotice("base brief", undefined), "base brief");
+
+    for (const staleRust of [
+      { pinned: "1.100.1", actual: "1.101.0", pinnedInstalled: true },
+      { pinned: "1.100.1", actual: "1.101.0" },
+    ]) {
+      const notice = withStaleRustNotice("base brief", staleRust);
+      assert.match(notice, /^## Stale Rust on PATH\n/);
+      assert.match(notice, /1\.101\.0/);
+      assert.match(notice, /1\.100\.1/);
+      assert.match(notice, /mise exec -- <cmd>/);
+      assert.match(notice, /mise run/);
+      assert.match(notice, /target\//);
+      assert.match(
+        notice,
+        /`export RUSTUP_TOOLCHAIN=1\.100\.1 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/,
+      );
+      assert.doesNotMatch(notice, /unset RUSTUP_TOOLCHAIN/);
+      assert.ok(notice.endsWith("\n\nbase brief"));
+    }
+
+    const uninstalled = withStaleRustNotice("base brief", {
+      pinned: "1.102.0",
+      actual: "1.101.0",
+      pinnedInstalled: false,
+    });
+    assert.match(uninstalled, /^## Stale Rust on PATH\n/);
+    assert.match(uninstalled, /1\.102\.0, which is not installed under rustup locally/);
+    assert.match(uninstalled, /mise exec -- <cmd>/);
+    assert.match(uninstalled, /`unset RUSTUP_TOOLCHAIN; export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/);
+    assert.doesNotMatch(uninstalled, /RUSTUP_TOOLCHAIN=1\.102\.0/);
+    assert.ok(uninstalled.endsWith("\n\nbase brief"));
+  });
+
   // UI tickets listed the component but not its captures, so overlapping tickets ran at once (#801).
   it("asks every planned-file writer for a UI change's visual tests, references and docs, only where the repo has visual testing", () => {
     for (const policy of MANAGED_REPOS) {
@@ -6924,6 +6964,370 @@ describe("t3 workflows writable worktree provisioning", () => {
     }
   });
 
+  it("extracts exact pinned Rust versions from mise.toml and rust-toolchain.toml while rejecting unsafe or unpinned values", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aw-rust-pin-"));
+    try {
+      const writeCase = (name: string, files: Record<string, string>) => {
+        const dir = path.join(tmpRoot, name);
+        fs.mkdirSync(dir, { recursive: true });
+        for (const [rel, content] of Object.entries(files)) {
+          fs.writeFileSync(path.join(dir, rel), content);
+        }
+        return dir;
+      };
+
+      assert.equal(
+        readPinnedRustVersion(writeCase("string", { "mise.toml": '[tools]\nrust = "1.100.1"\n' })),
+        "1.100.1",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("single-quoted", { "mise.toml": "[tools]\nrust = '1.100.1' # pin\n" }),
+        ),
+        "1.100.1",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("inline-table", {
+            "mise.toml":
+              '[tools]\nrust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-src", "rust-analyzer"] }\n',
+          }),
+        ),
+        "1.100.1",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("inline-reordered", {
+            "mise.toml":
+              '[tools]\nrust = { note = "version = \\"9.9.9\\"", components = ["a,b"], version = "1.100.1-beta.1" } # comment\n',
+          }),
+        ),
+        "1.100.1-beta.1",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("mise-wins", {
+            "mise.toml": '[tools]\nrust = "1.100.1"\n',
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.99.0"\n',
+          }),
+        ),
+        "1.100.1",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("mise-without-rust-falls-back", {
+            "mise.toml": '[tools]\nbun = "1.5.0"\n',
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.99.0"\n',
+          }),
+        ),
+        "1.99.0",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("standalone-rust-toolchain", {
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.99.0"\n',
+          }),
+        ),
+        "1.99.0",
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("malformed-mise-blocks-fallback", {
+            "mise.toml": '[tools]\nrust = ">=1.100.0"\n',
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.99.0"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("stops-at-next-table", {
+            "mise.toml": '[tools]\nbun = "1.5.0"\n\n[tasks]\nrust = "1.100.1"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("stops-at-array-table", {
+            "mise.toml": '[tools]\nbun = "1.5.0"\n[[tasks.build]]\nrust = "1.100.1"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("ignores-array-of-tables-same-name", {
+            "mise.toml": '[[tools]]\nrust = "1.100.1"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("ignores-mismatched-header-brackets", {
+            "mise.toml": '[tools]]\nrust = "1.100.1"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("ignores-multiline-string", {
+            "mise.toml":
+              "[tasks.demo]\nrun = '''\n[tools]\nrust = \"9.9.9\"\n'''\n[tools]\nbun = \"1.5.0\"\n",
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("ignores-non-version-field", {
+            "mise.toml": '[tools]\nrust = { notversion = "1.100.1" }\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("toolchain-outside-section", {
+            "rust-toolchain.toml": '[other]\nchannel = "1.100.1"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(readPinnedRustVersion(writeCase("none", {})), undefined);
+
+      for (const bad of [
+        "stable",
+        "nightly",
+        "nightly-2026-12-01",
+        "1.100",
+        ">=1.100.1",
+        "^1.100.1",
+        "..",
+        "1.100.1-..",
+        "../1.100.1",
+        "1.100.1;echo",
+        "1.100.1$(id)",
+      ]) {
+        const safeName = `bad-${Buffer.from(bad).toString("hex")}`;
+        assert.equal(
+          readPinnedRustVersion(writeCase(safeName, { "mise.toml": `[tools]\nrust = "${bad}"\n` })),
+          undefined,
+          `expected ${bad} to be rejected`,
+        );
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("checks rustup toolchains and detects stale rustc versions in the inherited environment", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aw-stale-rust-"));
+    const prevRustupHome = process.env.RUSTUP_HOME;
+    delete process.env.RUSTUP_HOME;
+    try {
+      const home = path.join(tmpRoot, "home");
+      const defaultToolchains = path.join(home, ".rustup", "toolchains");
+      const customRustup = path.join(tmpRoot, "custom-rustup");
+      const customToolchains = path.join(customRustup, "toolchains");
+      const worktreeDir = path.join(tmpRoot, "worktree");
+      fs.mkdirSync(defaultToolchains, { recursive: true });
+      fs.mkdirSync(customToolchains, { recursive: true });
+      fs.mkdirSync(worktreeDir, { recursive: true });
+
+      // Default <HOME>/.rustup/toolchains lookup: exact dir and <pinned>-* match; 1.100.10 does not match 1.100.1.
+      fs.mkdirSync(path.join(defaultToolchains, "1.100.10-x86_64-unknown-linux-gnu"));
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.100.1"), false);
+      fs.mkdirSync(path.join(defaultToolchains, "1.100.1-x86_64-unknown-linux-gnu"));
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.100.1"), true);
+      fs.mkdirSync(path.join(defaultToolchains, "1.99.0"));
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.99.0"), true);
+      fs.writeFileSync(path.join(defaultToolchains, "1.98.0"), "not a dir");
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.98.0"), false);
+      // Symlinked toolchain directory (rustup toolchain link / custom dir) is accepted; dangling symlink is rejected.
+      const linkedTarget = path.join(tmpRoot, "linked-toolchain");
+      fs.mkdirSync(linkedTarget);
+      fs.symlinkSync(linkedTarget, path.join(defaultToolchains, "1.97.0-custom"));
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.97.0"), true);
+      fs.symlinkSync(path.join(tmpRoot, "missing-target"), path.join(defaultToolchains, "1.96.0-dangling"));
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.96.0"), false);
+      assert.equal(isPinnedRustInstalled({ HOME: home }, undefined), false);
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "../1.100.1"), false);
+
+      // env.RUSTUP_HOME overrides default; process.env.RUSTUP_HOME is honored when env omits it.
+      assert.equal(isPinnedRustInstalled({ HOME: home, RUSTUP_HOME: customRustup }, "1.100.1"), false);
+      fs.mkdirSync(path.join(customToolchains, "1.100.1-aarch64-apple-darwin"));
+      assert.equal(isPinnedRustInstalled({ HOME: home, RUSTUP_HOME: customRustup }, "1.100.1"), true);
+      process.env.RUSTUP_HOME = customRustup;
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.100.1"), true);
+      assert.equal(isPinnedRustInstalled({ HOME: home }, "1.99.0"), false);
+      delete process.env.RUSTUP_HOME;
+
+      // findStaleRustAsync probes inherited rustc without mise overrides.
+      const makeRustcBin = (name: string, script: string) => {
+        const dir = path.join(tmpRoot, name);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "rustc"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+        return dir;
+      };
+      const staleBin = makeRustcBin("stale-rustc", 'echo "rustc 1.101.0 (4fe83d837 2026-12-22)"');
+      const matchBin = makeRustcBin("match-rustc", 'echo "rustc 1.100.1 (a1b2c3d4e 2026-11-01)"');
+      const failBin = makeRustcBin("fail-rustc", 'echo "error: no toolchain" >&2; exit 1');
+      const garbledBin = makeRustcBin("garbled-rustc", 'echo "not rustc output"');
+      const emptyBin = path.join(tmpRoot, "empty-bin");
+      fs.mkdirSync(emptyBin);
+
+      assert.equal(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: staleBin }, undefined),
+        undefined,
+      );
+      assert.equal(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: matchBin }, "1.100.1"),
+        undefined,
+      );
+      assert.equal(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: failBin }, "1.100.1"),
+        undefined,
+      );
+      assert.equal(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: garbledBin }, "1.100.1"),
+        undefined,
+      );
+      assert.equal(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: emptyBin }, "1.100.1"),
+        undefined,
+      );
+      assert.deepEqual(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: staleBin }, "1.100.1"),
+        { pinned: "1.100.1", actual: "1.101.0", pinnedInstalled: true },
+      );
+      assert.deepEqual(
+        await findStaleRustAsync(worktreeDir, { HOME: home, PATH: staleBin }, "1.102.0"),
+        { pinned: "1.102.0", actual: "1.101.0", pinnedInstalled: false },
+      );
+    } finally {
+      if (prevRustupHome === undefined) {
+        delete process.env.RUSTUP_HOME;
+      } else {
+        process.env.RUSTUP_HOME = prevRustupHome;
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("records staleRust during Rust-only worktree provisioning and keeps ProvisionedWorktreeSchema backward-compatible", async () => {
+    const prevRustupHome = process.env.RUSTUP_HOME;
+    const g = globalThis as Record<string, unknown>;
+    const prevSchema = g.Schema;
+    delete process.env.RUSTUP_HOME;
+    g.Schema = createWorkflowSchemaStub();
+    try {
+      const schema = ProvisionedWorktreeSchema() as unknown as {
+        kind: string;
+        fields: Record<string, { kind: string; item?: { kind: string; fields: Record<string, unknown> } }>;
+      };
+      assert.equal(schema.kind, "Struct");
+      assert.equal(schema.fields.staleRust?.kind, "optional");
+      assert.equal(schema.fields.staleRust?.item?.fields.pinnedInstalled?.kind, "optional");
+      // Every required field matches legacy journal entries that omit staleRust (and staleBun).
+      const requiredFields = Object.entries(schema.fields)
+        .filter(([, def]) => def.kind !== "optional")
+        .map(([key]) => key)
+        .sort();
+      assert.deepEqual(requiredFields, ["baseCommit", "branch", "bunInstalled", "worktreePath"]);
+
+      await withTempGitFixture("stead", async ({ tmpRoot, originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+        fs.writeFileSync(
+          path.join(seedDir, "mise.toml"),
+          '[tools]\nrust = { version = "1.100.1", components = ["clippy", "rustfmt"] }\n',
+        );
+        runQuiet("git", ["-C", seedDir, "add", "mise.toml"]);
+        runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: pin rust 1.100.1"]);
+        runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+        runQuiet("git", ["clone", originDir, projectDir]);
+
+        const home = path.join(tmpRoot, "home");
+        const toolchains = path.join(home, ".rustup", "toolchains");
+        const writeRustc = (name: string, version: string) => {
+          const dir = path.join(tmpRoot, name);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(
+            path.join(dir, "rustc"),
+            `#!/bin/sh\necho "rustc ${version} (4fe83d837 2026-12-22)"\n`,
+            { mode: 0o755 },
+          );
+          return dir;
+        };
+        const staleBin = writeRustc("rustc-stale", "1.101.0");
+        const matchBin = writeRustc("rustc-match", "1.100.1");
+        const baseEnv = { HOME: home, T3CODE_HOME: t3HomeDir };
+
+        // Mismatched, uninstalled.
+        const uninstalled = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          env: { ...baseEnv, PATH: [staleBin, process.env.PATH].join(path.delimiter) },
+        });
+        assert.equal(uninstalled.bunInstalled, false);
+        assert.deepEqual(uninstalled.staleRust, {
+          pinned: "1.100.1",
+          actual: "1.101.0",
+          pinnedInstalled: false,
+        });
+        await removeWritableWorktreeAsync(projectDir, uninstalled, baseEnv);
+
+        // Mismatched, installed.
+        fs.mkdirSync(path.join(toolchains, "1.100.1-x86_64-unknown-linux-gnu"), { recursive: true });
+        const installed = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          env: { ...baseEnv, PATH: [staleBin, process.env.PATH].join(path.delimiter) },
+        });
+        assert.deepEqual(installed.staleRust, {
+          pinned: "1.100.1",
+          actual: "1.101.0",
+          pinnedInstalled: true,
+        });
+        await removeWritableWorktreeAsync(projectDir, installed, baseEnv);
+
+        // Matching version omits staleRust.
+        const matched = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          env: { ...baseEnv, PATH: [matchBin, process.env.PATH].join(path.delimiter) },
+        });
+        assert.equal("staleRust" in matched, false);
+        await removeWritableWorktreeAsync(projectDir, matched, baseEnv);
+
+        // Missing pin omits staleRust even when rustc exists.
+        fs.unlinkSync(path.join(seedDir, "mise.toml"));
+        runQuiet("git", ["-C", seedDir, "add", "-A"]);
+        runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: remove rust pin"]);
+        runQuiet("git", ["-C", seedDir, "push", "origin", "main"]);
+        const unpinned = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          env: { ...baseEnv, PATH: [staleBin, process.env.PATH].join(path.delimiter) },
+        });
+        assert.equal("staleRust" in unpinned, false);
+        await removeWritableWorktreeAsync(projectDir, unpinned, baseEnv);
+      });
+    } finally {
+      g.Schema = prevSchema;
+      if (prevRustupHome === undefined) {
+        delete process.env.RUSTUP_HOME;
+      } else {
+        process.env.RUSTUP_HOME = prevRustupHome;
+      }
+    }
+  });
+
   it("runs the mise-selected Bun despite a stale server PATH, and reports the stale one", async () => {
     await withTempGitFixture("openbudget", async ({
       tmpRoot,
@@ -7965,6 +8369,188 @@ describe("t3 workflows writable worktree provisioning", () => {
           delete process.env.T3CODE_HOME;
         } else {
           process.env.T3CODE_HOME = previous.T3CODE_HOME;
+        }
+        g.T3 = previous.T3;
+        g.Effect = previous.Effect;
+        g.Schema = previous.Schema;
+        g.Schedule = previous.Schedule;
+      }
+    });
+  });
+
+  it("propagates staleRust into primary and fallback agent briefs in runAgentWithFallback", async () => {
+    await withTempGitFixture("stead", async ({ tmpRoot, originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      fs.writeFileSync(
+        path.join(seedDir, "mise.toml"),
+        '[tools]\nrust = { version = "1.100.1", components = ["clippy", "rustfmt"] }\n',
+      );
+      runQuiet("git", ["-C", seedDir, "add", "mise.toml"]);
+      runQuiet("git", ["-C", seedDir, "commit", "-m", "chore: pin rust 1.100.1"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", "--single-branch", "--branch", "main", originDir, projectDir]);
+
+      const rustcDir = path.join(tmpRoot, "rustc-bin");
+      fs.mkdirSync(rustcDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(rustcDir, "rustc"),
+        '#!/bin/sh\necho "rustc 1.101.0 (4fe83d837 2026-12-22)"\n',
+        { mode: 0o755 },
+      );
+      const rustupHome = path.join(tmpRoot, "rustup");
+      fs.mkdirSync(path.join(rustupHome, "toolchains"), { recursive: true });
+
+      const schemaStub = createWorkflowSchemaStub();
+      const g = globalThis as Record<string, unknown>;
+      const previous = {
+        T3: g.T3,
+        Effect: g.Effect,
+        Schema: g.Schema,
+        Schedule: g.Schedule,
+        T3CODE_HOME: process.env.T3CODE_HOME,
+        RUSTUP_HOME: process.env.RUSTUP_HOME,
+        PATH: process.env.PATH,
+      };
+      process.env.T3CODE_HOME = t3HomeDir;
+      process.env.RUSTUP_HOME = rustupHome;
+      process.env.PATH = [rustcDir, previous.PATH ?? ""].join(path.delimiter);
+      g.Schema = schemaStub;
+      g.Schedule = { exponential: (x: string) => ({ exponential: x }) };
+      g.Effect = {
+        gen: (fn: () => Generator<unknown, unknown, unknown>) => ({
+          [Symbol.iterator]: () => fn(),
+        }),
+        tryPromise: (opts: { try: () => Promise<unknown>; catch: (err: unknown) => unknown }) => ({
+          [Symbol.iterator]: function* (): Generator<unknown, unknown, unknown> {
+            return yield {
+              __runPromise: async () => {
+                try {
+                  return await opts.try();
+                } catch (err) {
+                  throw opts.catch(err);
+                }
+              },
+            };
+          },
+        }),
+        fail: (err: unknown) => ({
+          [Symbol.iterator]: function* () {
+            throw err;
+          },
+        }),
+      };
+
+      const runWithFallback = async (seed: string) => {
+        const agentBriefs: string[] = [];
+        const agentWorkspaces: Array<{ worktreePath: string; branch: string }> = [];
+        let gaveRoute = false;
+        g.T3 = {
+          step: Object.assign(
+            (_name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) => {
+              if (!gaveRoute) {
+                gaveRoute = true;
+                return {
+                  [Symbol.iterator]: function* () {
+                    return {
+                      primary: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" },
+                      fallback: { instanceId: "antigravity", model: "gemini-helium-xhigh" },
+                      readings: [],
+                    };
+                  },
+                };
+              }
+              return effect;
+            },
+            {
+              try: (_name: string, _opts: unknown, effect: T3WorkflowTypes.Effect<unknown>) => ({
+                [Symbol.iterator]: function* (): Generator<unknown, unknown, unknown> {
+                  return yield {
+                    __runPromise: async () => {
+                      try {
+                        const value = await runAsyncEffect(effect);
+                        return { outcome: "done" as const, value };
+                      } catch (err) {
+                        return {
+                          outcome: "failed" as const,
+                          reason: err instanceof Error ? err.message : String(err),
+                        };
+                      }
+                    },
+                  };
+                },
+              }),
+            },
+          ),
+          agent: {
+            try: (name: string, options: { brief: string; workspace?: T3WorkflowTypes.WorkspaceStrategy }) => {
+              agentBriefs.push(options.brief);
+              if (options.workspace?.type === "existing_worktree") {
+                agentWorkspaces.push({
+                  worktreePath: options.workspace.worktreePath,
+                  branch: options.workspace.branch,
+                });
+              }
+              const res = name === "implement-agent"
+                ? { outcome: "failed" as const, reason: "primary crashed" }
+                : { outcome: "done" as const, value: "ok", thread: { threadId: "t-fallback" } };
+              return {
+                [Symbol.iterator]: function* () {
+                  return res;
+                },
+              };
+            },
+          },
+        };
+
+        const result = await runAsyncEffect(
+          runAgentWithFallback({
+            name: "implement-agent",
+            tier: "standard",
+            seed,
+            project: projectDir,
+            brief: "implement rust fix",
+            returns: schemaStub.String as unknown as T3WorkflowTypes.SchemaCodec<string>,
+            writableWorktree: {
+              stage: "implement",
+              baseBranch: "main",
+              branchSlug: "issue-835-stale-rust",
+            },
+          }),
+        );
+        assert.equal(result.outcome, "done");
+        for (const ws of agentWorkspaces) {
+          await removeWritableWorktreeAsync(projectDir, ws, { T3CODE_HOME: t3HomeDir });
+        }
+        return agentBriefs;
+      };
+
+      try {
+        // Uninstalled pinned Rust: unset RUSTUP_TOOLCHAIN and never emit RUSTUP_TOOLCHAIN=<pinned>.
+        const uninstalledBriefs = await runWithFallback("soodoh/stead#920");
+        assert.equal(uninstalledBriefs.length, 2);
+        for (const brief of uninstalledBriefs) {
+          assert.match(brief, /## Stale Rust on PATH/);
+          assert.match(brief, /1\.100\.1, which is not installed under rustup locally/);
+          assert.match(brief, /`unset RUSTUP_TOOLCHAIN; export PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/);
+          assert.doesNotMatch(brief, /RUSTUP_TOOLCHAIN=1\.100\.1/);
+          assert.ok(brief.endsWith("\n\nimplement rust fix"));
+        }
+
+        // Installed pinned Rust: export RUSTUP_TOOLCHAIN=<pinned>.
+        fs.mkdirSync(path.join(rustupHome, "toolchains", "1.100.1-x86_64-unknown-linux-gnu"));
+        const installedBriefs = await runWithFallback("soodoh/stead#921");
+        assert.equal(installedBriefs.length, 2);
+        for (const brief of installedBriefs) {
+          assert.match(brief, /## Stale Rust on PATH/);
+          assert.match(brief, /`export RUSTUP_TOOLCHAIN=1\.100\.1 PATH="\$HOME\/\.local\/share\/mise\/shims:\$PATH";`/);
+          assert.ok(brief.endsWith("\n\nimplement rust fix"));
+        }
+      } finally {
+        for (const key of ["T3CODE_HOME", "RUSTUP_HOME", "PATH"] as const) {
+          if (previous[key] === undefined) {
+            delete process.env[key];
+          } else {
+            process.env[key] = previous[key];
+          }
         }
         g.T3 = previous.T3;
         g.Effect = previous.Effect;

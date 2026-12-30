@@ -22,6 +22,7 @@ import {
   MAX_LINKED_COMMENTS,
   withPartialWorkNotice,
   withStaleBunNotice,
+  withStaleRustNotice,
 } from "../prompts.ts";
 import {
   checkRouteForStage,
@@ -690,9 +691,12 @@ export function runAgentWithFallback<A>(
         const quiet = resolveAgentQuiet({ timeout, model, longChecks: input.longChecks });
         const agentAttempt = yield* agent.try(agentStepName, {
           project: input.project,
-          brief: withStaleBunNotice(
-            withPartialWorkNotice(launch.brief, failedAttempts),
-            provisioned?.staleBun,
+          brief: withStaleRustNotice(
+            withStaleBunNotice(
+              withPartialWorkNotice(launch.brief, failedAttempts),
+              provisioned?.staleBun,
+            ),
+            provisioned?.staleRust,
           ),
           returns: input.returns,
           model,
