@@ -145,19 +145,22 @@ import { maybeStartRetroIfDue, recordRunNote } from "../run-notes.ts";
 import { createStartCheck, mostAwaitedFirst, oldestFirst } from "../start-check.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
 import {
-  activePrShaKey,
-  ActivePrShaSchema,
+  claimInitialActivePrSha,
   claimPendingPrHeadMove,
+  classifyObservedUpdateBranchHead,
   clearPendingPrHeadMoveIfOwned,
+  PENDING_PUSH_HEAD_MOVE_TTL_MS,
+  PENDING_UPDATE_BRANCH_HEAD_MOVE_TTL_MS,
+  readPrHeadOwnershipState,
+  readPushedHeadForRun,
+  recordActivePrShaAndClearPendingMove,
+} from "../pr-head-ownership.ts";
+import {
   findInFlightToTicketsParents,
   nextIssueRunKey,
   loadLinkedComments,
-  PENDING_PUSH_HEAD_MOVE_TTL_MS,
-  PENDING_UPDATE_BRANCH_HEAD_MOVE_TTL_MS,
   type PrTargetPayload,
   PrTargetPayloadSchema,
-  readPrHeadOwnershipState,
-  recordActivePrShaAndClearPendingMove,
   runAgentWithFallback,
   WORKFLOW_RESUME_AFTER,
   type WorkflowRegistry,
@@ -1220,7 +1223,6 @@ export function registerPrLifecycleWorkflow(
 
       const prRef = { project: policy.projectPath, url: pr.url };
       const passStoreKey = `pr-pass/${policy.id}/${pr.number}`;
-      const activeShaKey = activePrShaKey(policy.id, pr.number);
       const fixBudgetKey = `pr-fix-budget/${policy.id}/${pr.number}`;
       const reviewLedgerKey = `pr-review-ledger/${policy.id}/${pr.number}`;
       const baseUpdatesKey = `pr-base-updates/${policy.id}/${pr.number}`;
@@ -1278,6 +1280,7 @@ export function registerPrLifecycleWorkflow(
             expectedRemoteSha: fromHeadSha,
             onBeforePush: (targetHeadSha) =>
               claimPendingPrHeadMove(policy.id, pr.number, {
+                kind: "push",
                 runId: run.id,
                 fromHeadSha,
                 targetHeadSha,
@@ -1285,13 +1288,13 @@ export function registerPrLifecycleWorkflow(
               }),
             onPushFailed: () => clearPendingPrHeadMoveIfOwned(policy.id, pr.number, run.id),
           });
-          yield* recordActivePrShaAndClearPendingMove(
-            policy.id,
-            pr.number,
-            run.id,
-            pushed.headSha,
+          yield* recordActivePrShaAndClearPendingMove({
+            policyId: policy.id,
+            prNumber: pr.number,
+            runId: run.id,
+            headSha: pushed.headSha,
             fromHeadSha,
-          );
+          });
           yield* waitForChecksRegistration();
           return pushed;
         });
@@ -1299,10 +1302,7 @@ export function registerPrLifecycleWorkflow(
       yield* step(
         "claim-active-sha-initial",
         { returns: Schema.Void },
-        store.entry(activeShaKey, ActivePrShaSchema()).set({
-          runId: run.id,
-          headSha: pr.headRefOid,
-        }),
+        claimInitialActivePrSha(policy.id, pr.number, run.id, pr.headRefOid),
       );
 
       // Fix rounds are spent per PR, not per run: a push (human, Renovate, or rebase) starts a new
@@ -2412,10 +2412,7 @@ export function registerPrLifecycleWorkflow(
           const pushedHead = yield* step(
             `read-pushed-head-${round}`,
             { returns: Schema.NullOr(Schema.String) },
-            Effect.gen(function* () {
-              const saved = yield* store.entry(activeShaKey, ActivePrShaSchema()).get;
-              return Option.isSome(saved) && saved.value.runId === run.id ? saved.value.headSha : null;
-            }),
+            readPushedHeadForRun(policy.id, pr.number, run.id),
           );
           // Just after a push GitHub can still show the old head, which must not be reviewed again.
           if (pushedHead === null || pushedHead === pr.headRefOid) {
@@ -3234,6 +3231,7 @@ export function registerPrLifecycleWorkflow(
                   let movedByThisRun = false;
                   if (latest.headRefOid === inspection.headSha) {
                     yield* claimPendingPrHeadMove(policy.id, pr.number, {
+                      kind: "update-branch",
                       runId: run.id,
                       fromHeadSha: inspection.headSha,
                       expiresAt: Date.now() + PENDING_UPDATE_BRANCH_HEAD_MOVE_TTL_MS,
@@ -3244,20 +3242,39 @@ export function registerPrLifecycleWorkflow(
                   } else {
                     headSha = latest.headRefOid;
                     const ownership = yield* readPrHeadOwnershipState(policy.id, pr.number);
-                    movedByThisRun =
-                      (ownership.activeSha?.runId === run.id &&
-                        ownership.activeSha.headSha === headSha) ||
-                      (ownership.pendingMove?.runId === run.id &&
-                        ownership.pendingMove.fromHeadSha === inspection.headSha);
+                    const attribution = classifyObservedUpdateBranchHead({
+                      ownership,
+                      runId: run.id,
+                      fromHeadSha: inspection.headSha,
+                      observedHeadSha: headSha,
+                      nowMs: Date.now(),
+                    });
+                    if (attribution === "already_recorded") {
+                      movedByThisRun = true;
+                    } else if (attribution === "pending_update_branch") {
+                      // Confirm the head is actually a clean base merge of `inspection.headSha`,
+                      // so an external push arriving during retry backoff after a failed
+                      // `update-branch` is never recorded into `pr-active-sha` or masked by the
+                      // wildcard claim.
+                      movedByThisRun = yield* isCleanBaseMerge(
+                        policy,
+                        pr,
+                        inspection.headSha,
+                        headSha,
+                      );
+                      if (!movedByThisRun) {
+                        yield* clearPendingPrHeadMoveIfOwned(policy.id, pr.number, run.id);
+                      }
+                    }
                   }
                   if (movedByThisRun) {
-                    yield* recordActivePrShaAndClearPendingMove(
-                      policy.id,
-                      pr.number,
-                      run.id,
+                    yield* recordActivePrShaAndClearPendingMove({
+                      policyId: policy.id,
+                      prNumber: pr.number,
+                      runId: run.id,
                       headSha,
-                      inspection.headSha,
-                    );
+                      fromHeadSha: inspection.headSha,
+                    });
                   }
                   yield* waitForChecksRegistration();
                   return headSha;

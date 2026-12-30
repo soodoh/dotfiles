@@ -23,6 +23,7 @@ import {
   tryLoadLiveTriageState,
   tryViewPr,
 } from "../github.ts";
+import { isPrHeadHandled, readPrHeadOwnershipState } from "../pr-head-ownership.ts";
 import { createStartCheck, mostAwaitedFirst, oldestFirst } from "../start-check.ts";
 import { startCleanupIfDiskLow } from "./cleanup.ts";
 import { releaseLinkedIssuesOfEndedPr } from "./ended-pr.ts";
@@ -30,10 +31,8 @@ import {
   canStartIssue,
   findInFlightToTicketsParents,
   isActiveStatus,
-  isPrHeadCoveredByActiveRun,
   loadDispatchGates,
   nextIssueRunKey,
-  readPrHeadOwnershipState,
   type WorkflowRegistry,
 } from "./shared.ts";
 import { extractParentSpecNumber } from "./to-tickets.ts";
@@ -319,56 +318,36 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                 if (pr.isDraft) continue;
 
                 const keyPrefix = `pr/${policy.repo}#${pr.number}/`;
-                const targetKey = `${keyPrefix}${pr.headRefOid}`;
-                let prRuns = yield* runs({
-                  workflow: registry.prLifecycle,
-                  keyPrefix,
-                  limit: 20,
-                });
+                let prRuns: ReadonlyArray<T3WorkflowTypes.RunSummary> = [];
+                const isHeadHandled = (headSha: string, allowPreviousHeadGrace: boolean) =>
+                  Effect.gen(function* () {
+                    const targetKey = `${keyPrefix}${headSha}`;
+                    prRuns = yield* runs({
+                      workflow: registry.prLifecycle,
+                      keyPrefix,
+                      limit: 20,
+                    });
+                    // Fast path: a run already exists for this exact head SHA.
+                    if (prRuns.some((r) => r.key === targetKey)) return true;
+                    const ownership = yield* readPrHeadOwnershipState(policy.id, pr.number);
+                    return isPrHeadHandled({
+                      targetKey,
+                      headSha,
+                      prRuns,
+                      ownership,
+                      nowMs: Date.now(),
+                      allowPreviousHeadGrace,
+                    });
+                  });
 
-                // Fast path: a run already exists for this exact head SHA.
-                if (prRuns.some((r) => r.key === targetKey)) continue;
-
-                const ownership = yield* readPrHeadOwnershipState(policy.id, pr.number);
-                if (
-                  isPrHeadCoveredByActiveRun({
-                    targetKey,
-                    headSha: pr.headRefOid,
-                    prRuns,
-                    activeSha: ownership.activeSha,
-                    pendingMove: ownership.pendingMove,
-                    nowMs: Date.now(),
-                  })
-                ) {
-                  continue;
-                }
+                if (yield* isHeadHandled(pr.headRefOid, false)) continue;
 
                 // Re-read the PR's live head, runs, and store ownership before cancelling or starting:
                 // `openPrs` was fetched at the start of the tick, and an active run may have pushed or
                 // updated its branch since then. Fail safe on an unreadable live PR.
                 const livePr = yield* tryViewPr(policy.repo, pr.number);
                 if (!livePr || livePr.state !== "OPEN" || livePr.isDraft) continue;
-
-                prRuns = yield* runs({
-                  workflow: registry.prLifecycle,
-                  keyPrefix,
-                  limit: 20,
-                });
-                const liveTargetKey = `${keyPrefix}${livePr.headRefOid}`;
-                const liveOwnership = yield* readPrHeadOwnershipState(policy.id, pr.number);
-                if (
-                  isPrHeadCoveredByActiveRun({
-                    targetKey: liveTargetKey,
-                    headSha: livePr.headRefOid,
-                    prRuns,
-                    activeSha: liveOwnership.activeSha,
-                    pendingMove: liveOwnership.pendingMove,
-                    nowMs: Date.now(),
-                    allowPreviousHeadGrace: true,
-                  })
-                ) {
-                  continue;
-                }
+                if (yield* isHeadHandled(livePr.headRefOid, true)) continue;
 
                 // Cancel any older active lifecycle run on a superseded head SHA.
                 for (const older of prRuns) {
@@ -387,7 +366,7 @@ export function registerDispatcherWorkflow(registry: WorkflowRegistry) {
                     reason: "poll",
                   },
                   {
-                    key: liveTargetKey,
+                    key: `${keyPrefix}${livePr.headRefOid}`,
                     subject: livePr.url,
                   },
                 );
