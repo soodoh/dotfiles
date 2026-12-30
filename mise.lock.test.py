@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 VALID_LOCK = b"[tools]\n"
+TARGET_PLATFORMS = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
 
 
 def load_module() -> ModuleType:
@@ -41,17 +42,21 @@ def format_archive_entry(
     platforms: tuple[str, ...],
     *,
     backend: str | None = None,
-    url_prefix: str | None = None,
     checksum_char: str = "a",
     provenance: str | None = None,
+    options: dict[str, str] | None = None,
 ) -> str:
     quoted = f'"{tool}"' if any(char in tool for char in ":@/.") else tool
-    prefix = url_prefix or f"https://example.invalid/{tool}/{version}"
+    prefix = f"https://example.invalid/{tool}/{version}"
     lines = [
         f"[[tools.{quoted}]]",
         f'version = "{version}"',
         f'backend = "{backend or tool}"',
     ]
+    if options:
+        lines.append(f"[tools.{quoted}.options]")
+        for key, value in options.items():
+            lines.append(f'{key} = "{value}"')
     for platform in platforms:
         lines.extend(
             [
@@ -63,6 +68,28 @@ def format_archive_entry(
         if provenance is not None:
             lines.append(f'provenance = "{provenance}"')
     return "\n".join(lines) + "\n"
+
+
+def python_archive_entry(version: str, platforms: tuple[str, ...]) -> str:
+    return format_archive_entry(
+        "python",
+        version,
+        platforms,
+        backend="core:python",
+        provenance="github-attestations",
+    )
+
+
+def fake_lock_runner(on_lock):
+    real_run = subprocess.run
+
+    def run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+        if "lock" not in command:
+            return real_run(command, **kwargs)
+        on_lock(Path(kwargs["cwd"]))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    return run
 
 
 def write_validation_repository(root: Path) -> None:
@@ -522,7 +549,6 @@ class MiseLockTests(unittest.TestCase):
             self.module.check_lockfiles(root)
 
     def test_refresh_drops_superseded_record_with_unrequested_platforms(self) -> None:
-        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_validation_repository(root)
@@ -534,35 +560,74 @@ class MiseLockTests(unittest.TestCase):
                 prefix
                 + "\n"
                 + format_archive_entry(
-                    "aqua:jqlang/jq", "1.8.2", (*target_platforms, "linux-x64-musl")
+                    "aqua:jqlang/jq", "1.8.2", (*TARGET_PLATFORMS, "linux-x64-musl")
                 )
             )
-            real_run = subprocess.run
-
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                stage_lock = Path(kwargs["cwd"]) / "mise.lock"
-                # Mirror mise lock: drop targeted platforms from the old record,
-                # leave unrequested platforms behind, and append the new record.
-                stage_lock.write_text(
-                    prefix
-                    + "\n"
-                    + format_archive_entry(
-                        "aqua:jqlang/jq", "1.8.2", ("linux-x64-musl",), checksum_char="b"
-                    )
-                    + "\n"
-                    + format_archive_entry("aqua:jqlang/jq", "1.8.1", target_platforms)
+            # Mirror mise lock: drop targeted platforms from the old record,
+            # leave unrequested platforms behind, and append the new record.
+            on_lock = lambda stage: (stage / "mise.lock").write_text(
+                prefix
+                + "\n"
+                + format_archive_entry(
+                    "aqua:jqlang/jq", "1.8.2", ("linux-x64-musl",), checksum_char="b"
                 )
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+                + "\n"
+                + format_archive_entry("aqua:jqlang/jq", "1.8.1", TARGET_PLATFORMS)
+            )
+            self.module.refresh_lockfiles(root, run_command=fake_lock_runner(on_lock))
             jq_entries = tomllib.loads(lock.read_text())["tools"]["aqua:jqlang/jq"]
             self.assertEqual([entry["version"] for entry in jq_entries], ["1.8.1"])
             self.module.check_lockfiles(root)
 
+    def test_refresh_keeps_full_new_options_record_at_same_version(self) -> None:
+        tool = "github:docker/docker-language-server"
+        version = "0.20.2"
+        new_options = {"asset_pattern": "docker-language-server-*"}
+        for stripped_first in (True, False):
+            with (
+                self.subTest(stripped_first=stripped_first),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                write_validation_repository(root)
+                config = root / "mise.toml"
+                config.write_text(
+                    config.read_text()
+                    + f'"{tool}" = {{ version = "{version}", asset_pattern = "docker-language-server-*" }}\n'
+                )
+                lock = root / "mise.lock"
+                prefix = lock.read_text()
+                lock.write_text(
+                    prefix
+                    + "\n"
+                    + format_archive_entry(
+                        tool, version, (*TARGET_PLATFORMS, "linux-x64-musl")
+                    )
+                )
+                stale_entry = format_archive_entry(
+                    tool, version, ("linux-x64-musl",), checksum_char="b"
+                )
+                valid_entry = format_archive_entry(
+                    tool, version, TARGET_PLATFORMS, options=new_options
+                )
+                ordered = (
+                    (stale_entry, valid_entry)
+                    if stripped_first
+                    else (valid_entry, stale_entry)
+                )
+                on_lock = lambda stage: (stage / "mise.lock").write_text(
+                    prefix + "\n" + ordered[0] + "\n" + ordered[1]
+                )
+                self.module.refresh_lockfiles(
+                    root, run_command=fake_lock_runner(on_lock)
+                )
+                entries = tomllib.loads(lock.read_text())["tools"][tool]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["version"], version)
+                self.assertEqual(entries[0]["options"], new_options)
+                self.module.check_lockfiles(root)
+
     def test_refresh_preserves_private_python_runtime_when_shared_python_changes(self) -> None:
-        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_validation_repository(root)
@@ -578,43 +643,23 @@ class MiseLockTests(unittest.TestCase):
                 '\n[[tools.rust]]\nversion = "1.99.1"\nbackend = "core:rust"\n'
                 '[tools.rust.options]\ncomponents = "clippy,rustfmt"\n'
             )
-            private_entry = format_archive_entry(
-                "python", "3.13.18", target_platforms,
-                backend="core:python", provenance="github-attestations",
-            )
+            private_entry = python_archive_entry("3.13.18", TARGET_PLATFORMS)
             lock = root / "mise.lock"
             lock.write_text(
-                format_archive_entry(
-                    "python", "3.15.2", (*target_platforms, "linux-x64-musl"),
-                    backend="core:python", provenance="github-attestations",
-                )
+                python_archive_entry("3.15.2", (*TARGET_PLATFORMS, "linux-x64-musl"))
                 + "\n"
                 + private_entry
                 + shared_tail
             )
-            real_run = subprocess.run
-
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                stage_lock = Path(kwargs["cwd"]) / "mise.lock"
-                stage_lock.write_text(
-                    format_archive_entry(
-                        "python", "3.15.2", ("linux-x64-musl",),
-                        backend="core:python", provenance="github-attestations",
-                    )
-                    + "\n"
-                    + format_archive_entry(
-                        "python", "3.15.1", target_platforms,
-                        backend="core:python", provenance="github-attestations",
-                    )
-                    + "\n"
-                    + private_entry
-                    + shared_tail
-                )
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            on_lock = lambda stage: (stage / "mise.lock").write_text(
+                python_archive_entry("3.15.2", ("linux-x64-musl",))
+                + "\n"
+                + python_archive_entry("3.15.1", TARGET_PLATFORMS)
+                + "\n"
+                + private_entry
+                + shared_tail
+            )
+            self.module.refresh_lockfiles(root, run_command=fake_lock_runner(on_lock))
             shared_versions = [
                 entry["version"]
                 for entry in tomllib.loads(lock.read_text())["tools"]["python"]
@@ -628,7 +673,6 @@ class MiseLockTests(unittest.TestCase):
             self.module.check_lockfiles(root)
 
     def test_refresh_drops_superseded_private_python_runtime_in_profile_lock(self) -> None:
-        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_validation_repository(root)
@@ -640,33 +684,20 @@ class MiseLockTests(unittest.TestCase):
             prefix = work_lock.read_text().split("[[tools.python]]")[0]
             work_lock.write_text(
                 prefix
-                + format_archive_entry(
-                    "python", "3.13.18", (*target_platforms, "linux-x64-musl"),
-                    backend="core:python", provenance="github-attestations",
-                )
+                + python_archive_entry("3.13.18", (*TARGET_PLATFORMS, "linux-x64-musl"))
             )
-            real_run = subprocess.run
 
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                stage_lock = Path(kwargs["cwd"]) / "mise.work.lock"
+            def on_lock(stage: Path) -> None:
+                stage_lock = stage / "mise.work.lock"
                 if stage_lock.exists():
                     stage_lock.write_text(
                         prefix.replace('python = "3.13"', 'python = "3.14"')
-                        + format_archive_entry(
-                            "python", "3.13.18", ("linux-x64-musl",),
-                            backend="core:python", provenance="github-attestations",
-                        )
+                        + python_archive_entry("3.13.18", ("linux-x64-musl",))
                         + "\n"
-                        + format_archive_entry(
-                            "python", "3.14.5", target_platforms,
-                            backend="core:python", provenance="github-attestations",
-                        )
+                        + python_archive_entry("3.14.5", TARGET_PLATFORMS)
                     )
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            self.module.refresh_lockfiles(root, run_command=fake_lock_runner(on_lock))
             work_versions = [
                 entry["version"]
                 for entry in tomllib.loads(work_lock.read_text())["tools"]["python"]
@@ -675,7 +706,6 @@ class MiseLockTests(unittest.TestCase):
             self.module.check_lockfiles(root)
 
     def test_refresh_drops_stripped_old_version_before_new_version_for_same_request(self) -> None:
-        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_validation_repository(root)
@@ -686,56 +716,33 @@ class MiseLockTests(unittest.TestCase):
             shared_lock = root / "mise.lock"
             rust_tail = "\n[[tools.rust]]" + shared_lock.read_text().split("[[tools.rust]]")[1]
             shared_lock.write_text(
-                format_archive_entry(
-                    "python", "3.15.3", (*target_platforms, "linux-x64-musl"),
-                    backend="core:python", provenance="github-attestations",
-                )
+                python_archive_entry("3.15.3", (*TARGET_PLATFORMS, "linux-x64-musl"))
                 + rust_tail
             )
             work_lock = root / "mise.work.lock"
             work_prefix = work_lock.read_text().split("[[tools.python]]")[0]
             work_lock.write_text(
                 work_prefix
-                + format_archive_entry(
-                    "python", "3.13.18", (*target_platforms, "linux-x64-musl"),
-                    backend="core:python", provenance="github-attestations",
-                )
+                + python_archive_entry("3.13.18", (*TARGET_PLATFORMS, "linux-x64-musl"))
             )
-            real_run = subprocess.run
 
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                stage = Path(kwargs["cwd"])
+            def on_lock(stage: Path) -> None:
                 (stage / "mise.lock").write_text(
-                    format_archive_entry(
-                        "python", "3.15.3", ("linux-x64-musl",),
-                        backend="core:python", provenance="github-attestations",
-                    )
+                    python_archive_entry("3.15.3", ("linux-x64-musl",))
                     + "\n"
-                    + format_archive_entry(
-                        "python", "3.15.2", target_platforms,
-                        backend="core:python", provenance="github-attestations",
-                    )
+                    + python_archive_entry("3.15.2", TARGET_PLATFORMS)
                     + rust_tail
                 )
                 stage_work = stage / "mise.work.lock"
                 if stage_work.exists():
                     stage_work.write_text(
                         work_prefix
-                        + format_archive_entry(
-                            "python", "3.13.18", ("linux-x64-musl",),
-                            backend="core:python", provenance="github-attestations",
-                        )
+                        + python_archive_entry("3.13.18", ("linux-x64-musl",))
                         + "\n"
-                        + format_archive_entry(
-                            "python", "3.13.19", target_platforms,
-                            backend="core:python", provenance="github-attestations",
-                        )
+                        + python_archive_entry("3.13.19", TARGET_PLATFORMS)
                     )
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            self.module.refresh_lockfiles(root, run_command=fake_lock_runner(on_lock))
             self.assertEqual(
                 [e["version"] for e in tomllib.loads(shared_lock.read_text())["tools"]["python"]],
                 ["3.15.2"],
@@ -747,33 +754,22 @@ class MiseLockTests(unittest.TestCase):
             self.module.check_lockfiles(root)
 
     def test_refresh_drops_stale_work_private_python_from_shared_lock(self) -> None:
-        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
-        for shared_platforms in (("linux-x64-musl",), target_platforms):
+        for shared_platforms in (("linux-x64-musl",), TARGET_PLATFORMS):
             with self.subTest(shared_platforms=shared_platforms), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 write_validation_repository(root)
                 shared_lock = root / "mise.lock"
                 original_shared = shared_lock.read_text()
-                stale_entry = format_archive_entry(
-                    "python", "3.13.18", shared_platforms,
-                    backend="core:python", provenance="github-attestations",
-                )
                 rust_tail = "\n[[tools.rust]]" + original_shared.split("[[tools.rust]]")[1]
-                shared_with_stale = (
+                shared_lock.write_text(
                     original_shared.split("[[tools.rust]]")[0]
                     + "\n"
-                    + stale_entry
+                    + python_archive_entry("3.13.18", shared_platforms)
                     + rust_tail
                 )
-                shared_lock.write_text(shared_with_stale)
-                real_run = subprocess.run
-
-                def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                    if "lock" not in command:
-                        return real_run(command, **kwargs)
-                    return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-                self.module.refresh_lockfiles(root, run_command=fake_run)
+                self.module.refresh_lockfiles(
+                    root, run_command=fake_lock_runner(lambda _stage: None)
+                )
                 self.assertEqual(
                     [e["version"] for e in tomllib.loads(shared_lock.read_text())["tools"]["python"]],
                     ["3.15.2"],
@@ -796,19 +792,11 @@ class MiseLockTests(unittest.TestCase):
             prefix = work_lock.read_text().split("[[tools.python]]")[0]
             work_lock.write_text(
                 prefix.replace('python = "3.13"', 'python = "3.15"')
-                + format_archive_entry(
-                    "python", "3.13.18", ("linux-x64-musl",),
-                    backend="core:python", provenance="github-attestations",
-                )
+                + python_archive_entry("3.13.18", ("linux-x64-musl",))
             )
-            real_run = subprocess.run
-
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            self.module.refresh_lockfiles(
+                root, run_command=fake_lock_runner(lambda _stage: None)
+            )
             self.assertNotIn(
                 "python", tomllib.loads(work_lock.read_text()).get("tools", {})
             )
@@ -824,12 +812,9 @@ class MiseLockTests(unittest.TestCase):
             )
             work_lock = root / "mise.work.lock"
             original_work = work_lock.read_text()
-            real_run = subprocess.run
 
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                stage_work = Path(kwargs["cwd"]) / "mise.work.lock"
+            def on_lock(stage: Path) -> None:
+                stage_work = stage / "mise.work.lock"
                 if stage_work.exists():
                     stage_work.write_text(
                         '[[tools."npm:example"]]\nversion = "1.2.3"\nbackend = "npm:example"\n\n'
@@ -837,9 +822,8 @@ class MiseLockTests(unittest.TestCase):
                         + '\n[[tools."pipx:example"]]'
                         + original_work.split('[[tools."pipx:example"]]')[1]
                     )
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            self.module.refresh_lockfiles(root, run_command=fake_lock_runner(on_lock))
             entries = tomllib.loads(work_lock.read_text())["tools"]["npm:example"]
             self.assertEqual([entry["version"] for entry in entries], ["1.2.4"])
             self.module.check_lockfiles(root)
@@ -878,24 +862,17 @@ class MiseLockTests(unittest.TestCase):
                 + "\n"
                 + format_archive_entry("aqua:jqlang/jq", "1.8.1", other_targets)
             )
-            real_run = subprocess.run
-
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" not in command:
-                    return real_run(command, **kwargs)
-                # Place the superseded record last to cover trailing-block trimming.
-                (Path(kwargs["cwd"]) / "mise.lock").write_text(
-                    base_lock
-                    + "\n"
-                    + format_archive_entry("aqua:jqlang/jq", "1.8.0", host_targets)
-                    + "\n"
-                    + format_archive_entry("aqua:jqlang/jq", "1.8.1", other_targets)
-                    + "\n"
-                    + format_archive_entry("aqua:jqlang/jq", "1.8.2", (f"{host_os}-x64-musl",))
-                )
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            # Place the superseded record last to cover trailing-block trimming.
+            on_lock = lambda stage: (stage / "mise.lock").write_text(
+                base_lock
+                + "\n"
+                + format_archive_entry("aqua:jqlang/jq", "1.8.0", host_targets)
+                + "\n"
+                + format_archive_entry("aqua:jqlang/jq", "1.8.1", other_targets)
+                + "\n"
+                + format_archive_entry("aqua:jqlang/jq", "1.8.2", (f"{host_os}-x64-musl",))
+            )
+            self.module.refresh_lockfiles(root, run_command=fake_lock_runner(on_lock))
             text = lock.read_text()
             self.assertTrue(text.endswith("\n"))
             self.assertFalse(text.endswith("\n\n"))
@@ -938,19 +915,13 @@ class MiseLockTests(unittest.TestCase):
                 )
             )
             before = {name: (root / name).read_bytes() for name in self.module.LOCK_FILES}
-            real_run = subprocess.run
-
-            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
-                if "lock" in command:
-                    return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-                return real_run(command, **kwargs)
-
-            self.module.refresh_lockfiles(root, run_command=fake_run)
+            self.module.refresh_lockfiles(
+                root, run_command=fake_lock_runner(lambda _stage: None)
+            )
             after = {name: (root / name).read_bytes() for name in self.module.LOCK_FILES}
             self.assertEqual(after, before)
 
     def test_update_actions_drop_superseded_records_from_shared_and_profile_locks(self) -> None:
-        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
         for action_name, lock_name, tool, old_ver, new_ver in (
             ("update_tools", "mise.lock", "aqua:jqlang/jq", "1.8.1", "1.8.2"),
             ("update_unsupported_tools", "mise.work.lock", "http:twg", "1.6.1", "1.6.2"),
@@ -972,7 +943,7 @@ class MiseLockTests(unittest.TestCase):
                         + "\n".join(
                             f'[tools."{tool}".platforms.{platform}]\n'
                             f'url = "https://example.invalid/{tool}/{{{{ version }}}}-{platform}.tar.gz"\n'
-                            for platform in target_platforms
+                            for platform in TARGET_PLATFORMS
                         )
                         + "\n"
                     )
@@ -985,7 +956,7 @@ class MiseLockTests(unittest.TestCase):
                 lock_path.write_text(
                     base_lock
                     + "\n"
-                    + format_archive_entry(tool, old_ver, (*target_platforms, "linux-x64-musl"))
+                    + format_archive_entry(tool, old_ver, (*TARGET_PLATFORMS, "linux-x64-musl"))
                 )
                 if action_name == "update_unsupported_tools":
                     stack.enter_context(
@@ -1010,7 +981,7 @@ class MiseLockTests(unittest.TestCase):
                                 + "\n"
                                 + format_archive_entry(tool, old_ver, ("linux-x64-musl",))
                                 + "\n"
-                                + format_archive_entry(tool, new_ver, target_platforms)
+                                + format_archive_entry(tool, new_ver, TARGET_PLATFORMS)
                             )
                         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
                     return real_run(command, **kwargs)

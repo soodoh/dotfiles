@@ -191,7 +191,7 @@ def _is_stripped_archive_record(
 
 
 def _remove_lock_records(
-    name: str, content: bytes, drop_versions: dict[str, set[str]]
+    name: str, content: bytes, drop_indexes: dict[str, set[int]]
 ) -> bytes:
     text = content.decode()
     original_tools = tomllib.loads(text).get("tools", {})
@@ -214,16 +214,16 @@ def _remove_lock_records(
 
     dropped_lines: set[int] = set()
     dropped_last = False
+    seen_counts: dict[str, int] = {}
     for index, (tool, start, end) in enumerate(blocks):
-        versions_to_drop = drop_versions.get(tool)
-        if not versions_to_drop:
+        entry_index = seen_counts.get(tool, 0)
+        seen_counts[tool] = entry_index + 1
+        indexes_to_drop = drop_indexes.get(tool)
+        if not indexes_to_drop or entry_index not in indexes_to_drop:
             continue
-        parsed_block = tomllib.loads("".join(lines[start:end]))
-        version = parsed_block["tools"][tool][0]["version"]
-        if version in versions_to_drop:
-            dropped_lines.update(range(start, end))
-            if index == len(blocks) - 1:
-                dropped_last = True
+        dropped_lines.update(range(start, end))
+        if index == len(blocks) - 1:
+            dropped_last = True
 
     if not dropped_lines:
         return content
@@ -238,22 +238,18 @@ def _remove_lock_records(
         updated_text += "\n[tools]\n" if updated_text else "[tools]\n"
     updated = updated_text.encode()
     updated_tools = tomllib.loads(updated_text).get("tools", {})
-    expected_versions = {
+    expected_tools = {
         tool: remaining
         for tool, entries in original_tools.items()
         if (
             remaining := [
-                entry["version"]
-                for entry in entries
-                if entry["version"] not in drop_versions.get(tool, set())
+                entry
+                for entry_index, entry in enumerate(entries)
+                if entry_index not in drop_indexes.get(tool, set())
             ]
         )
     }
-    actual_versions = {
-        tool: [entry["version"] for entry in entries]
-        for tool, entries in updated_tools.items()
-    }
-    if actual_versions != expected_versions:
+    if updated_tools != expected_tools:
         raise RuntimeError(f"failed to prune superseded records from {name}")
     return updated
 
@@ -299,12 +295,11 @@ def prune_superseded_records(
     candidates: dict[str, bytes],
     *,
     tools: tuple[str, ...] = (),
-    platforms: str = PLATFORMS,
     run_command: RunCommand = subprocess.run,
 ) -> dict[str, bytes]:
     """Drop superseded version entries from generated lockfiles while preserving needed records."""
     scope = set(tools) if tools else None
-    target_platforms = frozenset(platforms.split(","))
+    target_platforms = frozenset(PLATFORMS.split(","))
     pruned = dict(candidates)
     locks = {
         name: LockRecords(name, tomllib.loads(pruned[name].decode())).checked_tools()
@@ -313,21 +308,23 @@ def prune_superseded_records(
 
     # First drop records that mise lock stripped of all repository target
     # platforms so stale entries cannot shadow newer versions under prefix pins.
+    # Identify entries by array index so same-version records with changed
+    # options only lose the stripped entry.
     for name, lock in locks.items():
-        stripped_versions = {
-            tool: versions
+        stripped_indexes = {
+            tool: indexes
             for tool, entries in lock.items()
             if (scope is None or tool in scope)
             and (
-                versions := {
-                    entry["version"]
-                    for entry in entries
+                indexes := {
+                    index
+                    for index, entry in enumerate(entries)
                     if _is_stripped_archive_record(entry, target_platforms)
                 }
             )
         }
-        if stripped_versions:
-            pruned[name] = _remove_lock_records(name, pruned[name], stripped_versions)
+        if stripped_indexes:
+            pruned[name] = _remove_lock_records(name, pruned[name], stripped_indexes)
             locks[name] = LockRecords(
                 name, tomllib.loads(pruned[name].decode())
             ).checked_tools()
@@ -357,17 +354,21 @@ def prune_superseded_records(
             )
 
     for name, lock in locks.items():
-        drop_versions: dict[str, set[str]] = {}
+        drop_indexes: dict[str, set[int]] = {}
         for tool, entries in lock.items():
             if scope is not None and tool not in scope:
                 continue
             if len(entries) <= 1 or (name, tool) not in kept:
                 continue
-            unmatched = {entry["version"] for entry in entries} - kept[(name, tool)]
+            unmatched = {
+                index
+                for index, entry in enumerate(entries)
+                if entry["version"] not in kept[(name, tool)]
+            }
             if unmatched:
-                drop_versions[tool] = unmatched
-        if drop_versions:
-            pruned[name] = _remove_lock_records(name, pruned[name], drop_versions)
+                drop_indexes[tool] = unmatched
+        if drop_indexes:
+            pruned[name] = _remove_lock_records(name, pruned[name], drop_indexes)
     return pruned
 
 
