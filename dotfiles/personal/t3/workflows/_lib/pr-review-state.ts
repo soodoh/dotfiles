@@ -53,7 +53,8 @@ export interface ReviewRiskRecord {
 
 /**
  * A completed review of one head, reused when the run comes back to that unchanged head with the
- * same linked-issue context.
+ * same review context, or (for `changes` reviews with matching `baseRefName` and `contextKey`)
+ * across clean base merges.
  */
 export interface CachedReview {
   readonly headSha: string;
@@ -62,6 +63,8 @@ export interface CachedReview {
    * before it existed, which match on the head alone.
    */
   readonly contextKey?: string;
+  /** Target base branch when the review ran; absent in reviews cached before it existed. */
+  readonly baseRefName?: string;
   readonly verdict: ReviewVerdict;
   readonly summary: string;
   readonly findings: ReadonlyArray<ReviewFinding>;
@@ -149,6 +152,8 @@ export function recordReview(
     readonly risk?: ReviewRiskRecord;
     /** `reviewContextKey` of the context the review saw. */
     readonly contextKey?: string;
+    /** Target base branch when the review ran. */
+    readonly baseRefName?: string;
     /** False for legacy reviews, which are never reused. */
     readonly cacheable: boolean;
   },
@@ -184,6 +189,7 @@ export function recordReview(
           lastReview: {
             headSha: review.headSha,
             ...(review.contextKey ? { contextKey: review.contextKey } : {}),
+            ...(review.baseRefName ? { baseRefName: review.baseRefName } : {}),
             verdict: review.verdict,
             summary: review.summary,
             findings: review.findings,
@@ -251,6 +257,24 @@ export function cachedReviewFor(
   return last;
 }
 
+/**
+ * The cached `changes` review when the caller has only to verify a clean base merge onto
+ * `last.headSha`. Unlike `cachedReviewFor`, head changes fail closed unless `baseRefName` and
+ * `contextKey` are both recorded and match.
+ */
+export function cachedChangesReviewForBaseMerge(
+  ledger: ReviewLedger | undefined,
+  headSha: string,
+  baseRefName: string,
+  contextKey: string,
+): CachedReview | undefined {
+  const last = ledger?.lastReview;
+  if (!last || last.verdict !== "changes" || last.headSha === headSha) return undefined;
+  if (!last.baseRefName || last.baseRefName !== baseRefName) return undefined;
+  if (!last.contextKey || last.contextKey !== contextKey) return undefined;
+  return last;
+}
+
 export type ReviewBudgetDecision =
   | { readonly action: "fix" }
   | { readonly action: "auto_grant"; readonly reason: string }
@@ -289,16 +313,19 @@ export function decideReviewBudget(input: {
   if (survivors.length > 0) {
     return { action: "escalate", reason: `findings survived two fixes: ${ids(survivors)}` };
   }
-  const fresh = open.filter((f) => f.firstReview === input.ledger.reviews);
-  if (fresh.length > 2) {
-    return { action: "escalate", reason: `${fresh.length} new blocking findings; the review is not converging` };
+  const unattempted = open.filter((f) => f.fixAttempts === 0);
+  if (unattempted.length > 2) {
+    return {
+      action: "escalate",
+      reason: `${unattempted.length} new blocking findings; the review is not converging`,
+    };
   }
   return {
     action: "auto_grant",
     reason:
-      fresh.length === open.length
-        ? `every earlier blocking finding is fixed; ${fresh.length} new`
-        : `converging: no finding survived two fixes; ${fresh.length} new`,
+      unattempted.length === open.length
+        ? `every earlier blocking finding is fixed; ${unattempted.length} new`
+        : `converging: no finding survived two fixes; ${unattempted.length} new`,
   };
 }
 

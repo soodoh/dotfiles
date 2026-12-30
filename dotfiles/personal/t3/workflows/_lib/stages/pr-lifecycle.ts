@@ -114,6 +114,7 @@ import {
 } from "../prompts.ts";
 import {
   blockingFindings,
+  cachedChangesReviewForBaseMerge,
   cachedReviewFor,
   decideReviewBudget,
   deriveReviewVerdict,
@@ -610,13 +611,16 @@ function writeRecordedNewIssuesForReview(
  * turn in `T3.store` ahead of `within("merge:<policy.id>", { limit: 1 }, ...)` by transitive open
  * waiting tickets across `blocked_by` links and file-overlap holds, with starvation protection
  * (`MAX_MERGE_PASS_OVERS`), durable `T3.wait`/`T3.signal` wake-ups, and inactive-run pruning /
- * `onEnd` cleanup. Earlier versions stay registered
+ * `onEnd` cleanup. Version 22 reuses a cached `changes` review when the PR only cleanly merged
+ * `origin/<baseRefName>` since (matching `baseRefName` and `contextKey`, gated on
+ * `ownerCommentsLoaded`, via a journaled `step.try` around `onlyMergedBaseSince`). Earlier versions
+ * stay registered
  * until their runs finish: T3 replays a run from the top, so a check read its journal never
  * recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 = 21,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 = 22,
 ) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -638,6 +642,7 @@ export function registerPrLifecycleWorkflow(
   const fileCiIssuesAtOnce = version >= 19;
   const settleOnPassingGate = version >= 20;
   const prioritizeMergeTurn = version >= 21;
+  const carryChangesAcrossBaseMerges = version >= 22;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -759,6 +764,7 @@ export function registerPrLifecycleWorkflow(
       Schema.Struct({
         headSha: Schema.String,
         contextKey: Schema.optional(Schema.String),
+        baseRefName: Schema.optional(Schema.String),
         verdict: Schema.Literals(["pass", "changes", "human"]),
         summary: Schema.String,
         findings: Schema.Array(ReviewFindingSchema),
@@ -2546,9 +2552,27 @@ export function registerPrLifecycleWorkflow(
             forwardOperatorDecisions && ownerDecisionContextParts.length > 0
               ? reviewContextKey([linkedIssueContext, ...ownerDecisionContextParts].join("\n\n---\n\n"))
               : reviewContextKey(linkedIssueContext);
-          const cached = ownerCommentsLoaded
+          let cached = ownerCommentsLoaded
             ? cachedReviewFor(ledgerBefore, inspection.headSha, contextKey)
             : undefined;
+          if (carryChangesAcrossBaseMerges && !cached && ownerCommentsLoaded) {
+            const candidate = cachedChangesReviewForBaseMerge(
+              ledgerBefore,
+              inspection.headSha,
+              pr.baseRefName,
+              contextKey,
+            );
+            if (candidate) {
+              const checked = yield* step.try(
+                `check-changes-base-merges-${round}`,
+                { returns: Schema.Boolean, retry: { times: 2, schedule: Schedule.exponential("2 seconds") } },
+                onlyMergedBaseSince(policy, pr, { headSha: candidate.headSha }, inspection.headSha),
+              );
+              if (checked.outcome === "done" && checked.value) {
+                cached = candidate;
+              }
+            }
+          }
 
           if (cached) {
             verdict = cached.verdict;
@@ -2723,6 +2747,7 @@ export function registerPrLifecycleWorkflow(
               findings,
               risk,
               contextKey,
+              baseRefName: pr.baseRefName,
               cacheable: !legacyReview && ownerCommentsLoaded,
             });
             ledger = updatedLedger;

@@ -136,6 +136,7 @@ import {
 } from "./workflows/_lib/stages/pr-lifecycle.ts";
 import {
   decideReviewBudget,
+  cachedChangesReviewForBaseMerge,
   cachedReviewFor,
   deriveReviewVerdict,
   normalizeFindings,
@@ -6634,8 +6635,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 34);
-      assert.equal(mod.default.length, 34);
+      assert.equal(registered.length, 35);
+      assert.equal(mod.default.length, 35);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6668,6 +6669,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6677,9 +6679,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 34);
+      assert.equal(keys.size, 35);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -13285,6 +13287,56 @@ describe("t3 workflows PR review convergence and budgets", () => {
     assert.ok(cachedReviewFor({ ...ledger, lastReview: legacyLast }, "sha-a", reviewContextKey(answered)));
   });
 
+  it("matches a cached changes review across a head change only with matching baseRefName and contextKey", () => {
+    const key = reviewContextKey("#### Issue #1\nTotals round down.");
+    const otherKey = reviewContextKey("#### Issue #1\nOwner: rounding up is intended.");
+    const changesLedger = recordReview(undefined, {
+      headSha: "sha-a",
+      verdict: "changes",
+      summary: "Needs fix.",
+      findings: [finding("R1-1")],
+      contextKey: key,
+      baseRefName: "main",
+      cacheable: true,
+    });
+    assert.equal(changesLedger.lastReview?.baseRefName, "main");
+    assert.deepEqual(
+      cachedChangesReviewForBaseMerge(changesLedger, "sha-b", "main", key),
+      changesLedger.lastReview,
+    );
+    // Same head belongs to cachedReviewFor; base-merge lookup only matches head changes.
+    assert.equal(cachedChangesReviewForBaseMerge(changesLedger, "sha-a", "main", key), undefined);
+    // Mismatched or empty baseRefName or mismatched contextKey fails closed.
+    assert.equal(cachedChangesReviewForBaseMerge(changesLedger, "sha-b", "release", key), undefined);
+    assert.equal(cachedChangesReviewForBaseMerge(changesLedger, "sha-b", "", key), undefined);
+    assert.equal(cachedChangesReviewForBaseMerge(changesLedger, "sha-b", "main", otherKey), undefined);
+    // Legacy ledgers missing baseRefName or contextKey fail closed on head change, while exact-head matching stays intact.
+    const { baseRefName: _base, ...withoutBase } = changesLedger.lastReview!;
+    assert.equal(
+      cachedChangesReviewForBaseMerge({ ...changesLedger, lastReview: withoutBase }, "sha-b", "main", key),
+      undefined,
+    );
+    assert.ok(cachedReviewFor({ ...changesLedger, lastReview: withoutBase }, "sha-a", key));
+    const { contextKey: _ctx, ...withoutCtx } = changesLedger.lastReview!;
+    assert.equal(
+      cachedChangesReviewForBaseMerge({ ...changesLedger, lastReview: withoutCtx }, "sha-b", "main", key),
+      undefined,
+    );
+    // Pass and human verdicts never match this helper.
+    for (const verdict of ["pass", "human"] as const) {
+      const otherLedger = recordReview(undefined, {
+        headSha: "sha-a",
+        verdict,
+        summary: "s",
+        findings: [],
+        contextKey: key,
+        baseRefName: "main",
+        cacheable: true,
+      });
+      assert.equal(cachedChangesReviewForBaseMerge(otherLedger, "sha-b", "main", key), undefined);
+    }
+  });
+
   it("grants review rounds automatically only while the review converges, up to the hard cap", () => {
     const decide = (ledger: ReviewLedger, reviewFixesUsed: number, maxReviewFixes = 2) =>
       decideReviewBudget({ ledger, reviewFixesUsed, maxReviewFixes, hardCap: 4 });
@@ -13319,6 +13371,35 @@ describe("t3 workflows PR review convergence and budgets", () => {
     // An old dispute does not stick to a finding that was resolved and later comes back.
     const resolvedThenBack = review(review(disputed, [], "h2"), [finding("R1-1")], "h3");
     assert.deepEqual(decide(resolvedThenBack, 1), { action: "fix" });
+  });
+
+  it("keeps escalating > 2 unattempted blocking findings across consecutive reviews without a fix round", () => {
+    const decide = (ledger: ReviewLedger, reviewFixesUsed: number, maxReviewFixes = 2) =>
+      decideReviewBudget({ ledger, reviewFixesUsed, maxReviewFixes, hardCap: 4 });
+
+    const r1 = review(undefined, [finding("R1-1")], "h1");
+    const r2 = review(recordFixRound(r1, undefined), [finding("R2-1")], "h2");
+    const r3 = review(recordFixRound(r2, undefined), [finding("R3-1")], "h3");
+    const r4Findings = [finding("R4-1"), finding("R4-2"), finding("R4-3"), finding("R4-4")];
+    const r4 = review(r3, r4Findings, "h4");
+    assert.equal(r4.reviews, 4);
+    assert.equal(decide(r4, 2).action, "escalate");
+
+    // Consecutive review with no intervening recordFixRound (e.g. clean base merge or owner comment):
+    // ledger.reviews advances to 5 while R4-1..R4-4 keep firstReview: 4 and fixAttempts: 0.
+    const r5Same = review(r4, r4Findings, "h5");
+    assert.equal(r5Same.reviews, 5);
+    const decisionSame = decide(r5Same, 2);
+    assert.equal(decisionSame.action, "escalate");
+    assert.match(decisionSame.action === "escalate" ? decisionSame.reason : "", /4 new blocking findings/);
+
+    // Partial mix across consecutive reviews still counts all open findings with fixAttempts === 0.
+    const r5Mixed = review(r4, [finding("R4-1"), finding("R4-2"), finding("R5-1")], "h5");
+    assert.equal(decide(r5Mixed, 2).action, "escalate");
+
+    // Two unattempted findings remain eligible for auto-grant.
+    const r5Two = review(r4, [finding("R4-1"), finding("R4-2")], "h5");
+    assert.equal(decide(r5Two, 2).action, "auto_grant");
   });
 
   it("does not record an advisory finding the next review omits as resolved", () => {
@@ -21781,6 +21862,298 @@ describe("t3 workflows PR review convergence and budgets", () => {
         },
       );
       assert.equal(persisted, undefined);
+    });
+  });
+
+  describe("carrying cached changes reviews across clean base merges (v22)", () => {
+    const threeBlocking = [
+      { id: "R1-1", severity: "blocking" as const, scenario: "defect 1", fix: "fix 1" },
+      { id: "R1-2", severity: "blocking" as const, scenario: "defect 2", fix: "fix 2" },
+      { id: "R1-3", severity: "blocking" as const, scenario: "defect 3", fix: "fix 3" },
+    ];
+    const reviewComments = (gh: FakeGhState) =>
+      gh.comments.filter((c) => c.issueNumber === 650 && c.body.startsWith("### Agent Review ("));
+
+    it("reuses a cached changes review across consecutive clean base merges without re-reviewing or duplicating comments and preserves escalation", async () => {
+      const agents: string[] = [];
+      const asks: Array<{ name: string; title: string }> = [];
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAsk: (name, _readGh, _writeGh, askOpts) => {
+            asks.push({ name, title: String(askOpts.title) });
+            return { _tag: "Some", value: { choice: "hold" } };
+          },
+          onAgentTry: (name) => {
+            agents.push(name);
+            return {
+              outcome: "done",
+              value: {
+                verdict: "changes",
+                summary: "Three blocking defects.",
+                findings: threeBlocking,
+                runNotes: "",
+              },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          const repo = prRepo(readGh, writeGh);
+          const firstHead = repo.publishPrHead();
+          storeMap.set("pr-fix-budget/openbudget/650", {
+            ciFixesUsed: 0,
+            reviewFixesUsed: 2,
+            conflictFixesUsed: 0,
+            ciGranted: 0,
+            reviewGranted: 0,
+            conflictGranted: 0,
+          });
+          const run = (id: string) =>
+            runWorkflow(
+              registerPrLifecycleWorkflow({}),
+              { repo: "soodoh/openbudget", prNumber: 650 },
+              id,
+            );
+
+          assert.equal((await run("run-1")).outcome, "stopped");
+          assert.deepEqual(agents, ["review-1"]);
+          assert.equal(reviewComments(readGh()).length, 1);
+          const ledger1 = storeMap.get("pr-review-ledger/openbudget/650") as ReviewLedger;
+          assert.equal(ledger1.reviews, 1);
+          assert.equal(ledger1.lastReview?.baseRefName, "main");
+          assert.equal(ledger1.lastReview?.headSha, firstHead);
+
+          // First clean base merge reuses cached changes review and keeps escalation.
+          repo.advanceMain("unrelated-1.txt");
+          repo.mergeIntoPr();
+          asks.length = 0;
+          assert.equal((await run("run-2")).outcome, "stopped");
+          assert.deepEqual(agents, ["review-1"]);
+          assert.equal(reviewComments(readGh()).length, 1);
+          const ledger2 = storeMap.get("pr-review-ledger/openbudget/650") as ReviewLedger;
+          assert.equal(ledger2.reviews, 1);
+          assert.equal(ledger2.lastReview?.headSha, firstHead);
+          assert.equal(asks.length, 1);
+          assert.equal(asks[0]!.name, "escalate-review-1");
+          assert.match(asks[0]!.title, /3 new blocking findings/);
+
+          // Second consecutive clean base merge still chains back to firstHead.
+          repo.advanceMain("unrelated-2.txt");
+          repo.mergeIntoPr();
+          asks.length = 0;
+          assert.equal((await run("run-3")).outcome, "stopped");
+          assert.deepEqual(agents, ["review-1"]);
+          assert.equal(reviewComments(readGh()).length, 1);
+          const ledger3 = storeMap.get("pr-review-ledger/openbudget/650") as ReviewLedger;
+          assert.equal(ledger3.reviews, 1);
+          assert.equal(asks[0]!.name, "escalate-review-1");
+          assert.match(asks[0]!.title, /3 new blocking findings/);
+        },
+      );
+    });
+
+    it("preserves the fix action when reusing a cached changes review within budget", async () => {
+      const agents: string[] = [];
+      await withFakeWorkflowHarness(
+        emptyGh({}),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAsk: () => ({ _tag: "Some", value: { choice: "hold" } }),
+          onAgentTry: (name) => {
+            agents.push(name);
+            if (name.startsWith("review-")) {
+              return {
+                outcome: "done",
+                value: {
+                  verdict: "changes",
+                  summary: "One blocking defect.",
+                  findings: [threeBlocking[0]!],
+                  runNotes: "",
+                },
+                thread: { threadId: `t-${name}` },
+              };
+            }
+            return { outcome: "failed", reason: "stop after confirming fix-review launch" };
+          },
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          const repo = prRepo(readGh, writeGh);
+          const firstHead = repo.publishPrHead();
+          storeMap.set("pr-review-ledger/openbudget/650", {
+            reviews: 1,
+            reviewedSha: firstHead,
+            findings: [{ ...threeBlocking[0]!, status: "open", firstReview: 1, fixAttempts: 0 }],
+            lastReview: {
+              headSha: firstHead,
+              contextKey: reviewContextKey(""),
+              baseRefName: "main",
+              verdict: "changes",
+              summary: "One blocking defect.",
+              findings: [threeBlocking[0]!],
+            },
+          });
+          repo.advanceMain("unrelated-base.txt");
+          repo.mergeIntoPr();
+          await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo: "soodoh/openbudget", prNumber: 650 },
+            "run-fix-after-merge",
+          );
+          assert.ok(agents.includes("fix-review-1"), agents.join(","));
+          assert.ok(!agents.some((a) => a.startsWith("review-")), agents.join(","));
+          assert.equal(reviewComments(readGh()).length, 0);
+          assert.equal((storeMap.get("pr-review-ledger/openbudget/650") as ReviewLedger).reviews, 1);
+        },
+      );
+    });
+
+    it("triggers a fresh review on extra commits, non-clean merges, changed base, changed context, lookup errors, legacy ledgers, and v21", async () => {
+      type IneligibleCase =
+        | "extra_commit"
+        | "conflict_merge"
+        | "changed_base"
+        | "owner_comment"
+        | "operator_note"
+        | "owner_comments_failed"
+        | "merge_check_failed"
+        | "legacy_missing_base"
+        | "v21";
+
+      const runCase = async (kind: IneligibleCase) => {
+        const agents: string[] = [];
+        const asks: Array<{ name: string; title: string }> = [];
+        const journal = new Map<string, unknown>();
+        let inRun2 = false;
+        let retriedOnce = false;
+        let commentsAfterRun2 = 0;
+        let reviewsAfterRun2 = 0;
+        await withFakeWorkflowHarness(
+          emptyGh({}),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAsk: (name, _readGh, _writeGh, askOpts) => {
+              asks.push({ name, title: String(askOpts.title) });
+              if (inRun2 && kind === "operator_note" && name === "escalate-review-1" && !retriedOnce) {
+                retriedOnce = true;
+                return { _tag: "Some", value: { choice: "retry", reason: "Owner clarified scope." } };
+              }
+              return { _tag: "Some", value: { choice: "hold" } };
+            },
+            onAgentTry: (name) => {
+              agents.push(name);
+              return {
+                outcome: "done",
+                value: {
+                  verdict: "changes",
+                  summary: "Three blocking defects.",
+                  findings: threeBlocking,
+                  runNotes: "",
+                },
+                thread: { threadId: `t-${name}` },
+              };
+            },
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            const repo = prRepo(readGh, writeGh);
+            repo.publishPrHead("feature\n");
+            storeMap.set("pr-fix-budget/openbudget/650", {
+              ciFixesUsed: 0,
+              reviewFixesUsed: 2,
+              conflictFixesUsed: 0,
+              ciGranted: 0,
+              reviewGranted: 0,
+              conflictGranted: 0,
+            });
+            const version = kind === "v21" ? 21 : 22;
+            const run = (id: string, opts?: { journal?: Map<string, unknown> }) =>
+              runWorkflow(
+                registerPrLifecycleWorkflow({}, version),
+                { repo: "soodoh/openbudget", prNumber: 650 },
+                id,
+                opts,
+              );
+
+            assert.equal((await run("run-1")).outcome, "stopped");
+            assert.deepEqual(agents, ["review-1"]);
+
+            if (kind === "conflict_merge") {
+              repo.advanceMain("feature.txt", "main-conflict\n");
+              repo.mergeIntoPr({ "feature.txt": "resolved\n" });
+            } else {
+              repo.advanceMain("unrelated-base.txt");
+              repo.mergeIntoPr();
+            }
+
+            if (kind === "extra_commit") {
+              repo.pushToPr("extra.txt");
+            } else if (kind === "changed_base") {
+              repo.git("push", "-q", "origin", "origin/main:refs/heads/release");
+              const state = readGh();
+              state.prs!["650"]!.baseRefName = "release";
+              writeGh(state);
+            } else if (kind === "owner_comment") {
+              const state = readGh();
+              state.comments.push({
+                issueNumber: 650,
+                author: "soodoh",
+                body: "Please revisit R1-1 with this constraint.",
+              });
+              writeGh(state);
+            } else if (kind === "owner_comments_failed") {
+              journal.set("step.try:load-owner-pr-comments-review-stage-1", {
+                outcome: "failed",
+                reason: "gh transient 502",
+              });
+            } else if (kind === "merge_check_failed") {
+              journal.set("step.try:check-changes-base-merges-1", {
+                outcome: "failed",
+                reason: "git fetch failed",
+              });
+            } else if (kind === "legacy_missing_base") {
+              const ledger = storeMap.get("pr-review-ledger/openbudget/650") as ReviewLedger;
+              const { baseRefName: _dropped, ...legacyLast } = ledger.lastReview!;
+              storeMap.set("pr-review-ledger/openbudget/650", { ...ledger, lastReview: legacyLast });
+            }
+
+            agents.length = 0;
+            asks.length = 0;
+            inRun2 = true;
+            assert.equal((await run("run-2", { journal })).outcome, "stopped");
+            commentsAfterRun2 = reviewComments(readGh()).length;
+            reviewsAfterRun2 = (storeMap.get("pr-review-ledger/openbudget/650") as ReviewLedger).reviews;
+          },
+        );
+        return { agents, asks, journal, commentsAfterRun2, reviewsAfterRun2 };
+      };
+
+      for (const kind of [
+        "extra_commit",
+        "conflict_merge",
+        "changed_base",
+        "owner_comment",
+        "operator_note",
+        "owner_comments_failed",
+        "merge_check_failed",
+        "legacy_missing_base",
+        "v21",
+      ] as const) {
+        const res = await runCase(kind);
+        assert.equal(res.agents.filter((a) => a.startsWith("review-")).length, 1, `${kind}: expected fresh review`);
+        assert.equal(res.commentsAfterRun2, 2, `${kind}: expected second review comment`);
+        assert.equal(res.reviewsAfterRun2, 2, `${kind}: expected ledger.reviews === 2`);
+        if (kind === "operator_note") {
+          assert.deepEqual(res.agents, ["review-2"]);
+        }
+        if (kind === "v21") {
+          assert.ok(!res.journal.has("step.try:check-changes-base-merges-1"), "v21 must not run v22 step");
+          assert.ok(
+            res.asks.some((a) => /3 new blocking findings/.test(a.title)),
+            "v21 consecutive review must still escalate on > 2 unattempted findings",
+          );
+        }
+      }
     });
   });
 });
