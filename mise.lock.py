@@ -16,9 +16,11 @@ from mise_resolution import (
     LOCK_FILES,
     LOCK_PROFILES,
     PLATFORM_CONFIG_FILES,
+    PLATFORM_PREFIX,
     PLATFORMS,
     PROFILES,
     LockRecords,
+    ProfileResolution,
     Record,
     RunCommand,
     ToolRequest,
@@ -162,7 +164,212 @@ def generate_lockfiles(
         }
     candidates = merge_profile_lockfiles(results)
     validate_toml_candidates(candidates)
-    return candidates
+    return prune_superseded_records(
+        root, candidates, tools=tools, run_command=run_command
+    )
+
+
+def _parse_table_header(line: str) -> tuple[bool, str | None]:
+    """Return (is_entry_header, tool_name) for a TOML table header line."""
+    parsed = tomllib.loads(line)
+    tools = parsed.get("tools")
+    if not isinstance(tools, dict) or len(tools) != 1:
+        return False, None
+    tool, value = next(iter(tools.items()))
+    return isinstance(value, list), tool
+
+
+def _is_stripped_archive_record(
+    entry: Record, target_platforms: frozenset[str]
+) -> bool:
+    platforms = {
+        key.removeprefix(PLATFORM_PREFIX)
+        for key in entry
+        if key.startswith(PLATFORM_PREFIX)
+    }
+    return bool(platforms) and platforms.isdisjoint(target_platforms)
+
+
+def _remove_lock_records(
+    name: str, content: bytes, drop_indexes: dict[str, set[int]]
+) -> bytes:
+    text = content.decode()
+    original_tools = tomllib.loads(text).get("tools", {})
+    lines = text.splitlines(keepends=True)
+    blocks: list[tuple[str, int, int]] = []
+    active_tool: str | None = None
+    block_start = 0
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("["):
+            continue
+        is_entry, header_tool = _parse_table_header(line)
+        if active_tool is not None and (is_entry or header_tool != active_tool):
+            blocks.append((active_tool, block_start, index))
+            active_tool = None
+        if is_entry and header_tool is not None:
+            active_tool = header_tool
+            block_start = index
+    if active_tool is not None:
+        blocks.append((active_tool, block_start, len(lines)))
+
+    dropped_lines: set[int] = set()
+    dropped_last = False
+    seen_counts: dict[str, int] = {}
+    for index, (tool, start, end) in enumerate(blocks):
+        entry_index = seen_counts.get(tool, 0)
+        seen_counts[tool] = entry_index + 1
+        indexes_to_drop = drop_indexes.get(tool)
+        if not indexes_to_drop or entry_index not in indexes_to_drop:
+            continue
+        dropped_lines.update(range(start, end))
+        if index == len(blocks) - 1:
+            dropped_last = True
+
+    if not dropped_lines:
+        return content
+
+    kept_lines = [line for index, line in enumerate(lines) if index not in dropped_lines]
+    if dropped_last:
+        while kept_lines and not kept_lines[-1].strip():
+            kept_lines.pop()
+
+    updated_text = "".join(kept_lines)
+    if original_tools and not tomllib.loads(updated_text).get("tools"):
+        updated_text += "\n[tools]\n" if updated_text else "[tools]\n"
+    updated = updated_text.encode()
+    updated_tools = tomllib.loads(updated_text).get("tools", {})
+    expected_tools = {
+        tool: remaining
+        for tool, entries in original_tools.items()
+        if (
+            remaining := [
+                entry
+                for entry_index, entry in enumerate(entries)
+                if entry_index not in drop_indexes.get(tool, set())
+            ]
+        )
+    }
+    if updated_tools != expected_tools:
+        raise RuntimeError(f"failed to prune superseded records from {name}")
+    return updated
+
+
+def _resolve_lock_profiles(
+    root: Path,
+    configs: dict[str, dict[str, Any]],
+    declarations: dict[str, dict[str, list[ToolRequest]]],
+    locks: dict[str, dict[str, list[Record]]],
+    *,
+    config_files: tuple[str, ...] = CONFIG_FILES,
+    lock_files: tuple[str, ...] = LOCK_FILES,
+    lock_contents: dict[str, bytes] | None = None,
+    profiles: tuple[str, ...] = PROFILES,
+    run_command: RunCommand = subprocess.run,
+) -> list[ProfileResolution]:
+    stage_files = config_files if lock_contents is not None else (*config_files, *lock_files)
+    resolutions: list[ProfileResolution] = []
+    with staged_repository(root, stage_files) as stage:
+        if lock_contents is not None:
+            for name in lock_files:
+                (stage / name).write_bytes(lock_contents[name])
+        for profile in (None, *profiles):
+            resolution = resolve_profile_declarations(
+                stage,
+                configs,
+                declarations,
+                profile=profile,
+                locks=locks,
+                run_command=run_command,
+            )
+            if "Failed to resolve" in resolution.warnings:
+                raise ValueError(
+                    f"{profile or 'shared'}: mise reported resolution warnings:\n"
+                    f"{resolution.warnings}"
+                )
+            resolutions.append(resolution)
+    return resolutions
+
+
+def prune_superseded_records(
+    root: Path,
+    candidates: dict[str, bytes],
+    *,
+    tools: tuple[str, ...] = (),
+    run_command: RunCommand = subprocess.run,
+) -> dict[str, bytes]:
+    """Drop superseded version entries from generated lockfiles while preserving needed records."""
+    scope = set(tools) if tools else None
+    target_platforms = frozenset(PLATFORMS.split(","))
+    pruned = dict(candidates)
+    locks = {
+        name: LockRecords(name, tomllib.loads(pruned[name].decode())).checked_tools()
+        for name in LOCK_FILES
+    }
+
+    # First drop records that mise lock stripped of all repository target
+    # platforms so stale entries cannot shadow newer versions under prefix pins.
+    # Identify entries by array index so same-version records with changed
+    # options only lose the stripped entry.
+    for name, lock in locks.items():
+        stripped_indexes = {
+            tool: indexes
+            for tool, entries in lock.items()
+            if (scope is None or tool in scope)
+            and (
+                indexes := {
+                    index
+                    for index, entry in enumerate(entries)
+                    if _is_stripped_archive_record(entry, target_platforms)
+                }
+            )
+        }
+        if stripped_indexes:
+            pruned[name] = _remove_lock_records(name, pruned[name], stripped_indexes)
+            locks[name] = LockRecords(
+                name, tomllib.loads(pruned[name].decode())
+            ).checked_tools()
+
+    if not any(
+        len(entries) > 1
+        for lock in locks.values()
+        for tool, entries in lock.items()
+        if scope is None or tool in scope
+    ):
+        return pruned
+
+    configs = {name: _read_validation_input(root, name) for name in CONFIG_FILES}
+    declarations = {
+        name: read_tool_declarations(config.get("tools", {}), name)
+        for name, config in configs.items()
+    }
+    kept: dict[tuple[str, str], set[str]] = {}
+    for resolution in _resolve_lock_profiles(
+        root, configs, declarations, locks, lock_contents=pruned, run_command=run_command
+    ):
+        for match in resolution.matches:
+            kept.setdefault((match.lock_name, match.tool), set()).add(match.version)
+        for runtime in resolution.private_runtimes:
+            kept.setdefault((runtime.lock_name, runtime.tool), set()).add(
+                runtime.version
+            )
+
+    for name, lock in locks.items():
+        drop_indexes: dict[str, set[int]] = {}
+        for tool, entries in lock.items():
+            if scope is not None and tool not in scope:
+                continue
+            if len(entries) <= 1 or (name, tool) not in kept:
+                continue
+            unmatched = {
+                index
+                for index, entry in enumerate(entries)
+                if entry["version"] not in kept[(name, tool)]
+            }
+            if unmatched:
+                drop_indexes[tool] = unmatched
+        if drop_indexes:
+            pruned[name] = _remove_lock_records(name, pruned[name], drop_indexes)
+    return pruned
 
 
 def validate_toml_candidates(candidates: dict[str, bytes]) -> None:
@@ -472,31 +679,26 @@ def validate_lockfiles(
     matches: dict[str, dict[tuple[str, str], list[ToolRequest]]] = {
         name: {} for name in lock_files
     }
-    with staged_repository(root, (*config_files, *lock_files)) as stage:
-        for profile in (None, *profiles):
-            resolution = resolve_profile_declarations(
-                stage,
-                configs,
-                declarations,
-                profile=profile,
-                locks=locks,
-                run_command=run_command,
-            )
-            if "Failed to resolve" in resolution.warnings:
+    for resolution in _resolve_lock_profiles(
+        root,
+        configs,
+        declarations,
+        locks,
+        config_files=config_files,
+        lock_files=lock_files,
+        profiles=profiles,
+        run_command=run_command,
+    ):
+        for match in resolution.matches:
+            if match.lock_name not in matches:
                 raise ValueError(
-                    f"{profile or 'shared'}: mise reported resolution warnings:\n"
-                    f"{resolution.warnings}"
+                    f"{match.source}: {match.tool}: no committed lockfile {match.lock_name}"
                 )
-            for match in resolution.matches:
-                if match.lock_name not in matches:
-                    raise ValueError(
-                        f"{match.source}: {match.tool}: no committed lockfile {match.lock_name}"
-                    )
-                requests = matches[match.lock_name].setdefault(
-                    (match.tool, match.version), []
-                )
-                if match.request not in requests:
-                    requests.append(match.request)
+            requests = matches[match.lock_name].setdefault(
+                (match.tool, match.version), []
+            )
+            if match.request not in requests:
+                requests.append(match.request)
     target_platforms = platforms.split(",")
     for name, tools in locks.items():
         source = name.replace(".lock", ".toml")
