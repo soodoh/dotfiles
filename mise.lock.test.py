@@ -491,6 +491,357 @@ class MiseLockTests(unittest.TestCase):
             self.assertEqual((root / "mise.lock").read_bytes(), expected_shared)
             self.module.check_lockfiles(root)
 
+    def test_refresh_drops_superseded_record_with_unrequested_platforms(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_validation_repository(root)
+            config = root / "mise.toml"
+            config.write_text(
+                config.read_text() + '"aqua:jqlang/jq" = "1.8.1"\n'
+            )
+            extra = (
+                '[tools."aqua:jqlang/jq"."platforms.linux-x64-musl"]\n'
+                'url = "https://example.invalid/jq-1.8.2-linux-x64-musl"\n'
+                f'checksum = "sha256:{"b" * 64}"\n'
+            )
+            target_archives = lambda version: "\n".join(
+                f'[tools."aqua:jqlang/jq"."platforms.{platform}"]\n'
+                f'url = "https://example.invalid/jq-{version}-{platform}"\n'
+                f'checksum = "sha256:{"a" * 64}"\n'
+                for platform in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+            )
+            lock = root / "mise.lock"
+            lock.write_text(
+                lock.read_text()
+                + '\n[[tools."aqua:jqlang/jq"]]\n'
+                + 'version = "1.8.2"\nbackend = "aqua:jqlang/jq"\n'
+                + target_archives("1.8.2")
+                + "\n"
+                + extra
+            )
+            real_run = subprocess.run
+
+            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                if "lock" not in command:
+                    return real_run(command, **kwargs)
+                stage_lock = Path(kwargs["cwd"]) / "mise.lock"
+                # Mirror mise lock: drop targeted platforms from the old record,
+                # leave unrequested platforms behind, and append the new record.
+                prefix = stage_lock.read_text().split('[[tools."aqua:jqlang/jq"]]')[0]
+                stage_lock.write_text(
+                    prefix
+                    + '[[tools."aqua:jqlang/jq"]]\n'
+                    + 'version = "1.8.2"\nbackend = "aqua:jqlang/jq"\n'
+                    + extra
+                    + '\n[[tools."aqua:jqlang/jq"]]\n'
+                    + 'version = "1.8.1"\nbackend = "aqua:jqlang/jq"\n'
+                    + target_archives("1.8.1")
+                )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            self.module.refresh_lockfiles(root, run_command=fake_run)
+            jq_entries = tomllib.loads(lock.read_text())["tools"]["aqua:jqlang/jq"]
+            self.assertEqual([entry["version"] for entry in jq_entries], ["1.8.1"])
+            self.module.check_lockfiles(root)
+
+    def test_refresh_preserves_private_python_runtime_when_shared_python_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_validation_repository(root)
+            config = root / "mise.toml"
+            config.write_text(
+                config.read_text().replace('python = "3.15.2"', 'python = "3.15.1"')
+                + '"pipx:shared-example" = { version = "1.0.0", python = "3.13" }\n'
+            )
+            python_archives = lambda version, platforms: "\n".join(
+                f'[tools.python."platforms.{platform}"]\n'
+                f'url = "https://example.invalid/20261026/python-{version}-{platform}.tar.gz"\n'
+                f'checksum = "sha256:{"a" * 64}"\n'
+                'provenance = "github-attestations"\n'
+                for platform in platforms
+            )
+            target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+            lock = root / "mise.lock"
+            lock.write_text(
+                '[[tools.python]]\nversion = "3.15.2"\nbackend = "core:python"\n'
+                + python_archives("3.15.2", (*target_platforms, "linux-x64-musl"))
+                + '\n[[tools.python]]\nversion = "3.13.18"\nbackend = "core:python"\n'
+                + python_archives("3.13.18", target_platforms)
+                + '\n[[tools."pipx:shared-example"]]\nversion = "1.0.0"\nbackend = "pipx:shared-example"\n'
+                + '[tools."pipx:shared-example".options]\npython = "3.13"\n'
+                + '\n[[tools.rust]]\nversion = "1.99.1"\nbackend = "core:rust"\n'
+                + '[tools.rust.options]\ncomponents = "clippy,rustfmt"\n'
+            )
+            real_run = subprocess.run
+
+            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                if "lock" not in command:
+                    return real_run(command, **kwargs)
+                stage_lock = Path(kwargs["cwd"]) / "mise.lock"
+                stage_lock.write_text(
+                    '[[tools.python]]\nversion = "3.15.2"\nbackend = "core:python"\n'
+                    + python_archives("3.15.2", ("linux-x64-musl",))
+                    + '\n[[tools.python]]\nversion = "3.15.1"\nbackend = "core:python"\n'
+                    + python_archives("3.15.1", target_platforms)
+                    + '\n[[tools.python]]\nversion = "3.13.18"\nbackend = "core:python"\n'
+                    + python_archives("3.13.18", target_platforms)
+                    + '\n[[tools."pipx:shared-example"]]\nversion = "1.0.0"\nbackend = "pipx:shared-example"\n'
+                    + '[tools."pipx:shared-example".options]\npython = "3.13"\n'
+                    + '\n[[tools.rust]]\nversion = "1.99.1"\nbackend = "core:rust"\n'
+                    + '[tools.rust.options]\ncomponents = "clippy,rustfmt"\n'
+                )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            self.module.refresh_lockfiles(root, run_command=fake_run)
+            shared_versions = [
+                entry["version"]
+                for entry in tomllib.loads(lock.read_text())["tools"]["python"]
+            ]
+            work_versions = [
+                entry["version"]
+                for entry in tomllib.loads((root / "mise.work.lock").read_text())["tools"]["python"]
+            ]
+            self.assertEqual(shared_versions, ["3.15.1", "3.13.18"])
+            self.assertEqual(work_versions, ["3.13.18"])
+            self.module.check_lockfiles(root)
+
+    def test_refresh_drops_superseded_private_python_runtime_in_profile_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_validation_repository(root)
+            work_config = root / "mise.work.toml"
+            work_config.write_text(
+                work_config.read_text().replace('python = "3.13"', 'python = "3.14"')
+            )
+            target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+            python_archives = lambda version, platforms: "\n".join(
+                f'[tools.python."platforms.{platform}"]\n'
+                f'url = "https://example.invalid/20261026/python-{version}-{platform}.tar.gz"\n'
+                f'checksum = "sha256:{"a" * 64}"\n'
+                'provenance = "github-attestations"\n'
+                for platform in platforms
+            )
+            work_lock = root / "mise.work.lock"
+            prefix = work_lock.read_text().split("[[tools.python]]")[0]
+            work_lock.write_text(
+                prefix
+                + '[[tools.python]]\nversion = "3.13.18"\nbackend = "core:python"\n'
+                + python_archives("3.13.18", (*target_platforms, "linux-x64-musl"))
+            )
+            real_run = subprocess.run
+
+            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                if "lock" not in command:
+                    return real_run(command, **kwargs)
+                stage_lock = Path(kwargs["cwd"]) / "mise.work.lock"
+                if stage_lock.exists():
+                    stage_lock.write_text(
+                        prefix.replace('python = "3.13"', 'python = "3.14"')
+                        + '[[tools.python]]\nversion = "3.13.18"\nbackend = "core:python"\n'
+                        + python_archives("3.13.18", ("linux-x64-musl",))
+                        + '\n[[tools.python]]\nversion = "3.14.5"\nbackend = "core:python"\n'
+                        + python_archives("3.14.5", target_platforms)
+                    )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            self.module.refresh_lockfiles(root, run_command=fake_run)
+            work_versions = [
+                entry["version"]
+                for entry in tomllib.loads(work_lock.read_text())["tools"]["python"]
+            ]
+            self.assertEqual(work_versions, ["3.14.5"])
+            self.module.check_lockfiles(root)
+
+    def test_refresh_keeps_cross_os_and_undeclared_entries_and_trims_trailing_drop(self) -> None:
+        host_os = "macos" if os.uname().sysname == "Darwin" else "linux"
+        other_os = "linux" if host_os == "macos" else "macos"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_validation_repository(root)
+            config = root / "mise.toml"
+            config.write_text(
+                config.read_text()
+                + '"aqua:jqlang/jq" = [\n'
+                + f'  {{ version = "1.8.0", os = ["{host_os}"] }},\n'
+                + f'  {{ version = "1.8.1", os = ["{other_os}"] }},\n'
+                + ']\n'
+            )
+            jq_archives = lambda version, platforms: "\n".join(
+                f'[tools."aqua:jqlang/jq"."platforms.{platform}"]\n'
+                f'url = "https://example.invalid/jq-{version}-{platform}"\n'
+                f'checksum = "sha256:{"a" * 64}"\n'
+                for platform in platforms
+            )
+            host_targets = (f"{host_os}-x64", f"{host_os}-arm64")
+            other_targets = (f"{other_os}-x64", f"{other_os}-arm64")
+            undeclared_block = (
+                '\n[[tools."aqua:private/runtime"]]\n'
+                'version = "0.5.0"\nbackend = "aqua:private/runtime"\n'
+                + "\n".join(
+                    f'[tools."aqua:private/runtime"."platforms.{platform}"]\n'
+                    f'url = "https://example.invalid/runtime-{platform}"\n'
+                    f'checksum = "sha256:{"c" * 64}"\n'
+                    for platform in (*host_targets, *other_targets)
+                )
+            )
+            lock = root / "mise.lock"
+            base_lock = lock.read_text() + undeclared_block
+            lock.write_text(
+                base_lock
+                + '\n[[tools."aqua:jqlang/jq"]]\n'
+                + 'version = "1.8.2"\nbackend = "aqua:jqlang/jq"\n'
+                + jq_archives("1.8.2", (*host_targets, f"{host_os}-x64-musl"))
+                + '\n[[tools."aqua:jqlang/jq"]]\n'
+                + 'version = "1.8.1"\nbackend = "aqua:jqlang/jq"\n'
+                + jq_archives("1.8.1", other_targets)
+            )
+            real_run = subprocess.run
+
+            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                if "lock" not in command:
+                    return real_run(command, **kwargs)
+                stage_lock = Path(kwargs["cwd"]) / "mise.lock"
+                # Place the superseded record last to cover trailing-block trimming.
+                stage_lock.write_text(
+                    base_lock
+                    + '\n[[tools."aqua:jqlang/jq"]]\n'
+                    + 'version = "1.8.0"\nbackend = "aqua:jqlang/jq"\n'
+                    + jq_archives("1.8.0", host_targets)
+                    + '\n[[tools."aqua:jqlang/jq"]]\n'
+                    + 'version = "1.8.1"\nbackend = "aqua:jqlang/jq"\n'
+                    + jq_archives("1.8.1", other_targets)
+                    + '\n[[tools."aqua:jqlang/jq"]]\n'
+                    + 'version = "1.8.2"\nbackend = "aqua:jqlang/jq"\n'
+                    + jq_archives("1.8.2", (f"{host_os}-x64-musl",))
+                )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            self.module.refresh_lockfiles(root, run_command=fake_run)
+            text = lock.read_text()
+            self.assertTrue(text.endswith("\n"))
+            self.assertFalse(text.endswith("\n\n"))
+            parsed = tomllib.loads(text)["tools"]
+            self.assertEqual(
+                [entry["version"] for entry in parsed["aqua:jqlang/jq"]],
+                ["1.8.0", "1.8.1"],
+            )
+            self.assertEqual(
+                [entry["version"] for entry in parsed["aqua:private/runtime"]],
+                ["0.5.0"],
+            )
+            self.module.check_lockfiles(root)
+
+    def test_refresh_without_version_change_preserves_extra_platforms_and_multi_versions(self) -> None:
+        host_os = "macos" if os.uname().sysname == "Darwin" else "linux"
+        other_os = "linux" if host_os == "macos" else "macos"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_validation_repository(root)
+            config = root / "mise.toml"
+            config.write_text(
+                config.read_text()
+                + '"aqua:jqlang/jq" = [\n'
+                + f'  {{ version = "1.8.2", os = ["{host_os}"] }},\n'
+                + f'  {{ version = "1.8.1", os = ["{other_os}"] }},\n'
+                + ']\n'
+            )
+            jq_archives = lambda version, platforms: "\n".join(
+                f'[tools."aqua:jqlang/jq"."platforms.{platform}"]\n'
+                f'url = "https://example.invalid/jq-{version}-{platform}"\n'
+                f'checksum = "sha256:{"a" * 64}"\n'
+                for platform in platforms
+            )
+            lock = root / "mise.lock"
+            lock.write_text(
+                lock.read_text()
+                + '\n[[tools."aqua:jqlang/jq"]]\n'
+                + 'version = "1.8.2"\nbackend = "aqua:jqlang/jq"\n'
+                + jq_archives("1.8.2", (f"{host_os}-x64", f"{host_os}-arm64", f"{host_os}-x64-musl"))
+                + '\n[[tools."aqua:jqlang/jq"]]\n'
+                + 'version = "1.8.1"\nbackend = "aqua:jqlang/jq"\n'
+                + jq_archives("1.8.1", (f"{other_os}-x64", f"{other_os}-arm64"))
+            )
+            before = {name: (root / name).read_bytes() for name in self.module.LOCK_FILES}
+            real_run = subprocess.run
+
+            def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                if "lock" in command:
+                    return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+                return real_run(command, **kwargs)
+
+            self.module.refresh_lockfiles(root, run_command=fake_run)
+            after = {name: (root / name).read_bytes() for name in self.module.LOCK_FILES}
+            self.assertEqual(after, before)
+
+    def test_update_actions_drop_superseded_records_from_shared_and_profile_locks(self) -> None:
+        target_platforms = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+        archives = lambda tool, version, platforms: "\n".join(
+            f'[tools."{tool}"."platforms.{platform}"]\n'
+            f'url = "https://example.invalid/{tool}/{version}/{platform}.tar.gz"\n'
+            f'checksum = "sha256:{"a" * 64}"\n'
+            for platform in platforms
+        )
+        for action_name, lock_name, tool, old_ver, new_ver in (
+            ("update_tools", "mise.lock", "aqua:jqlang/jq", "1.8.1", "1.8.2"),
+            ("update_unsupported_tools", "mise.work.lock", "http:twg", "1.6.1", "1.6.2"),
+            ("update_manual_tools", "mise.lock", "http:agy", "1.0.0", "1.0.1"),
+        ):
+            with self.subTest(action=action_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_validation_repository(root)
+                config_name = lock_name.replace(".lock", ".toml")
+                config_path = root / config_name
+                if tool.startswith("http:"):
+                    config_path.write_text(
+                        config_path.read_text()
+                        + f'\n[tools."{tool}"]\nversion = "{old_ver}"\n'
+                        + "\n".join(
+                            f'[tools."{tool}".platforms.{platform}]\n'
+                            f'url = "https://example.invalid/{tool}/{{{{ version }}}}/{platform}.tar.gz"\n'
+                            for platform in target_platforms
+                        )
+                        + "\n"
+                    )
+                else:
+                    config_path.write_text(
+                        config_path.read_text() + f'"{tool}" = "{old_ver}"\n'
+                    )
+                lock_path = root / lock_name
+                base_lock = lock_path.read_text()
+                lock_path.write_text(
+                    base_lock
+                    + f'\n[[tools."{tool}"]]\nversion = "{old_ver}"\nbackend = "{tool}"\n'
+                    + archives(tool, old_ver, (*target_platforms, "linux-x64-musl"))
+                )
+                if action_name == "update_unsupported_tools":
+                    self.module.UNSUPPORTED_TOOLS = {"work": (tool,)}
+                elif action_name == "update_manual_tools":
+                    self.module.MANUAL_MERGE_TOOLS = {"personal": (tool,)}
+                real_run = subprocess.run
+
+                def fake_run(command, **kwargs) -> subprocess.CompletedProcess[str]:
+                    if "upgrade" in command:
+                        stage_cfg = Path(kwargs["cwd"]) / config_name
+                        stage_cfg.write_text(stage_cfg.read_text().replace(old_ver, new_ver))
+                        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+                    if "lock" in command:
+                        stage_lock = Path(kwargs["cwd"]) / lock_name
+                        if stage_lock.exists():
+                            stage_lock.write_text(
+                                base_lock
+                                + f'\n[[tools."{tool}"]]\nversion = "{old_ver}"\nbackend = "{tool}"\n'
+                                + archives(tool, old_ver, ("linux-x64-musl",))
+                                + f'\n[[tools."{tool}"]]\nversion = "{new_ver}"\nbackend = "{tool}"\n'
+                                + archives(tool, new_ver, target_platforms)
+                            )
+                        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+                    return real_run(command, **kwargs)
+
+                getattr(self.module, action_name)(root, run_command=fake_run)
+                entries = tomllib.loads(lock_path.read_text())["tools"][tool]
+                self.assertEqual([entry["version"] for entry in entries], [new_ver])
+                self.module.check_lockfiles(root)
+
     def test_plan_changes_is_deterministic_and_handles_missing_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

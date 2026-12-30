@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +218,7 @@ class ResolvedDeclaration:
 class ProfileResolution:
     matches: list[ResolvedDeclaration]
     warnings: str
+    private_python: dict[str, set[str]] = field(default_factory=dict)
 
 
 def read_tool_declarations(tools: object, source: str) -> dict[str, list[ToolRequest]]:
@@ -490,6 +491,7 @@ def resolve_profile_declarations(
             for r in inactive
         )
 
+    private_python: dict[str, set[str]] = {}
     if locks is not None:
         # `ls --current` omits pipx's private Python runtime. Resolve each
         # requested runtime explicitly using mise's version matching.
@@ -525,6 +527,14 @@ def resolve_profile_declarations(
                 problems.append(
                     f"{profile or 'shared'}: private python@{request} has no matching lock"
                 )
+            else:
+                for _, version in records:
+                    for name in lock_names:
+                        if any(
+                            entry["version"] == version
+                            for entry in locks[name].get("python", [])
+                        ):
+                            private_python.setdefault(name, set()).add(version)
 
     combined_warnings = "\n".join(
         text for text in (warnings, inactive_warnings) if text
@@ -534,4 +544,6 @@ def resolve_profile_declarations(
         if combined_warnings:
             details += "\n" + combined_warnings
         raise ValueError(details)
-    return ProfileResolution(matches=matches, warnings=combined_warnings)
+    return ProfileResolution(
+        matches=matches, warnings=combined_warnings, private_python=private_python
+    )
