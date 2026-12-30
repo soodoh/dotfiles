@@ -3008,6 +3008,10 @@ export function pushAndCreatePr(
      * (an agent that rebased or amended), but only while the remote still points here.
      */
     readonly expectedRemoteSha?: string;
+    /** Runs once the exact pushed SHA is resolved and validated, right before `git push`. */
+    readonly onBeforePush?: (headSha: string) => T3WorkflowTypes.Effect<void>;
+    /** Runs when `git push` exits non-zero, before failing the effect. */
+    readonly onPushFailed?: (headSha: string) => T3WorkflowTypes.Effect<void>;
   },
 ): T3WorkflowTypes.Effect<{ readonly number: number; readonly url: string; readonly headSha: string }> {
   return Effect.gen(function* () {
@@ -3027,6 +3031,9 @@ export function pushAndCreatePr(
         allowFailure: true,
       });
       const remoteSha = remoteHead.exitCode === 0 ? (remoteHead.stdout.split(/\s+/)[0] ?? "") : "";
+      if (input.onBeforePush) {
+        yield* input.onBeforePush(headSha);
+      }
       // A retried step whose earlier attempt already pushed has nothing left to do.
       if (remoteSha !== headSha) {
         // Always push local worktree branch explicitly to the PR's head branch (T3 worktrees often use `t3/*` local names).
@@ -3040,14 +3047,22 @@ export function pushAndCreatePr(
           (yield* branchRewroteFrom(policy.projectPath, input.branch, input.expectedRemoteSha))
             ? [`--force-with-lease=${remoteRef}:${input.expectedRemoteSha}`]
             : [];
-        yield* runGit(policy.projectPath, [
-          "push",
-          ...lease,
-          "origin",
-          `${input.branch}:${remoteRef}`,
-        ]);
+        const pushArgs = ["push", ...lease, "origin", `${input.branch}:${remoteRef}`];
+        const pushRes = yield* runGit(policy.projectPath, pushArgs, { allowFailure: true });
+        if (pushRes.exitCode !== 0) {
+          if (input.onPushFailed) {
+            yield* input.onPushFailed(headSha);
+          }
+          return yield* Effect.fail(
+            new Error(
+              `git ${pushArgs.join(" ")} failed (exit ${pushRes.exitCode}): ${pushRes.stderr.trim() || pushRes.stdout.trim() || pushRes.signal || pushRes.spawnErrorCode || "unknown error"}`,
+            ),
+          );
+        }
       }
-      const pr = yield* viewPr(policy.repo, input.existingPrNumber);
+      // `prBefore` already validated number and URL; fall back to it on a transient post-push
+      // GitHub read error so the caller still updates `pr-active-sha` immediately after pushing.
+      const pr = (yield* tryViewPr(policy.repo, input.existingPrNumber)) ?? prBefore;
       return { number: pr.number, url: pr.url, headSha };
     }
 

@@ -150,6 +150,13 @@ import {
   type ReviewLedger,
 } from "./workflows/_lib/pr-review-state.ts";
 import {
+  activePrShaKey,
+  classifyObservedUpdateBranchHead,
+  isPrHeadHandled,
+  pendingPrHeadMoveKey,
+  recordActivePrShaAndClearPendingMove,
+} from "./workflows/_lib/pr-head-ownership.ts";
+import {
   runAgentWithFallback,
   type WorkflowRegistry,
   withCodingSlot,
@@ -6635,8 +6642,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 35);
-      assert.equal(mod.default.length, 35);
+      assert.equal(registered.length, 36);
+      assert.equal(mod.default.length, 36);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6670,6 +6677,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6679,9 +6687,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 35);
+      assert.equal(keys.size, 36);
       assert.ok([1, 2, 3, 4, 5].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -9008,6 +9016,7 @@ interface FakeGhPrState {
   body: string;
   url: string;
   state: "OPEN" | "MERGED" | "CLOSED";
+  isDraft?: boolean;
   headRefName: string;
   headRefOid: string;
   baseRefName: string;
@@ -9023,6 +9032,10 @@ interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
   prs?: Record<string, FakeGhPrState>;
+  /** Stale `headRefOid` returned by `gh pr list` while `gh pr view` returns the live PR head. */
+  stalePrListHeadOids?: Record<string, string>;
+  /** PRs whose `gh pr view` calls fail transiently, as on a GitHub outage. */
+  failPrViewFor?: number[];
   /** Milestone titles returned by `api repos/<repo>/milestones`. */
   milestones?: string[];
   /** `gh issue list` returns the newest issue first, as real `gh` does. */
@@ -9098,6 +9111,12 @@ interface FakeGhState {
   calls: Array<{ args: string[] }>;
 }
 
+interface HarnessStateHelpers {
+  readGh: () => FakeGhState;
+  writeGh: (next: FakeGhState) => void;
+  storeMap: Map<string, unknown>;
+}
+
 async function withFakeWorkflowHarness<T>(
   initialGh: FakeGhState,
   options: {
@@ -9109,6 +9128,9 @@ async function withFakeWorkflowHarness<T>(
     onSleep?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, setUsagePercent: (pct: number) => void, storeMap: Map<string, unknown>, duration: string) => void;
     onStep?: (name: string, stepOpts: Record<string, unknown>) => void;
     onAsk?: (name: string, readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void, askOpts: Record<string, unknown>) => unknown;
+    onBeforePrAct?: (action: string, prNumber: number, helpers: HarnessStateHelpers) => void | Promise<void>;
+    onAfterPrAct?: (action: string, prNumber: number, headRefOid: string, helpers: HarnessStateHelpers) => void | Promise<void>;
+    onAfterStoreSet?: (key: string, value: unknown, helpers: HarnessStateHelpers) => void | Promise<void>;
     onWait?: (
       name: string,
       ctx: {
@@ -9417,7 +9439,7 @@ function toRawPr(pr) {
     body: pr.body,
     url: pr.url,
     state: pr.state,
-    isDraft: false,
+    isDraft: Boolean(pr.isDraft),
     author: { login: pr.author },
     isCrossRepository: Boolean(pr.isCrossRepository),
     headRefName: pr.headRefName,
@@ -9438,13 +9460,22 @@ if (args[0] === "pr" && args[1] === "list") {
     .filter((pr) => !repo || pr.url.includes("/" + repo + "/"))
     // Like real gh, --state closed lists merged PRs too.
     .filter((pr) => stateFilter === "ALL" || pr.state === stateFilter || (stateFilter === "CLOSED" && pr.state === "MERGED"))
-    .map(toRawPr);
+    .map((pr) => {
+      const staleHead = state.stalePrListHeadOids && state.stalePrListHeadOids[String(pr.number)];
+      return toRawPr(staleHead ? { ...pr, headRefOid: staleHead } : pr);
+    });
   save();
   process.stdout.write(JSON.stringify(list));
   process.exit(0);
 }
 
 if (args[0] === "pr" && args[1] === "view") {
+  const num = Number(args[2]);
+  if ((state.failPrViewFor || []).includes(num)) {
+    save();
+    process.stderr.write("HTTP 502\\n");
+    process.exit(1);
+  }
   const pr = (state.prs || {})[String(args[2])];
   save();
   if (!pr) {
@@ -10236,6 +10267,7 @@ process.stdout.write("{}\\n");
         set: (val: unknown) =>
           wrapAsync(async () => {
             storeMap.set(key, val);
+            await options.onAfterStoreSet?.(key, val, { readGh, writeGh, storeMap });
           }),
         delete: wrapAsync(async () => {
           storeMap.delete(key);
@@ -10272,6 +10304,7 @@ process.stdout.write("{}\\n");
         wrapAsync(async () => {
           assert.equal(action, "update-branch");
           const number = /\/pull\/(\d+)/.exec(ref.url)![1]!;
+          await options.onBeforePrAct?.(action, Number(number), { readGh, writeGh, storeMap });
           const headRefName = readGh().prs![number]!.headRefName;
           const clone = fs.mkdtempSync(path.join(tmpDir, "update-branch-"));
           git(["clone", "-q", originDir, clone]);
@@ -10282,9 +10315,11 @@ process.stdout.write("{}\\n");
           git(["-C", clone, "merge", "-q", "--no-edit", "origin/main"]);
           if (rev("HEAD") === before) throw new Error("Could not update-branch the pull request");
           git(["-C", clone, "push", "-q", "origin", headRefName, `HEAD:refs/pull/${number}/head`]);
+          const updatedHead = rev("HEAD");
           const state = readGh();
-          state.prs![number]!.headRefOid = rev("HEAD");
+          state.prs![number]!.headRefOid = updatedHead;
           writeGh(state);
+          await options.onAfterPrAct?.(action, Number(number), updatedHead, { readGh, writeGh, storeMap });
         }),
     },
   };
@@ -25780,6 +25815,1152 @@ describe("t3 workflows priority merge queue", () => {
               (s.address as { runId?: string }).runId === "run-waiting-next",
           ),
         );
+      },
+    );
+  });
+});
+
+describe("pr-lifecycle head ownership and dispatcher self-push protection", () => {
+  const repo = "soodoh/openbudget";
+  const makeRun = (
+    id: string,
+    key: string,
+    status: T3WorkflowTypes.RunSummary["status"] = "running",
+  ): T3WorkflowTypes.RunSummary => ({
+    id,
+    workflow: "pr-lifecycle",
+    key,
+    title: "PR openbudget#650",
+    status,
+    detail: null,
+    tags: [],
+    subject: null,
+    startedAt: "2026-12-30T00:00:00Z",
+    endedAt: status === "running" || status === "waiting" || status === "paused" ? null : "2026-12-30T00:05:00Z",
+  });
+
+  const baseLifecycleState = (): FakeGhState => ({
+    nextIssueNumber: 700,
+    issues: {
+      "1": {
+        number: 1,
+        title: "Task 1",
+        body: "Spec",
+        url: `https://github.com/${repo}/issues/1`,
+        state: "OPEN",
+        author: "soodoh",
+        labels: ["ready-for-agent"],
+        updatedAt: "2026-12-30T00:00:00Z",
+        createdAt: "2026-12-30T00:00:00Z",
+      },
+    },
+    prs: {},
+    relations: {},
+    comments: [],
+    calls: [],
+  });
+
+  it("evaluates exact run keys, active SHAs, bounded previous-head grace, pending head-move claims, and update-branch attribution", () => {
+    const base = `pr/${repo}#650/`;
+    const now = 1_700_000_000_000;
+    const activeRun = makeRun("run-1", `${base}sha0`, "running");
+    const completedRun = makeRun("run-1", `${base}sha0`, "completed");
+
+    // Exact run key matches even for a completed run.
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha0`,
+        headSha: "sha0",
+        prRuns: [completedRun],
+        ownership: { activeSha: null, pendingMove: null },
+        nowMs: now,
+      }),
+      true,
+    );
+
+    // Active SHA covers a self-pushed head only while the owning run is active.
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [activeRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha1" }, pendingMove: null },
+        nowMs: now,
+      }),
+      true,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [completedRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha1" }, pendingMove: null },
+        nowMs: now,
+      }),
+      false,
+    );
+
+    // Previous-head grace only applies on live re-check (`allowPreviousHeadGrace: true`), before expiry.
+    const activeWithPrev = {
+      runId: "run-1",
+      headSha: "sha2",
+      previousHeadSha: "sha1",
+      previousHeadShaExpiresAt: now + 30_000,
+    };
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [activeRun],
+        ownership: { activeSha: activeWithPrev, pendingMove: null },
+        nowMs: now,
+      }),
+      false,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [activeRun],
+        ownership: { activeSha: activeWithPrev, pendingMove: null },
+        nowMs: now,
+        allowPreviousHeadGrace: true,
+      }),
+      true,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [activeRun],
+        ownership: { activeSha: activeWithPrev, pendingMove: null },
+        nowMs: now + 30_000,
+        allowPreviousHeadGrace: true,
+      }),
+      false,
+    );
+    // An unrelated external SHA is never covered by previousHeadSha grace.
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha-ext`,
+        headSha: "sha-ext",
+        prRuns: [activeRun],
+        ownership: { activeSha: activeWithPrev, pendingMove: null },
+        nowMs: now,
+        allowPreviousHeadGrace: true,
+      }),
+      false,
+    );
+
+    // Exact-target pending push claim protects only targetHeadSha while unexpired and owner-active.
+    const exactClaim = {
+      kind: "push" as const,
+      runId: "run-1",
+      fromHeadSha: "sha0",
+      targetHeadSha: "sha1",
+      expiresAt: now + 60_000,
+    };
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [activeRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: exactClaim },
+        nowMs: now,
+      }),
+      true,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha-ext`,
+        headSha: "sha-ext",
+        prRuns: [activeRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: exactClaim },
+        nowMs: now,
+      }),
+      false,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [activeRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: exactClaim },
+        nowMs: now + 60_000,
+      }),
+      false,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha1`,
+        headSha: "sha1",
+        prRuns: [completedRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: exactClaim },
+        nowMs: now,
+      }),
+      false,
+    );
+
+    // Wildcard pending claim (update-branch) protects server-generated merge SHA until expiry or owner end.
+    const wildcardClaim = {
+      kind: "update-branch" as const,
+      runId: "run-1",
+      fromHeadSha: "sha0",
+      expiresAt: now + 90_000,
+    };
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha-merge`,
+        headSha: "sha-merge",
+        prRuns: [activeRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: wildcardClaim },
+        nowMs: now,
+      }),
+      true,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha-merge`,
+        headSha: "sha-merge",
+        prRuns: [activeRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: wildcardClaim },
+        nowMs: now + 90_000,
+      }),
+      false,
+    );
+    assert.equal(
+      isPrHeadHandled({
+        targetKey: `${base}sha-merge`,
+        headSha: "sha-merge",
+        prRuns: [completedRun],
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: wildcardClaim },
+        nowMs: now,
+      }),
+      false,
+    );
+
+    // Observed head classification on `update-branch` retries/replays requires an unexpired update-branch claim.
+    assert.equal(
+      classifyObservedUpdateBranchHead({
+        ownership: { activeSha: { runId: "run-1", headSha: "sha-merge" }, pendingMove: null },
+        runId: "run-1",
+        fromHeadSha: "sha0",
+        observedHeadSha: "sha-merge",
+        nowMs: now,
+      }),
+      "already_recorded",
+    );
+    assert.equal(
+      classifyObservedUpdateBranchHead({
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: wildcardClaim },
+        runId: "run-1",
+        fromHeadSha: "sha0",
+        observedHeadSha: "sha-merge",
+        nowMs: now,
+      }),
+      "pending_update_branch",
+    );
+    assert.equal(
+      classifyObservedUpdateBranchHead({
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: wildcardClaim },
+        runId: "run-1",
+        fromHeadSha: "sha0",
+        observedHeadSha: "sha-merge",
+        nowMs: now + 90_000,
+      }),
+      "unowned",
+    );
+    assert.equal(
+      classifyObservedUpdateBranchHead({
+        ownership: { activeSha: { runId: "run-1", headSha: "sha0" }, pendingMove: exactClaim },
+        runId: "run-1",
+        fromHeadSha: "sha0",
+        observedHeadSha: "sha-merge",
+        nowMs: now,
+      }),
+      "unowned",
+    );
+
+    // Preserve pre-existing persisted key format for `pr-active-sha`.
+    assert.equal(activePrShaKey("openbudget", 650), "pr-active-sha/openbudget/650");
+  });
+
+  it("recordActivePrShaAndClearPendingMove prefers existing pr-active-sha head over a stale reload snapshot", async () => {
+    await withFakeWorkflowHarness(
+      { nextIssueNumber: 700, issues: {}, prs: {}, relations: {}, comments: [], calls: [] },
+      {},
+      async ({ storeMap, runEffect }) => {
+        // Round 1 already pushed `sha1`, but round 2's `reload-pr` lagged and passed `fromHeadSha: "sha0"`.
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha1" });
+        storeMap.set(pendingPrHeadMoveKey("openbudget", 650), {
+          kind: "push",
+          runId: "run-1",
+          fromHeadSha: "sha0",
+          targetHeadSha: "sha2",
+          expiresAt: Date.now() + 60_000,
+        });
+
+        await runEffect(
+          recordActivePrShaAndClearPendingMove({
+            policyId: "openbudget",
+            prNumber: 650,
+            runId: "run-1",
+            headSha: "sha2",
+            fromHeadSha: "sha0",
+          }),
+        );
+        const saved = storeMap.get(activePrShaKey("openbudget", 650)) as {
+          runId: string;
+          headSha: string;
+          previousHeadSha?: string;
+          previousHeadShaExpiresAt?: number;
+        };
+        assert.equal(saved.headSha, "sha2");
+        assert.equal(saved.previousHeadSha, "sha1");
+        assert.ok((saved.previousHeadShaExpiresAt ?? 0) > Date.now());
+        assert.equal(storeMap.has(pendingPrHeadMoveKey("openbudget", 650)), false);
+
+        // Retrying the same head preserves `previousHeadSha` and its original expiry.
+        const firstExpiry = saved.previousHeadShaExpiresAt;
+        await runEffect(
+          recordActivePrShaAndClearPendingMove({
+            policyId: "openbudget",
+            prNumber: 650,
+            runId: "run-1",
+            headSha: "sha2",
+            fromHeadSha: "sha0",
+          }),
+        );
+        const replayed = storeMap.get(activePrShaKey("openbudget", 650)) as typeof saved;
+        assert.equal(replayed.previousHeadSha, "sha1");
+        assert.equal(replayed.previousHeadShaExpiresAt, firstExpiry);
+      },
+    );
+  });
+
+  const makeOpenPrState = (
+    headRefOid: string,
+    extra: Partial<FakeGhState> = {},
+  ): FakeGhState => ({
+    nextIssueNumber: 700,
+    issues: {},
+    relations: {},
+    comments: [],
+    calls: [],
+    prs: {
+      "650": {
+        number: 650,
+        title: "PR 650",
+        body: "Closes #1",
+        url: "https://github.com/soodoh/openbudget/pull/650",
+        state: "OPEN",
+        headRefName: "t3/issue-1-work",
+        headRefOid,
+        baseRefName: "main",
+        author: "soodoh",
+      },
+    },
+    ...extra,
+  });
+
+  const runDispatcherPoll = (
+    runWorkflow: <P, R>(def: unknown, payload: P) => Promise<unknown>,
+  ) =>
+    withOnlyRepoEnabled("openbudget", () =>
+      runWorkflow(
+        registerDispatcherWorkflow({ prLifecycle: { name: "pr-lifecycle", version: 23 } }),
+        { scheduledAt: "2026-12-30T00:05:00Z" },
+      ),
+    );
+
+  it("dispatcher re-reads live PR head before cancelling when openPrs lagged behind a self-push", async () => {
+    const existing = [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "running")];
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha2", { stalePrListHeadOids: { "650": "sha1" } }),
+      { existingRuns: existing },
+      async ({ storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha2" });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, []);
+        assert.deepEqual(startedRuns, []);
+      },
+    );
+
+    // Even if live `gh pr view` still briefly reports pre-push `sha1`, the bounded `previousHeadSha`
+    // grace window avoids false cancellation until it expires.
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha1"),
+      { existingRuns: [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "running")] },
+      async ({ storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        storeMap.set(activePrShaKey("openbudget", 650), {
+          runId: "run-1",
+          headSha: "sha2",
+          previousHeadSha: "sha1",
+          previousHeadShaExpiresAt: Date.now() + 60_000,
+        });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, []);
+        assert.deepEqual(startedRuns, []);
+
+        // Once the grace expires (e.g. a later force-push back to sha1), dispatcher cancels and restarts.
+        storeMap.set(activePrShaKey("openbudget", 650), {
+          runId: "run-1",
+          headSha: "sha2",
+          previousHeadSha: "sha1",
+          previousHeadShaExpiresAt: Date.now() - 1,
+        });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, [
+          { runId: "run-1", reason: "superseded by new head SHA sha1" },
+        ]);
+        assert.deepEqual(
+          startedRuns.map((r) => r.key),
+          ["pr/soodoh/openbudget#650/sha1"],
+        );
+      },
+    );
+  });
+
+  it("dispatcher respects live pending head-move claims, cancels on external SHA or expiry, and fails safe on unreadable live PR", async () => {
+    // 1. Live pending push claim matching pushed SHA defers cancellation.
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha2"),
+      { existingRuns: [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "running")] },
+      async ({ storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha1" });
+        storeMap.set(pendingPrHeadMoveKey("openbudget", 650), {
+          kind: "push",
+          runId: "run-1",
+          fromHeadSha: "sha1",
+          targetHeadSha: "sha2",
+          expiresAt: Date.now() + 60_000,
+        });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, []);
+        assert.deepEqual(startedRuns, []);
+      },
+    );
+
+    // 2. Concurrent external push to a different SHA still cancels and starts on the live SHA.
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha-ext-live", { stalePrListHeadOids: { "650": "sha-ext-stale" } }),
+      { existingRuns: [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "running")] },
+      async ({ storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha1" });
+        storeMap.set(pendingPrHeadMoveKey("openbudget", 650), {
+          kind: "push",
+          runId: "run-1",
+          fromHeadSha: "sha1",
+          targetHeadSha: "sha2",
+          expiresAt: Date.now() + 60_000,
+        });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, [
+          { runId: "run-1", reason: "superseded by new head SHA sha-ext-live" },
+        ]);
+        assert.deepEqual(
+          startedRuns.map((r) => ({ key: r.key, headSha: (r.payload as { headSha: string }).headSha })),
+          [{ key: "pr/soodoh/openbudget#650/sha-ext-live", headSha: "sha-ext-live" }],
+        );
+      },
+    );
+
+    // 3. Expired pending claim (crashed/paused run) does not block cancelling and starting a new run.
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha-new"),
+      { existingRuns: [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "paused")] },
+      async ({ storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha0" });
+        storeMap.set(pendingPrHeadMoveKey("openbudget", 650), {
+          kind: "update-branch",
+          runId: "run-1",
+          fromHeadSha: "sha0",
+          expiresAt: Date.now() - 1,
+        });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, [
+          { runId: "run-1", reason: "superseded by new head SHA sha-new" },
+        ]);
+        assert.deepEqual(
+          startedRuns.map((r) => r.key),
+          ["pr/soodoh/openbudget#650/sha-new"],
+        );
+      },
+    );
+
+    // 4. Failed live `gh pr view` fails safe and skips the PR for this tick.
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha2", { failPrViewFor: [650] }),
+      { existingRuns: [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "running")] },
+      async ({ storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha1" });
+        await runDispatcherPoll(runWorkflow);
+        assert.deepEqual(cancelledRuns, []);
+        assert.deepEqual(startedRuns, []);
+      },
+    );
+
+    // 5. A PR that turns draft between `openPrs` and live re-read is skipped without cancelling or starting.
+    let flipDraft!: () => void;
+    let flipped = false;
+    await withFakeWorkflowHarness(
+      makeOpenPrState("sha2"),
+      {
+        existingRuns: [makeRun("run-1", "pr/soodoh/openbudget#650/sha0", "running")],
+        onRunsQuery: (filter) => {
+          if (filter.keyPrefix === "pr/soodoh/openbudget#650/" && !flipped) {
+            flipped = true;
+            flipDraft();
+          }
+        },
+      },
+      async ({ readGh, writeGh, storeMap, startedRuns, cancelledRuns, runWorkflow }) => {
+        flipDraft = () => {
+          const st = readGh();
+          st.prs!["650"]!.isDraft = true;
+          writeGh(st);
+        };
+        storeMap.set(activePrShaKey("openbudget", 650), { runId: "run-1", headSha: "sha1" });
+        await runDispatcherPoll(runWorkflow);
+        assert.equal(flipped, true);
+        assert.deepEqual(cancelledRuns, []);
+        assert.deepEqual(startedRuns, []);
+      },
+    );
+  });
+
+  it("pushAndCreatePr invokes onBeforePush before git push, onPushFailed on rejected push, and falls back when post-push viewPr fails", async () => {
+    await withFakeWorkflowHarness(
+      { nextIssueNumber: 800, issues: {}, prs: {}, relations: {}, comments: [], calls: [] },
+      {},
+      async ({ readGh, writeGh, originDir, runEffect }) => {
+        const policy = getRepoPolicy("openbudget")!;
+        const projectDir = policy.projectPath;
+        const git = (...args: string[]) =>
+          execFileSync(
+            "git",
+            ["-C", projectDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+            { encoding: "utf8" },
+          ).trim();
+        const remoteHead = (branch: string) =>
+          execFileSync("git", ["-C", originDir, "rev-parse", `refs/heads/${branch}`], { encoding: "utf8" }).trim();
+        const commit = (file: string) => {
+          fs.writeFileSync(path.join(projectDir, file), `${file}\n`);
+          git("add", file);
+          git("commit", "-q", "-m", `add ${file}`);
+          return git("rev-parse", "HEAD");
+        };
+
+        git("checkout", "-q", "-b", "t3/issue-838-work", "origin/main");
+        const initialSha = commit("a.txt");
+        git("push", "-q", "origin", "t3/issue-838-work");
+        const st = readGh();
+        st.prs!["700"] = {
+          number: 700,
+          title: "PR 700",
+          body: "Closes #838",
+          url: "https://github.com/soodoh/openbudget/pull/700",
+          state: "OPEN",
+          headRefName: "t3/issue-838-work",
+          headRefOid: initialSha,
+          baseRefName: "main",
+          author: "soodoh",
+        };
+        writeGh(st);
+
+        // 1. Successful push: onBeforePush runs BEFORE git push lands on origin, and survives a post-push viewPr outage.
+        git("checkout", "-q", "-b", "t3/fix-700", "t3/issue-838-work");
+        const fixSha = commit("b.txt");
+        const events: string[] = [];
+        const pushed = await runEffect(
+          pushAndCreatePr(policy, {
+            branch: "t3/fix-700",
+            title: "PR 700",
+            body: "Closes #838",
+            existingPrNumber: 700,
+            targetBranch: "t3/issue-838-work",
+            expectedRemoteSha: initialSha,
+            onBeforePush: (sha) =>
+              Effect.sync(() => {
+                events.push(`before:${sha}:${remoteHead("t3/issue-838-work")}`);
+                // Fail the post-push `gh pr view` call to verify pushAndCreatePr falls back to prBefore.
+                const cur = readGh();
+                cur.failPrViewFor = [700];
+                writeGh(cur);
+              }),
+            onPushFailed: (sha) =>
+              Effect.sync(() => {
+                events.push(`failed:${sha}`);
+              }),
+          }),
+        );
+        assert.deepEqual(events, [`before:${fixSha}:${initialSha}`]);
+        assert.equal(remoteHead("t3/issue-838-work"), fixSha);
+        assert.equal(pushed.headSha, fixSha);
+        assert.equal(pushed.number, 700);
+        assert.equal(pushed.url, "https://github.com/soodoh/openbudget/pull/700");
+
+        // 2. Rejected push: onBeforePush runs, then onPushFailed runs before rejecting.
+        const st2 = readGh();
+        delete st2.failPrViewFor;
+        st2.prs!["700"]!.headRefOid = fixSha;
+        writeGh(st2);
+        git("checkout", "-q", "-b", "t3/external-700", fixSha);
+        const externalSha = commit("ext.txt");
+        git("push", "-q", "origin", "t3/external-700:t3/issue-838-work");
+        git("checkout", "-q", "t3/fix-700");
+        const staleSha = commit("stale.txt");
+        const failEvents: string[] = [];
+        await assert.rejects(
+          runEffect(
+            pushAndCreatePr(policy, {
+              branch: "t3/fix-700",
+              title: "PR 700",
+              body: "Closes #838",
+              existingPrNumber: 700,
+              targetBranch: "t3/issue-838-work",
+              expectedRemoteSha: fixSha,
+              onBeforePush: (sha) =>
+                Effect.sync(() => {
+                  failEvents.push(`before:${sha}`);
+                }),
+              onPushFailed: (sha) =>
+                Effect.sync(() => {
+                  failEvents.push(`failed:${sha}`);
+                }),
+            }),
+          ),
+          /rejected/,
+        );
+        assert.deepEqual(failEvents, [`before:${staleSha}`, `failed:${staleSha}`]);
+        assert.equal(remoteHead("t3/issue-838-work"), externalSha);
+      },
+    );
+  });
+
+  const setupLivePrRepo = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+    const policy = getRepoPolicy("openbudget")!;
+    const projectDir = policy.projectPath;
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        ["-C", projectDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+        { encoding: "utf8" },
+      ).trim();
+    const commit = (file: string, content = `${file}\n`) => {
+      fs.mkdirSync(path.dirname(path.join(projectDir, file)), { recursive: true });
+      fs.writeFileSync(path.join(projectDir, file), content);
+      git("add", file);
+      git("commit", "-q", "-m", `add ${file}`);
+      return git("rev-parse", "HEAD");
+    };
+    const publishPr = (prNumber = 650) => {
+      git("fetch", "-q", "origin", "main");
+      git("checkout", "-q", "-B", "t3/issue-1-work", "origin/main");
+      const head = commit("feature.txt", "feature\n");
+      git("push", "-q", "-f", "origin", "HEAD:refs/heads/t3/issue-1-work", `HEAD:refs/pull/${prNumber}/head`);
+      const st = readGh();
+      st.prs = st.prs ?? {};
+      st.prs[String(prNumber)] = {
+        number: prNumber,
+        title: `PR ${prNumber}`,
+        body: "Closes #1",
+        url: `https://github.com/soodoh/openbudget/pull/${prNumber}`,
+        state: "OPEN",
+        headRefName: "t3/issue-1-work",
+        headRefOid: head,
+        baseRefName: "main",
+        author: "soodoh",
+      };
+      writeGh(st);
+      return head;
+    };
+    const advanceMain = (file: string) => {
+      git("fetch", "-q", "origin", "main");
+      git("checkout", "-q", "-B", "main", "origin/main");
+      const tip = commit(file);
+      git("push", "-q", "origin", "main");
+      return tip;
+    };
+    const pushExternalToPr = (file: string, prNumber = 650) => {
+      git("fetch", "-q", "origin", "t3/issue-1-work");
+      git("checkout", "-q", "-B", "t3/issue-1-work", "FETCH_HEAD");
+      const head = commit(file);
+      git("push", "-q", "-f", "origin", "HEAD:refs/heads/t3/issue-1-work", `HEAD:refs/pull/${prNumber}/head`);
+      const st = readGh();
+      st.prs![String(prNumber)]!.headRefOid = head;
+      writeGh(st);
+      return head;
+    };
+    const syncPrHeadFromOrigin = (prNumber = 650) => {
+      git("fetch", "-q", "origin", "t3/issue-1-work");
+      const head = git("rev-parse", "FETCH_HEAD");
+      git("push", "-q", "-f", "origin", `FETCH_HEAD:refs/pull/${prNumber}/head`);
+      const st = readGh();
+      st.prs![String(prNumber)]!.headRefOid = head;
+      writeGh(st);
+      return head;
+    };
+    return { publishPr, advanceMain, pushExternalToPr, syncPrHeadFromOrigin };
+  };
+
+  const commitInFixWorktree = (agentOpts: Record<string, unknown>, file: string) => {
+    const { worktreePath, branch } = agentOpts.workspace as { worktreePath: string; branch: string };
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+        { encoding: "utf8" },
+      ).trim();
+    fs.writeFileSync(path.join(worktreePath, file), `${file}\n`);
+    git("add", file);
+    git("commit", "-q", "-m", `fix: add ${file}`);
+    return { branch, headSha: git("rev-parse", "HEAD") };
+  };
+
+  it("pr-lifecycle fix push protects its in-flight push from a concurrent dispatcher tick and clears the claim on commit", async () => {
+    let midPushChecked = false;
+    let runDispatch!: () => Promise<unknown>;
+    let initialHead = "";
+    let fixHead = "";
+    let cancelledDuringPush: Array<{ runId: string; reason: string }> = [];
+    let startedDuringPush: Array<{ key: string }> = [];
+
+    await withFakeWorkflowHarness(
+      baseLifecycleState(),
+      {
+        onPrWait: (readGh, writeGh) => {
+          setupLivePrRepo(readGh, writeGh).syncPrHeadFromOrigin(650);
+          return { state: "open", checks: "passing", mergeability: "mergeable" };
+        },
+        onAgentTry: (name, agentOpts) => {
+          if (name.startsWith("review-1")) {
+            return {
+              outcome: "done",
+              value: {
+                verdict: "changes",
+                summary: "Needs fix.",
+                findings: [{ id: "R1-1", severity: "blocking", scenario: "bug", fix: "fix it" }],
+                runNotes: "",
+              },
+              thread: { threadId: "t-review-1" },
+            };
+          }
+          if (name.startsWith("fix-review-1")) {
+            const committed = commitInFixWorktree(agentOpts, "fix.txt");
+            fixHead = committed.headSha;
+            return {
+              outcome: "done",
+              value: { outcome: "fixed", ...committed, summary: "Fixed.", runNotes: "" },
+              thread: { threadId: "t-fix-1" },
+            };
+          }
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: "t-review-2" },
+          };
+        },
+        onAfterStoreSet: async (key, value, { readGh, writeGh, storeMap }) => {
+          if (key !== pendingPrHeadMoveKey("openbudget", 650) || midPushChecked) return;
+          midPushChecked = true;
+          const claim = value as {
+            kind: string;
+            runId: string;
+            fromHeadSha: string;
+            targetHeadSha?: string;
+            expiresAt: number;
+          };
+          assert.equal(claim.kind, "push");
+          assert.equal(claim.runId, "run-push-1");
+          assert.equal(claim.fromHeadSha, initialHead);
+          assert.equal(claim.targetHeadSha, fixHead);
+          assert.ok(claim.expiresAt > Date.now());
+          // Simulate GitHub already exposing `fixHead` while `pr-active-sha` still holds `initialHead`.
+          assert.deepEqual(
+            (storeMap.get(activePrShaKey("openbudget", 650)) as { headSha: string }).headSha,
+            initialHead,
+          );
+          const st = readGh();
+          st.prs!["650"]!.headRefOid = fixHead;
+          writeGh(st);
+          await runDispatch();
+        },
+      },
+      async ({ readGh, writeGh, storeMap, allRuns, startedRuns, cancelledRuns, runWorkflow }) => {
+        initialHead = setupLivePrRepo(readGh, writeGh).publishPr(650);
+        allRuns.push(makeRun("run-push-1", `pr/${repo}#650/${initialHead}`, "running"));
+        runDispatch = async () => {
+          await runDispatcherPoll(runWorkflow);
+          cancelledDuringPush = [...cancelledRuns];
+          startedDuringPush = startedRuns.map((r) => ({ key: r.key }));
+        };
+
+        const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-push-1");
+        assert.equal(res.outcome, "completed");
+        assert.equal(midPushChecked, true);
+        assert.deepEqual(cancelledDuringPush, []);
+        assert.deepEqual(startedDuringPush, []);
+        // Pending claim is cleared once `pr-active-sha` commits, and `pr-active-sha` records the pushed head.
+        assert.equal(storeMap.has(pendingPrHeadMoveKey("openbudget", 650)), false);
+        const savedActive = storeMap.get(activePrShaKey("openbudget", 650)) as {
+          runId: string;
+          headSha: string;
+          previousHeadSha?: string;
+        };
+        assert.equal(savedActive.runId, "run-push-1");
+        assert.equal(savedActive.headSha, fixHead);
+        assert.equal(savedActive.previousHeadSha, initialHead);
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
+      },
+    );
+  });
+
+  it("pr-lifecycle update-branch protects its in-flight branch update from a concurrent dispatcher tick and clears the claim", async () => {
+    let midUpdateChecked = false;
+    let initialHead = "";
+    let mergedHead = "";
+    let runDispatch!: () => Promise<unknown>;
+    let cancelledDuringUpdate: Array<{ runId: string; reason: string }> = [];
+    let startedDuringUpdate: Array<{ key: string }> = [];
+
+    await withFakeWorkflowHarness(
+      baseLifecycleState(),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name, _opts, readGh, writeGh) => {
+          assert.equal(name, "review-1");
+          setupLivePrRepo(readGh, writeGh).advanceMain("src/ledger.ts");
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: "t-review-1" },
+          };
+        },
+        onAfterPrAct: async (action, prNumber, updatedHead, { storeMap }) => {
+          assert.equal(action, "update-branch");
+          assert.equal(prNumber, 650);
+          mergedHead = updatedHead;
+          midUpdateChecked = true;
+          // At this point GitHub already shows `updatedHead`, while `pr-active-sha` still holds `initialHead`.
+          assert.equal(
+            (storeMap.get(activePrShaKey("openbudget", 650)) as { headSha: string }).headSha,
+            initialHead,
+          );
+          const pending = storeMap.get(pendingPrHeadMoveKey("openbudget", 650)) as {
+            kind: string;
+            runId: string;
+            fromHeadSha: string;
+            expiresAt: number;
+          };
+          assert.equal(pending.kind, "update-branch");
+          assert.equal(pending.runId, "run-update-1");
+          assert.equal(pending.fromHeadSha, initialHead);
+          assert.ok(pending.expiresAt > Date.now());
+          await runDispatch();
+        },
+      },
+      async ({ readGh, writeGh, storeMap, allRuns, startedRuns, cancelledRuns, runWorkflow }) => {
+        initialHead = setupLivePrRepo(readGh, writeGh).publishPr(650);
+        allRuns.push(makeRun("run-update-1", `pr/${repo}#650/${initialHead}`, "running"));
+        runDispatch = async () => {
+          await runDispatcherPoll(runWorkflow);
+          cancelledDuringUpdate = [...cancelledRuns];
+          startedDuringUpdate = startedRuns.map((r) => ({ key: r.key }));
+        };
+
+        const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-update-1");
+        assert.equal(res.outcome, "completed");
+        assert.equal(midUpdateChecked, true);
+        assert.deepEqual(cancelledDuringUpdate, []);
+        assert.deepEqual(startedDuringUpdate, []);
+        assert.equal(storeMap.has(pendingPrHeadMoveKey("openbudget", 650)), false);
+        assert.equal(
+          (storeMap.get(activePrShaKey("openbudget", 650)) as { headSha: string }).headSha,
+          mergedHead,
+        );
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
+      },
+    );
+  });
+
+  it("clears pending claims on failed update-branch (v23), preserves v22 replay steps, respects ownership in onEnd, and does not mask external pushes before or during update-branch retry", async () => {
+    // 1. Failed update-branch on v23 clears pending claim immediately before escalate-merge ask.
+    let pendingAtAskV23: unknown = "unset";
+    const journalV23 = new Map<string, unknown>();
+    await withFakeWorkflowHarness(
+      baseLifecycleState(),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (_name, _opts, readGh, writeGh) => {
+          setupLivePrRepo(readGh, writeGh).advanceMain("src/ledger.ts");
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: "t-r1" },
+          };
+        },
+        onBeforePrAct: () => {
+          throw new Error("merge conflict during update-branch");
+        },
+        onAsk: (name) => {
+          if (name.startsWith("escalate-merge")) {
+            return { _tag: "Some", value: { choice: "hold" } };
+          }
+          return { _tag: "None" };
+        },
+      },
+      async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        setupLivePrRepo(readGh, writeGh).publishPr(650);
+        const origAsk = (globalThis as { T3: { ask: (...args: unknown[]) => unknown } }).T3.ask;
+        (globalThis as { T3: { ask: (...args: unknown[]) => unknown } }).T3.ask = (name: unknown, opts: unknown) => {
+          if (typeof name === "string" && name.startsWith("escalate-merge")) {
+            pendingAtAskV23 = storeMap.get(pendingPrHeadMoveKey("openbudget", 650));
+          }
+          return origAsk(name, opts);
+        };
+        const res = await runWorkflow(
+          registerPrLifecycleWorkflow({}, 23),
+          { repo, prNumber: 650 },
+          "run-v23-fail",
+          { journal: journalV23 },
+        );
+        assert.equal(res.outcome, "stopped");
+        assert.equal(pendingAtAskV23, undefined);
+        assert.equal(journalV23.has("step.try:clear-pending-head-move-merge-pr-1"), true);
+        assert.equal(storeMap.has(pendingPrHeadMoveKey("openbudget", 650)), false);
+      },
+    );
+
+    // 2. Failed update-branch on v22 does NOT journal `clear-pending-head-move-*`, and `onEnd` clears it on stop
+    //    without clearing another run's claim.
+    const journalV22 = new Map<string, unknown>();
+    await withFakeWorkflowHarness(
+      baseLifecycleState(),
+      {
+        onPrWait: (_readGh, _writeGh, _timeout, runId) =>
+          runId === "run-different"
+            ? { state: "closed", checks: "passing", mergeability: "mergeable" }
+            : { state: "open", checks: "passing", mergeability: "mergeable" },
+        onAgentTry: (_name, _opts, readGh, writeGh) => {
+          setupLivePrRepo(readGh, writeGh).advanceMain("src/ledger.ts");
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: "t-r1" },
+          };
+        },
+        onBeforePrAct: () => {
+          throw new Error("merge conflict during update-branch");
+        },
+        onAsk: () => ({ _tag: "Some", value: { choice: "hold" } }),
+      },
+      async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        setupLivePrRepo(readGh, writeGh).publishPr(650);
+        const res = await runWorkflow(
+          registerPrLifecycleWorkflow({}, 22),
+          { repo, prNumber: 650 },
+          "run-v22-fail",
+          { journal: journalV22 },
+        );
+        assert.equal(res.outcome, "stopped");
+        assert.equal(journalV22.has("step.try:clear-pending-head-move-merge-pr-1"), false);
+        assert.equal(storeMap.has(pendingPrHeadMoveKey("openbudget", 650)), false);
+
+        // `onEnd` must NOT delete a claim owned by a different run when this run terminates.
+        const otherClaim = {
+          kind: "push" as const,
+          runId: "run-other-owner",
+          fromHeadSha: "sha0",
+          targetHeadSha: "sha1",
+          expiresAt: Date.now() + 60_000,
+        };
+        storeMap.set(pendingPrHeadMoveKey("openbudget", 650), otherClaim);
+        const stoppedOther = await runWorkflow(
+          registerPrLifecycleWorkflow({}, 23),
+          { repo, prNumber: 650 },
+          "run-different",
+        );
+        assert.equal(stoppedOther.outcome, "stopped");
+        assert.deepEqual(storeMap.get(pendingPrHeadMoveKey("openbudget", 650)), otherClaim);
+      },
+    );
+
+    // 2b. Rejected `push-review-fix-*` clears its pending claim immediately on push failure.
+    await withFakeWorkflowHarness(
+      baseLifecycleState(),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (name, agentOpts, readGh, writeGh) => {
+          if (name.startsWith("review-1")) {
+            return {
+              outcome: "done",
+              value: {
+                verdict: "changes",
+                summary: "Needs fix.",
+                findings: [{ id: "R1-1", severity: "blocking", scenario: "bug", fix: "fix it" }],
+                runNotes: "",
+              },
+              thread: { threadId: "t-r1" },
+            };
+          }
+          const committed = commitInFixWorktree(agentOpts, "fix.txt");
+          setupLivePrRepo(readGh, writeGh).pushExternalToPr("ext-race.txt", 650);
+          return {
+            outcome: "done",
+            value: { outcome: "fixed", ...committed, summary: "Fixed.", runNotes: "" },
+            thread: { threadId: "t-f1" },
+          };
+        },
+      },
+      async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        setupLivePrRepo(readGh, writeGh).publishPr(650);
+        await assert.rejects(
+          runWorkflow(registerPrLifecycleWorkflow({}, 23), { repo, prNumber: 650 }, "run-push-fail", {
+            pauseOnThrow: true,
+          }),
+          /rejected/,
+        );
+        assert.equal(storeMap.has(pendingPrHeadMoveKey("openbudget", 650)), false);
+      },
+    );
+
+    // 3. External push landing BEFORE `update-branch` (even if an earlier attempt left a live
+    //    `update-branch` claim in store) is NOT recorded into `pr-active-sha` because it is not a
+    //    clean base merge of `inspection.headSha`.
+    for (const withPriorClaim of [false, true]) {
+      let externalSha = "";
+      let initialSha = "";
+      let updateBranchCalled = false;
+      let activeShaAfterUpdate: unknown;
+      let pendingAfterUpdate: unknown;
+      await withFakeWorkflowHarness(
+        baseLifecycleState(),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, _opts, readGh, writeGh) => {
+            if (name === "review-1") {
+              setupLivePrRepo(readGh, writeGh).advanceMain("src/ledger.ts");
+            }
+            return {
+              outcome: "done",
+              value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              thread: { threadId: `t-${name}` },
+            };
+          },
+          onEnterWithin: (pool, readGh, writeGh) => {
+            if (pool !== "merge:openbudget" || externalSha) return;
+            externalSha = setupLivePrRepo(readGh, writeGh).pushExternalToPr("external.txt", 650);
+          },
+          onBeforePrAct: () => {
+            updateBranchCalled = true;
+          },
+        },
+        async ({ readGh, writeGh, storeMap, allRuns, startedRuns, cancelledRuns, runWorkflow }) => {
+          initialSha = setupLivePrRepo(readGh, writeGh).publishPr(650);
+          if (withPriorClaim) {
+            storeMap.set(pendingPrHeadMoveKey("openbudget", 650), {
+              kind: "update-branch",
+              runId: "run-ext-before-ub",
+              fromHeadSha: initialSha,
+              expiresAt: Date.now() + 60_000,
+            });
+          }
+          allRuns.push(makeRun("run-ext-before-ub", `pr/${repo}#650/${initialSha}`, "running"));
+          const origStep = (globalThis as { T3: { step: (...args: unknown[]) => unknown } }).T3.step;
+          let checked = false;
+          const wrappedStep = Object.assign(
+            (name: unknown, opts: unknown, eff: unknown) => {
+              if (name === "inspect-diff-turn-merge-pr-1" && !checked) {
+                checked = true;
+                activeShaAfterUpdate = storeMap.get(activePrShaKey("openbudget", 650));
+                pendingAfterUpdate = storeMap.get(pendingPrHeadMoveKey("openbudget", 650));
+                throw new Error("stop-for-assertion");
+              }
+              return origStep(name, opts, eff);
+            },
+            { try: (origStep as unknown as { try: unknown }).try },
+          );
+          (globalThis as { T3: { step: unknown } }).T3.step = wrappedStep;
+
+          await assert.rejects(
+            runWorkflow(registerPrLifecycleWorkflow({}, 23), { repo, prNumber: 650 }, "run-ext-before-ub", {
+              pauseOnThrow: true,
+            }),
+            /stop-for-assertion/,
+          );
+          assert.equal(updateBranchCalled, false);
+          assert.equal(pendingAfterUpdate, undefined);
+          assert.equal((activeShaAfterUpdate as { headSha: string }).headSha, initialSha);
+          (globalThis as { T3: { step: unknown } }).T3.step = origStep;
+          await runDispatcherPoll(runWorkflow);
+          assert.deepEqual(cancelledRuns, [
+            { runId: "run-ext-before-ub", reason: `superseded by new head SHA ${externalSha}` },
+          ]);
+          assert.deepEqual(
+            startedRuns.map((r) => r.key),
+            [`pr/${repo}#650/${externalSha}`],
+          );
+        },
+      );
+    }
+
+    // 4. Retry after `pullRequests.act("update-branch")` actually landed a clean base merge
+    //    attributes the merge SHA via the live `update-branch` claim, updates `pr-active-sha`,
+    //    and clears `pr-pending-head-move`.
+    let cleanMergeSha = "";
+    let retryActiveSha: unknown;
+    let retryPending: unknown;
+    await withFakeWorkflowHarness(
+      baseLifecycleState(),
+      {
+        onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+        onAgentTry: (_name, _opts, readGh, writeGh) => {
+          setupLivePrRepo(readGh, writeGh).advanceMain("src/ledger.ts");
+          return {
+            outcome: "done",
+            value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+            thread: { threadId: "t-r1" },
+          };
+        },
+        onEnterWithin: (pool, readGh, writeGh) => {
+          if (pool !== "merge:openbudget" || cleanMergeSha) return;
+          const policy = getRepoPolicy("openbudget")!;
+          const git = (...args: string[]) =>
+            execFileSync(
+              "git",
+              ["-C", policy.projectPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+              { encoding: "utf8" },
+            ).trim();
+          git("fetch", "-q", "origin", "main", "t3/issue-1-work");
+          git("checkout", "-q", "-B", "t3/issue-1-work", "origin/t3/issue-1-work");
+          git("merge", "-q", "--no-edit", "origin/main");
+          cleanMergeSha = git("rev-parse", "HEAD");
+          git("push", "-q", "-f", "origin", "HEAD:refs/heads/t3/issue-1-work", "HEAD:refs/pull/650/head");
+          const st = readGh();
+          st.prs!["650"]!.headRefOid = cleanMergeSha;
+          writeGh(st);
+        },
+      },
+      async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+        const initialSha = setupLivePrRepo(readGh, writeGh).publishPr(650);
+        storeMap.set(pendingPrHeadMoveKey("openbudget", 650), {
+          kind: "update-branch",
+          runId: "run-retry-clean-merge",
+          fromHeadSha: initialSha,
+          expiresAt: Date.now() + 60_000,
+        });
+        const res = await runWorkflow(
+          registerPrLifecycleWorkflow({}, 23),
+          { repo, prNumber: 650 },
+          "run-retry-clean-merge",
+        );
+        retryActiveSha = storeMap.get(activePrShaKey("openbudget", 650));
+        retryPending = storeMap.get(pendingPrHeadMoveKey("openbudget", 650));
+        assert.equal(res.outcome, "completed");
+        assert.equal((retryActiveSha as { headSha: string }).headSha, cleanMergeSha);
+        assert.equal(retryPending, undefined);
+        assert.equal(readGh().prs!["650"]!.state, "MERGED");
       },
     );
   });
