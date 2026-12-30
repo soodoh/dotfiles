@@ -53,7 +53,8 @@ export interface ReviewRiskRecord {
 
 /**
  * A completed review of one head, reused when the run comes back to that unchanged head with the
- * same linked-issue context.
+ * same review context, or (for `changes` reviews with matching `baseRefName` and `contextKey`)
+ * across clean base merges.
  */
 export interface CachedReview {
   readonly headSha: string;
@@ -312,16 +313,19 @@ export function decideReviewBudget(input: {
   if (survivors.length > 0) {
     return { action: "escalate", reason: `findings survived two fixes: ${ids(survivors)}` };
   }
-  const fresh = open.filter((f) => f.fixAttempts === 0);
-  if (fresh.length > 2) {
-    return { action: "escalate", reason: `${fresh.length} new blocking findings; the review is not converging` };
+  const unattempted = open.filter((f) => f.fixAttempts === 0);
+  if (unattempted.length > 2) {
+    return {
+      action: "escalate",
+      reason: `${unattempted.length} new blocking findings; the review is not converging`,
+    };
   }
   return {
     action: "auto_grant",
     reason:
-      fresh.length === open.length
-        ? `every earlier blocking finding is fixed; ${fresh.length} new`
-        : `converging: no finding survived two fixes; ${fresh.length} new`,
+      unattempted.length === open.length
+        ? `every earlier blocking finding is fixed; ${unattempted.length} new`
+        : `converging: no finding survived two fixes; ${unattempted.length} new`,
   };
 }
 
