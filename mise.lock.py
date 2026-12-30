@@ -523,8 +523,8 @@ def check_lockfiles(
     except (ValueError, TypeError, OSError, subprocess.TimeoutExpired) as error:
         raise SystemExit(
             f"mise lock validation failed:\n{error}\n"
-            "After intentional tool changes, run `python3 mise.lock.py refresh` on Linux "
-            "and commit the updated locks."
+            "After intentional tool changes, run `mise run lock` (or "
+            "`/usr/bin/python3 mise.lock.py refresh`) on Linux and commit the updated locks."
         ) from error
     print("mise locks match configuration and contain required download metadata")
 

@@ -421,6 +421,14 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertFalse(agent.get("keep_alive", False))
         self.assertGreaterEqual(agent.get("throttle_interval", 0), 10)
 
+    def test_lock_maintenance_tasks_start_while_a_pin_is_unlocked(self) -> None:
+        # Since mise 2026.12.22, locked mode aborts a task before it starts when
+        # a tool it loads has no lock entry: the state these tasks report and fix.
+        tasks = load_toml("mise.toml")["tasks"]
+        for name in ("lock", "validate:locks"):
+            with self.subTest(task=name):
+                self.assertEqual(tasks[name].get("enable_tools"), [])
+
     def test_node_version_matches_nvmrc(self) -> None:
         self.assertEqual(
             tool_version(self.base["tools"]["node"]),
