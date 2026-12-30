@@ -215,10 +215,17 @@ class ResolvedDeclaration:
 
 
 @dataclass(frozen=True)
+class ResolvedRuntime:
+    lock_name: str
+    tool: str
+    version: str
+
+
+@dataclass(frozen=True)
 class ProfileResolution:
     matches: list[ResolvedDeclaration]
     warnings: str
-    private_python: dict[str, set[str]] = field(default_factory=dict)
+    private_runtimes: list[ResolvedRuntime] = field(default_factory=list)
 
 
 def read_tool_declarations(tools: object, source: str) -> dict[str, list[ToolRequest]]:
@@ -491,7 +498,7 @@ def resolve_profile_declarations(
             for r in inactive
         )
 
-    private_python: dict[str, set[str]] = {}
+    private_runtimes: list[ResolvedRuntime] = []
     if locks is not None:
         # `ls --current` omits pipx's private Python runtime. Resolve each
         # requested runtime explicitly using mise's version matching.
@@ -529,12 +536,17 @@ def resolve_profile_declarations(
                 )
             else:
                 for _, version in records:
-                    for name in lock_names:
+                    # Prefer the most specific lock in scope so a profile-owned
+                    # runtime does not pin a stale duplicate in mise.lock.
+                    for name in reversed(lock_names):
                         if any(
                             entry["version"] == version
                             for entry in locks[name].get("python", [])
                         ):
-                            private_python.setdefault(name, set()).add(version)
+                            runtime = ResolvedRuntime(name, "python", version)
+                            if runtime not in private_runtimes:
+                                private_runtimes.append(runtime)
+                            break
 
     combined_warnings = "\n".join(
         text for text in (warnings, inactive_warnings) if text
@@ -545,5 +557,5 @@ def resolve_profile_declarations(
             details += "\n" + combined_warnings
         raise ValueError(details)
     return ProfileResolution(
-        matches=matches, warnings=combined_warnings, private_python=private_python
+        matches=matches, warnings=combined_warnings, private_runtimes=private_runtimes
     )
