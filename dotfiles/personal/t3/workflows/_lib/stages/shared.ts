@@ -286,6 +286,186 @@ export function clearWorkingLabelOnEnd(
   return clearWorkingLabelIfOwned(payload.repo, payload.issueNumber, end.id);
 }
 
+/** TTL for an in-flight local `pushAndCreatePr` claim (exact target SHA is recorded). */
+export const PENDING_PUSH_HEAD_MOVE_TTL_MS = 2 * 60_000;
+/**
+ * TTL for an in-flight server-side `update-branch` claim (merge SHA isn't known ahead of time).
+ * Covers `pullRequests.act("update-branch")` plus `waitForNewPrHead` (~30s) with margin, while
+ * expiring well within one 3-minute dispatcher tick so a crashed run cannot block the PR.
+ */
+export const PENDING_UPDATE_BRANCH_HEAD_MOVE_TTL_MS = 90_000;
+/** Grace window for a lagging GitHub PR view still reporting the pre-push SHA right after a push. */
+export const PREVIOUS_HEAD_SHA_GRACE_MS = 60_000;
+
+export interface ActivePrSha {
+  readonly runId: string;
+  readonly headSha: string;
+  readonly previousHeadSha?: string;
+  readonly previousHeadShaExpiresAt?: number;
+}
+
+export function activePrShaKey(policyId: string, prNumber: number): string {
+  return `pr-active-sha/${policyId}/${prNumber}`;
+}
+
+export function ActivePrShaSchema() {
+  return Schema.Struct({
+    runId: Schema.String,
+    headSha: Schema.String,
+    previousHeadSha: Schema.optional(Schema.String),
+    previousHeadShaExpiresAt: Schema.optional(Schema.Number),
+  });
+}
+
+export interface PendingPrHeadMove {
+  readonly runId: string;
+  readonly fromHeadSha: string;
+  readonly targetHeadSha?: string;
+  readonly expiresAt: number;
+}
+
+export function pendingPrHeadMoveKey(policyId: string, prNumber: number): string {
+  return `pr-pending-head-move/${policyId}/${prNumber}`;
+}
+
+export function PendingPrHeadMoveSchema() {
+  return Schema.Struct({
+    runId: Schema.String,
+    fromHeadSha: Schema.String,
+    targetHeadSha: Schema.optional(Schema.String),
+    expiresAt: Schema.Number,
+  });
+}
+
+export function claimPendingPrHeadMove(
+  policyId: string,
+  prNumber: number,
+  claim: PendingPrHeadMove,
+): T3WorkflowTypes.Effect<void> {
+  return T3.store
+    .entry(pendingPrHeadMoveKey(policyId, prNumber), PendingPrHeadMoveSchema())
+    .set(claim);
+}
+
+export function clearPendingPrHeadMoveIfOwned(
+  policyId: string,
+  prNumber: number,
+  runId: string,
+): T3WorkflowTypes.Effect<void> {
+  return T3.store.transaction(
+    Effect.gen(function* () {
+      const entry = T3.store.entry(
+        pendingPrHeadMoveKey(policyId, prNumber),
+        PendingPrHeadMoveSchema(),
+      );
+      const current = yield* entry.get;
+      if (Option.isSome(current) && current.value.runId === runId) {
+        yield* entry.delete;
+      }
+    }),
+  );
+}
+
+export function recordActivePrShaAndClearPendingMove(
+  policyId: string,
+  prNumber: number,
+  runId: string,
+  headSha: string,
+  fromHeadSha?: string,
+  nowMs: number = Date.now(),
+): T3WorkflowTypes.Effect<void> {
+  return T3.store.transaction(
+    Effect.gen(function* () {
+      const nextActive: ActivePrSha =
+        fromHeadSha && fromHeadSha !== headSha
+          ? {
+              runId,
+              headSha,
+              previousHeadSha: fromHeadSha,
+              previousHeadShaExpiresAt: nowMs + PREVIOUS_HEAD_SHA_GRACE_MS,
+            }
+          : { runId, headSha };
+      yield* T3.store.entry(activePrShaKey(policyId, prNumber), ActivePrShaSchema()).set(nextActive);
+      const pendingEntry = T3.store.entry(
+        pendingPrHeadMoveKey(policyId, prNumber),
+        PendingPrHeadMoveSchema(),
+      );
+      const current = yield* pendingEntry.get;
+      if (Option.isSome(current) && current.value.runId === runId) {
+        yield* pendingEntry.delete;
+      }
+    }),
+  );
+}
+
+export function readPrHeadOwnershipState(
+  policyId: string,
+  prNumber: number,
+): T3WorkflowTypes.Effect<{
+  readonly activeSha: ActivePrSha | null;
+  readonly pendingMove: PendingPrHeadMove | null;
+}> {
+  return T3.store.transaction(
+    Effect.gen(function* () {
+      const pendingOpt = yield* T3.store
+        .entry(pendingPrHeadMoveKey(policyId, prNumber), PendingPrHeadMoveSchema())
+        .get;
+      const activeOpt = yield* T3.store
+        .entry(activePrShaKey(policyId, prNumber), ActivePrShaSchema())
+        .get;
+      return {
+        activeSha: Option.isSome(activeOpt) ? activeOpt.value : null,
+        pendingMove: Option.isSome(pendingOpt) ? pendingOpt.value : null,
+      };
+    }),
+  );
+}
+
+/**
+ * Whether `headSha` is already owned by an existing or in-progress `pr-lifecycle` run on the PR,
+ * so the dispatcher must not cancel active runs or start a duplicate one for this head.
+ */
+export function isPrHeadCoveredByActiveRun(input: {
+  readonly targetKey: string;
+  readonly headSha: string;
+  readonly prRuns: ReadonlyArray<T3WorkflowTypes.RunSummary>;
+  readonly activeSha: ActivePrSha | null;
+  readonly pendingMove: PendingPrHeadMove | null;
+  readonly nowMs: number;
+  readonly allowPreviousHeadGrace?: boolean;
+}): boolean {
+  if (input.prRuns.some((r) => r.key === input.targetKey)) {
+    return true;
+  }
+  if (
+    input.activeSha !== null &&
+    input.prRuns.some((r) => r.id === input.activeSha!.runId && isActiveStatus(r.status))
+  ) {
+    if (input.activeSha.headSha === input.headSha) {
+      return true;
+    }
+    if (
+      input.allowPreviousHeadGrace &&
+      input.activeSha.previousHeadSha === input.headSha &&
+      input.activeSha.previousHeadShaExpiresAt !== undefined &&
+      input.nowMs < input.activeSha.previousHeadShaExpiresAt
+    ) {
+      return true;
+    }
+  }
+  if (
+    input.pendingMove !== null &&
+    input.nowMs < input.pendingMove.expiresAt &&
+    input.prRuns.some((r) => r.id === input.pendingMove!.runId && isActiveStatus(r.status))
+  ) {
+    if (input.pendingMove.targetHeadSha !== undefined) {
+      return input.pendingMove.targetHeadSha === input.headSha;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * Returns parent spec issue numbers whose `to-tickets` run is currently `running` or `paused`
  * (excluding `"waiting"` on human approval, where no sub-issues have been created yet), so
