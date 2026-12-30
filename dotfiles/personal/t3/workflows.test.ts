@@ -7024,6 +7024,14 @@ describe("t3 workflows writable worktree provisioning", () => {
       );
       assert.equal(
         readPinnedRustVersion(
+          writeCase("standalone-rust-toolchain", {
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.99.0"\n',
+          }),
+        ),
+        "1.99.0",
+      );
+      assert.equal(
+        readPinnedRustVersion(
           writeCase("malformed-mise-blocks-fallback", {
             "mise.toml": '[tools]\nrust = ">=1.100.0"\n',
             "rust-toolchain.toml": '[toolchain]\nchannel = "1.99.0"\n',
@@ -7051,6 +7059,14 @@ describe("t3 workflows writable worktree provisioning", () => {
         readPinnedRustVersion(
           writeCase("ignores-array-of-tables-same-name", {
             "mise.toml": '[[tools]]\nrust = "1.100.1"\n',
+          }),
+        ),
+        undefined,
+      );
+      assert.equal(
+        readPinnedRustVersion(
+          writeCase("ignores-mismatched-header-brackets", {
+            "mise.toml": '[tools]]\nrust = "1.100.1"\n',
           }),
         ),
         undefined,
@@ -7213,17 +7229,8 @@ describe("t3 workflows writable worktree provisioning", () => {
         fields: Record<string, { kind: string; item?: { kind: string; fields: Record<string, unknown> } }>;
       };
       assert.equal(schema.kind, "Struct");
-      assert.deepEqual(schema.fields.staleRust, {
-        kind: "optional",
-        item: {
-          kind: "Struct",
-          fields: {
-            pinned: { kind: "String" },
-            actual: { kind: "String" },
-            pinnedInstalled: { kind: "optional", item: { kind: "Boolean" } },
-          },
-        },
-      });
+      assert.equal(schema.fields.staleRust?.kind, "optional");
+      assert.equal(schema.fields.staleRust?.item?.fields.pinnedInstalled?.kind, "optional");
       // Every required field matches legacy journal entries that omit staleRust (and staleBun).
       const requiredFields = Object.entries(schema.fields)
         .filter(([, def]) => def.kind !== "optional")

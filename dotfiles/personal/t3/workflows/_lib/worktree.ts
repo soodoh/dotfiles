@@ -208,6 +208,7 @@ function parseTomlQuotedString(rhs: string): string | undefined {
 function extractInlineTableVersion(rhs: string): string | undefined {
   const text = rhs.trimStart();
   if (!text.startsWith("{")) return undefined;
+  const commaIndices: number[] = [];
   let quote: '"' | "'" | null = null;
   let depth = 0;
   let closeIndex = -1;
@@ -231,41 +232,19 @@ function extractInlineTableVersion(rhs: string): string | undefined {
         closeIndex = i;
         break;
       }
+    } else if (ch === "," && depth === 1) {
+      commaIndices.push(i);
     }
   }
   if (closeIndex === -1 || !/^\s*(?:#.*)?$/.test(text.slice(closeIndex + 1))) return undefined;
 
-  const body = text.slice(1, closeIndex);
-  const parts: string[] = [];
-  let start = 0;
-  quote = null;
-  depth = 0;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i]!;
-    if (quote !== null) {
-      if (quote === '"' && ch === "\\") {
-        i++;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "{" || ch === "[") {
-      depth++;
-    } else if (ch === "}" || ch === "]") {
-      depth--;
-    } else if (ch === "," && depth === 0) {
-      parts.push(body.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(body.slice(start));
-
-  for (const part of parts) {
-    const match = /^\s*(?:version|"version"|'version')\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$/.exec(part);
+  let start = 1;
+  for (const end of [...commaIndices, closeIndex]) {
+    const match = /^\s*(?:version|"version"|'version')\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$/.exec(
+      text.slice(start, end),
+    );
     if (match) return match[1] ?? match[2];
+    start = end + 1;
   }
   return undefined;
 }
@@ -329,9 +308,9 @@ function readTomlSectionKey(
       multiline = updateMultilineDelimiter(line, multiline);
       continue;
     }
-    const header = /^\s*(\[\[?)([^\]]+?)\]\]?\s*(?:#.*)?$/.exec(line);
+    const header = /^\s*(?:\[([^\[\]]+)\]|(\[\[[^\[\]]+\]\]))\s*(?:#.*)?$/.exec(line);
     if (header) {
-      section = header[1] === "[" ? header[2]!.trim() : "";
+      section = header[1] ? header[1].trim() : "";
       continue;
     }
     if (section === targetSection) {
@@ -351,20 +330,15 @@ function readTomlSectionKey(
 
 export function readPinnedRustVersion(worktreePath: string): string | undefined {
   const miseEntry = readTomlSectionKey(path.join(worktreePath, "mise.toml"), "tools", "rust", true);
-  if (miseEntry.found) {
-    return miseEntry.value && SAFE_RUST_VERSION_RE.test(miseEntry.value)
-      ? miseEntry.value
-      : undefined;
-  }
-  const toolchainEntry = readTomlSectionKey(
-    path.join(worktreePath, "rust-toolchain.toml"),
-    "toolchain",
-    "channel",
-    false,
-  );
-  return toolchainEntry.value && SAFE_RUST_VERSION_RE.test(toolchainEntry.value)
-    ? toolchainEntry.value
-    : undefined;
+  const candidate = miseEntry.found
+    ? miseEntry.value
+    : readTomlSectionKey(
+        path.join(worktreePath, "rust-toolchain.toml"),
+        "toolchain",
+        "channel",
+        false,
+      ).value;
+  return candidate && SAFE_RUST_VERSION_RE.test(candidate) ? candidate : undefined;
 }
 
 export function readPinnedBunVersion(worktreePath: string): string | undefined {
@@ -644,26 +618,24 @@ export async function provisionWritableWorktreeAsync(
   }
 }
 
+function optionalStaleToolchainSchema() {
+  return Schema.optional(
+    Schema.Struct({
+      pinned: Schema.String,
+      actual: Schema.String,
+      pinnedInstalled: Schema.optional(Schema.Boolean),
+    }),
+  );
+}
+
 export function ProvisionedWorktreeSchema() {
   return Schema.Struct({
     worktreePath: Schema.String,
     branch: Schema.String,
     baseCommit: Schema.String,
     bunInstalled: Schema.Boolean,
-    staleBun: Schema.optional(
-      Schema.Struct({
-        pinned: Schema.String,
-        actual: Schema.String,
-        pinnedInstalled: Schema.optional(Schema.Boolean),
-      }),
-    ),
-    staleRust: Schema.optional(
-      Schema.Struct({
-        pinned: Schema.String,
-        actual: Schema.String,
-        pinnedInstalled: Schema.optional(Schema.Boolean),
-      }),
-    ),
+    staleBun: optionalStaleToolchainSchema(),
+    staleRust: optionalStaleToolchainSchema(),
   });
 }
 
