@@ -647,6 +647,10 @@ After intentional tool changes, refresh the committed lockfiles on Linux:
 mise run lock
 ```
 
+Until then, mise refuses to start other tasks because a declared tool has no lock
+entry. `mise run lock` and `mise run validate:locks` load no config tools, so
+both still run.
+
 The weekly repository-updates job also refreshes all mise locks. These explicit
 refreshes may select newer archive builds for an unchanged tool version (for
 example, a new Python standalone build date).

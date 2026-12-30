@@ -1,6 +1,6 @@
 # Compatibility floor; raise only when configuration requires newer features or fixes.
-# 2026.12.2 added native post-quantum age (mlkem768x25519 / age1pq1) support.
-min_version = "2026.12.2"
+# 2026.12.10 added the task-level `enable_tools` that the lock tasks need.
+min_version = "2026.12.10"
 
 [settings]
 experimental = true
@@ -308,9 +308,20 @@ done
 description = "Report missing or differing declarative profile state"
 run = "mise bootstrap status --missing"
 
+# The lock tasks must start while a pin has no lock entry, which locked mode
+# refuses for any task that loads config tools. That also rules out the `python3`
+# shim, so use the system Python, or an already-installed mise one offline
+# (bypassing lockfiles so uninstalled profile/bumped pins do not block lookup)
+# where, as on macOS, the system Python is too old for tomllib.
 [tasks.lock]
 description = "Refresh shared and profile-specific mise lockfiles"
-run = "python3 mise.lock.py refresh"
+enable_tools = []
+run = '''
+set -eu
+py=/usr/bin/python3
+"$py" -c 'import tomllib' 2>/dev/null || py="$(MISE_LOCKFILE=0 MISE_LOCKED=0 MISE_OFFLINE=1 mise where python@3)/bin/python3"
+"$py" mise.lock.py refresh
+'''
 
 [tasks.validate]
 description = "Run fast checks before external-runtime integration tests"
@@ -364,7 +375,13 @@ run = [
 
 [tasks."validate:locks"]
 description = "Validate committed mise locks offline without refreshing artifacts"
-run = "python3 mise.lock.py check"
+enable_tools = []
+run = '''
+set -eu
+py=/usr/bin/python3
+"$py" -c 'import tomllib' 2>/dev/null || py="$(MISE_LOCKFILE=0 MISE_LOCKED=0 MISE_OFFLINE=1 mise where python@3)/bin/python3"
+"$py" mise.lock.py check
+'''
 
 [tasks."validate:dotfiles:fast"]
 run = '''

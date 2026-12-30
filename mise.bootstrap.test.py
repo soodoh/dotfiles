@@ -421,6 +421,166 @@ class MiseConfigurationTests(unittest.TestCase):
         self.assertFalse(agent.get("keep_alive", False))
         self.assertGreaterEqual(agent.get("throttle_interval", 0), 10)
 
+    def test_lock_maintenance_tasks_start_while_a_pin_is_unlocked(self) -> None:
+        # Since mise 2026.12.22, locked mode aborts a task before it starts when
+        # a tool it loads has no lock entry: the state these tasks report and fix.
+        min_version = tuple(int(part) for part in self.base["min_version"].split("."))
+        self.assertGreaterEqual(
+            min_version,
+            (2026, 12, 10),
+            "task-level enable_tools requires mise >= 2026.12.10",
+        )
+        mise = shutil.which("mise")
+        self.assertIsNotNone(mise)
+        tasks = self.base["tasks"]
+
+        fallback_version = "3.11.0"
+        locked_pythons = {
+            record["version"]
+            for lock_name in LOCK_FILES
+            for record in load_toml(lock_name).get("tools", {}).get("python", [])
+        }
+        self.assertNotIn(
+            fallback_version,
+            locked_pythons,
+            "fallback fixture must differ from every locked Python version",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            home = tmp / "home"
+            home.mkdir()
+            work_home = tmp / "work-home"
+            (work_home / ".config/mise").mkdir(parents=True)
+            shutil.copy2(
+                ROOT / "dotfiles/work/miserc.toml",
+                work_home / ".config/mise/miserc.toml",
+            )
+            stage = tmp / "stage"
+            stage.mkdir()
+            no_lock_stage = tmp / "no-lock-stage"
+            no_lock_stage.mkdir()
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            empty_data = tmp / "data-empty"
+            empty_data.mkdir()
+            installed_data = tmp / "data-installed"
+            fallback_bin = installed_data / "installs/python" / fallback_version / "bin"
+            fallback_bin.mkdir(parents=True)
+
+            quoted_python = shlex.quote(sys.executable)
+            (fallback_bin / "python3").write_text(
+                f'#!/bin/sh\nTEST_PYTHON_SOURCE=mise-fallback exec {quoted_python} "$@"\n'
+            )
+            (fallback_bin / "python3").chmod(0o755)
+
+            good_sys_python = tmp / "system-python-ok"
+            good_sys_python.write_text(
+                f'#!/bin/sh\nTEST_PYTHON_SOURCE=system exec {quoted_python} "$@"\n'
+            )
+            good_sys_python.chmod(0o755)
+
+            # Simulates Apple /usr/bin/python3 (3.9): runnable, but lacks tomllib.
+            old_sys_python = tmp / "system-python-old"
+            old_sys_python.write_text(
+                '#!/bin/sh\n'
+                'if [ "${1:-}" = "-c" ]; then exit 1; fi\n'
+                f'TEST_PYTHON_SOURCE=old-system exec {quoted_python} "$@"\n'
+            )
+            old_sys_python.chmod(0o755)
+
+            # A failing python3 first on PATH catches accidental fallback to a shim.
+            (fake_bin / "python3").write_text(
+                '#!/bin/sh\necho "decoy python3 shim invoked" >&2\nexit 99\n'
+            )
+            (fake_bin / "python3").chmod(0o755)
+            (fake_bin / "mise").symlink_to(mise)
+
+            for name in (*CONFIG_FILES, *PLATFORM_CONFIG_FILES, *LOCK_FILES):
+                shutil.copy2(ROOT / name, stage / name)
+            unlocked_toml, replacements = re.subn(
+                r"^\[tools\]\n",
+                '[tools]\n"aqua:example/unlocked" = "99.0.0"\n',
+                (stage / "mise.toml").read_text(),
+                count=1,
+                flags=re.MULTILINE,
+            )
+            self.assertEqual(replacements, 1)
+            (stage / "mise.toml").write_text(unlocked_toml)
+            for name in (*CONFIG_FILES, *PLATFORM_CONFIG_FILES):
+                shutil.copy2(stage / name, no_lock_stage / name)
+
+            lock_stub = (
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                'Path(os.environ["RECORD_FILE"]).write_text(\n'
+                '    json.dumps({"source": os.environ.get("TEST_PYTHON_SOURCE"), "args": sys.argv[1:]})\n'
+                ")\n"
+            )
+            (stage / "mise.lock.py").write_text(lock_stub)
+            (no_lock_stage / "mise.lock.py").write_text(lock_stub)
+
+            record = tmp / "record.json"
+            base_env = {
+                "PATH": f"{fake_bin}:{os.defpath}",
+                "MISE_TRUSTED_CONFIG_PATHS": f"{stage}:{no_lock_stage}",
+                "MISE_CEILING_PATHS": str(tmp),
+                "MISE_CACHE_DIR": str(home / "cache"),
+                "MISE_STATE_DIR": str(home / "state"),
+                "MISE_YES": "1",
+                "MISE_LOCKED": "1",
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "HTTPS_PROXY": "http://127.0.0.1:1",
+                "RECORD_FILE": str(record),
+            }
+
+            cases = (
+                ("system-tomllib", home, stage, good_sys_python, empty_data, {"MISE_ENV": "work"}, "system"),
+                ("fallback-work-env", home, stage, old_sys_python, installed_data, {"MISE_ENV": "work"}, "mise-fallback"),
+                ("fallback-work-miserc", work_home, stage, old_sys_python, installed_data, {}, "mise-fallback"),
+                ("fallback-uninstalled-shared-lock", home, stage, old_sys_python, installed_data, {}, "mise-fallback"),
+                ("fallback-offline-missing-python", home, no_lock_stage, old_sys_python, empty_data, {}, None),
+            )
+            for name, expected_arg in (("lock", "refresh"), ("validate:locks", "check")):
+                with self.subTest(task=name):
+                    self.assertEqual(tasks[name].get("enable_tools"), [])
+                    script = tasks[name]["run"]
+                    for label, case_home, cwd, sys_python, data_dir, extra_env, expected_source in cases:
+                        with self.subTest(case=label):
+                            record.unlink(missing_ok=True)
+                            result = subprocess.run(
+                                [
+                                    "/bin/sh",
+                                    "-c",
+                                    script.replace("/usr/bin/python3", shlex.quote(str(sys_python))),
+                                ],
+                                cwd=cwd,
+                                env=base_env
+                                | {"HOME": str(case_home), "MISE_DATA_DIR": str(data_dir)}
+                                | extra_env,
+                                capture_output=True,
+                                text=True,
+                                timeout=20,
+                                check=False,
+                            )
+                            if expected_source is not None:
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                self.assertNotIn("Failed to resolve", result.stderr)
+                                if case_home == work_home:
+                                    self.assertNotIn("WARN", result.stderr)
+                                self.assertEqual(
+                                    json.loads(record.read_text()),
+                                    {"source": expected_source, "args": [expected_arg]},
+                                )
+                            else:
+                                self.assertNotEqual(result.returncode, 0)
+                                self.assertFalse(
+                                    record.exists(),
+                                    "failed fallback must abort before invoking mise.lock.py",
+                                )
+                                self.assertNotIn("/bin/python3", result.stderr)
+                                self.assertIn("not installed", result.stderr)
+
     def test_node_version_matches_nvmrc(self) -> None:
         self.assertEqual(
             tool_version(self.base["tools"]["node"]),
