@@ -85,7 +85,7 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "cargo:kdlfmt" = "0.1.7"
 "cargo:taplo-cli" = "0.10.0"
 "go:golang.org/x/tools/gopls" = "v0.25.0"
-"pipx:freehand-ai" = "0.2.0"
+"pipx:freehand-ai" = "0.2.1"
 "pipx:yamllint" = "1.38.0"
 "aqua:anthropics/claude-code" = "2.1.358"
 # agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
@@ -95,8 +95,8 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "npm:@biomejs/biome" = "2.6.12"
 "npm:eslint_d" = "15.1.2"
 "npm:graphql-language-service-cli" = { version = "5.0.0", trust_policy_excludes = ["fastq@1.20.2"] }
-"npm:oxfmt" = "0.84.0"
-"npm:oxlint" = "1.99.0"
+"npm:oxfmt" = "0.85.0"
+"npm:oxlint" = "1.100.0"
 "npm:prettier" = "3.10.3"
 "npm:pyright" = "1.1.414"
 "npm:t3" = "0.1.18"
