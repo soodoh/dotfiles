@@ -2222,7 +2222,7 @@ process.exit(2);
       rgba?: [r: number, g: number, b: number, a: number];
       width?: number;
       height?: number;
-      edits?: ReadonlyArray<[x: number, y: number, channel: number]>;
+      edits?: ReadonlyArray<[x: number, y: number, channel: number, value?: number]>;
       compressionLevel?: number;
     } = {},
   ) => {
@@ -2233,7 +2233,10 @@ process.exit(2);
       pixels[i + 2] = rgba[2];
       pixels[i + 3] = rgba[3];
     }
-    for (const [x, y, channel] of edits) pixels[(y * width + x) * 4 + channel]! += 1;
+    for (const [x, y, channel, value] of edits) {
+      const offset = (y * width + x) * 4 + channel;
+      pixels[offset] = value ?? pixels[offset]! + 1;
+    }
     const outPath = path.join(dir, name);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const codecArgs = name.endsWith(".webp")
@@ -2248,7 +2251,7 @@ process.exit(2);
   const writeSyntheticRgbaPng = (
     dir: string,
     name: string,
-    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
+    edits: ReadonlyArray<[x: number, y: number, channel: number, value?: number]> = [],
     height = 48,
     level = 6,
   ) => writeSyntheticRgbaImage(dir, name, { edits, height, compressionLevel: level });
@@ -2395,7 +2398,7 @@ process.exit(2);
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     try {
-      const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
+      const names = ["red", "green", "blue", "alpha", "alpha-254", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
       writeSyntheticRgbaImage(outsideDir, "outside.png", { rgba: [255, 0, 0, 255], width: 64, height: 48 });
@@ -2410,6 +2413,7 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "green.png", [[7, 5, 1]]);
       writeSyntheticRgbaPng(repo, "blue.png", [[7, 5, 2]]);
       writeSyntheticRgbaPng(repo, "alpha.png", [[7, 5, 3]]);
+      writeSyntheticRgbaPng(repo, "alpha-254.png", [[7, 5, 3, 254]]);
       writeSyntheticRgbaPng(repo, "two spots.png", [[3, 1, 0], [60, 40, 2]]);
       writeSyntheticRgbaPng(repo, "same.png", [], 48, 0); // new bytes, same pixels
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
@@ -2421,6 +2425,7 @@ process.exit(2);
       git("commit", "-qam", "head");
 
       assert.deepEqual(runInTempDir(repo, compare).trim().split("\n").sort(), [
+        "alpha-254.png crop=1:1:7:5",
         "alpha.png crop=1:1:7:5",
         "blue.png crop=1:1:7:5",
         "broken.png size 64x48 -> 0x0",
@@ -2500,6 +2505,7 @@ process.exit(2);
       writeSyntheticRgbaPng(dir, "green.png", [[7, 5, 1]]);
       writeSyntheticRgbaPng(dir, "blue.png", [[7, 5, 2]]);
       writeSyntheticRgbaPng(dir, "alpha.png", [[7, 5, 3]]);
+      writeSyntheticRgbaPng(dir, "alpha-254.png", [[7, 5, 3, 254]]);
       writeSyntheticRgbaPng(dir, "two spots.png", [[3, 1, 0], [60, 40, 2]]);
       writeSyntheticRgbaPng(dir, "same.png", [], 48, 0);
       writeSyntheticRgbaPng(dir, "taller.png", [], 50);
@@ -2508,6 +2514,7 @@ process.exit(2);
       assert.equal(diffPair("expected.png", "green.png"), "crop=1:1:7:5");
       assert.equal(diffPair("expected.png", "blue.png"), "crop=1:1:7:5");
       assert.equal(diffPair("expected.png", "alpha.png"), "crop=1:1:7:5");
+      assert.equal(diffPair("expected.png", "alpha-254.png"), "crop=1:1:7:5");
       assert.equal(diffPair("expected.png", "'two spots.png'"), "crop=58:40:3:1");
       assert.equal(diffPair("expected.png", "same.png"), "identical");
       // Mismatched dimensions must fail rather than silently report identical.

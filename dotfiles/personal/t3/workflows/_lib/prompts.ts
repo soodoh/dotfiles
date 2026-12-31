@@ -380,8 +380,9 @@ ${specSection}`;
 /** Worker shells lack `file`, ImageMagick and PIL; `docker/Dockerfile` installs `ffmpeg`. */
 const pngDimensionsCmd = (png: string, separator?: string, localFile = false) =>
   `ffprobe -v error${localFile ? " -protocol_whitelist file" : ""} -show_entries stream=width,height -of csv=${separator ? `s=${separator}:` : ""}p=0 ${png}`;
+// `format=gbrap` in ffmpeg shifts alpha 128..254 up by 1, collapsing 254 into 255.
 const PNG_RGBA_BBOX_FILTER =
-  "[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0";
+  "[0]format=rgba,extractplanes=r+g+b+a[r0][g0][b0][a0];[1]format=rgba,extractplanes=r+g+b+a[r1][g1][b1][a1];[r0][r1]blend=all_mode=difference[r];[g0][g1]blend=all_mode=difference[g];[b0][b1]blend=all_mode=difference[b];[a0][a1]blend=all_mode=difference[a];[r][g]blend=all_mode=lighten[rg];[b][a]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0";
 const pngBboxDiffCmd = (expected: string, actual: string, localFile = false) =>
   `ffmpeg -hide_banner -nostdin${localFile ? " -protocol_whitelist file" : ""} -i ${expected}${localFile ? " -protocol_whitelist file" : ""} -i ${actual} -lavfi '${PNG_RGBA_BBOX_FILTER}' -f null - 2>&1`;
 const imageCropCmd = (input: string, localFile = false) =>
