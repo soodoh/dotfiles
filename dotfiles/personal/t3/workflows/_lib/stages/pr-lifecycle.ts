@@ -1065,7 +1065,7 @@ export function registerPrLifecycleWorkflow(
             title: input.title,
             brief: input.brief,
             returns: FixOutcomeSchema,
-            timeout: "120 minutes",
+            timeout: "240 minutes",
             longChecks: true,
             retryInterrupted,
           };
