@@ -3,7 +3,13 @@ import * as path from "node:path";
 
 import { ENOUGH_FREE_DISK_BYTES, LOW_FREE_DISK_BYTES } from "./config.ts";
 import { runCommandAsync } from "./exec.ts";
-import { removeWritableWorktreeAsync, resolveT3WorktreesRootDir } from "./worktree.ts";
+import {
+  candidatePathRoots,
+  isPathInside,
+  removeWritableWorktreeAsync,
+  resolveT3WorktreesRootDir,
+  stopMatchingProcessesAsync,
+} from "./worktree.ts";
 
 /**
  * Grace after the last commit or checkout, so a run that is still wrapping up keeps its files. Cargo's
@@ -94,10 +100,6 @@ function processWorkingDirs(): ReadonlyArray<string> {
   });
 }
 
-function isInside(dir: string, parent: string): boolean {
-  return dir === parent || dir.startsWith(parent + path.sep);
-}
-
 interface CleanupInput {
   readonly projectPath: string;
   readonly prs: ReadonlyArray<WorktreePr>;
@@ -134,7 +136,7 @@ async function listT3Worktrees(
   return (await listWorktrees(input)).filter(
     (worktree): worktree is IdleWorktree & { readonly branch: string } =>
       worktree.branch !== null &&
-      isInside(worktree.worktreePath, root) &&
+      isPathInside(worktree.worktreePath, root) &&
       path.basename(worktree.worktreePath).startsWith("t3-"),
   );
 }
@@ -148,7 +150,38 @@ function runGit(input: Pick<CleanupInput, "env">, cwd: string, args: ReadonlyArr
 }
 
 function hasProcessInside(dir: string): boolean {
-  return processWorkingDirs().some((cwd) => isInside(cwd, dir));
+  return processWorkingDirs().some((cwd) => isPathInside(cwd, dir));
+}
+
+function missingT3WorktreeDir(candidate: string, roots: ReadonlyArray<string>): boolean {
+  for (const root of roots) {
+    if (!isPathInside(candidate, root)) continue;
+    const rel = path.relative(root, path.resolve(candidate));
+    const parts = rel.split(path.sep);
+    // T3 worktrees live at `<root>/<repo>/t3-*`, though also handle `<root>/t3-*`.
+    const worktreeDir =
+      parts.length >= 2 && parts[1]!.startsWith("t3-")
+        ? path.join(root, parts[0]!, parts[1]!)
+        : parts.length >= 1 && parts[0]!.startsWith("t3-")
+          ? path.join(root, parts[0]!)
+          : null;
+    if (worktreeDir !== null && !fs.existsSync(worktreeDir)) return true;
+  }
+  return false;
+}
+
+/**
+ * Ends processes whose working directory, executable, or `CARGO_MANIFEST_DIR` points into a `t3-*`
+ * directory under T3's worktrees root that no longer exists, catching worktrees removed outside
+ * `removeWritableWorktreeAsync` and `discardFailedWorktreeAsync`.
+ */
+export async function stopOrphanedWorktreeProcessesAsync(
+  env?: Record<string, string | undefined>,
+): Promise<ReadonlyArray<number>> {
+  const roots = candidatePathRoots(resolveT3WorktreesRootDir(env));
+  return stopMatchingProcessesAsync((locations) =>
+    locations.some((location) => missingT3WorktreeDir(location, roots)),
+  );
 }
 
 /**
@@ -246,7 +279,7 @@ async function holdsCheckout(
   const listed = await runGit({ env }, cwd, ["worktree", "list", "--porcelain"]);
   if (listed.exitCode !== 0) return true;
   return [...listed.stdout.matchAll(/^worktree (.+)$/gm)].some(
-    ([, checkout]) => fs.existsSync(checkout!) && isInside(fs.realpathSync.native(checkout!), dir),
+    ([, checkout]) => fs.existsSync(checkout!) && isPathInside(fs.realpathSync.native(checkout!), dir),
   );
 }
 
