@@ -384,7 +384,9 @@ const PNG_RGBA_BBOX_FILTER =
   "[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0";
 const pngBboxDiffCmd = (expected: string, actual: string) =>
   `ffmpeg -hide_banner -nostdin -i ${expected} -i ${actual} -lavfi '${PNG_RGBA_BBOX_FILTER}' -f null - 2>&1`;
-const PNG_CROP_CMD = 'C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"';
+const imageCropCmd = (input: string) =>
+  `C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i ${input} -vf crop=<w:h:x:y> "$C" && echo "$C"`;
+const PNG_CROP_CMD = imageCropCmd("<png>");
 
 function buildVisualTestingGuidance(
   policy: RepoPolicy,
@@ -1228,13 +1230,17 @@ ${lines.join("\n")}${scopeNote}`;
 const STALE_DESCRIPTION_NOTE =
   "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
+const REVIEW_IMAGE_EXTENSIONS = ["png", "webp"] as const;
+const REVIEW_IMAGE_FILE = new RegExp(`\\.(${REVIEW_IMAGE_EXTENSIONS.join("|")})$`);
+const REVIEW_IMAGE_PATHSPECS = REVIEW_IMAGE_EXTENSIONS.map((ext) => `'*.${ext}'`).join(" ");
+const REVIEW_IMAGE_FIND_NAMES = REVIEW_IMAGE_EXTENSIONS.map((ext) => `-name '*.${ext}'`).join(" -o ");
+
 /** Multi-file review image helpers; reuses the shared `ffprobe`/`ffmpeg` commands above. */
-const REVIEW_IMAGE_FILE = /\.(png|webp)$/;
 const imageReviewTools = (baseRef: string) => `- To measure and skim PNG and WebP images, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`${pngDimensionsCmd("<image>")}\`
-- For many PNG or WebP images, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file and composites transparency on gray first, because tiling mixed sizes drops images and dropping alpha leaves fringes, and prints each tile's number (from 0, left to right, then top to bottom). It reads the PR's added and modified PNG/WebP files; to skim one directory or an explicit list instead, replace the \`git\` command with \`find <dir> -type f \\( -name '*.png' -o -name '*.webp' \\) | sort\` or \`printf '%s\\n' <file> ...\`:
+- For many PNG or WebP images, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file and composites transparency on gray first, because tiling mixed sizes drops images and dropping alpha exposes raw hidden RGB and leaves fringes, and prints each tile's number (from 0, left to right, then top to bottom). It reads the PR's added and modified PNG/WebP files; to skim one directory or an explicit list instead, replace the \`git\` command with \`find <dir> -type f \\( ${REVIEW_IMAGE_FIND_NAMES} \\) | sort\` or \`printf '%s\\n' <file> ...\`:
 \`\`\`sh
-B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d); i=0
-git -c core.quotePath=false diff --name-only --diff-filter=AM "$B" HEAD -- '*.png' '*.webp' | while IFS= read -r f; do
+T=$(mktemp -d); i=0
+git -c core.quotePath=false diff --name-only --diff-filter=AM "$(git merge-base origin/${baseRef} HEAD)" HEAD -- ${REVIEW_IMAGE_PATHSPECS} | while IFS= read -r f; do
   ffmpeg -v error -nostdin -i "$f" -filter_complex '[0]scale=480:480:force_original_aspect_ratio=decrease,format=rgba,split[a][b];[a]drawbox=c=gray:t=fill:replace=1,format=rgba[bg];[bg][b]overlay=format=auto,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
     { echo "$i $f"; i=$((i+1)); }
 done
@@ -1246,7 +1252,7 @@ ls "$T"/sheet-*.png
 \`\`\`sh
 B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d)
 size() { ${pngDimensionsCmd('"$1"', "x")}; }
-git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png' '*.webp' | while IFS= read -r f; do
+git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- ${REVIEW_IMAGE_PATHSPECS} | while IFS= read -r f; do
   base="$T/base.\${f##*.}"
   git show "$B:$f" > "$base"
   a=$(size "$base"); b=$(size "$f")
@@ -1259,9 +1265,9 @@ git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png
 done
 \`\`\`
 - \`crop=w:h:x:y\` is the box around every changed pixel, alpha included, so two distant changes give one large box. Only \`identical\` means the pixels match: \`size …\` and \`NOT COMPARED\` images have not been compared.
-- To view a box at full size, or any part of a tall capture (\`iw:900:0:1800\` is 900px starting 1800px down; a window that runs past the bottom is silently moved up to fit), crop it and open the printed file. For the base version, crop the file written by \`git show "$(git merge-base origin/${baseRef} HEAD):<png>" > <base.png>\`:
+- To view a box at full size, or any part of a tall capture (\`iw:900:0:1800\` is 900px starting 1800px down; a window that runs past the bottom is silently moved up to fit), crop it and open the printed file. For the base version, crop the file written by \`git show "$(git merge-base origin/${baseRef} HEAD):<image>" > <base>\`:
 \`\`\`sh
-${PNG_CROP_CMD}
+${imageCropCmd("<image>")}
 \`\`\``;
 
 const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|vue|svelte|astro)$/;

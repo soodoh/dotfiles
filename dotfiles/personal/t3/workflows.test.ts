@@ -2170,7 +2170,7 @@ process.exit(2);
     assert.doesNotMatch(external, /newIssues/);
   });
 
-  it("tells reviewers how to measure and tile PNGs only when the PR changes some", () => {
+  it("tells reviewers how to measure and tile PNG and WebP images only when the PR changes some", () => {
     const pr = {
       number: 584,
       title: "feat: refresh baselines",
@@ -2209,31 +2209,22 @@ process.exit(2);
       env: { ...process.env, TMPDIR: cwd }, // the commands' `mktemp -d` output goes with the temp dir
     });
   // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
-  const writeSyntheticRgbaPng = (
+  const writeSyntheticRgbaImage = (
     dir: string,
     name: string,
-    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
-    height = 48,
-    level = 6,
-  ) => {
-    const pixels = Buffer.alloc(64 * height * 4, 100);
-    for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
-    execFileSync(
-      "ffmpeg",
-      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
-        "-compression_level", String(level), path.join(dir, name)],
-      { input: pixels },
-    );
-  };
-
-  const writeSyntheticRgbaWebp = (
-    dir: string,
-    name: string,
-    rgba: [r: number, g: number, b: number, a: number],
-    width = 64,
-    height = 48,
-    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
-    compressionLevel = 6,
+    {
+      rgba = [100, 100, 100, 255],
+      width = 64,
+      height = 48,
+      edits = [],
+      compressionLevel = 6,
+    }: {
+      rgba?: [r: number, g: number, b: number, a: number];
+      width?: number;
+      height?: number;
+      edits?: ReadonlyArray<[x: number, y: number, channel: number]>;
+      compressionLevel?: number;
+    } = {},
   ) => {
     const pixels = Buffer.alloc(width * height * 4);
     for (let i = 0; i < pixels.length; i += 4) {
@@ -2245,13 +2236,22 @@ process.exit(2);
     for (const [x, y, channel] of edits) pixels[(y * width + x) * 4 + channel]! += 1;
     const outPath = path.join(dir, name);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const codecArgs = name.endsWith(".webp")
+      ? ["-c:v", "libwebp", "-lossless", "1", "-compression_level", String(compressionLevel)]
+      : ["-compression_level", String(compressionLevel)];
     execFileSync(
       "ffmpeg",
-      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "-",
-        "-c:v", "libwebp", "-lossless", "1", "-compression_level", String(compressionLevel), outPath],
+      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "-", ...codecArgs, outPath],
       { input: pixels },
     );
   };
+  const writeSyntheticRgbaPng = (
+    dir: string,
+    name: string,
+    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
+    height = 48,
+    level = 6,
+  ) => writeSyntheticRgbaImage(dir, name, { edits, height, compressionLevel: level });
 
   it("gives reviewers a contact-sheet command that composites transparency on gray and tiles images across folders", { skip: !hasFfmpeg }, () => {
     const pr = {
@@ -2278,29 +2278,18 @@ process.exit(2);
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     try {
-      fs.mkdirSync(path.join(repo, "existing"), { recursive: true });
       writeSyntheticRgbaPng(repo, "existing/unchanged.png");
-      writeSyntheticRgbaWebp(repo, "existing/modified.webp", [220, 200, 0, 255]);
+      writeSyntheticRgbaImage(repo, "existing/modified.webp", { rgba: [220, 200, 0, 255] });
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
       git("update-ref", "refs/remotes/origin/release", "HEAD");
 
       const transparentPath = "alpha/transparent-red.png";
-      fs.mkdirSync(path.join(repo, "alpha"), { recursive: true });
-      const transparentRed = Buffer.alloc(64 * 48 * 4);
-      for (let i = 0; i < transparentRed.length; i += 4) {
-        transparentRed[i] = 255;
-      }
-      execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x48", "-i", "-",
-          path.join(repo, transparentPath)],
-        { input: transparentRed },
-      );
-      writeSyntheticRgbaWebp(repo, "pull-up/solid.webp", [0, 200, 0, 255], 80, 40);
-      writeSyntheticRgbaWebp(repo, "cable press/view 1.webp", [0, 0, 220, 255]);
-      writeSyntheticRgbaWebp(repo, "existing/modified.webp", [200, 0, 200, 255]);
+      writeSyntheticRgbaImage(repo, transparentPath, { rgba: [255, 0, 0, 0] });
+      writeSyntheticRgbaImage(repo, "pull-up/solid.webp", { rgba: [0, 200, 0, 255], width: 80, height: 40 });
+      writeSyntheticRgbaImage(repo, "cable press/view 1.webp", { rgba: [0, 0, 220, 255] });
+      writeSyntheticRgbaImage(repo, "existing/modified.webp", { rgba: [200, 0, 200, 255] });
       git("add", ".");
       git("commit", "-qm", "head");
 
@@ -2352,7 +2341,7 @@ process.exit(2);
     }
   });
 
-  it("gives reviewers PNG commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
+  it("gives reviewers image commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
     const pr = {
       number: 599,
       title: "feat: refresh baselines",
@@ -2381,8 +2370,8 @@ process.exit(2);
       const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
-      writeSyntheticRgbaWebp(repo, "changed.webp", [100, 100, 100, 255]);
-      writeSyntheticRgbaWebp(repo, "same.webp", [100, 100, 100, 255]);
+      writeSyntheticRgbaImage(repo, "changed.webp");
+      writeSyntheticRgbaImage(repo, "same.webp");
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
@@ -2396,8 +2385,8 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
-      writeSyntheticRgbaWebp(repo, "changed.webp", [100, 100, 100, 255], 64, 48, [[7, 5, 0]]);
-      writeSyntheticRgbaWebp(repo, "same.webp", [100, 100, 100, 255], 64, 48, [], 0); // new bytes, same pixels
+      writeSyntheticRgbaImage(repo, "changed.webp", { edits: [[7, 5, 0]] });
+      writeSyntheticRgbaImage(repo, "same.webp", { compressionLevel: 0 }); // new bytes, same pixels
       git("commit", "-qam", "head");
 
       assert.deepEqual(runInTempDir(repo, compare).trim().split("\n").sort(), [
@@ -2415,7 +2404,7 @@ process.exit(2);
       ]);
 
       // Odd offsets and sizes: the crop must be exactly the reported box.
-      const out = runInTempDir(repo, crop.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
+      const out = runInTempDir(repo, crop.replace("<image>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
       const size = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", out], {
         encoding: "utf8",
       });
