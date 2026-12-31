@@ -9499,6 +9499,8 @@ interface FakeGhState {
   nextIssueNumber: number;
   issues: Record<string, FakeGhIssueState>;
   prs?: Record<string, FakeGhPrState>;
+  /** Next PR number assigned by `gh pr create`; omitted preserves empty output (PR #0). */
+  nextPrNumber?: number;
   /** Stale `headRefOid` returned by `gh pr list` while `gh pr view` returns the live PR head. */
   stalePrListHeadOids?: Record<string, string>;
   /** PRs whose `gh pr view` calls fail transiently, as on a GitHub outage. */
@@ -9598,6 +9600,7 @@ async function withFakeWorkflowHarness<T>(
     onBeforePrAct?: (action: string, prNumber: number, helpers: HarnessStateHelpers) => void | Promise<void>;
     onAfterPrAct?: (action: string, prNumber: number, headRefOid: string, helpers: HarnessStateHelpers) => void | Promise<void>;
     onAfterStoreSet?: (key: string, value: unknown, helpers: HarnessStateHelpers) => void | Promise<void>;
+    onStart?: (workflow: string, payload: unknown, storeMap: Map<string, unknown>) => void;
     onWait?: (
       name: string,
       ctx: {
@@ -9933,6 +9936,32 @@ if (args[0] === "pr" && args[1] === "list") {
     });
   save();
   process.stdout.write(JSON.stringify(list));
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "create" && state.nextPrNumber) {
+  const repo = getFlagValues("-R")[0] || "soodoh/openbudget";
+  const base = getFlagValues("--base")[0] || "main";
+  const head = getFlagValues("--head")[0] || "";
+  const title = getFlagValues("--title")[0] || "";
+  const body = getFlagValues("--body")[0] || "";
+  const num = state.nextPrNumber++;
+  const url = "https://github.com/" + repo + "/pull/" + num;
+  state.prs = state.prs || {};
+  state.prs[String(num)] = {
+    number: num,
+    title,
+    body,
+    url,
+    state: "OPEN",
+    headRefName: head,
+    headRefOid: "",
+    baseRefName: base,
+    author: "soodoh",
+    mergeable: "MERGEABLE",
+  };
+  save();
+  process.stdout.write(url + "\\n");
   process.exit(0);
 }
 
@@ -10653,6 +10682,7 @@ process.stdout.write("{}\\n");
       }),
     start: (def: { name: string }, payload: unknown, startOpts: { key: string; subject?: unknown }) =>
       wrapAsync(async () => {
+        options.onStart?.(def.name, payload, storeMap);
         startedRuns.push({
           workflow: def.name,
           payload,
@@ -24598,6 +24628,346 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
           assert.match(fallback, /V4 original body\./);
           assert.doesNotMatch(fallback, /V4 changed body\./);
           assert.doesNotMatch(fallback, /## Ticket changed since the previous attempt/);
+        },
+      );
+    });
+  });
+
+  describe("saving clarify-implement operator decisions", () => {
+    const repo = "soodoh/openbudget";
+    const ghState = (issues: FakeGhIssueState[]): FakeGhState => ({
+      nextIssueNumber: 500,
+      nextPrNumber: 650,
+      issues: Object.fromEntries(issues.map((iss) => [String(iss.number), iss])),
+      prs: {},
+      relations: Object.fromEntries(
+        issues.map((iss) => [String(iss.number), { openBlockers: [], subIssueCount: 0 }]),
+      ),
+      comments: [],
+      calls: [],
+    });
+    const makeTicket = (number: number): FakeGhIssueState => ({
+      ...issueIn(repo, number, ["ready-for-agent"]),
+      title: `Ticket ${number}`,
+      body: `Spec body.\n${formatPlannedFiles(["src/a.ts"])}`,
+    });
+    const commitIn = (worktreePath: string, fileName: string, subject: string) => {
+      const git = (...args: string[]) =>
+        execFileSync(
+          "git",
+          ["-C", worktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+          { encoding: "utf8" },
+        ).trim();
+      fs.writeFileSync(path.join(worktreePath, fileName), "x\n");
+      git("add", "-A");
+      git("commit", "-q", "-m", subject);
+      return git("rev-parse", "HEAD");
+    };
+
+    it("saves the clarify-implement answer before pr-lifecycle starts and shows it under Owner Decisions in the first review brief", async () => {
+      let worktreePath = "";
+      let branch = "";
+      let decisionAtPrLifecycleStart: unknown;
+      const reviewBriefs: string[] = [];
+      const ownerAnswer = "Option A: narrow the test Rule and leave AgyAdapter unchanged.";
+      const clarifyQuestion = "Should we narrow the test Rule or change AgyAdapter?";
+
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(401)]),
+        {
+          onStart: (workflow, _payload, storeMap) => {
+            if (workflow === "pr-lifecycle") {
+              decisionAtPrLifecycleStart = structuredClone(
+                storeMap.get("pr-operator-decisions/openbudget/650"),
+              );
+            }
+          },
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, opts) => {
+            if (name === "implement-agent") {
+              const ws = opts.workspace as { worktreePath: string; branch: string };
+              worktreePath = ws.worktreePath;
+              branch = ws.branch;
+              return {
+                outcome: "done",
+                thread: { threadId: "t-401" },
+                value: {
+                  outcome: "needs_info",
+                  branch,
+                  headSha: "",
+                  prTitle: "",
+                  summary: "Agent summary suggesting Option B instead.",
+                  question: clarifyQuestion,
+                  runNotes: "",
+                },
+              };
+            }
+            if (name === "implement-resume") {
+              const headSha = commitIn(worktreePath, "feature.txt", "feat(core): narrow rule");
+              return {
+                outcome: "done",
+                thread: { threadId: "t-401" },
+                value: {
+                  outcome: "implemented",
+                  branch,
+                  headSha,
+                  prTitle: "feat(core): narrow rule",
+                  summary: "PR summary claiming Option B was chosen.",
+                  runNotes: "",
+                },
+              };
+            }
+            if (name.startsWith("review-")) {
+              reviewBriefs.push(String(opts.brief));
+              return {
+                outcome: "done",
+                thread: { threadId: `t-${name}` },
+                value: { verdict: "pass", summary: "Clean.", findings: [], runNotes: "" },
+              };
+            }
+            throw new Error(`unexpected agent ${name}`);
+          },
+          onAsk: (name) => {
+            if (name === "clarify-implement") {
+              return {
+                _tag: "Some",
+                value: {
+                  choice: "reply",
+                  reason: ownerAnswer,
+                  answeredAt: "2026-12-31T23:00:00Z",
+                  answeredBy: "soodoh",
+                },
+              };
+            }
+            return { _tag: "Some", value: { choice: "merge" } };
+          },
+        },
+        async ({ readGh, writeGh, runWorkflow, startedRuns }) => {
+          const registry: WorkflowRegistry = {
+            prLifecycle: { name: "pr-lifecycle", version: 23 },
+          };
+          const implement = registerImplementWorkflow(registry);
+          const prLifecycle = registerPrLifecycleWorkflow(registry);
+          const implRes = await runWorkflow(implement, { repo, issueNumber: 401 }, "run-impl-401");
+          assert.equal(implRes.outcome, "completed");
+
+          assert.deepEqual(decisionAtPrLifecycleStart, [
+            {
+              stage: "clarify-implement",
+              choice: "reply",
+              note: ownerAnswer,
+              question: `openbudget#401: ${clarifyQuestion}`,
+              answeredAt: "2026-12-31T23:00:00Z",
+              answeredBy: "soodoh",
+            },
+          ]);
+
+          const prStart = startedRuns.find((r) => r.workflow === "pr-lifecycle");
+          assert.ok(prStart);
+          const prPayload = prStart.payload as { repo: string; prNumber: number; headSha: string };
+          assert.equal(prPayload.prNumber, 650);
+
+          const { projectPath } = getRepoPolicy("openbudget")!;
+          execFileSync(
+            "git",
+            ["-C", projectPath, "push", "-q", "-f", "origin", `${prPayload.headSha}:refs/pull/650/head`],
+          );
+          const st = readGh();
+          st.prs!["650"]!.headRefOid = prPayload.headSha;
+          writeGh(st);
+
+          const prRes = await runWorkflow(prLifecycle, prPayload, "run-pr-650");
+          assert.equal(prRes.outcome, "completed");
+        },
+      );
+
+      assert.equal(reviewBriefs.length, 1);
+      const start = reviewBriefs[0]!.indexOf("\n### Owner Decisions\n");
+      assert.notEqual(start, -1);
+      const section = reviewBriefs[0]!.slice(start + 1);
+      assert.match(section, /#### Workflow Ask Decisions \(Needs You\)/);
+      assert.match(section, /\*\*clarify-implement\*\*/);
+      assert.ok(section.includes(`Question (context only): openbudget#401: ${clarifyQuestion}`));
+      assert.ok(section.includes(`Decision: ${ownerAnswer}`));
+      assert.doesNotMatch(section, /Option B/);
+    });
+
+    it("does not duplicate the clarify-implement decision when the save step replays", async () => {
+      const journal = new Map<string, unknown>();
+      let worktreePath = "";
+      let branch = "";
+      let agentsRun = 0;
+      let asksOpened = 0;
+      const expected = [
+        {
+          stage: "clarify-implement",
+          choice: "reply",
+          note: "Keep the existing retry cap.",
+          question: "openbudget#402: Should retry cap change?",
+          answeredAt: "2026-12-31T23:05:00Z",
+          answeredBy: "soodoh",
+        },
+      ];
+
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(402)]),
+        {
+          onAgentTry: (name, opts) => {
+            agentsRun++;
+            if (name === "implement-agent") {
+              const ws = opts.workspace as { worktreePath: string; branch: string };
+              worktreePath = ws.worktreePath;
+              branch = ws.branch;
+              return {
+                outcome: "done",
+                thread: { threadId: "t-402" },
+                value: {
+                  outcome: "needs_info",
+                  branch,
+                  headSha: "",
+                  prTitle: "",
+                  summary: "Waiting on owner.",
+                  question: "Should retry cap change?",
+                  runNotes: "",
+                },
+              };
+            }
+            const headSha = commitIn(worktreePath, "retry.txt", "fix(core): keep retry cap");
+            return {
+              outcome: "done",
+              thread: { threadId: "t-402" },
+              value: {
+                outcome: "implemented",
+                branch,
+                headSha,
+                prTitle: "fix(core): keep retry cap",
+                summary: "Kept cap.",
+                runNotes: "",
+              },
+            };
+          },
+          onAsk: () => {
+            asksOpened++;
+            return {
+              _tag: "Some",
+              value: {
+                choice: "reply",
+                reason: "Keep the existing retry cap.",
+                answeredAt: "2026-12-31T23:05:00Z",
+                answeredBy: "soodoh",
+              },
+            };
+          },
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          const first = await runWorkflow(implement, { repo, issueNumber: 402 }, "run-402", { journal });
+          assert.equal(first.outcome, "completed");
+          assert.ok(journal.has("step:save-operator-decision-clarify-implement"));
+          assert.deepEqual(storeMap.get("pr-operator-decisions/openbudget/650"), expected);
+
+          // Replay with the save step journaled.
+          agentsRun = 0;
+          asksOpened = 0;
+          const replayed = await runWorkflow(implement, { repo, issueNumber: 402 }, "run-402", { journal });
+          assert.equal(replayed.outcome, "completed");
+          assert.equal(agentsRun, 0);
+          assert.equal(asksOpened, 0);
+          assert.deepEqual(storeMap.get("pr-operator-decisions/openbudget/650"), expected);
+
+          // Replay after a crash between store.set and journaling the step.
+          journal.delete("step:save-operator-decision-clarify-implement");
+          const retried = await runWorkflow(implement, { repo, issueNumber: 402 }, "run-402", { journal });
+          assert.equal(retried.outcome, "completed");
+          assert.equal(agentsRun, 0);
+          assert.equal(asksOpened, 0);
+          assert.ok(journal.has("step:save-operator-decision-clarify-implement"));
+          assert.deepEqual(storeMap.get("pr-operator-decisions/openbudget/650"), expected);
+        },
+      );
+    });
+
+    it("stores no operator decision when implement finishes without needs_info", async () => {
+      const journal = new Map<string, unknown>();
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(403)]),
+        {
+          onAgentTry: (_name, opts) => {
+            const ws = opts.workspace as { worktreePath: string; branch: string };
+            const headSha = commitIn(ws.worktreePath, "direct.txt", "feat(core): direct change");
+            return {
+              outcome: "done",
+              thread: { threadId: "t-403" },
+              value: {
+                outcome: "implemented",
+                branch: ws.branch,
+                headSha,
+                prTitle: "feat(core): direct change",
+                summary: "Implemented directly.",
+                runNotes: "",
+              },
+            };
+          },
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implement = registerImplementWorkflow({});
+          const res = await runWorkflow(implement, { repo, issueNumber: 403 }, "run-403", { journal });
+          assert.equal(res.outcome, "completed");
+          assert.equal(journal.has("step:save-operator-decision-clarify-implement"), false);
+          assert.equal(storeMap.has("pr-operator-decisions/openbudget/650"), false);
+        },
+      );
+    });
+
+    it("replays a version 5 implement run through needs_info without the save-operator-decision step", async () => {
+      const journal = new Map<string, unknown>();
+      let worktreePath = "";
+      let branch = "";
+      await withFakeWorkflowHarness(
+        ghState([makeTicket(404)]),
+        {
+          onAgentTry: (name, opts) => {
+            if (name === "implement-agent") {
+              const ws = opts.workspace as { worktreePath: string; branch: string };
+              worktreePath = ws.worktreePath;
+              branch = ws.branch;
+              return {
+                outcome: "done",
+                thread: { threadId: "t-404" },
+                value: {
+                  outcome: "needs_info",
+                  branch,
+                  headSha: "",
+                  prTitle: "",
+                  summary: "Need choice.",
+                  question: "Keep v5 behavior?",
+                  runNotes: "",
+                },
+              };
+            }
+            const headSha = commitIn(worktreePath, "v5.txt", "fix(core): keep v5");
+            return {
+              outcome: "done",
+              thread: { threadId: "t-404" },
+              value: {
+                outcome: "implemented",
+                branch,
+                headSha,
+                prTitle: "fix(core): keep v5",
+                summary: "Done.",
+                runNotes: "",
+              },
+            };
+          },
+          onAsk: () => ({ _tag: "Some", value: { choice: "reply", reason: "Yes, keep v5." } }),
+        },
+        async ({ runWorkflow, storeMap }) => {
+          const implementV5 = registerImplementWorkflow({}, 5);
+          const res = await runWorkflow(implementV5, { repo, issueNumber: 404 }, "run-404", { journal });
+          assert.equal(res.outcome, "completed");
+          assert.equal(journal.has("ask:clarify-implement"), true);
+          assert.equal(journal.has("step:save-operator-decision-clarify-implement"), false);
+          assert.equal(storeMap.has("pr-operator-decisions/openbudget/650"), false);
         },
       );
     });
