@@ -2170,7 +2170,7 @@ process.exit(2);
     assert.doesNotMatch(external, /newIssues/);
   });
 
-  it("tells reviewers how to measure and tile PNGs only when the PR changes some", () => {
+  it("tells reviewers how to measure and tile PNGs and WebPs only when the PR changes some", () => {
     const pr = {
       number: 584,
       title: "feat: refresh baselines",
@@ -2189,10 +2189,18 @@ process.exit(2);
     };
     const brief = (files: string[]) => buildReviewBrief(getRepoPolicy("openbudget")!, pr, files, "", false);
 
-    const withPng = brief(["src/a.ts", "e2e/__screenshots__/account-dialogs/add.png"]);
-    assert.match(withPng, /ffprobe/);
-    assert.match(withPng, /ffmpeg/);
-    assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md"]), /ffprobe|ffmpeg/);
+    for (const image of [
+      "e2e/__screenshots__/account-dialogs/add.png",
+      "apps/openfit/public/catalog-images/pull-up/1.webp",
+    ]) {
+      const withImage = brief(["src/a.ts", image]);
+      assert.match(withImage, /ffprobe/, image);
+      assert.match(withImage, /ffmpeg/, image);
+      assert.match(withImage, /tile=5x4/, image);
+      assert.match(withImage, /bbox/, image);
+      assert.match(withImage, /-vf crop=/, image);
+    }
+    assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md", "docs/webp-notes.md"]), /ffprobe|ffmpeg/);
   });
 
   const hasFfmpeg = spawnSync("sh", ["-c", "command -v ffmpeg && command -v ffprobe"]).status === 0;
@@ -2221,7 +2229,7 @@ process.exit(2);
     );
   };
 
-  it("gives reviewers PNG commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
+  it("gives reviewers image commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
     const pr = {
       number: 599,
       title: "feat: refresh baselines",
@@ -2250,6 +2258,7 @@ process.exit(2);
       const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
+      writeSolidRgbaImage(path.join(repo, "changed.webp"), [100, 100, 100, 255]);
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
@@ -2263,12 +2272,22 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
+      const changedWebpPixels = Buffer.alloc(64 * 48 * 4, 100);
+      for (let i = 3; i < changedWebpPixels.length; i += 4) changedWebpPixels[i] = 255;
+      changedWebpPixels[(5 * 64 + 7) * 4] = 101;
+      execFileSync(
+        "ffmpeg",
+        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x48", "-i", "-",
+          "-c:v", "libwebp", "-lossless", "1", path.join(repo, "changed.webp")],
+        { input: changedWebpPixels },
+      );
       git("commit", "-qam", "head");
 
       assert.deepEqual(runInTempDir(repo, compare).trim().split("\n").sort(), [
         "alpha.png crop=1:1:7:5",
         "blue.png crop=1:1:7:5",
         "broken.png size 64x48 -> 0x0",
+        "changed.webp crop=1:1:7:5",
         "green.png crop=1:1:7:5",
         "pointer.png NOT COMPARED",
         "red.png crop=1:1:7:5",
@@ -2278,11 +2297,139 @@ process.exit(2);
       ]);
 
       // Odd offsets and sizes: the crop must be exactly the reported box.
-      const out = runInTempDir(repo, crop.replace("<png>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
+      const out = runInTempDir(repo, crop.replace("<image>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
       const size = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", out], {
         encoding: "utf8",
       });
       assert.equal(size.trim(), "58,40");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  const writeSolidRgbaImage = (
+    filePath: string,
+    rgba: readonly [number, number, number, number],
+    width = 64,
+    height = 48,
+  ) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const pixels = Buffer.alloc(width * height * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = rgba[0];
+      pixels[i + 1] = rgba[1];
+      pixels[i + 2] = rgba[2];
+      pixels[i + 3] = rgba[3];
+    }
+    const codec = filePath.endsWith(".webp") ? ["-c:v", "libwebp", "-lossless", "1"] : [];
+    execFileSync(
+      "ffmpeg",
+      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "-", ...codec, filePath],
+      { input: pixels },
+    );
+  };
+
+  it("gives reviewers a contact-sheet command that composites transparency onto gray across folders and spaces", { skip: !hasFfmpeg }, () => {
+    const pr = {
+      number: 633,
+      title: "feat: add exercise illustrations",
+      body: "",
+      url: "https://github.com/soodoh/openfit/pull/633",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/633",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "main",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-30T00:00:00Z",
+      labels: [],
+    };
+    const brief = buildReviewBrief(
+      getRepoPolicy("openfit")!,
+      pr,
+      ["folder-a/clear-red.png", "folder-b/solid-blue.webp", "folder with space/green box.webp"],
+      "",
+      false,
+    );
+    const blocks = [...brief.matchAll(/```sh\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    const sheet = blocks.find((b) => b.includes("tile=5x4"))!;
+    assert.ok(sheet, "expected contact-sheet command block");
+
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "sheet-brief-"));
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
+    try {
+      // Base has one image that gets modified, one that gets deleted, and one left untouched.
+      writeSolidRgbaImage(path.join(repo, "folder-b/solid-blue.webp"), [255, 255, 0, 255]);
+      writeSolidRgbaImage(path.join(repo, "folder-a/deleted.png"), [255, 0, 255, 255]);
+      writeSolidRgbaImage(path.join(repo, "folder-a/unchanged.png"), [10, 10, 10, 255]);
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-qm", "base");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+
+      writeSolidRgbaImage(path.join(repo, "folder-a/clear-red.png"), [255, 0, 0, 0]);
+      writeSolidRgbaImage(path.join(repo, "folder-b/solid-blue.webp"), [0, 0, 255, 255]);
+      writeSolidRgbaImage(path.join(repo, "folder with space/green box.webp"), [0, 200, 0, 255], 100, 40);
+      fs.unlinkSync(path.join(repo, "folder-a/deleted.png"));
+      git("add", "-A");
+      git("commit", "-qm", "head");
+
+      const lines = runInTempDir(repo, sheet).trim().split("\n");
+      const sheetPath = lines.pop()!;
+      assert.match(sheetPath, /sheet-1\.png$/);
+      const tiles = lines.map((line) => {
+        const sep = line.indexOf(" ");
+        return { index: Number(line.slice(0, sep)), file: line.slice(sep + 1) };
+      });
+      assert.deepEqual(tiles.map((t) => t.index), [0, 1, 2]);
+      assert.deepEqual(
+        tiles.map((t) => t.file).sort(),
+        ["folder with space/green box.webp", "folder-a/clear-red.png", "folder-b/solid-blue.webp"],
+      );
+
+      const sheetWidth = Number(
+        execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width", "-of", "csv=p=0", sheetPath], {
+          encoding: "utf8",
+        }).trim(),
+      );
+      const raw = execFileSync("ffmpeg", ["-v", "error", "-i", sheetPath, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
+        maxBuffer: 32 * 1024 * 1024,
+      });
+      const pixelAt = (x: number, y: number): [number, number, number] => {
+        const offset = (y * sheetWidth + x) * 3;
+        return [raw[offset]!, raw[offset + 1]!, raw[offset + 2]!];
+      };
+      const tileByFile = new Map(tiles.map((t) => [t.file, t.index]));
+
+      const transparentIndex = tileByFile.get("folder-a/clear-red.png")!;
+      const tx0 = (transparentIndex % 5) * 490;
+      const ty0 = Math.floor(transparentIndex / 5) * 490;
+      for (let dy = 0; dy < 490; dy += 1) {
+        for (let dx = 0; dx < 490; dx += 1) {
+          assert.deepEqual(
+            pixelAt(tx0 + dx, ty0 + dy),
+            [128, 128, 128],
+            `transparent tile pixel (${dx}, ${dy}) should composite onto gray`,
+          );
+        }
+      }
+
+      const centerOf = (file: string) => {
+        const idx = tileByFile.get(file)!;
+        return pixelAt((idx % 5) * 490 + 245, Math.floor(idx / 5) * 490 + 245);
+      };
+      assert.deepEqual(centerOf("folder-b/solid-blue.webp"), [0, 0, 255]);
+      assert.deepEqual(centerOf("folder with space/green box.webp"), [0, 200, 0]);
+
+      // Replacing the producer before the pipe also tiles a single directory containing a space.
+      const dirSheet = sheet.replace(/^.* \| while IFS= read -r f;/m, "printf '%s\\n' 'folder with space'/*.webp | while IFS= read -r f;");
+      assert.notEqual(dirSheet, sheet, "expected contact-sheet loop to read piped file paths");
+      const dirLines = runInTempDir(repo, dirSheet).trim().split("\n");
+      assert.equal(dirLines[0], "0 folder with space/green box.webp");
+      assert.match(dirLines[1]!, /sheet-1\.png$/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
