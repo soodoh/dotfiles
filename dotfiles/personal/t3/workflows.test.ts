@@ -2193,7 +2193,7 @@ process.exit(2);
     assert.match(withPng, /ffprobe/);
     assert.match(withPng, /ffmpeg/);
     const withWebpOnly = brief(["apps/openfit/public/catalog-images/pull-up/1.webp"]);
-    assert.match(withWebpOnly, /ffprobe -v error -show_entries stream=width,height/);
+    assert.match(withWebpOnly, /ffprobe -v error -protocol_whitelist file -show_entries stream=width,height -of csv=p=0 file:<image>/);
     assert.match(withWebpOnly, /tile=5x4/);
     assert.match(withWebpOnly, /bbox=min_val=0/);
     assert.match(withWebpOnly, /-vf crop=/);
@@ -2275,11 +2275,17 @@ process.exit(2);
     const contactSheet = blocks.find((b) => b.includes("tile=5x4"))!;
 
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "contact-sheet-brief-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "contact-sheet-outside-"));
+    const outsideFile = path.join(outsideDir, "outside.png");
+    const fileProtocolPath = `file:${outsideFile}`;
+    const httpProtocolPath = "http:/attacker.invalid/x.png";
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     try {
+      writeSyntheticRgbaImage(outsideDir, "outside.png", { rgba: [255, 0, 0, 255] });
       writeSyntheticRgbaPng(repo, "existing/unchanged.png");
       writeSyntheticRgbaImage(repo, "existing/modified.webp", { rgba: [220, 200, 0, 255] });
+      writeSyntheticRgbaImage(repo, "existing/old-name.png", { rgba: [255, 128, 0, 255] });
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
@@ -2290,6 +2296,9 @@ process.exit(2);
       writeSyntheticRgbaImage(repo, "pull-up/solid.webp", { rgba: [0, 200, 0, 255], width: 80, height: 40 });
       writeSyntheticRgbaImage(repo, "cable press/view 1.webp", { rgba: [0, 0, 220, 255] });
       writeSyntheticRgbaImage(repo, "existing/modified.webp", { rgba: [200, 0, 200, 255] });
+      writeSyntheticRgbaImage(repo, fileProtocolPath, { rgba: [0, 255, 255, 255] });
+      writeSyntheticRgbaImage(repo, httpProtocolPath, { rgba: [255, 255, 0, 255] });
+      git("mv", "existing/old-name.png", "existing/new-name.png");
       git("add", ".");
       git("commit", "-qm", "head");
 
@@ -2297,14 +2306,18 @@ process.exit(2);
       const sheetPaths = lines.filter((line) => /sheet-\d+\.png$/.test(line));
       const tileLines = lines.filter((line) => /^\d+ /.test(line));
       assert.equal(sheetPaths.length, 1);
+      const expectedFiles = [
+        transparentPath,
+        "cable press/view 1.webp",
+        "existing/modified.webp",
+        "existing/new-name.png",
+        fileProtocolPath,
+        httpProtocolPath,
+        "pull-up/solid.webp",
+      ].sort();
       assert.deepEqual(
         tileLines,
-        [
-          `0 ${transparentPath}`,
-          "1 cable press/view 1.webp",
-          "2 existing/modified.webp",
-          "3 pull-up/solid.webp",
-        ],
+        expectedFiles.map((file, index) => `${index} ${file}`),
       );
 
       const sheetWidth = 490 * 5;
@@ -2319,28 +2332,40 @@ process.exit(2);
         const offset = (ty * sheetWidth + tx) * 3;
         return [rgb[offset]!, rgb[offset + 1]!, rgb[offset + 2]!];
       };
+      const tileIndexOf = (file: string) => expectedFiles.indexOf(file);
 
       // Every pixel in the fully transparent red PNG tile must be composited gray, never red or black.
+      const clearIdx = tileIndexOf(transparentPath);
       for (let y = 0; y < 490; y += 1) {
         for (let x = 0; x < 490; x += 1) {
-          const offset = (y * sheetWidth + x) * 3;
-          if (rgb[offset] !== 128 || rgb[offset + 1] !== 128 || rgb[offset + 2] !== 128) {
-            assert.deepEqual(pixelAt(0, x, y), [128, 128, 128], `transparent tile pixel (${x}, ${y})`);
-          }
+          assert.deepEqual(pixelAt(clearIdx, x, y), [128, 128, 128], `transparent tile pixel (${x}, ${y})`);
         }
       }
-      // The other three tiles carry their respective colors (blue, magenta, green).
-      const [br, bg, bb] = pixelAt(1, 245, 245);
+      // The other tiles carry their respective colors (and local repo files, never the red outside file).
+      const [br, bg, bb] = pixelAt(tileIndexOf("cable press/view 1.webp"), 245, 245);
       assert.ok(bb > 180 && br < 20 && bg < 20, `expected blue tile, got rgb(${br},${bg},${bb})`);
-      const [mr, mg, mb] = pixelAt(2, 245, 245);
+      const [mr, mg, mb] = pixelAt(tileIndexOf("existing/modified.webp"), 245, 245);
       assert.ok(mr > 180 && mb > 180 && mg < 20, `expected magenta tile, got rgb(${mr},${mg},${mb})`);
-      const [gr, gg, gb] = pixelAt(3, 245, 245);
+      const [or, og, ob] = pixelAt(tileIndexOf("existing/new-name.png"), 245, 245);
+      assert.ok(or > 220 && og > 100 && og < 160 && ob < 20, `expected orange renamed tile, got rgb(${or},${og},${ob})`);
+      const [cr, cg, cb] = pixelAt(tileIndexOf(fileProtocolPath), 245, 245);
+      assert.ok(cg > 200 && cb > 200 && cr < 20, `expected cyan local file: tile, got rgb(${cr},${cg},${cb})`);
+      const [yr, yg, yb] = pixelAt(tileIndexOf(httpProtocolPath), 245, 245);
+      assert.ok(yr > 200 && yg > 200 && yb < 20, `expected yellow local http:/ tile, got rgb(${yr},${yg},${yb})`);
+      const [gr, gg, gb] = pixelAt(tileIndexOf("pull-up/solid.webp"), 245, 245);
       assert.ok(gg > 180 && gr < 20 && gb < 20, `expected green tile, got rgb(${gr},${gg},${gb})`);
+
+      // Replacing the producer before the pipe also tiles a single directory containing a space.
+      const dirSheet = contactSheet.replace(/^.* \| while IFS= read -r f;/m, "printf '%s\\n' 'cable press'/*.webp | while IFS= read -r f;");
+      assert.notEqual(dirSheet, contactSheet, "expected contact-sheet loop to read piped file paths");
+      const dirLines = runInTempDir(repo, dirSheet).trim().split("\n");
+      assert.equal(dirLines[0], "0 cable press/view 1.webp");
+      assert.match(dirLines[1]!, /sheet-1\.png$/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
-
   it("gives reviewers image commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
     const pr = {
       number: 599,
@@ -2364,12 +2389,17 @@ process.exit(2);
     const crop = blocks.find((b) => b.includes("-vf crop="))!;
 
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "png-brief-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "png-outside-"));
+    const outsideFile = path.join(outsideDir, "outside.png");
+    const protocolPath = `file:${outsideFile}`;
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     try {
       const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
+      writeSyntheticRgbaImage(outsideDir, "outside.png", { rgba: [255, 0, 0, 255], width: 64, height: 48 });
+      writeSyntheticRgbaImage(repo, protocolPath, { width: 32, height: 24 });
       writeSyntheticRgbaImage(repo, "changed.webp");
       writeSyntheticRgbaImage(repo, "same.webp");
       git("init", "-q");
@@ -2385,6 +2415,7 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
+      writeSyntheticRgbaImage(repo, protocolPath, { width: 32, height: 24, edits: [[7, 5, 0]] });
       writeSyntheticRgbaImage(repo, "changed.webp", { edits: [[7, 5, 0]] });
       writeSyntheticRgbaImage(repo, "same.webp", { compressionLevel: 0 }); // new bytes, same pixels
       git("commit", "-qam", "head");
@@ -2394,6 +2425,7 @@ process.exit(2);
         "blue.png crop=1:1:7:5",
         "broken.png size 64x48 -> 0x0",
         "changed.webp crop=1:1:7:5",
+        `${protocolPath} crop=1:1:7:5`,
         "green.png crop=1:1:7:5",
         "pointer.png NOT COMPARED",
         "red.png crop=1:1:7:5",
@@ -2401,7 +2433,7 @@ process.exit(2);
         "same.webp identical",
         "taller.png size 64x48 -> 64x50",
         "two spots.png crop=58:40:3:1",
-      ]);
+      ].sort());
 
       // Odd offsets and sizes: the crop must be exactly the reported box.
       const out = runInTempDir(repo, crop.replace("<image>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
@@ -2411,6 +2443,7 @@ process.exit(2);
       assert.equal(size.trim(), "58,40");
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
