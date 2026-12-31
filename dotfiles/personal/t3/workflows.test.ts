@@ -2195,7 +2195,7 @@ process.exit(2);
     ]) {
       const withImage = brief(files);
       const label = files.join(", ");
-      assert.match(withImage, /ffprobe -v error -show_entries stream=width,height/, label);
+      assert.match(withImage, /ffprobe -v error -protocol_whitelist file -show_entries stream=width,height -of csv=p=0 file:<image>/, label);
       assert.match(withImage, /tile=5x4/, label);
       assert.match(withImage, /bbox/, label);
       assert.match(withImage, /-vf crop=/, label);
@@ -2211,24 +2211,6 @@ process.exit(2);
       stdio: "pipe",
       env: { ...process.env, TMPDIR: cwd }, // the commands' `mktemp -d` output goes with the temp dir
     });
-  // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
-  const writeSyntheticRgbaPng = (
-    dir: string,
-    name: string,
-    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
-    height = 48,
-    level = 6,
-  ) => {
-    const pixels = Buffer.alloc(64 * height * 4, 100);
-    for (const [x, y, channel] of edits) pixels[(y * 64 + x) * 4 + channel]! += 1;
-    execFileSync(
-      "ffmpeg",
-      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
-        "-compression_level", String(level), path.join(dir, name)],
-      { input: pixels },
-    );
-  };
-
   const writeSolidRgbaImage = (
     filePath: string,
     rgba: readonly [number, number, number, number],
@@ -2261,6 +2243,19 @@ process.exit(2);
       { input: pixels },
     );
   };
+  // Exact RGBA bytes, so that a change can be one level in one channel of one pixel.
+  const writeSyntheticRgbaPng = (
+    dir: string,
+    name: string,
+    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
+    height = 48,
+    level = 6,
+  ) =>
+    writeSolidRgbaImage(path.join(dir, name), [100, 100, 100, 100], {
+      height,
+      edits: edits.map(([x, y, channel]) => [x, y, channel, 101] as const),
+      compressionLevel: level,
+    });
 
   it("gives reviewers image commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
     const pr = {
@@ -2285,12 +2280,17 @@ process.exit(2);
     const crop = blocks.find((b) => b.includes("-vf crop="))!;
 
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "png-brief-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "png-outside-"));
+    const outsideFile = path.join(outsideDir, "outside.png");
+    const protocolPath = `file:${outsideFile}`;
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     try {
       const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
+      writeSolidRgbaImage(outsideFile, [255, 0, 0, 255], { width: 64, height: 48 });
+      writeSolidRgbaImage(path.join(repo, protocolPath), [100, 100, 100, 255], { width: 32, height: 24 });
       writeSolidRgbaImage(path.join(repo, "changed.webp"), [100, 100, 100, 255]);
       writeSolidRgbaImage(path.join(repo, "same.webp"), [100, 100, 100, 255], { compressionLevel: 6 });
       git("init", "-q");
@@ -2306,6 +2306,11 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
+      writeSolidRgbaImage(path.join(repo, protocolPath), [100, 100, 100, 255], {
+        width: 32,
+        height: 24,
+        edits: [[7, 5, 0, 101]],
+      });
       writeSolidRgbaImage(path.join(repo, "changed.webp"), [100, 100, 100, 255], {
         edits: [[7, 5, 0, 101]],
       });
@@ -2317,6 +2322,7 @@ process.exit(2);
         "blue.png crop=1:1:7:5",
         "broken.png size 64x48 -> 0x0",
         "changed.webp crop=1:1:7:5",
+        `${protocolPath} crop=1:1:7:5`,
         "green.png crop=1:1:7:5",
         "pointer.png NOT COMPARED",
         "red.png crop=1:1:7:5",
@@ -2324,7 +2330,7 @@ process.exit(2);
         "same.webp identical",
         "taller.png size 64x48 -> 64x50",
         "two spots.png crop=58:40:3:1",
-      ]);
+      ].sort());
 
       // Odd offsets and sizes: the crop must be exactly the reported box.
       const out = runInTempDir(repo, crop.replace("<image>", "'two spots.png'").replace("<w:h:x:y>", "58:40:3:1")).trim();
@@ -2334,6 +2340,7 @@ process.exit(2);
       assert.equal(size.trim(), "58,40");
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
@@ -2366,13 +2373,19 @@ process.exit(2);
     assert.ok(sheet, "expected contact-sheet command block");
 
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "sheet-brief-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "sheet-outside-"));
+    const outsideFile = path.join(outsideDir, "outside.png");
+    const fileProtocolPath = `file:${outsideFile}`;
+    const httpProtocolPath = "http:/attacker.invalid/x.png";
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
     try {
-      // Base has one image that gets modified, one that gets deleted, and one left untouched.
+      // Base has one image that gets modified, one that gets deleted, one left untouched, and one renamed.
+      writeSolidRgbaImage(outsideFile, [255, 0, 0, 255]);
       writeSolidRgbaImage(path.join(repo, "folder-b/solid-blue.webp"), [255, 255, 0, 255]);
       writeSolidRgbaImage(path.join(repo, "folder-a/deleted.png"), [255, 0, 255, 255]);
       writeSolidRgbaImage(path.join(repo, "folder-a/unchanged.png"), [10, 10, 10, 255]);
+      writeSolidRgbaImage(path.join(repo, "folder-a/old-name.png"), [255, 128, 0, 255]);
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
@@ -2384,7 +2397,10 @@ process.exit(2);
         width: 100,
         height: 40,
       });
+      writeSolidRgbaImage(path.join(repo, fileProtocolPath), [0, 255, 255, 255]);
+      writeSolidRgbaImage(path.join(repo, httpProtocolPath), [255, 255, 0, 255]);
       fs.unlinkSync(path.join(repo, "folder-a/deleted.png"));
+      git("mv", "folder-a/old-name.png", "folder-a/new-name.png");
       git("add", "-A");
       git("commit", "-qm", "head");
 
@@ -2395,10 +2411,17 @@ process.exit(2);
         const sep = line.indexOf(" ");
         return { index: Number(line.slice(0, sep)), file: line.slice(sep + 1) };
       });
-      assert.deepEqual(tiles.map((t) => t.index), [0, 1, 2]);
+      assert.deepEqual(tiles.map((t) => t.index), [0, 1, 2, 3, 4, 5]);
       assert.deepEqual(
         tiles.map((t) => t.file).sort(),
-        ["folder with space/green box.webp", "folder-a/clear-red.png", "folder-b/solid-blue.webp"],
+        [
+          fileProtocolPath,
+          "folder with space/green box.webp",
+          "folder-a/clear-red.png",
+          "folder-a/new-name.png",
+          "folder-b/solid-blue.webp",
+          httpProtocolPath,
+        ].sort(),
       );
 
       const sheetWidth = Number(
@@ -2439,6 +2462,9 @@ process.exit(2);
       assert.deepEqual(centerOf("folder-b/solid-blue.webp"), [0, 0, 255]);
       assert.deepEqual(centerOf("folder with space/green box.webp"), [0, 200, 0]);
       assert.deepEqual(cornerOf("folder with space/green box.webp"), [128, 128, 128]);
+      assert.deepEqual(centerOf("folder-a/new-name.png"), [255, 128, 0]);
+      assert.deepEqual(centerOf(fileProtocolPath), [0, 255, 255]);
+      assert.deepEqual(centerOf(httpProtocolPath), [255, 255, 0]);
 
       // Replacing the producer before the pipe also tiles a single directory containing a space.
       const dirSheet = sheet.replace(/^.* \| while IFS= read -r f;/m, "printf '%s\\n' 'folder with space'/*.webp | while IFS= read -r f;");
@@ -2448,6 +2474,7 @@ process.exit(2);
       assert.match(dirLines[1]!, /sheet-1\.png$/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
