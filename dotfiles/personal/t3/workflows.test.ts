@@ -7703,6 +7703,236 @@ describe("t3 workflows writable worktree provisioning", () => {
     });
   });
 
+  async function spawnDetachedSleep(options: {
+    readonly cwd: string;
+    readonly cargoManifestDir?: string;
+    readonly command?: string;
+  }): Promise<{ readonly pid: number; readonly stop: () => void }> {
+    const { spawn } = await import("node:child_process");
+    const env = { ...process.env };
+    if (options.cargoManifestDir === undefined) delete env.CARGO_MANIFEST_DIR;
+    else env.CARGO_MANIFEST_DIR = options.cargoManifestDir;
+    const child = spawn(options.command ?? "sleep", ["60"], {
+      cwd: options.cwd,
+      env,
+      stdio: "ignore",
+      detached: true,
+    });
+    await new Promise((resolve, reject) => {
+      child.once("spawn", resolve);
+      child.once("error", reject);
+    });
+    const pid = child.pid!;
+    return {
+      pid,
+      stop: () => {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      },
+    };
+  }
+
+  function isProcessRunning(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      const state = closeParen === -1 ? "" : stat.slice(closeParen + 2).trim().split(/\s+/)[0];
+      return state !== "Z" && state !== "X" && state !== "x";
+    } catch {
+      return false;
+    }
+  }
+
+  it(
+    "stops processes belonging to a removed worktree and leaves sibling and prefix-matching ones alone",
+    { skip: !fs.existsSync("/proc") },
+    async () => {
+      await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+        runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+        runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+        runQuiet("git", ["clone", originDir, projectDir]);
+        const env = { T3CODE_HOME: t3HomeDir };
+        const wt = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          branchSlug: "target",
+          env,
+        });
+        const prefixWt = `${wt.worktreePath}-extra`;
+        fs.mkdirSync(prefixWt, { recursive: true });
+        const otherWt = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          branchSlug: "other",
+          env,
+        });
+
+        const inside = await spawnDetachedSleep({ cwd: "/", cargoManifestDir: path.join(wt.worktreePath, "crates", "app") });
+        const prefix = await spawnDetachedSleep({ cwd: "/", cargoManifestDir: prefixWt });
+        const other = await spawnDetachedSleep({ cwd: "/", cargoManifestDir: otherWt.worktreePath });
+        try {
+          await removeWritableWorktreeAsync(projectDir, wt, env);
+          assert.equal(isProcessRunning(inside.pid), false);
+          assert.equal(isProcessRunning(prefix.pid), true);
+          assert.equal(isProcessRunning(other.pid), true);
+          assert.equal(fs.existsSync(wt.worktreePath), false);
+        } finally {
+          inside.stop();
+          prefix.stop();
+          other.stop();
+        }
+      });
+    },
+  );
+
+  it(
+    "stops processes when discardFailedWorktreeAsync removes a worktree, but not when it keeps one",
+    { skip: !fs.existsSync("/proc") },
+    async () => {
+      await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+        runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+        runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+        runQuiet("git", ["clone", originDir, projectDir]);
+        const env = { T3CODE_HOME: t3HomeDir };
+        const provision = (branchSlug: string) =>
+          provisionWritableWorktreeAsync({ projectPath: projectDir, stage: "implement", baseBranch: "main", branchSlug, env });
+
+        const untouched = await provision("untouched");
+        const partial = await provision("partial");
+        fs.writeFileSync(path.join(partial.worktreePath, "wip.txt"), "partial\n");
+        const detached = await provision("detached");
+        runQuiet("git", ["-C", detached.worktreePath, "checkout", "--detach"]);
+        const nesting = await provision("nesting");
+        const nested = path.join(nesting.worktreePath, "nested");
+        runQuiet("git", ["init", nested]);
+        runQuiet("git", ["-C", nested, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x"]);
+
+        const procs = {
+          untouched: await spawnDetachedSleep({ cwd: "/", cargoManifestDir: untouched.worktreePath }),
+          partial: await spawnDetachedSleep({ cwd: "/", cargoManifestDir: partial.worktreePath }),
+          detached: await spawnDetachedSleep({ cwd: "/", cargoManifestDir: detached.worktreePath }),
+          nesting: await spawnDetachedSleep({ cwd: "/", cargoManifestDir: nesting.worktreePath }),
+        };
+        try {
+          await discardFailedWorktreeAsync(projectDir, untouched, env);
+          assert.equal(isProcessRunning(procs.untouched.pid), false);
+          assert.equal(fs.existsSync(untouched.worktreePath), false);
+
+          await discardFailedWorktreeAsync(projectDir, partial, env);
+          assert.equal(isProcessRunning(procs.partial.pid), false);
+          assert.equal(fs.existsSync(partial.worktreePath), false);
+          assert.match(runQuiet("git", ["-C", projectDir, "ls-tree", "--name-only", partial.branch]), /wip\.txt/);
+
+          await discardFailedWorktreeAsync(projectDir, detached, env);
+          assert.equal(isProcessRunning(procs.detached.pid), true);
+          assert.equal(fs.existsSync(detached.worktreePath), true);
+
+          await discardFailedWorktreeAsync(projectDir, nesting, env);
+          assert.equal(isProcessRunning(procs.nesting.pid), true);
+          assert.equal(fs.existsSync(nested), true);
+        } finally {
+          for (const proc of Object.values(procs)) proc.stop();
+        }
+      });
+    },
+  );
+
+  it(
+    "stops a process whose deleted executable was inside the worktree, and escalates past SIGTERM",
+    { skip: !fs.existsSync("/proc") || !fs.existsSync("/usr/bin/sleep") },
+    async () => {
+      const { spawn } = await import("node:child_process");
+      await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+        runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+        runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+        runQuiet("git", ["clone", originDir, projectDir]);
+        const env = { T3CODE_HOME: t3HomeDir };
+        const wt = await provisionWritableWorktreeAsync({
+          projectPath: projectDir,
+          stage: "implement",
+          baseBranch: "main",
+          branchSlug: "exe-and-sigkill",
+          env,
+        });
+        const sleepCopy = path.join(wt.worktreePath, "sleep-copy");
+        fs.copyFileSync("/usr/bin/sleep", sleepCopy);
+        fs.chmodSync(sleepCopy, 0o755);
+
+        const deletedExe = await spawnDetachedSleep({ cwd: "/", command: sleepCopy });
+        // Wait for unlink after spawn so `/proc/<pid>/exe` shows `<path> (deleted)`.
+        fs.unlinkSync(sleepCopy);
+
+        const ignoreTerm = spawn("sh", ["-c", "trap '' TERM; echo ready; exec sleep 60"], {
+          cwd: "/",
+          env: { ...process.env, CARGO_MANIFEST_DIR: wt.worktreePath },
+          stdio: ["ignore", "pipe", "ignore"],
+          detached: true,
+        });
+        const trapReady = new Promise<void>((resolve, reject) => {
+          ignoreTerm.stdout!.once("data", () => resolve());
+          ignoreTerm.once("error", reject);
+        });
+        try {
+          await trapReady;
+          await removeWritableWorktreeAsync(projectDir, wt, env);
+          assert.equal(isProcessRunning(deletedExe.pid), false);
+          assert.equal(isProcessRunning(ignoreTerm.pid!), false);
+        } finally {
+          deletedExe.stop();
+          try {
+            process.kill(ignoreTerm.pid!, "SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      });
+    },
+  );
+
+  it("still removes a worktree when /proc is missing", async () => {
+    await withTempGitFixture("repo", async ({ originDir, seedDir, projectDir, t3HomeDir, runQuiet }) => {
+      runQuiet("git", ["-C", seedDir, "commit", "--allow-empty", "-m", "docs: seed"]);
+      runQuiet("git", ["-C", seedDir, "push", "-u", "origin", "main"]);
+      runQuiet("git", ["clone", originDir, projectDir]);
+      const env = { T3CODE_HOME: t3HomeDir };
+      const wt = await provisionWritableWorktreeAsync({
+        projectPath: projectDir,
+        stage: "implement",
+        baseBranch: "main",
+        branchSlug: "no-proc",
+        env,
+      });
+
+      const realReaddirSync = fs.default.readdirSync;
+      fs.default.readdirSync = ((dir: fs.PathLike, ...rest: unknown[]) => {
+        if (String(dir) === "/proc") {
+          const err = new Error("ENOENT: no such file or directory, scandir '/proc'") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        }
+        return (realReaddirSync as (...args: unknown[]) => unknown)(dir, ...rest);
+      }) as typeof realReaddirSync;
+      syncBuiltinESMExports();
+      try {
+        await removeWritableWorktreeAsync(projectDir, wt, env);
+        assert.equal(fs.existsSync(wt.worktreePath), false);
+      } finally {
+        fs.default.readdirSync = realReaddirSync;
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
   it("removes only finished worktrees whose work is safely on GitHub", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -7743,6 +7973,7 @@ describe("t3 workflows writable worktree provisioning", () => {
       commit(unpushed.worktreePath);
       const locked = await provision("issue-7-locked");
       runQuiet("git", ["-C", projectDir, "worktree", "lock", locked.worktreePath]);
+      const busy = await provision("issue-8-busy");
 
       const pr = (number: number, state: string, headRefName: string, headRefOid = "0".repeat(40)) => ({
         number,
@@ -7757,28 +7988,40 @@ describe("t3 workflows writable worktree provisioning", () => {
         pr(5, "MERGED", dirty.branch),
         pr(6, "MERGED", unpushed.branch),
         pr(7, "MERGED", locked.branch),
+        pr(8, "MERGED", busy.branch),
       ];
-      const nowMs = Date.now();
-      assert.deepEqual(
-        await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs, env }),
-        [],
-        "a worktree with a recent commit stays",
-      );
+      const busyProc = fs.existsSync("/proc")
+        ? await spawnDetachedSleep({ cwd: busy.worktreePath })
+        : null;
+      try {
+        const nowMs = Date.now();
+        assert.deepEqual(
+          await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs, env }),
+          [],
+          "a worktree with a recent commit stays",
+        );
 
-      const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
-      const removed = await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: later, env });
-      assert.deepEqual([...removed].sort(), [merged.worktreePath, fixOfClosed.worktreePath].sort());
-      for (const gone of [merged, fixOfClosed]) assert.equal(fs.existsSync(gone.worktreePath), false);
-      for (const kept of [open, noPr, dirty, unpushed, locked]) {
-        assert.equal(fs.existsSync(kept.worktreePath), true, `${kept.branch} must stay`);
+        const later = nowMs + ENDED_WORKTREE_MIN_IDLE_MS + 60_000;
+        const removed = await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: later, env });
+        assert.deepEqual(
+          [...removed].sort(),
+          [merged.worktreePath, fixOfClosed.worktreePath, ...(busyProc ? [] : [busy.worktreePath])].sort(),
+        );
+        for (const gone of [merged, fixOfClosed]) assert.equal(fs.existsSync(gone.worktreePath), false);
+        for (const kept of [open, noPr, dirty, unpushed, locked, ...(busyProc ? [busy] : [])]) {
+          assert.equal(fs.existsSync(kept.worktreePath), true, `${kept.branch} must stay`);
+        }
+        if (busyProc) assert.equal(isProcessRunning(busyProc.pid), true);
+
+        // Without a PR only age ends a worktree; an open PR keeps its worktree however old it gets.
+        const muchLater = nowMs + NO_PR_WORKTREE_MIN_IDLE_MS + 60_000;
+        assert.deepEqual(
+          await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: muchLater, env }),
+          [noPr.worktreePath],
+        );
+      } finally {
+        busyProc?.stop();
       }
-
-      // Without a PR only age ends a worktree; an open PR keeps its worktree however old it gets.
-      const muchLater = nowMs + NO_PR_WORKTREE_MIN_IDLE_MS + 60_000;
-      assert.deepEqual(
-        await cleanupFinishedWorktreesAsync({ projectPath: projectDir, prs, nowMs: muchLater, env }),
-        [noPr.worktreePath],
-      );
     });
   });
 
@@ -24660,6 +24903,92 @@ describe("t3 workflows low disk cleanup", () => {
       assert.equal(fs.existsSync(path.join(stray, ".git")), true);
     });
   });
+
+  it(
+    "ends processes of missing t3-* worktrees during the hourly sweep without disturbing live or outside ones",
+    { skip: !fs.existsSync("/proc") },
+    async () => {
+      const { spawn } = await import("node:child_process");
+      const spawnWithManifest = async (cargoManifestDir: string) => {
+        const child = spawn("sleep", ["60"], {
+          cwd: "/",
+          env: { ...process.env, CARGO_MANIFEST_DIR: cargoManifestDir },
+          stdio: "ignore",
+          detached: true,
+        });
+        await new Promise((resolve, reject) => {
+          child.once("spawn", resolve);
+          child.once("error", reject);
+        });
+        const pid = child.pid!;
+        return {
+          pid,
+          stop: () => {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          },
+        };
+      };
+      const isAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+        try {
+          const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+          const closeParen = stat.lastIndexOf(")");
+          const state = closeParen === -1 ? "" : stat.slice(closeParen + 2).trim().split(/\s+/)[0];
+          return state !== "Z" && state !== "X" && state !== "x";
+        } catch {
+          return false;
+        }
+      };
+
+      await withFakeWorkflowHarness(gh(), {}, async ({ runWorkflow }) => {
+        const root = path.join(process.env.T3CODE_HOME!, "worktrees");
+        const existingWt = path.join(root, "repo", "t3-existing");
+        fs.mkdirSync(existingWt, { recursive: true });
+        const outsideRoot = path.join(path.dirname(process.env.T3CODE_HOME!), "outside");
+        fs.mkdirSync(outsideRoot, { recursive: true });
+
+        const missingRepoWt = await spawnWithManifest(path.join(root, "repo", "t3-missing", "crates", "app"));
+        const missingDirectWt = await spawnWithManifest(path.join(root, "t3-direct-missing"));
+        const live = await spawnWithManifest(existingWt);
+        const outside = await spawnWithManifest(path.join(outsideRoot, "repo", "t3-missing"));
+        const prefixRoot = await spawnWithManifest(path.join(`${root}-other`, "repo", "t3-missing"));
+        const nonT3 = await spawnWithManifest(path.join(root, "repo", "other-missing"));
+        const all = [missingRepoWt, missingDirectWt, live, outside, prefixRoot, nonT3];
+        try {
+          // Replay an earlier journal containing all pre-existing steps to verify backwards compatibility.
+          const journal = new Map<string, unknown>([
+            ...MANAGED_REPOS.map(
+              (policy) => [`step.try:cleanup-${policy.id}`, { outcome: "done", value: [] }] as const,
+            ),
+            ["step.try:clear-build-output", { outcome: "done", value: { cleared: [], failed: [] } }],
+          ]);
+          const result = await runWorkflow(
+            registerCleanupWorkflow(),
+            { scheduledAt: new Date().toISOString() },
+            "run-cleanup-orphans",
+            { journal },
+          );
+          assert.deepEqual(result, { outcome: "completed", value: { removed: [], failed: [] } });
+          assert.equal(isAlive(missingRepoWt.pid), false);
+          assert.equal(isAlive(missingDirectWt.pid), false);
+          assert.equal(isAlive(live.pid), true);
+          assert.equal(isAlive(outside.pid), true);
+          assert.equal(isAlive(prefixRoot.pid), true);
+          assert.equal(isAlive(nonT3.pid), true);
+        } finally {
+          for (const proc of all) proc.stop();
+        }
+      });
+    },
+  );
 });
 
 describe("t3 workflows arch-review issue filing", () => {
