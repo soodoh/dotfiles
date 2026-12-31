@@ -1228,28 +1228,30 @@ ${lines.join("\n")}${scopeNote}`;
 const STALE_DESCRIPTION_NOTE =
   "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
-/** Multi-file review PNG helpers; reuses the shared `ffprobe`/`ffmpeg` commands above. */
-const pngReviewTools = (baseRef: string) => `- To measure and skim PNGs, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`${pngDimensionsCmd("<png>")}\`
-- For many PNGs, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file first, because tiling mixed sizes drops images, and prints each tile's number (from 0, left to right, then top to bottom):
+/** Multi-file review image helpers; reuses the shared `ffprobe`/`ffmpeg` commands above. */
+const REVIEW_IMAGE_FILE = /\.(png|webp)$/;
+const imageReviewTools = (baseRef: string) => `- To measure and skim PNG and WebP images, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`${pngDimensionsCmd("<image>")}\`
+- For many PNG or WebP images, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file and composites transparency on gray first, because tiling mixed sizes drops images and dropping alpha leaves fringes, and prints each tile's number (from 0, left to right, then top to bottom). It reads the PR's added and modified PNG/WebP files; to skim one directory or an explicit list instead, replace the \`git\` command with \`find <dir> -type f \\( -name '*.png' -o -name '*.webp' \\) | sort\` or \`printf '%s\\n' <file> ...\`:
 \`\`\`sh
-T=$(mktemp -d); i=0
-for f in <dir>/*.png; do
-  ffmpeg -v error -nostdin -i "$f" -vf 'scale=480:480:force_original_aspect_ratio=decrease,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
+B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d); i=0
+git -c core.quotePath=false diff --name-only --diff-filter=AM "$B" HEAD -- '*.png' '*.webp' | while IFS= read -r f; do
+  ffmpeg -v error -nostdin -i "$f" -filter_complex '[0]scale=480:480:force_original_aspect_ratio=decrease,format=rgba,split[a][b];[a]drawbox=c=gray:t=fill:replace=1,format=rgba[bg];[bg][b]overlay=format=auto,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
     { echo "$i $f"; i=$((i+1)); }
 done
 ffmpeg -v error -nostdin -i "$T/%03d.png" -vf tile=5x4 "$T/sheet-%d.png"
 ls "$T"/sheet-*.png
 \`\`\`
-- Use the sheets only to find suspicious captures, then open those at full size: scaling down hides small defects such as a hover tint.
-- To find what changed in each modified PNG, compare it with its base version. Do not judge this by eye or by dimensions:
+- Use the sheets only to find suspicious images, then open those at full size: scaling down hides small defects such as a hover tint.
+- To find what changed in each modified PNG or WebP image, compare it with its base version. Do not judge this by eye or by dimensions:
 \`\`\`sh
 B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d)
 size() { ${pngDimensionsCmd('"$1"', "x")}; }
-git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png' | while IFS= read -r f; do
-  git show "$B:$f" > "$T/base.png"
-  a=$(size "$T/base.png"); b=$(size "$f")
+git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png' '*.webp' | while IFS= read -r f; do
+  base="$T/base.\${f##*.}"
+  git show "$B:$f" > "$base"
+  a=$(size "$base"); b=$(size "$f")
   if [ "$a" != "$b" ]; then r="size $a -> $b"
-  elif out=$(${pngBboxDiffCmd('"$T/base.png"', '"$f"')}); then
+  elif out=$(${pngBboxDiffCmd('"$base"', '"$f"')}); then
     r=$(printf '%s\\n' "$out" | grep -o 'crop=[0-9:]*') || r=identical
   else r='NOT COMPARED'
   fi
@@ -1422,7 +1424,7 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect this PR is responsible for (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
 - A visual defect that predates this PR is blocking only when this PR worsens it or its ticket asks for it to be fixed. Otherwise it is advisory, even when a new baseline shows it and whether or not the PR description mentions it${keepsFollowUps ? "; also return it in \`newIssues\`, or in \`followUps\` when an open ticket covers it" : ""}. To tell, compare the base reference image, or when the PR adds the first one, check whether the code that renders the defect is the same on \`origin/${pr.baseRefName}\`. This rule takes precedence over the severity rubric above.
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
-  changedFiles.some((f) => f.endsWith(".png")) ? `\n${pngReviewTools(pr.baseRefName)}` : ""
+  changedFiles.some((f) => REVIEW_IMAGE_FILE.test(f)) ? `\n${imageReviewTools(pr.baseRefName)}` : ""
 }
 ${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, { recordedNewIssues: extras.recordedNewIssues, forReview: true })}\n` : ""}${recordedGuidance}
 ### PR #${pr.number}: ${pr.title}

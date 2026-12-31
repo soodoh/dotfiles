@@ -2192,7 +2192,12 @@ process.exit(2);
     const withPng = brief(["src/a.ts", "e2e/__screenshots__/account-dialogs/add.png"]);
     assert.match(withPng, /ffprobe/);
     assert.match(withPng, /ffmpeg/);
-    assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md"]), /ffprobe|ffmpeg/);
+    const withWebpOnly = brief(["apps/openfit/public/catalog-images/pull-up/1.webp"]);
+    assert.match(withWebpOnly, /ffprobe -v error -show_entries stream=width,height/);
+    assert.match(withWebpOnly, /tile=5x4/);
+    assert.match(withWebpOnly, /bbox=min_val=0/);
+    assert.match(withWebpOnly, /-vf crop=/);
+    assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md", "docs/webp-guide.md"]), /ffprobe|ffmpeg/);
   });
 
   const hasFfmpeg = spawnSync("sh", ["-c", "command -v ffmpeg && command -v ffprobe"]).status === 0;
@@ -2220,6 +2225,132 @@ process.exit(2);
       { input: pixels },
     );
   };
+
+  const writeSyntheticRgbaWebp = (
+    dir: string,
+    name: string,
+    rgba: [r: number, g: number, b: number, a: number],
+    width = 64,
+    height = 48,
+    edits: ReadonlyArray<[x: number, y: number, channel: number]> = [],
+    compressionLevel = 6,
+  ) => {
+    const pixels = Buffer.alloc(width * height * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = rgba[0];
+      pixels[i + 1] = rgba[1];
+      pixels[i + 2] = rgba[2];
+      pixels[i + 3] = rgba[3];
+    }
+    for (const [x, y, channel] of edits) pixels[(y * width + x) * 4 + channel]! += 1;
+    const outPath = path.join(dir, name);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    execFileSync(
+      "ffmpeg",
+      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "-",
+        "-c:v", "libwebp", "-lossless", "1", "-compression_level", String(compressionLevel), outPath],
+      { input: pixels },
+    );
+  };
+
+  it("gives reviewers a contact-sheet command that composites transparency on gray and tiles images across folders", { skip: !hasFfmpeg }, () => {
+    const pr = {
+      number: 847,
+      title: "feat: add exercise illustrations",
+      body: "",
+      url: "https://github.com/soodoh/openfit/pull/847",
+      state: "OPEN",
+      isDraft: false,
+      author: "soodoh",
+      isCrossRepository: false,
+      headRefName: "t3/847",
+      headRefOid: "31d6987273afaad59df7208e36880882ab9c5d71",
+      baseRefName: "release",
+      mergeable: "MERGEABLE",
+      updatedAt: "2026-12-31T00:00:00Z",
+      labels: [],
+    };
+    const brief = buildReviewBrief(getRepoPolicy("openfit")!, pr, ["pull-up/solid.webp"], "", false);
+    const blocks = [...brief.matchAll(/```sh\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    const contactSheet = blocks.find((b) => b.includes("tile=5x4"))!;
+
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "contact-sheet-brief-"));
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo });
+    try {
+      fs.mkdirSync(path.join(repo, "existing"), { recursive: true });
+      writeSyntheticRgbaPng(repo, "existing/unchanged.png");
+      writeSyntheticRgbaWebp(repo, "existing/modified.webp", [220, 200, 0, 255]);
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-qm", "base");
+      git("update-ref", "refs/remotes/origin/release", "HEAD");
+
+      const transparentPath = "alpha/transparent-red.png";
+      fs.mkdirSync(path.join(repo, "alpha"), { recursive: true });
+      const transparentRed = Buffer.alloc(64 * 48 * 4);
+      for (let i = 0; i < transparentRed.length; i += 4) {
+        transparentRed[i] = 255;
+      }
+      execFileSync(
+        "ffmpeg",
+        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x48", "-i", "-",
+          path.join(repo, transparentPath)],
+        { input: transparentRed },
+      );
+      writeSyntheticRgbaWebp(repo, "pull-up/solid.webp", [0, 200, 0, 255], 80, 40);
+      writeSyntheticRgbaWebp(repo, "cable press/view 1.webp", [0, 0, 220, 255]);
+      writeSyntheticRgbaWebp(repo, "existing/modified.webp", [200, 0, 200, 255]);
+      git("add", ".");
+      git("commit", "-qm", "head");
+
+      const lines = runInTempDir(repo, contactSheet).trim().split("\n");
+      const sheetPaths = lines.filter((line) => /sheet-\d+\.png$/.test(line));
+      const tileLines = lines.filter((line) => /^\d+ /.test(line));
+      assert.equal(sheetPaths.length, 1);
+      assert.deepEqual(
+        tileLines,
+        [
+          `0 ${transparentPath}`,
+          "1 cable press/view 1.webp",
+          "2 existing/modified.webp",
+          "3 pull-up/solid.webp",
+        ],
+      );
+
+      const sheetWidth = 490 * 5;
+      const rgb = execFileSync(
+        "ffmpeg",
+        ["-v", "error", "-i", sheetPaths[0]!, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        { maxBuffer: 32 * 1024 * 1024 },
+      );
+      const pixelAt = (tileIndex: number, x: number, y: number): [number, number, number] => {
+        const tx = (tileIndex % 5) * 490 + x;
+        const ty = Math.floor(tileIndex / 5) * 490 + y;
+        const offset = (ty * sheetWidth + tx) * 3;
+        return [rgb[offset]!, rgb[offset + 1]!, rgb[offset + 2]!];
+      };
+
+      // Every pixel in the fully transparent red PNG tile must be composited gray, never red or black.
+      for (let y = 0; y < 490; y += 1) {
+        for (let x = 0; x < 490; x += 1) {
+          const offset = (y * sheetWidth + x) * 3;
+          if (rgb[offset] !== 128 || rgb[offset + 1] !== 128 || rgb[offset + 2] !== 128) {
+            assert.deepEqual(pixelAt(0, x, y), [128, 128, 128], `transparent tile pixel (${x}, ${y})`);
+          }
+        }
+      }
+      // The other three tiles carry their respective colors (blue, magenta, green).
+      const [br, bg, bb] = pixelAt(1, 245, 245);
+      assert.ok(bb > 180 && br < 20 && bg < 20, `expected blue tile, got rgb(${br},${bg},${bb})`);
+      const [mr, mg, mb] = pixelAt(2, 245, 245);
+      assert.ok(mr > 180 && mb > 180 && mg < 20, `expected magenta tile, got rgb(${mr},${mg},${mb})`);
+      const [gr, gg, gb] = pixelAt(3, 245, 245);
+      assert.ok(gg > 180 && gr < 20 && gb < 20, `expected green tile, got rgb(${gr},${gg},${gb})`);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 
   it("gives reviewers PNG commands that find the changed region and crop to it", { skip: !hasFfmpeg }, () => {
     const pr = {
@@ -2250,6 +2381,8 @@ process.exit(2);
       const names = ["red", "green", "blue", "alpha", "two spots", "same", "taller", "broken"].map((n) => `${n}.png`);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
+      writeSyntheticRgbaWebp(repo, "changed.webp", [100, 100, 100, 255]);
+      writeSyntheticRgbaWebp(repo, "same.webp", [100, 100, 100, 255]);
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
@@ -2263,16 +2396,20 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
+      writeSyntheticRgbaWebp(repo, "changed.webp", [100, 100, 100, 255], 64, 48, [[7, 5, 0]]);
+      writeSyntheticRgbaWebp(repo, "same.webp", [100, 100, 100, 255], 64, 48, [], 0); // new bytes, same pixels
       git("commit", "-qam", "head");
 
       assert.deepEqual(runInTempDir(repo, compare).trim().split("\n").sort(), [
         "alpha.png crop=1:1:7:5",
         "blue.png crop=1:1:7:5",
         "broken.png size 64x48 -> 0x0",
+        "changed.webp crop=1:1:7:5",
         "green.png crop=1:1:7:5",
         "pointer.png NOT COMPARED",
         "red.png crop=1:1:7:5",
         "same.png identical",
+        "same.webp identical",
         "taller.png size 64x48 -> 64x50",
         "two spots.png crop=58:40:3:1",
       ]);
