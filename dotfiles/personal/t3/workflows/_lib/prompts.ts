@@ -384,7 +384,9 @@ const PNG_RGBA_BBOX_FILTER =
   "[0]format=gbrap[x];[1]format=gbrap[y];[x][y]blend=all_mode=difference,extractplanes=r+g+b+a[r][g][bl][al];[r][g]blend=all_mode=lighten[rg];[bl][al]blend=all_mode=lighten[ba];[rg][ba]blend=all_mode=lighten,bbox=min_val=0";
 const pngBboxDiffCmd = (expected: string, actual: string) =>
   `ffmpeg -hide_banner -nostdin -i ${expected} -i ${actual} -lavfi '${PNG_RGBA_BBOX_FILTER}' -f null - 2>&1`;
-const PNG_CROP_CMD = 'C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i <png> -vf crop=<w:h:x:y> "$C" && echo "$C"';
+const imageCropCmd = (image: string) =>
+  `C=$(mktemp -d)/crop.png; ffmpeg -v error -nostdin -i ${image} -vf crop=<w:h:x:y> "$C" && echo "$C"`;
+const PNG_CROP_CMD = imageCropCmd("<png>");
 
 function buildVisualTestingGuidance(
   policy: RepoPolicy,
@@ -1228,12 +1230,15 @@ ${lines.join("\n")}${scopeNote}`;
 const STALE_DESCRIPTION_NOTE =
   "Later fix rounds and base merges may have left this description behind. The linked issue is the spec. Check this description's claims about the code (migration numbers, known gaps, what is on the base branch, test results) against the current head and the CI Checks section.";
 
+const REVIEW_IMAGE_EXTS = [".png", ".webp"] as const;
+const REVIEW_IMAGE_PATHSPECS = REVIEW_IMAGE_EXTS.map((ext) => `'*${ext}'`).join(" ");
+
 /** Multi-file review image helpers; reuses the shared `ffprobe`/`ffmpeg` commands above. */
 const imageReviewTools = (baseRef: string) => `- To measure and skim PNG and WebP images, use \`ffprobe\` and \`ffmpeg\`. Dimensions, one file per call: \`${pngDimensionsCmd("<image>")}\`
 - For many images, build contact sheets of 20 (\`sheet-1.png\`, \`sheet-2.png\`, …) in a temp directory. The loop resizes each file and composites transparency onto gray first (because tiling mixed sizes drops images and dropping alpha garbles transparent ones), and prints each tile's number (from 0, left to right, then top to bottom). It reads the PR's added and modified images across folders; for one folder or an explicit list instead, replace the \`git …\` command with \`printf '%s\\n' <dir>/*.png\` (or \`*.webp\`, or the paths):
 \`\`\`sh
 T=$(mktemp -d); i=0
-git -c core.quotePath=false diff --name-only --diff-filter=AM "$(git merge-base origin/${baseRef} HEAD)" HEAD -- '*.png' '*.webp' | while IFS= read -r f; do
+git -c core.quotePath=false diff --name-only --diff-filter=AM "$(git merge-base origin/${baseRef} HEAD)" HEAD -- ${REVIEW_IMAGE_PATHSPECS} | while IFS= read -r f; do
   ffmpeg -v error -nostdin -i "$f" -filter_complex '[0]scale=480:480:force_original_aspect_ratio=decrease,format=rgba,split[a][b];[a]drawbox=c=gray:t=fill:replace=1,format=rgba[bg];[bg][b]overlay=format=auto,pad=490:490:(ow-iw)/2:(oh-ih)/2:gray,format=rgb24' "$T/$(printf %03d $i).png" &&
     { echo "$i $f"; i=$((i+1)); }
 done
@@ -1245,7 +1250,7 @@ ls "$T"/sheet-*.png
 \`\`\`sh
 B=$(git merge-base origin/${baseRef} HEAD); T=$(mktemp -d)
 size() { ${pngDimensionsCmd('"$1"', "x")}; }
-git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- '*.png' '*.webp' | while IFS= read -r f; do
+git -c core.quotePath=false diff --name-only --diff-filter=M "$B" HEAD -- ${REVIEW_IMAGE_PATHSPECS} | while IFS= read -r f; do
   base="$T/base.\${f##*.}"
   git show "$B:$f" > "$base"
   a=$(size "$base"); b=$(size "$f")
@@ -1260,7 +1265,7 @@ done
 - \`crop=w:h:x:y\` is the box around every changed pixel, alpha included, so two distant changes give one large box. Only \`identical\` means the pixels match: \`size …\` and \`NOT COMPARED\` images have not been compared.
 - To view a box at full size, or any part of a tall capture (\`iw:900:0:1800\` is 900px starting 1800px down; a window that runs past the bottom is silently moved up to fit), crop it and open the printed file. For the base version, crop the file written by \`git show "$(git merge-base origin/${baseRef} HEAD):<image>" > <base>\`:
 \`\`\`sh
-${PNG_CROP_CMD.replace("<png>", "<image>")}
+${imageCropCmd("<image>")}
 \`\`\``;
 
 const UI_FILE = /\.(tsx|jsx|css|scss|sass|less|vue|svelte|astro)$/;
@@ -1423,7 +1428,7 @@ From a sub-agent without a shell, do not accept claims that depend on one; re-ch
 - Raise a blocking finding (\`verdict: "changes"\`) if screenshot references are missing/stale, show a visual defect this PR is responsible for (layout break, clipping, overlap, contrast/theme regression), or churn unrelated screens.
 - A visual defect that predates this PR is blocking only when this PR worsens it or its ticket asks for it to be fixed. Otherwise it is advisory, even when a new baseline shows it and whether or not the PR description mentions it${keepsFollowUps ? "; also return it in \`newIssues\`, or in \`followUps\` when an open ticket covers it" : ""}. To tell, compare the base reference image, or when the PR adds the first one, check whether the code that renders the defect is the same on \`origin/${pr.baseRefName}\`. This rule takes precedence over the severity rubric above.
 - Emit \`verdict: "human"\` **only** for unrequested redesigns/scope creep, ambiguous design tradeoffs not settled by the ticket/design system, changes to visual-harness tolerances/masks/base images/fonts, or environments unable to produce matching native references.${
-  changedFiles.some((f) => f.endsWith(".png") || f.endsWith(".webp")) ? `\n${imageReviewTools(pr.baseRefName)}` : ""
+  changedFiles.some((f) => REVIEW_IMAGE_EXTS.some((ext) => f.endsWith(ext))) ? `\n${imageReviewTools(pr.baseRefName)}` : ""
 }
 ${keepsFollowUps ? `\n${buildFollowUpsGuidance(policy, { recordedNewIssues: extras.recordedNewIssues, forReview: true })}\n` : ""}${recordedGuidance}
 ### PR #${pr.number}: ${pr.title}

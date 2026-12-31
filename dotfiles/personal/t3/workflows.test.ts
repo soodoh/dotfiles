@@ -2189,16 +2189,16 @@ process.exit(2);
     };
     const brief = (files: string[]) => buildReviewBrief(getRepoPolicy("openbudget")!, pr, files, "", false);
 
-    for (const image of [
-      "e2e/__screenshots__/account-dialogs/add.png",
-      "apps/openfit/public/catalog-images/pull-up/1.webp",
+    for (const files of [
+      ["src/a.ts", "e2e/__screenshots__/account-dialogs/add.png"],
+      ["apps/openfit/public/catalog-images/pull-up/1.webp"],
     ]) {
-      const withImage = brief(["src/a.ts", image]);
-      assert.match(withImage, /ffprobe/, image);
-      assert.match(withImage, /ffmpeg/, image);
-      assert.match(withImage, /tile=5x4/, image);
-      assert.match(withImage, /bbox/, image);
-      assert.match(withImage, /-vf crop=/, image);
+      const withImage = brief(files);
+      const label = files.join(", ");
+      assert.match(withImage, /ffprobe -v error -show_entries stream=width,height/, label);
+      assert.match(withImage, /tile=5x4/, label);
+      assert.match(withImage, /bbox/, label);
+      assert.match(withImage, /-vf crop=/, label);
     }
     assert.doesNotMatch(brief(["src/a.ts", "docs/png-export.md", "docs/webp-notes.md"]), /ffprobe|ffmpeg/);
   });
@@ -2225,6 +2225,39 @@ process.exit(2);
       "ffmpeg",
       ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `64x${height}`, "-i", "-",
         "-compression_level", String(level), path.join(dir, name)],
+      { input: pixels },
+    );
+  };
+
+  const writeSolidRgbaImage = (
+    filePath: string,
+    rgba: readonly [number, number, number, number],
+    {
+      width = 64,
+      height = 48,
+      edits = [],
+      compressionLevel,
+    }: {
+      readonly width?: number;
+      readonly height?: number;
+      readonly edits?: ReadonlyArray<readonly [x: number, y: number, channel: number, value: number]>;
+      readonly compressionLevel?: number;
+    } = {},
+  ) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const pixels = Buffer.alloc(width * height * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = rgba[0];
+      pixels[i + 1] = rgba[1];
+      pixels[i + 2] = rgba[2];
+      pixels[i + 3] = rgba[3];
+    }
+    for (const [x, y, channel, value] of edits) pixels[(y * width + x) * 4 + channel] = value;
+    const codec = filePath.endsWith(".webp") ? ["-c:v", "libwebp", "-lossless", "1"] : [];
+    const level = compressionLevel === undefined ? [] : ["-compression_level", String(compressionLevel)];
+    execFileSync(
+      "ffmpeg",
+      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "-", ...codec, ...level, filePath],
       { input: pixels },
     );
   };
@@ -2259,6 +2292,7 @@ process.exit(2);
       for (const name of names) writeSyntheticRgbaPng(repo, name);
       fs.writeFileSync(path.join(repo, "pointer.png"), "not a png");
       writeSolidRgbaImage(path.join(repo, "changed.webp"), [100, 100, 100, 255]);
+      writeSolidRgbaImage(path.join(repo, "same.webp"), [100, 100, 100, 255], { compressionLevel: 6 });
       git("init", "-q");
       git("add", ".");
       git("commit", "-qm", "base");
@@ -2272,15 +2306,10 @@ process.exit(2);
       writeSyntheticRgbaPng(repo, "taller.png", [], 50);
       fs.writeFileSync(path.join(repo, "broken.png"), "not a png");
       fs.writeFileSync(path.join(repo, "pointer.png"), "still not a png");
-      const changedWebpPixels = Buffer.alloc(64 * 48 * 4, 100);
-      for (let i = 3; i < changedWebpPixels.length; i += 4) changedWebpPixels[i] = 255;
-      changedWebpPixels[(5 * 64 + 7) * 4] = 101;
-      execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x48", "-i", "-",
-          "-c:v", "libwebp", "-lossless", "1", path.join(repo, "changed.webp")],
-        { input: changedWebpPixels },
-      );
+      writeSolidRgbaImage(path.join(repo, "changed.webp"), [100, 100, 100, 255], {
+        edits: [[7, 5, 0, 101]],
+      });
+      writeSolidRgbaImage(path.join(repo, "same.webp"), [100, 100, 100, 255], { compressionLevel: 0 });
       git("commit", "-qam", "head");
 
       assert.deepEqual(runInTempDir(repo, compare).trim().split("\n").sort(), [
@@ -2292,6 +2321,7 @@ process.exit(2);
         "pointer.png NOT COMPARED",
         "red.png crop=1:1:7:5",
         "same.png identical",
+        "same.webp identical",
         "taller.png size 64x48 -> 64x50",
         "two spots.png crop=58:40:3:1",
       ]);
@@ -2306,28 +2336,6 @@ process.exit(2);
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
-
-  const writeSolidRgbaImage = (
-    filePath: string,
-    rgba: readonly [number, number, number, number],
-    width = 64,
-    height = 48,
-  ) => {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const pixels = Buffer.alloc(width * height * 4);
-    for (let i = 0; i < pixels.length; i += 4) {
-      pixels[i] = rgba[0];
-      pixels[i + 1] = rgba[1];
-      pixels[i + 2] = rgba[2];
-      pixels[i + 3] = rgba[3];
-    }
-    const codec = filePath.endsWith(".webp") ? ["-c:v", "libwebp", "-lossless", "1"] : [];
-    execFileSync(
-      "ffmpeg",
-      ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "-", ...codec, filePath],
-      { input: pixels },
-    );
-  };
 
   it("gives reviewers a contact-sheet command that composites transparency onto gray across folders and spaces", { skip: !hasFfmpeg }, () => {
     const pr = {
@@ -2372,7 +2380,10 @@ process.exit(2);
 
       writeSolidRgbaImage(path.join(repo, "folder-a/clear-red.png"), [255, 0, 0, 0]);
       writeSolidRgbaImage(path.join(repo, "folder-b/solid-blue.webp"), [0, 0, 255, 255]);
-      writeSolidRgbaImage(path.join(repo, "folder with space/green box.webp"), [0, 200, 0, 255], 100, 40);
+      writeSolidRgbaImage(path.join(repo, "folder with space/green box.webp"), [0, 200, 0, 255], {
+        width: 100,
+        height: 40,
+      });
       fs.unlinkSync(path.join(repo, "folder-a/deleted.png"));
       git("add", "-A");
       git("commit", "-qm", "head");
@@ -2421,8 +2432,13 @@ process.exit(2);
         const idx = tileByFile.get(file)!;
         return pixelAt((idx % 5) * 490 + 245, Math.floor(idx / 5) * 490 + 245);
       };
+      const cornerOf = (file: string) => {
+        const idx = tileByFile.get(file)!;
+        return pixelAt((idx % 5) * 490, Math.floor(idx / 5) * 490);
+      };
       assert.deepEqual(centerOf("folder-b/solid-blue.webp"), [0, 0, 255]);
       assert.deepEqual(centerOf("folder with space/green box.webp"), [0, 200, 0]);
+      assert.deepEqual(cornerOf("folder with space/green box.webp"), [128, 128, 128]);
 
       // Replacing the producer before the pipe also tiles a single directory containing a space.
       const dirSheet = sheet.replace(/^.* \| while IFS= read -r f;/m, "printf '%s\\n' 'folder with space'/*.webp | while IFS= read -r f;");
