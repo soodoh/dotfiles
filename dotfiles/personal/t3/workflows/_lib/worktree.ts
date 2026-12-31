@@ -389,11 +389,215 @@ export async function findStaleRustAsync(
   return { pinned, actual, pinnedInstalled: isPinnedRustInstalled(env ?? {}, pinned) };
 }
 
+const PROC_DIR = "/proc";
+const DELETED_SUFFIX = " (deleted)";
+const TERM_GRACE_MS = 2_000;
+const KILL_WAIT_MS = 500;
+const POLL_INTERVAL_MS = 50;
+
+export function isPathInside(candidate: string, parent: string): boolean {
+  if (!path.isAbsolute(candidate) || !path.isAbsolute(parent)) return false;
+  const resolvedParent = path.resolve(parent);
+  if (path.dirname(resolvedParent) === resolvedParent) return false;
+  const resolvedCandidate = path.resolve(candidate);
+  return resolvedCandidate === resolvedParent || resolvedCandidate.startsWith(resolvedParent + path.sep);
+}
+
+interface ProcStat {
+  readonly state: string;
+  readonly ppid: number;
+  readonly startTime: string;
+}
+
+function readProcStat(pid: number): ProcStat | null {
+  try {
+    const stat = fs.readFileSync(path.join(PROC_DIR, String(pid), "stat"), "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen === -1) return null;
+    const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+    const state = fields[0];
+    const ppid = Number.parseInt(fields[1] ?? "", 10);
+    const startTime = fields[19];
+    if (!state || !Number.isInteger(ppid) || ppid < 0 || !startTime) return null;
+    return { state, ppid, startTime };
+  } catch {
+    return null;
+  }
+}
+
+function isLiveState(state: string): boolean {
+  return state !== "Z" && state !== "X" && state !== "x";
+}
+
+function collectProtectedPids(): Set<number> {
+  const protectedPids = new Set<number>([1, process.pid]);
+  let current = process.ppid;
+  while (current > 1 && !protectedPids.has(current)) {
+    protectedPids.add(current);
+    const stat = readProcStat(current);
+    if (!stat) break;
+    current = stat.ppid;
+  }
+  return protectedPids;
+}
+
+function readProcessLocations(pid: number): string[] {
+  const pidDir = path.join(PROC_DIR, String(pid));
+  const locations: string[] = [];
+  for (const link of ["cwd", "exe"]) {
+    try {
+      const raw = fs.readlinkSync(path.join(pidDir, link));
+      const target = raw.endsWith(DELETED_SUFFIX) ? raw.slice(0, -DELETED_SUFFIX.length) : raw;
+      if (target) locations.push(target);
+    } catch {
+      // Process may have exited or belong to another user.
+    }
+  }
+  try {
+    const environ = fs.readFileSync(path.join(pidDir, "environ"), "utf8");
+    for (const entry of environ.split("\0")) {
+      if (entry.startsWith("CARGO_MANIFEST_DIR=")) {
+        const manifestDir = entry.slice("CARGO_MANIFEST_DIR=".length);
+        if (manifestDir) locations.push(manifestDir);
+      }
+    }
+  } catch {
+    // Process may have exited or belong to another user.
+  }
+  return locations;
+}
+
+interface TrackedProcess {
+  readonly pid: number;
+  readonly startTime: string;
+}
+
+function isSameLiveProcess(target: TrackedProcess): boolean {
+  const stat = readProcStat(target.pid);
+  if (!stat || !isLiveState(stat.state) || stat.startTime !== target.startTime) return false;
+  try {
+    process.kill(target.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForProcessesToExit(
+  targets: ReadonlyArray<TrackedProcess>,
+  timeoutMs: number,
+): Promise<TrackedProcess[]> {
+  const deadline = Date.now() + timeoutMs;
+  let alive = targets.filter(isSameLiveProcess);
+  while (alive.length > 0) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(POLL_INTERVAL_MS, remainingMs)));
+    alive = alive.filter(isSameLiveProcess);
+  }
+  return alive;
+}
+
+export function candidatePathRoots(targetPath: string): string[] {
+  const resolved = path.resolve(targetPath);
+  const roots = [resolved];
+  // Walk up to the nearest existing ancestor so symlinked parents still canonicalize after deletion.
+  let ancestor = resolved;
+  const missingParts: string[] = [];
+  while (true) {
+    try {
+      const real = path.join(fs.realpathSync.native(ancestor), ...missingParts);
+      if (real !== resolved) roots.push(real);
+      break;
+    } catch {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) break;
+      missingParts.unshift(path.basename(ancestor));
+      ancestor = parent;
+    }
+  }
+  return roots;
+}
+
+function signalLiveProcesses(
+  targets: ReadonlyArray<TrackedProcess>,
+  signal: "SIGTERM" | "SIGKILL",
+): TrackedProcess[] {
+  const signaled: TrackedProcess[] = [];
+  for (const target of targets) {
+    if (!isSameLiveProcess(target)) continue;
+    try {
+      process.kill(target.pid, signal);
+      signaled.push(target);
+    } catch {
+      // Already exited (ESRCH) or not owned by us (EPERM).
+    }
+  }
+  return signaled;
+}
+
+/**
+ * Finds live processes via `/proc` matching `matches` (given each process's working directory,
+ * executable, and `CARGO_MANIFEST_DIR` with any ` (deleted)` suffix stripped), excluding this
+ * process, its ancestors, and PID 1. Sends SIGTERM, then SIGKILL after a short wait.
+ */
+export async function stopMatchingProcessesAsync(
+  matches: (locations: ReadonlyArray<string>) => boolean,
+): Promise<ReadonlyArray<number>> {
+  let pids: number[];
+  try {
+    pids = fs
+      .readdirSync(PROC_DIR)
+      .filter((entry) => /^\d+$/.test(entry))
+      .map((entry) => Number.parseInt(entry, 10));
+  } catch {
+    return [];
+  }
+
+  const protectedPids = collectProtectedPids();
+  const matched: TrackedProcess[] = [];
+  for (const pid of pids) {
+    if (protectedPids.has(pid)) continue;
+    const stat = readProcStat(pid);
+    if (!stat || !isLiveState(stat.state)) continue;
+    const locations = readProcessLocations(pid);
+    // Re-check startTime so stat and locations cannot describe different recycled PIDs.
+    const afterStat = readProcStat(pid);
+    if (!afterStat || !isLiveState(afterStat.state) || afterStat.startTime !== stat.startTime) {
+      continue;
+    }
+    if (matches(locations)) {
+      matched.push({ pid, startTime: stat.startTime });
+    }
+  }
+  if (matched.length === 0) return [];
+
+  const signaled = signalLiveProcesses(matched, "SIGTERM");
+  if (signaled.length === 0) return [];
+
+  const survivors = await waitForProcessesToExit(signaled, TERM_GRACE_MS);
+  if (survivors.length > 0) {
+    const killed = signalLiveProcesses(survivors, "SIGKILL");
+    if (killed.length > 0) {
+      await waitForProcessesToExit(killed, KILL_WAIT_MS);
+    }
+  }
+  return signaled.map((target) => target.pid);
+}
+
+async function stopWorktreeProcessesAsync(worktreePath: string): Promise<void> {
+  const roots = candidatePathRoots(worktreePath);
+  await stopMatchingProcessesAsync((locations) =>
+    locations.some((location) => roots.some((root) => isPathInside(location, root))),
+  );
+}
+
 export async function removeWritableWorktreeAsync(
   projectPath: string,
   target: WorktreeBinding,
   env?: Record<string, string | undefined>,
 ): Promise<void> {
+  await stopWorktreeProcessesAsync(target.worktreePath);
   await runCommandAsync("git", ["worktree", "remove", "--force", target.worktreePath], {
     cwd: projectPath,
     env,
@@ -453,6 +657,7 @@ export async function discardFailedWorktreeAsync(
     await removeWritableWorktreeAsync(projectPath, target, env);
     return;
   }
+  await stopWorktreeProcessesAsync(target.worktreePath);
   await git(projectPath, ["worktree", "remove", "--force", target.worktreePath]);
   fs.rmSync(target.worktreePath, { recursive: true, force: true });
   await git(projectPath, ["worktree", "prune"]);

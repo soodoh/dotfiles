@@ -5,6 +5,7 @@ import {
   cleanupFinishedWorktreesAsync,
   clearIdleCargoTargetsAsync,
   isDiskLow,
+  stopOrphanedWorktreeProcessesAsync,
   type WorktreePr,
 } from "../worktree-cleanup.ts";
 import { isActiveStatus, type WorkflowRegistry } from "./shared.ts";
@@ -79,7 +80,7 @@ export function registerCleanupWorkflow() {
       }
 
       // One step for all repos, so the longest idle output goes first whichever repo holds it. It needs
-      // nothing from GitHub, and comes last so a run from before it existed replays its own steps.
+      // nothing from GitHub, and new cleanup steps are appended so earlier runs replay their own steps.
       const buildOutput = yield* step.try(
         "clear-build-output",
         {
@@ -95,6 +96,15 @@ export function registerCleanupWorkflow() {
               nowMs: Date.now(),
               readFreeBytes: readFreeWorktreeDiskBytes,
             }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+      );
+      // Appended after clear-build-output so earlier runs replay their own steps before this one runs.
+      yield* step.try(
+        "stop-orphaned-processes",
+        { returns: Schema.Array(Schema.Number) },
+        Effect.tryPromise({
+          try: () => stopOrphanedWorktreeProcessesAsync(),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
       );
