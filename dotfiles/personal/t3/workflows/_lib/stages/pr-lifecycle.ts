@@ -98,6 +98,12 @@ import {
 } from "../github.ts";
 import { releaseMergeTurnOnEnd, withPriorityMergeTurn } from "../merge-queue.ts";
 import {
+  appendOperatorDecision,
+  buildOperatorDecisionRecord,
+  OperatorDecisionSchema as makeOperatorDecisionSchema,
+  operatorDecisionsKey as prOperatorDecisionsKey,
+} from "../operator-decisions.ts";
+import {
   buildFixBrief,
   buildReviewBrief,
   canCorrectPrDescription,
@@ -108,7 +114,6 @@ import {
   formatReviewSpec,
   hasFailedLinkedCommentLookup,
   issueViewCommand,
-  type OperatorDecisionRecord,
   ownerPrCommentsContentKey,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
@@ -201,8 +206,6 @@ const MERGE_TURN_NEXT_WAIT_MINUTES = 2;
 const MAX_TURN_GIVE_UPS = 2;
 /** Pause before re-reading a failing standing that no finished check explains. */
 const UNCONFIRMED_FAILURE_SLEEP = "1 minute";
-/** Cap on stored ask question context so long agent errors never crowd out decision notes. */
-const MAX_OPERATOR_DECISION_QUESTION_CHARS = 500;
 
 /**
  * One line for an ask title from a failed `gh pr merge`: GitHub's own refusal, without the command
@@ -884,14 +887,7 @@ export function registerPrLifecycleWorkflow(
     hasConflictMarkers: Schema.Boolean,
   });
 
-  const OperatorDecisionSchema = Schema.Struct({
-    stage: Schema.String,
-    choice: Schema.String,
-    note: Schema.String,
-    question: Schema.optional(Schema.String),
-    answeredAt: Schema.optional(Schema.String),
-    answeredBy: Schema.optional(Schema.String),
-  });
+  const OperatorDecisionSchema = makeOperatorDecisionSchema();
 
   return workflow(
     "pr-lifecycle",
@@ -1229,7 +1225,7 @@ export function registerPrLifecycleWorkflow(
       const turnGiveUpsKey = `pr-turn-give-ups/${policy.id}/${pr.number}`;
       const stuckRerunsKey = `pr-stuck-reruns/${policy.id}/${pr.number}`;
       const flakeRerunsKey = `pr-flake-reruns/${policy.id}/${pr.number}`;
-      const operatorDecisionsKey = `pr-operator-decisions/${policy.id}/${pr.number}`;
+      const operatorDecisionsKey = prOperatorDecisionsKey(policy.id, pr.number);
 
       /**
        * Persists a non-empty operator answer from a workflow `ask(...)` prompt so subsequent
@@ -1241,30 +1237,13 @@ export function registerPrLifecycleWorkflow(
         question: string,
       ) =>
         Effect.gen(function* () {
-          const note = answer.reason?.trim() ?? "";
-          if (!forwardOperatorDecisions || !note) return;
-          const normalizedQuestion = question.replace(/\s+/g, " ").trim();
-          const boundedQuestion =
-            normalizedQuestion.length > MAX_OPERATOR_DECISION_QUESTION_CHARS
-              ? `${normalizedQuestion.slice(0, MAX_OPERATOR_DECISION_QUESTION_CHARS - 3)}...`
-              : normalizedQuestion;
-          const entry: OperatorDecisionRecord = {
-            stage,
-            choice: answer.choice,
-            note,
-            ...(boundedQuestion ? { question: boundedQuestion } : {}),
-            ...(answer.answeredAt ? { answeredAt: answer.answeredAt } : {}),
-            ...(answer.answeredBy ? { answeredBy: answer.answeredBy } : {}),
-          };
+          if (!forwardOperatorDecisions) return;
+          const entry = buildOperatorDecisionRecord(stage, answer, question);
+          if (!entry) return;
           yield* step(
             `save-operator-decision-${stage}`,
             { returns: Schema.Void },
-            Effect.gen(function* () {
-              const storeEntry = store.entry(operatorDecisionsKey, Schema.Array(OperatorDecisionSchema));
-              const saved = yield* storeEntry.get;
-              const existing = Option.isSome(saved) ? saved.value : [];
-              yield* storeEntry.set([...existing, entry]);
-            }),
+            appendOperatorDecision(policy.id, pr.number, entry),
           );
         });
 

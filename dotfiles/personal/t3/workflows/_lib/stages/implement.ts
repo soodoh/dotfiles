@@ -24,10 +24,15 @@ import {
   waitForChecksRegistration,
 } from "../github.ts";
 import {
+  appendOperatorDecision,
+  buildOperatorDecisionRecord,
+} from "../operator-decisions.ts";
+import {
   buildImplementBrief,
   buildPrTitleBrief,
   formatLinkedIssueContext,
   implementTicketContentKey,
+  type OperatorDecisionRecord,
   restoreFailedLinkedComments,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
@@ -105,10 +110,12 @@ export function buildImplementPrBody(policy: RepoPolicy, input: {
  * work, so it must not be held. Version 3 first estimates the files of a ticket that lists none,
  * claiming the ticket meanwhile, and makes one overlap check at a time in a repo. Version 4 leaves coding
  * slots free for PR fixes. Version 5 refreshes the ticket before each fresh implement agent starts.
+ * Version 6 saves the owner's `clarify-implement` answer as an operator decision on the opened PR
+ * before starting `pr-lifecycle`.
  */
 export function registerImplementWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 = 5,
+  version: 1 | 2 | 3 | 4 | 5 | 6 = 6,
 ) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
@@ -449,6 +456,7 @@ export function registerImplementWorkflow(
       let result = implAttempt.value;
       let thread = implAttempt.thread;
       let threadProvider = implAttempt.provider;
+      let clarifyDecision: OperatorDecisionRecord | null = null;
 
       const recordExitNote = (outcome: string, current: typeof result) =>
         recordRunNote(policy.id, {
@@ -483,9 +491,10 @@ export function registerImplementWorkflow(
           }),
         );
 
+        const clarifyAskTitle = `${policy.id}#${issue.number}: ${result.question || "Agent needs clarification"}`;
         const answer = yield* ask("clarify-implement", {
           kind: "clarify",
-          title: `${policy.id}#${issue.number}: ${result.question || "Agent needs clarification"}`,
+          title: clarifyAskTitle,
           choices: [
             { value: "reply", description: "Provide answer and continue implementation", requireReason: true },
             { value: "hold", description: "Stop and hand off to human" },
@@ -504,6 +513,10 @@ export function registerImplementWorkflow(
             })),
           );
           return yield* stop("operator held issue needing clarification");
+        }
+
+        if (version >= 6) {
+          clarifyDecision = buildOperatorDecisionRecord("clarify-implement", answer.value, clarifyAskTitle);
         }
 
         const resumed = yield* withCodingSlot(
@@ -713,6 +726,14 @@ export function registerImplementWorkflow(
           body: prBody,
         }),
       );
+
+      if (version >= 6 && clarifyDecision) {
+        yield* step(
+          "save-operator-decision-clarify-implement",
+          { returns: Schema.Void },
+          appendOperatorDecision(policy.id, pr.number, clarifyDecision),
+        );
+      }
 
       if (result.followUps?.length || result.newIssues?.length) {
         yield* step(
