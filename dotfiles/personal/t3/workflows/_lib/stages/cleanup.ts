@@ -80,7 +80,7 @@ export function registerCleanupWorkflow() {
       }
 
       // One step for all repos, so the longest idle output goes first whichever repo holds it. It needs
-      // nothing from GitHub, and comes last so a run from before it existed replays its own steps.
+      // nothing from GitHub, and new cleanup steps are appended so earlier runs replay their own steps.
       const buildOutput = yield* step.try(
         "clear-build-output",
         {

@@ -215,6 +215,54 @@ import {
 
 const GIB = 1024 ** 3;
 
+async function spawnDetachedSleep(options: {
+  readonly cwd: string;
+  readonly cargoManifestDir?: string;
+  readonly command?: string;
+}): Promise<{ readonly pid: number; readonly stop: () => void }> {
+  const { spawn } = await import("node:child_process");
+  const env = { ...process.env };
+  if (options.cargoManifestDir === undefined) delete env.CARGO_MANIFEST_DIR;
+  else env.CARGO_MANIFEST_DIR = options.cargoManifestDir;
+  const child = spawn(options.command ?? "sleep", ["60"], {
+    cwd: options.cwd,
+    env,
+    stdio: "ignore",
+    detached: true,
+  });
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+  const pid = child.pid!;
+  return {
+    pid,
+    stop: () => {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    },
+  };
+}
+
+function isProcessRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    const state = closeParen === -1 ? "" : stat.slice(closeParen + 2).trim().split(/\s+/)[0];
+    return state !== "Z" && state !== "X" && state !== "x";
+  } catch {
+    return false;
+  }
+}
+
 /** Runs `fn` with the disk reporting this much free space, or failing to report any. */
 async function withFreeDisk<T>(freeBytes: number | null, fn: () => Promise<T>): Promise<T> {
   const real = fs.default.statfsSync;
@@ -7703,54 +7751,6 @@ describe("t3 workflows writable worktree provisioning", () => {
     });
   });
 
-  async function spawnDetachedSleep(options: {
-    readonly cwd: string;
-    readonly cargoManifestDir?: string;
-    readonly command?: string;
-  }): Promise<{ readonly pid: number; readonly stop: () => void }> {
-    const { spawn } = await import("node:child_process");
-    const env = { ...process.env };
-    if (options.cargoManifestDir === undefined) delete env.CARGO_MANIFEST_DIR;
-    else env.CARGO_MANIFEST_DIR = options.cargoManifestDir;
-    const child = spawn(options.command ?? "sleep", ["60"], {
-      cwd: options.cwd,
-      env,
-      stdio: "ignore",
-      detached: true,
-    });
-    await new Promise((resolve, reject) => {
-      child.once("spawn", resolve);
-      child.once("error", reject);
-    });
-    const pid = child.pid!;
-    return {
-      pid,
-      stop: () => {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // Already exited.
-        }
-      },
-    };
-  }
-
-  function isProcessRunning(pid: number): boolean {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return false;
-    }
-    try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const closeParen = stat.lastIndexOf(")");
-      const state = closeParen === -1 ? "" : stat.slice(closeParen + 2).trim().split(/\s+/)[0];
-      return state !== "Z" && state !== "X" && state !== "x";
-    } catch {
-      return false;
-    }
-  }
-
   it(
     "stops processes belonging to a removed worktree and leaves sibling and prefix-matching ones alone",
     { skip: !fs.existsSync("/proc") },
@@ -7913,9 +7913,11 @@ describe("t3 workflows writable worktree provisioning", () => {
         env,
       });
 
+      let sawProcRead = false;
       const realReaddirSync = fs.default.readdirSync;
       fs.default.readdirSync = ((dir: fs.PathLike, ...rest: unknown[]) => {
         if (String(dir) === "/proc") {
+          sawProcRead = true;
           const err = new Error("ENOENT: no such file or directory, scandir '/proc'") as NodeJS.ErrnoException;
           err.code = "ENOENT";
           throw err;
@@ -7925,6 +7927,7 @@ describe("t3 workflows writable worktree provisioning", () => {
       syncBuiltinESMExports();
       try {
         await removeWritableWorktreeAsync(projectDir, wt, env);
+        assert.equal(sawProcRead, true);
         assert.equal(fs.existsSync(wt.worktreePath), false);
       } finally {
         fs.default.readdirSync = realReaddirSync;
@@ -7932,6 +7935,59 @@ describe("t3 workflows writable worktree provisioning", () => {
       }
     });
   });
+
+  it(
+    "never signals its own process or its ancestors, and stops deleted worktrees under symlinked paths",
+    { skip: !fs.existsSync("/proc") },
+    async () => {
+      const { spawn } = await import("node:child_process");
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "t3-self-protect-"));
+      try {
+        const realParent = path.join(tmpRoot, "real");
+        const linkParent = path.join(tmpRoot, "link");
+        fs.mkdirSync(realParent, { recursive: true });
+        fs.symlinkSync(realParent, linkParent);
+        const realWt = path.join(realParent, "t3-gone");
+        const linkWt = path.join(linkParent, "t3-gone");
+        const worktreeModuleUrl = new URL("./workflows/_lib/worktree.ts", import.meta.url).href;
+
+        // Run removeWritableWorktreeAsync inside a child whose ancestor (and self) carry the target manifest dir.
+        const driverScript = `
+          import { spawn } from "node:child_process";
+          import { removeWritableWorktreeAsync } from ${JSON.stringify(worktreeModuleUrl)};
+          const targetDir = process.env.CARGO_MANIFEST_DIR;
+          const child = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", "import { removeWritableWorktreeAsync } from " + ${JSON.stringify(JSON.stringify(worktreeModuleUrl))} + "; await removeWritableWorktreeAsync(process.argv[1], { worktreePath: process.argv[2], branch: 't3/none' });", process.argv[1], targetDir],
+            { cwd: "/", env: { ...process.env, CARGO_MANIFEST_DIR: targetDir }, stdio: "inherit" },
+          );
+          const code = await new Promise((resolve, reject) => {
+            child.once("exit", resolve);
+            child.once("error", reject);
+          });
+          process.exit(code ?? 1);
+        `;
+        const unrelated = await spawnDetachedSleep({ cwd: "/", cargoManifestDir: realWt });
+        try {
+          const driver = spawn(process.execPath, ["--input-type=module", "-e", driverScript, tmpRoot], {
+            cwd: "/",
+            env: { ...process.env, CARGO_MANIFEST_DIR: linkWt },
+            stdio: "inherit",
+          });
+          const exitCode = await new Promise<number | null>((resolve, reject) => {
+            driver.once("exit", resolve);
+            driver.once("error", reject);
+          });
+          assert.equal(exitCode, 0);
+          assert.equal(isProcessRunning(unrelated.pid), false);
+        } finally {
+          unrelated.stop();
+        }
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("removes only finished worktrees whose work is safely on GitHub", async () => {
     const fs = await import("node:fs");
@@ -24908,46 +24964,6 @@ describe("t3 workflows low disk cleanup", () => {
     "ends processes of missing t3-* worktrees during the hourly sweep without disturbing live or outside ones",
     { skip: !fs.existsSync("/proc") },
     async () => {
-      const { spawn } = await import("node:child_process");
-      const spawnWithManifest = async (cargoManifestDir: string) => {
-        const child = spawn("sleep", ["60"], {
-          cwd: "/",
-          env: { ...process.env, CARGO_MANIFEST_DIR: cargoManifestDir },
-          stdio: "ignore",
-          detached: true,
-        });
-        await new Promise((resolve, reject) => {
-          child.once("spawn", resolve);
-          child.once("error", reject);
-        });
-        const pid = child.pid!;
-        return {
-          pid,
-          stop: () => {
-            try {
-              process.kill(pid, "SIGKILL");
-            } catch {
-              // Already exited.
-            }
-          },
-        };
-      };
-      const isAlive = (pid: number): boolean => {
-        try {
-          process.kill(pid, 0);
-        } catch {
-          return false;
-        }
-        try {
-          const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-          const closeParen = stat.lastIndexOf(")");
-          const state = closeParen === -1 ? "" : stat.slice(closeParen + 2).trim().split(/\s+/)[0];
-          return state !== "Z" && state !== "X" && state !== "x";
-        } catch {
-          return false;
-        }
-      };
-
       await withFakeWorkflowHarness(gh(), {}, async ({ runWorkflow }) => {
         const root = path.join(process.env.T3CODE_HOME!, "worktrees");
         const existingWt = path.join(root, "repo", "t3-existing");
@@ -24955,12 +24971,27 @@ describe("t3 workflows low disk cleanup", () => {
         const outsideRoot = path.join(path.dirname(process.env.T3CODE_HOME!), "outside");
         fs.mkdirSync(outsideRoot, { recursive: true });
 
-        const missingRepoWt = await spawnWithManifest(path.join(root, "repo", "t3-missing", "crates", "app"));
-        const missingDirectWt = await spawnWithManifest(path.join(root, "t3-direct-missing"));
-        const live = await spawnWithManifest(existingWt);
-        const outside = await spawnWithManifest(path.join(outsideRoot, "repo", "t3-missing"));
-        const prefixRoot = await spawnWithManifest(path.join(`${root}-other`, "repo", "t3-missing"));
-        const nonT3 = await spawnWithManifest(path.join(root, "repo", "other-missing"));
+        const missingRepoWt = await spawnDetachedSleep({
+          cwd: "/",
+          cargoManifestDir: path.join(root, "repo", "t3-missing", "crates", "app"),
+        });
+        const missingDirectWt = await spawnDetachedSleep({
+          cwd: "/",
+          cargoManifestDir: path.join(root, "t3-direct-missing"),
+        });
+        const live = await spawnDetachedSleep({ cwd: "/", cargoManifestDir: existingWt });
+        const outside = await spawnDetachedSleep({
+          cwd: "/",
+          cargoManifestDir: path.join(outsideRoot, "repo", "t3-missing"),
+        });
+        const prefixRoot = await spawnDetachedSleep({
+          cwd: "/",
+          cargoManifestDir: path.join(`${root}-other`, "repo", "t3-missing"),
+        });
+        const nonT3 = await spawnDetachedSleep({
+          cwd: "/",
+          cargoManifestDir: path.join(root, "repo", "other-missing"),
+        });
         const all = [missingRepoWt, missingDirectWt, live, outside, prefixRoot, nonT3];
         try {
           // Replay an earlier journal containing all pre-existing steps to verify backwards compatibility.
@@ -24977,12 +25008,12 @@ describe("t3 workflows low disk cleanup", () => {
             { journal },
           );
           assert.deepEqual(result, { outcome: "completed", value: { removed: [], failed: [] } });
-          assert.equal(isAlive(missingRepoWt.pid), false);
-          assert.equal(isAlive(missingDirectWt.pid), false);
-          assert.equal(isAlive(live.pid), true);
-          assert.equal(isAlive(outside.pid), true);
-          assert.equal(isAlive(prefixRoot.pid), true);
-          assert.equal(isAlive(nonT3.pid), true);
+          assert.equal(isProcessRunning(missingRepoWt.pid), false);
+          assert.equal(isProcessRunning(missingDirectWt.pid), false);
+          assert.equal(isProcessRunning(live.pid), true);
+          assert.equal(isProcessRunning(outside.pid), true);
+          assert.equal(isProcessRunning(prefixRoot.pid), true);
+          assert.equal(isProcessRunning(nonT3.pid), true);
         } finally {
           for (const proc of all) proc.stop();
         }

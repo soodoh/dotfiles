@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { ENOUGH_FREE_DISK_BYTES, LOW_FREE_DISK_BYTES } from "./config.ts";
 import { runCommandAsync } from "./exec.ts";
 import {
+  candidatePathRoots,
   isPathInside,
   removeWritableWorktreeAsync,
   resolveT3WorktreesRootDir,
@@ -177,14 +178,7 @@ function missingT3WorktreeDir(candidate: string, roots: ReadonlyArray<string>): 
 export async function stopOrphanedWorktreeProcessesAsync(
   env?: Record<string, string | undefined>,
 ): Promise<ReadonlyArray<number>> {
-  const rawRoot = path.resolve(resolveT3WorktreesRootDir(env));
-  const roots = [rawRoot];
-  try {
-    const realRoot = fs.realpathSync.native(rawRoot);
-    if (realRoot !== rawRoot) roots.push(realRoot);
-  } catch {
-    // Worktrees root may not exist yet or may have been removed.
-  }
+  const roots = candidatePathRoots(resolveT3WorktreesRootDir(env));
   return stopMatchingProcessesAsync((locations) =>
     locations.some((location) => missingT3WorktreeDir(location, roots)),
   );
