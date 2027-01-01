@@ -3799,15 +3799,16 @@ process.stdout.write(JSON.stringify(payloads[num]));
       assert.match(zeroClosed.context, /Linked but not loaded \(lookup failed;[^\n]*: #999$/m);
       assert.match(zeroClosed.context, /Linked but not loaded \(over the limit;[^\n]*: #48$/m);
 
-      // 1 closed leaves 5 slots for referenced issues, so 4 referenced all fit inline.
+      // 1 closed leaves 5 slots for referenced issues; a 6th is marked over the limit.
       const oneClosed = await runEffectAsync(
-        loadLinkedIssuesForReview(stead, [298], pr("Closes #298. From #32, #41, #42, #43.")),
+        loadLinkedIssuesForReview(stead, [298], pr("Closes #298. From #32, #41, #42, #43, #46, #47.")),
       );
       assert.match(oneClosed.context, /Original #298 body\./);
-      for (const num of [32, 41, 42, 43]) {
+      for (const num of [32, 41, 42, 43, 46]) {
         assert.match(oneClosed.context, new RegExp(`Body of #${num}\\.`));
       }
-      assert.doesNotMatch(oneClosed.context, /Linked but not loaded/);
+      assert.doesNotMatch(oneClosed.context, /Body of #47\./);
+      assert.match(oneClosed.context, /Linked but not loaded \(over the limit;[^\n]*: #47$/m);
 
       // When all 3 closed slots are used, referenced issues stay capped at 3 and never crowd out closed ones.
       const threeClosed = await runEffectAsync(
@@ -3838,6 +3839,11 @@ process.stdout.write(JSON.stringify(payloads[num]));
       const overflow = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 41]));
       assert.match(overflow.context, /Linked but not loaded \(over the limit;[^\n]*: #41$/m);
       assert.doesNotMatch(overflow.context, /lookup failed/);
+
+      // A failed lookup on a 4th closing issue is reported as a lookup failure, not over the limit.
+      const overflowFailed = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 999]));
+      assert.match(overflowFailed.context, /Linked but not loaded \(lookup failed;[^\n]*: #999$/m);
+      assert.doesNotMatch(overflowFailed.context, /over the limit/);
 
       // Renovate bodies quote upstream changelogs, whose numbers are not this repo's.
       const renovate = await runEffectAsync(
@@ -19112,6 +19118,14 @@ describe("t3 workflows PR review convergence and budgets", () => {
             assert.equal(specPath(capture.brief), undefined);
             assert.ok(!fs.existsSync(firstSpecPath));
             assert.equal(capture.issueViewNums.filter((n) => n === 323).length, 1);
+
+            // If an earlier closing issue fails lookup, #323 must not slip into `closed` and trigger comment lookups.
+            journal.delete("step:prepare-review-worktree-1");
+            ctx.writeGh({ ...ctx.readGh(), failIssueViewFor: [176] });
+            await assert.rejects(run(), /server restarted/);
+            assert.match(capture.brief, writeItYourself);
+            assert.equal(specPath(capture.brief), undefined);
+            assert.deepEqual(capture.commentApiCalls, []);
           },
         );
       });
