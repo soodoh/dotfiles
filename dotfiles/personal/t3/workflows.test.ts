@@ -3975,12 +3975,11 @@ process.stdout.write(JSON.stringify(payloads[num]));
     assert.doesNotMatch(buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { ...context, allowRerunCi: false }), /rerun_ci/);
     // A flake recorded earlier waits for the merge it blocks, unless the CI fix reports it again.
     const recordedNewIssues = ["Stress flakes in forge.rs"];
-    const flakeRules = /at once when you return `rerun_ci` or `needs_info`[\s\S]*Already recorded[^\n]*\(except the flake/;
+    const flakeRules = /Once review verifies it, at once when you return `rerun_ci` or `needs_info`, or when this PR merges if no review runs[\s\S]*Already recorded[^\n]*\(except the flake/;
     assert.match(buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { recordedNewIssues }), flakeRules);
-    assert.doesNotMatch(
-      buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { recordedNewIssues, holdNewIssuesForMerge: true }),
-      /at once|except the flake/,
-    );
+    const heldBrief = buildFixBrief(policy, pr, "ci", "- Unit: FAILURE", { recordedNewIssues, holdNewIssuesForMerge: true });
+    assert.match(heldBrief, /Once review verifies it \(or when this PR merges if no review runs\)/);
+    assert.doesNotMatch(heldBrief, /at once|except the flake/);
     for (const trigger of ["review", "conflict", "owner"] as const) {
       assert.doesNotMatch(buildFixBrief(policy, pr, trigger, "details", context), /rerun_ci/, trigger);
     }
@@ -6889,8 +6888,8 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 37);
-      assert.equal(mod.default.length, 37);
+      assert.equal(registered.length, 38);
+      assert.equal(mod.default.length, 38);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
@@ -6926,6 +6925,7 @@ describe("t3 workflow loader contract", () => {
         "pr-lifecycle",
         "pr-lifecycle",
         "pr-lifecycle",
+        "pr-lifecycle",
         "retro",
         "smoke",
         "sweep",
@@ -6935,9 +6935,9 @@ describe("t3 workflow loader contract", () => {
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 37);
+      assert.equal(keys.size, 38);
       assert.ok([1, 2, 3, 4, 5, 6].every((v) => keys.has(`implement@${v}`)));
-      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23].every((v) => keys.has(`pr-lifecycle@${v}`)));
+      assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "retro")?.triggers.length, 1);
@@ -18426,6 +18426,8 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
     it("does not relay follow-ups or new issues from a review of an external author's PR, or drop or rewrite any", async () => {
       let reviewBrief = "";
+      let filedAfterReview: string[] = [];
+      const journal = new Map<string, unknown>();
       await withFakeWorkflowHarness(
         ghWith([ticket(177)]),
         {
@@ -18441,7 +18443,12 @@ describe("t3 workflows PR review convergence and budgets", () => {
             };
             return { ...review, value };
           },
-          onAsk: (name) => ({ _tag: "Some", value: { choice: name === "approve-external-pr" ? "review" : "merge" } }),
+          onAsk: (name, readGh) => {
+            if (name !== "approve-external-pr") {
+              filedAfterReview = filedIssues(readGh()).map((i) => i.title);
+            }
+            return { _tag: "Some", value: { choice: name === "approve-external-pr" ? "review" : "merge" } };
+          },
         },
         async ({ readGh, writeGh, storeMap, runWorkflow }) => {
           storeMap.set("pr-follow-ups/openbudget/650", {
@@ -18459,8 +18466,10 @@ describe("t3 workflows PR review convergence and budgets", () => {
           state.prs!["650"]!.author = "outsider";
           state.prs!["650"]!.isCrossRepository = true;
           writeGh(state);
-          const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1");
+          const res = await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 650 }, "run-1", { journal });
           assert.equal(res.outcome, "completed");
+          assert.deepEqual(filedAfterReview, ["Ticket 177"]);
+          assert.deepEqual([...journal.keys()].filter((key) => /file-new-issues-review/.test(key)), []);
           assert.equal(handoffs(readGh()).length, 0);
           assert.doesNotMatch(reviewBrief, /revisedNewIssues|-recorded-issues|Already recorded/);
           assert.deepEqual(
@@ -18700,7 +18709,9 @@ describe("t3 workflows PR review convergence and budgets", () => {
       let recorded = "";
       let file = "";
       await mergeWithReview([], twoDefects, {}, () => {}, (brief) => {
+        assert.match(brief, /Once review verifies it \(or when this PR merges if no review runs\)/);
         assert.match(brief, /`revisedNewIssues` as `\{ title, body\? \}`/);
+        assert.match(brief, /does not reproduce on `origin\/main`[\s\S]*`blocking` finding[\s\S]*`revisedNewIssues` without `body`/);
         file = recordedIssuesFile(brief)!;
         recorded = fs.readFileSync(file, "utf8");
       });
@@ -18749,6 +18760,362 @@ describe("t3 workflows PR review convergence and budgets", () => {
           // Without the bodies there is nothing to check them against.
           assert.doesNotMatch(reviewBrief, /revisedNewIssues/);
           assert.deepEqual(filedIssues(readGh()).map((i) => i.title), [twoDefects[0]]);
+        },
+      );
+    });
+
+    const followPr700Head = (readGh: () => FakeGhState, writeGh: (next: FakeGhState) => void) => {
+      const pr700 = readGh().prs?.["700"];
+      if (!pr700) return;
+      const { projectPath } = getRepoPolicy("openbudget")!;
+      const git = (...args: string[]) => execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" });
+      try {
+        git("fetch", "-q", "origin", pr700.headRefName);
+        const sha = git("rev-parse", "FETCH_HEAD").trim();
+        const state = readGh();
+        state.prs!["700"]!.headRefOid = sha;
+        writeGh(state);
+        git("push", "-q", "-f", "origin", `${sha}:refs/pull/700/head`);
+      } catch {
+        // `implement` pushes refs/pull/700/head directly before any fix pushes the branch ref.
+      }
+    };
+
+    const changesReview = (extra: Record<string, unknown> = {}) => {
+      const review = passingReview();
+      return {
+        ...review,
+        value: {
+          ...review.value,
+          verdict: "changes",
+          findings: [{ id: "R1-1", severity: "blocking", scenario: "wrong total", fix: "sum it" }],
+          ...extra,
+        },
+      };
+    };
+
+    it("files surviving implement-recorded and review-reported defects right after review 1, shows filedAs in review 2, and comments at merge when fixed or rewritten", async () => {
+      const implDefect = "Recurring row actions overflow at 390px";
+      const reviewDefect = "Close button is hidden in the import dialog";
+      let filedAfterReview1: FakeGhIssueState[] = [];
+      let pendingAfterReview1: Array<{ title: string; filedAs?: number }> = [];
+      let pendingStore: Map<string, unknown> | undefined;
+      let review2Recorded = "";
+      let handoffsBeforeMerge = -1;
+      const journal = new Map<string, unknown>();
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: (readGh, writeGh) => {
+            followPr700Head(readGh, writeGh);
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          },
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (name.startsWith("implement")) {
+              return implementedWith({
+                newIssues: [{ title: implDefect, body: "Open Recurring at 390px." }],
+              })(agentOpts, readGh, writeGh);
+            }
+            if (name === "review-1") {
+              return changesReview({
+                newIssues: [{ title: reviewDefect, body: "Open the import dialog." }],
+              });
+            }
+            if (name.startsWith("fix-review-")) {
+              filedAfterReview1 = filedIssues(readGh());
+              const entry = pendingStore?.get("pr-follow-ups/openbudget/700") as
+                | { newIssues?: Array<{ title: string; filedAs?: number }> }
+                | undefined;
+              pendingAfterReview1 = (entry?.newIssues ?? []).map(({ title, filedAs }) => ({ title, filedAs }));
+              return {
+                outcome: "done",
+                value: { outcome: "fixed", ...agentCommit(agentOpts, "fix.txt"), summary: "Fixed.", runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            }
+            if (name === "review-2") {
+              const file = recordedIssuesFile(String(agentOpts.brief));
+              assert.ok(file, "review-2 should receive recorded issues file");
+              review2Recorded = fs.readFileSync(file, "utf8");
+              handoffsBeforeMerge = handoffs(readGh()).length;
+              const review = passingReview();
+              return {
+                ...review,
+                value: {
+                  ...review.value,
+                  revisedNewIssues: [
+                    { title: implDefect },
+                    { title: reviewDefect, body: "Only Escape still fails to close it." },
+                  ],
+                },
+              };
+            }
+            assert.fail(`unexpected agent ${name}`);
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          pendingStore = storeMap;
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          const res = await runWorkflow(
+            registerPrLifecycleWorkflow({}),
+            { repo, prNumber: 700 },
+            "run-1",
+            { journal },
+          );
+          assert.equal(res.outcome, "completed");
+
+          assert.deepEqual(
+            filedAfterReview1.map((i) => ({ title: i.title, labels: i.labels })),
+            [
+              { title: implDefect, labels: ["needs-triage"] },
+              { title: reviewDefect, labels: ["needs-triage"] },
+            ],
+          );
+          const implNum = filedAfterReview1.find((i) => i.title === implDefect)!.number;
+          const reviewNum = filedAfterReview1.find((i) => i.title === reviewDefect)!.number;
+          assert.deepEqual(pendingAfterReview1, [
+            { title: implDefect, filedAs: implNum },
+            { title: reviewDefect, filedAs: reviewNum },
+          ]);
+          assert.ok(review2Recorded.includes(`## ${implDefect}\n\n_Already filed as #${implNum}._`), review2Recorded);
+          assert.ok(review2Recorded.includes(`## ${reviewDefect}\n\n_Already filed as #${reviewNum}._`), review2Recorded);
+          assert.equal(handoffsBeforeMerge, 0);
+
+          const state = readGh();
+          assert.deepEqual(filedIssues(state).map((i) => i.number), [implNum, reviewNum]);
+          const commentsByIssue = new Map(handoffs(state).map((c) => [c.issueNumber, c.body]));
+          assert.match(commentsByIssue.get(implNum) ?? "", /already fixed all of it/);
+          assert.match(
+            commentsByIssue.get(reviewNum) ?? "",
+            /already fixed part of it[\s\S]*Only Escape still fails to close it\./,
+          );
+          assert.equal(storeMap.has("pr-follow-ups/openbudget/700"), false);
+        },
+      );
+    });
+
+    it("files an implement-recorded defect after review 1 even when review returns no out-of-scope findings of its own", async () => {
+      const implDefect = "Recurring row actions overflow at 390px";
+      let filedAfterReview1: string[] = [];
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: (readGh, writeGh) => {
+            followPr700Head(readGh, writeGh);
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          },
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (name.startsWith("implement")) {
+              return implementedWith({ newIssues: [{ title: implDefect, body: "Open Recurring at 390px." }] })(
+                agentOpts,
+                readGh,
+                writeGh,
+              );
+            }
+            if (name === "review-1") return changesReview();
+            if (name.startsWith("fix-review-")) {
+              filedAfterReview1 = filedIssues(readGh()).map((i) => i.title);
+              return {
+                outcome: "done",
+                value: { outcome: "fixed", ...agentCommit(agentOpts, "fix.txt"), summary: "Fixed.", runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            }
+            return passingReview();
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal((await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome, "completed");
+          assert.deepEqual(filedAfterReview1, [implDefect]);
+          assert.deepEqual(filedIssues(readGh()).map((i) => i.title), [implDefect]);
+        },
+      );
+    });
+
+    it("does not file defects dropped by coveredNewIssues or revisedNewIssues after review, and safely handles deleting the last entry", async () => {
+      const covered = "Recurring row actions overflow at 390px";
+      const prCaused = "Totals double count split transfers";
+      const reviewDefect = "Close button is hidden in the import dialog";
+      const cases = [
+        {
+          recorded: [covered, prCaused],
+          reviewExtra: {
+            coveredNewIssues: [{ title: covered, issueNumber: 177 }],
+            revisedNewIssues: [{ title: prCaused }],
+          },
+          expectedTitles: [] as string[],
+          expectedHasStore: false,
+        },
+        {
+          recorded: [covered, prCaused],
+          reviewExtra: {
+            coveredNewIssues: [{ title: covered, issueNumber: 177 }],
+            revisedNewIssues: [{ title: prCaused }],
+            newIssues: [{ title: reviewDefect, body: "Open the import dialog." }],
+          },
+          expectedTitles: [reviewDefect],
+          expectedHasStore: true,
+        },
+      ];
+
+      for (const { recorded, reviewExtra, expectedTitles, expectedHasStore } of cases) {
+        let filedAfterReview1: string[] = [];
+        let storeAfterReview1 = false;
+        let pendingStore: Map<string, unknown> | undefined;
+        await withFakeWorkflowHarness(
+          ghWith([ticket(176, { labels: ["ready-for-agent"] }), ticket(177)]),
+          {
+            onPrWait: (readGh, writeGh) => {
+              followPr700Head(readGh, writeGh);
+              return { state: "open", checks: "passing", mergeability: "mergeable" };
+            },
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (name.startsWith("implement")) {
+                return implementedWith({
+                  newIssues: recorded.map((title) => ({ title, body: `Steps for ${title}.` })),
+                })(agentOpts, readGh, writeGh);
+              }
+              if (name === "review-1") return changesReview(reviewExtra);
+              if (name.startsWith("fix-review-")) {
+                filedAfterReview1 = filedIssues(readGh())
+                  .filter((i) => i.number !== 177)
+                  .map((i) => i.title);
+                storeAfterReview1 = pendingStore?.has("pr-follow-ups/openbudget/700") ?? false;
+                return {
+                  outcome: "done",
+                  value: { outcome: "fixed", ...agentCommit(agentOpts, "fix.txt"), summary: "Fixed.", runNotes: "" },
+                  thread: { threadId: `t-${name}` },
+                };
+              }
+              return passingReview();
+            },
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+            pendingStore = storeMap;
+            await implementPr700({ readGh, writeGh, runWorkflow });
+            assert.equal(
+              (await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome,
+              "completed",
+            );
+            assert.deepEqual(filedAfterReview1, expectedTitles);
+            assert.equal(storeAfterReview1, expectedHasStore);
+            assert.deepEqual(
+              filedIssues(readGh())
+                .filter((i) => i.number !== 177)
+                .map((i) => i.title),
+              expectedTitles,
+            );
+          },
+        );
+      }
+    });
+
+    it("leaves a defect unfiled without blocking review when creation fails, and files it once on retry", async () => {
+      const implDefect = "Recurring row actions overflow at 390px";
+      let filedAfterReview1: string[] = [];
+      let pendingAfterReview1: Array<{ title: string; filedAs?: number }> = [];
+      let pendingStore: Map<string, unknown> | undefined;
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: (readGh, writeGh) => {
+            followPr700Head(readGh, writeGh);
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          },
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (name.startsWith("implement")) {
+              return implementedWith({ newIssues: [{ title: implDefect, body: "Open Recurring at 390px." }] })(
+                agentOpts,
+                readGh,
+                writeGh,
+              );
+            }
+            if (name === "review-1") {
+              const state = readGh();
+              state.nextIssueCreateFailures = ["rejected"];
+              writeGh(state);
+              return changesReview();
+            }
+            if (name.startsWith("fix-review-")) {
+              filedAfterReview1 = filedIssues(readGh()).map((i) => i.title);
+              const entry = pendingStore?.get("pr-follow-ups/openbudget/700") as
+                | { newIssues?: Array<{ title: string; filedAs?: number }> }
+                | undefined;
+              pendingAfterReview1 = (entry?.newIssues ?? []).map(({ title, filedAs }) => ({ title, filedAs }));
+              return {
+                outcome: "done",
+                value: { outcome: "fixed", ...agentCommit(agentOpts, "fix.txt"), summary: "Fixed.", runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            }
+            return passingReview();
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, storeMap, runWorkflow }) => {
+          pendingStore = storeMap;
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal(
+            (await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome,
+            "completed",
+          );
+          assert.deepEqual(filedAfterReview1, []);
+          assert.deepEqual(pendingAfterReview1, [{ title: implDefect, filedAs: undefined }]);
+          assert.deepEqual(filedIssues(readGh()).map((i) => i.title), [implDefect]);
+        },
+      );
+    });
+
+    it("replays pr-lifecycle v23 without running post-review issue filing", async () => {
+      const implDefect = "Recurring row actions overflow at 390px";
+      let filedAfterReview1: string[] = [];
+      const journal = new Map<string, unknown>();
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: (readGh, writeGh) => {
+            followPr700Head(readGh, writeGh);
+            return { state: "open", checks: "passing", mergeability: "mergeable" };
+          },
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (name.startsWith("implement")) {
+              return implementedWith({ newIssues: [{ title: implDefect, body: "Open Recurring at 390px." }] })(
+                agentOpts,
+                readGh,
+                writeGh,
+              );
+            }
+            if (name === "review-1") return changesReview();
+            if (name.startsWith("fix-review-")) {
+              filedAfterReview1 = filedIssues(readGh()).map((i) => i.title);
+              return {
+                outcome: "done",
+                value: { outcome: "fixed", ...agentCommit(agentOpts, "fix.txt"), summary: "Fixed.", runNotes: "" },
+                thread: { threadId: `t-${name}` },
+              };
+            }
+            return passingReview();
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal(
+            (await runWorkflow(registerPrLifecycleWorkflow({}, 23), { repo, prNumber: 700 }, "run-1", { journal }))
+              .outcome,
+            "completed",
+          );
+          assert.deepEqual(filedAfterReview1, []);
+          assert.deepEqual([...journal.keys()].filter((key) => /file-new-issues-review/.test(key)), []);
+          assert.deepEqual(filedIssues(readGh()).map((i) => i.title), [implDefect]);
         },
       );
     });
@@ -24942,7 +25309,7 @@ if (!/^[a-z]+(\\([a-z]+\\))?: [a-z]/.test(title)) {
         },
         async ({ readGh, writeGh, runWorkflow, startedRuns }) => {
           const registry: WorkflowRegistry = {
-            prLifecycle: { name: "pr-lifecycle", version: 23 },
+            prLifecycle: { name: "pr-lifecycle", version: 24 },
           };
           const implement = registerImplementWorkflow(registry);
           const prLifecycle = registerPrLifecycleWorkflow(registry);
@@ -27264,7 +27631,7 @@ describe("pr-lifecycle head ownership and dispatcher self-push protection", () =
   ) =>
     withOnlyRepoEnabled("openbudget", () =>
       runWorkflow(
-        registerDispatcherWorkflow({ prLifecycle: { name: "pr-lifecycle", version: 23 } }),
+        registerDispatcherWorkflow({ prLifecycle: { name: "pr-lifecycle", version: 24 } }),
         { scheduledAt: "2026-12-30T00:05:00Z" },
       ),
     );

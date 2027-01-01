@@ -1,13 +1,13 @@
 /**
- * What an agent working on one PR found for work outside it. Both kinds wait in the workflow store
- * until the PR merges, except that a CI fix that asks for a rerun or for the owner has its new issues
- * filed at once (`fileNewIssuesAtOnce`):
+ * What an agent working on one PR found for work outside it. Follow-ups wait in the workflow store
+ * until the PR merges. New issues are filed once a trusted review verifies them, at once when a CI
+ * fix asks for a rerun or for the owner (`fileNewIssuesAtOnce`), or on merge if no review runs:
  * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
  *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
  * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue. A review
  *   drops one that another open issue has come to cover since it was reported, or that the PR or
- *   `origin/<base>` has since fixed, and rewrites the body of one fixed in part. For one already filed,
- *   the fix becomes a follow-up on its issue instead.
+ *   `origin/<base>` has since fixed (or that the PR itself caused), and rewrites the body of one
+ *   fixed in part. For one already filed, the fix becomes a follow-up on its issue instead.
  */
 import { isTrustedOperator, type RepoPolicy, WORKFLOW_LABELS } from "./config.ts";
 import {
@@ -461,26 +461,29 @@ function fileNewIssues(
 }
 
 /**
- * Files the recorded new issues that `reported` names, without waiting for the merge: a flake that keeps
- * CI red blocks the merge that would file it. One that cannot be filed waits for the merge like the rest.
- * Call it after `saveFollowUps` with `atOnce`, inside a `step`.
+ * Files unfiled new issues recorded for a PR without waiting for the merge: after a review verifies
+ * them, or at once when a CI fix asks for a rerun or for the owner. Pass `reported` to file only the
+ * entries it names; omit it to file every unfiled entry remaining in the store. One that cannot be
+ * filed stays unfiled to be retried on a later review or at merge. Call it after `saveFollowUps`,
+ * inside a `step`.
  */
 export function fileNewIssuesAtOnce(
   policy: RepoPolicy,
   prNumber: number,
-  reported: ReadonlyArray<NewIssue>,
+  reported?: ReadonlyArray<NewIssue>,
 ): T3WorkflowTypes.Effect<void> {
   return Effect.gen(function* () {
     const entry = pendingEntry(policy, prNumber);
     const saved = yield* entry.get;
     if (Option.isNone(saved)) return;
-    const titles = reported.map((i) => ({ title: cleanTitle(i.title) }));
-    const newIssues = yield* fileNewIssues(
-      policy,
-      prNumber,
-      recordedIn(saved),
-      (i) => findTicketWithSameTitle(i.title, titles) !== undefined,
-    );
+    const titles = reported?.map((i) => ({ title: cleanTitle(i.title) }));
+    const due = titles
+      ? (i: PendingNewIssue) => findTicketWithSameTitle(i.title, titles) !== undefined
+      : () => true;
+    const current = recordedIn(saved);
+    if (!current.some((i) => isUnfiled(i) && due(i))) return;
+    const newIssues = yield* fileNewIssues(policy, prNumber, current, due);
+    if (newIssues.every((item, i) => item === current[i])) return;
     yield* entry.set({ ...saved.value, newIssues });
   });
 }

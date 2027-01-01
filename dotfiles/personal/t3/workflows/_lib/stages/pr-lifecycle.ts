@@ -646,13 +646,14 @@ function writeRecordedNewIssuesForReview(
  * clears the per-PR pending head-move claim via a journaled `step.try` immediately when
  * `update-branch-*` fails, so the escalated ask does not hold a wildcard claim against a human
  * push (all versions record the claim inside existing push/update-branch steps and release it on
- * `onEnd`). Earlier versions stay registered
+ * `onEnd`). Version 24 files remaining unfiled `newIssues` via a journaled `step.try` immediately
+ * after a trusted or Renovate review completes. Earlier versions stay registered
  * until their runs finish: T3 replays a run from the top, so a check read its journal never
  * recorded would run live, and could start a fix agent ahead of the owner's recorded answer.
  */
 export function registerPrLifecycleWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 = 23,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 = 24,
 ) {
   const settleGates = version >= 2;
   const guardMerges = version >= 3;
@@ -676,6 +677,7 @@ export function registerPrLifecycleWorkflow(
   const prioritizeMergeTurn = version >= 21;
   const carryChangesAcrossBaseMerges = version >= 22;
   const clearFailedUpdateBranchClaim = version >= 23;
+  const fileReviewedIssues = version >= 24;
   const maxBaseUpdates = version >= 9 ? MAX_BASE_UPDATES : MAX_BASE_UPDATES_BEFORE_V9;
   const conflictAttempts = version >= 9 ? MAX_CONFLICT_FIXES : DEFAULT_BUDGETS.conflictAttempts;
   const {
@@ -2756,6 +2758,19 @@ export function registerPrLifecycleWorkflow(
             yield* keepFollowUps(`review-${round}`, "review", reviewAttempt.value, {
               mayWithdrawFix: fileCiIssuesAtOnce && recordedNewIssues.length > 0,
             });
+            if (
+              fileReviewedIssues &&
+              (trustedAuthor || renovateAuthor) &&
+              (recordedNewIssues.length > 0 || Boolean(reviewAttempt.value.newIssues?.length))
+            ) {
+              // A failure never blocks the review round: what is not filed here is retried on a
+              // later review or at merge.
+              yield* step.try(
+                `file-new-issues-review-${round}`,
+                { returns: Schema.Void },
+                fileNewIssuesAtOnce(policy, pr.number),
+              );
+            }
             yield* step(
               `save-review-ledger-${round}`,
               { returns: Schema.Void },
