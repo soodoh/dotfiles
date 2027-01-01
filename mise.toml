@@ -89,7 +89,7 @@ rust = { version = "1.101.0", components = ["clippy", "rustfmt", "rust-src", "ru
 "pipx:yamllint" = "1.38.0"
 "aqua:anthropics/claude-code" = "2.1.358"
 # agy cannot expand ${VAR} in MCP headers; the stdio server reads CONTEXT7_API_KEY.
-"npm:@upstash/context7-mcp" = "4.9.20"
+"npm:@upstash/context7-mcp" = "4.9.21"
 "npm:awk-language-server" = "0.10.6"
 "npm:bash-language-server" = { version = "5.8.1", trust_policy_excludes = ["fastq@1.20.2"] }
 "npm:@biomejs/biome" = "2.6.12"
