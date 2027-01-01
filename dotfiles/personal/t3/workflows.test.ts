@@ -6820,13 +6820,33 @@ describe("test-slot.sh", () => {
       async function waitNotice(runEnv: NodeJS.ProcessEnv): Promise<{ stderr: string; status: number | null }> {
         const holder = spawn(
           "sh",
-          ["-c", 'mkdir -p "$1" && exec 9>"$1/1.lock" && flock 9 && echo locked && cat >/dev/null', "sh", slotDir],
+          ["-c", 'mkdir -p "$1" && exec 9>"$1/1.lock" && flock 9 && echo locked && exec cat >/dev/null', "sh", slotDir],
           { stdio: ["pipe", "pipe", "inherit"] },
         );
+        const holderClosed = new Promise<void>((resolve) => {
+          holder.once("close", () => resolve());
+        });
+        let waiter: ReturnType<typeof spawn> | undefined;
+        let waiterClosed: Promise<void> | undefined;
+        let released = false;
+        const release = () => {
+          if (!released) {
+            released = true;
+            holder.stdin?.end();
+          }
+        };
         try {
           await new Promise<void>((resolve, reject) => {
+            let stdout = "";
+            const cleanup = () => {
+              clearTimeout(timer);
+              holder.stdout?.off("data", onData);
+              holder.off("error", onError);
+              holder.off("exit", onExit);
+            };
             const onData = (chunk: Buffer) => {
-              if (chunk.toString().includes("locked")) {
+              stdout += chunk.toString();
+              if (stdout.includes("locked")) {
                 cleanup();
                 resolve();
               }
@@ -6835,62 +6855,61 @@ describe("test-slot.sh", () => {
               cleanup();
               reject(err);
             };
-            const onExit = (code: number | null) => {
+            const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
               cleanup();
-              reject(new Error(`lock holder exited early (${code})`));
+              reject(new Error(`lock holder exited early (${code ?? signal})`));
             };
             const timer = setTimeout(() => {
               cleanup();
               reject(new Error("timed out waiting for lock holder"));
             }, 5_000);
-            const cleanup = () => {
-              clearTimeout(timer);
-              holder.stdout?.off("data", onData);
-              holder.off("error", onError);
-              holder.off("exit", onExit);
-            };
             holder.stdout!.on("data", onData);
             holder.once("error", onError);
             holder.once("exit", onExit);
           });
 
-          const waiter = spawn(script, ["true"], { env: runEnv, stdio: ["ignore", "ignore", "pipe"] });
+          waiter = spawn(script, ["true"], { env: runEnv, stdio: ["ignore", "ignore", "pipe"] });
+          waiterClosed = new Promise<void>((resolve) => {
+            waiter!.once("close", () => resolve());
+          });
           let stderr = "";
-          let released = false;
-          const release = () => {
-            if (!released) {
-              released = true;
-              holder.stdin?.end();
-            }
-          };
           const status = await new Promise<number | null>((resolve, reject) => {
-            const timer = setTimeout(() => {
-              release();
-              waiter.kill("SIGTERM");
-              reject(new Error(`timed out waiting for test-slot.sh notice; stderr=${JSON.stringify(stderr)}`));
-            }, 10_000);
-            waiter.stderr!.on("data", (chunk: Buffer) => {
+            const cleanup = () => {
+              clearTimeout(timer);
+              waiter!.stderr?.off("data", onData);
+              waiter!.off("error", onError);
+              waiter!.off("close", onClose);
+            };
+            const onData = (chunk: Buffer) => {
               stderr += chunk.toString();
               if (stderr.includes("\n")) release();
-            });
-            waiter.once("error", (err) => {
-              clearTimeout(timer);
+            };
+            const onError = (err: Error) => {
+              cleanup();
               release();
               reject(err);
-            });
-            waiter.once("close", (code) => {
-              clearTimeout(timer);
+            };
+            const onClose = (code: number | null) => {
+              cleanup();
               release();
               resolve(code);
-            });
+            };
+            const timer = setTimeout(() => {
+              cleanup();
+              release();
+              waiter!.kill("SIGTERM");
+              reject(new Error(`timed out waiting for test-slot.sh notice; stderr=${JSON.stringify(stderr)}`));
+            }, 10_000);
+            waiter!.stderr!.on("data", onData);
+            waiter!.once("error", onError);
+            waiter!.once("close", onClose);
           });
           return { stderr, status };
         } finally {
-          holder.stdin?.end();
-          if (holder.exitCode === null && holder.signalCode === null) {
-            holder.kill("SIGTERM");
-            await new Promise<void>((resolve) => holder.once("close", () => resolve()));
-          }
+          release();
+          waiter?.kill("SIGTERM");
+          holder.kill("SIGTERM");
+          await Promise.all([waiterClosed, holderClosed]);
         }
       }
 
