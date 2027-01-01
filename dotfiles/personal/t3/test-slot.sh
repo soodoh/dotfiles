@@ -6,8 +6,8 @@
 set -euo pipefail
 
 slots="${T3_TEST_SLOTS:-3}"
-# After this long, run anyway: a slow start beats an agent's command timing out in the queue.
-max_wait="${T3_TEST_SLOT_MAX_WAIT:-300}"
+# Wait up to 30 minutes (1800s) by default before running anyway: a slow start beats timing out in the queue.
+max_wait="${T3_TEST_SLOT_MAX_WAIT:-1800}"
 dir="${T3_TEST_SLOT_DIR:-${TMPDIR:-/tmp}/t3-test-slots-$(id -u)}"
 
 # A command already inside a slot must not wait for a second one. The outer call reports the result.
