@@ -372,7 +372,6 @@ function collectLinkedIssues(
         issue = uncut
           ? yield* tryViewIssueWithComments(policy.repo, num)
           : yield* viewIssueWithComments(policy.repo, num);
-        if (!issue) lookupFailed = true;
       }
       if (issue?.url.includes("/pull/")) continue;
       linkedNumbers.push(num);
@@ -441,9 +440,10 @@ function collectLinkedIssues(
       chunks.push(`Referenced but not loaded (untrusted author, so not spec): ${listNumbers(untrusted)}`);
     }
     // Read within the calling step: a new one would break the replay of in-flight runs.
+    // Limit to `MAX_ISSUES_PER_KIND` so `uncut` adds no extra `gh api` comment lookups for 4th+ closing issues.
     const linkedComments = yield* loadLinkedComments(
       policy,
-      closed,
+      closed.slice(0, MAX_ISSUES_PER_KIND),
       // Whole, a referenced issue can hold a comment the brief's cut copy drops. It is only background
       // there, so the uncut text lists such a comment as linked too.
       (uncut ? chunks : [...chunks, ...referencedChunks]).join("\n\n"),

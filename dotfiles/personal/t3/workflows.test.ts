@@ -18958,6 +18958,63 @@ describe("t3 workflows PR review convergence and budgets", () => {
         assert.equal(schema?.fields.specFile?.kind, "optional");
       });
 
+      type PrepareCapture = {
+        brief: string;
+        spec: string;
+        issueViewNums: number[];
+        commentApiCalls: ReadonlyArray<ReadonlyArray<string>>;
+      };
+      const withCustomSpecPr = async (
+        state: FakeGhState,
+        prBody: string,
+        onReview: (capture: PrepareCapture) => Record<string, unknown>,
+        drive: (run: () => Promise<{ outcome: string }>, journal: Map<string, unknown>, ctx: Context) => Promise<void>,
+      ) => {
+        const journal = new Map<string, unknown>();
+        let callsBeforePrepare = 0;
+        let readCalls: (() => FakeGhState["calls"]) | undefined;
+        await withFakeWorkflowHarness(
+          state,
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onStep: (name) => {
+              if (name === "prepare-review-worktree-1" && readCalls) {
+                callsBeforePrepare = readCalls().length;
+              }
+            },
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (!name.startsWith("review")) return implementedWith({})(agentOpts, readGh, writeGh);
+              const brief = String(agentOpts.brief);
+              const file = specPath(brief);
+              const prepareCalls = readGh().calls.slice(callsBeforePrepare);
+              return onReview({
+                brief,
+                spec: file ? fs.readFileSync(file, "utf8") : "",
+                issueViewNums: prepareCalls
+                  .filter((c) => c.args[0] === "issue" && c.args[1] === "view")
+                  .map((c) => Number(c.args[2])),
+                commentApiCalls: prepareCalls
+                  .filter((c) => c.args[0] === "api" && String(c.args[1] ?? "").includes("/issues/comments/"))
+                  .map((c) => c.args),
+              });
+            },
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async (ctx) => {
+            readCalls = () => ctx.readGh().calls;
+            await implementPr700(ctx);
+            const updated = ctx.readGh();
+            updated.prs!["700"]!.body = prBody;
+            ctx.writeGh(updated);
+            await drive(
+              () => ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal, pauseOnThrow: true }),
+              journal,
+              ctx,
+            );
+          },
+        );
+      };
+
       it("writes all already-fetched trusted referenced issues up to the lookup cap without extra gh calls or untrusted text", async () => {
         const refNumbers = [301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311];
         const untrustedNum = 302;
@@ -18975,66 +19032,40 @@ describe("t3 workflows PR review convergence and budgets", () => {
           ]),
         };
 
-        let brief = "";
-        let spec = "";
-        let issueViewNumsDuringPrepare: number[] = [];
-        let callsBeforePrepare = 0;
-        let readCalls: (() => FakeGhState["calls"]) | undefined;
-        await withFakeWorkflowHarness(
+        let capture!: PrepareCapture;
+        await withCustomSpecPr(
           state,
-          {
-            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
-            onStep: (name) => {
-              if (name === "prepare-review-worktree-1" && readCalls) {
-                callsBeforePrepare = readCalls().length;
-              }
-            },
-            onAgentTry: (name, agentOpts, readGh, writeGh) => {
-              if (!name.startsWith("review")) return implementedWith({})(agentOpts, readGh, writeGh);
-              brief = String(agentOpts.brief);
-              spec = fs.readFileSync(specPath(brief)!, "utf8");
-              issueViewNumsDuringPrepare = readGh()
-                .calls.slice(callsBeforePrepare)
-                .filter((c) => c.args[0] === "issue" && c.args[1] === "view")
-                .map((c) => Number(c.args[2]));
-              return passingReview();
-            },
-            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          `Part of ${refNumbers.map((n) => `#${n}`).join(", ")}.`,
+          (next) => {
+            capture = next;
+            return passingReview();
           },
-          async (ctx) => {
-            readCalls = () => ctx.readGh().calls;
-            await implementPr700(ctx);
-            const updated = ctx.readGh();
-            updated.prs!["700"]!.body = `Part of ${refNumbers.map((n) => `#${n}`).join(", ")}.`;
-            ctx.writeGh(updated);
-            assert.equal(
-              (await ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome,
-              "completed",
-            );
+          async (run) => {
+            assert.equal((await run()).outcome, "completed");
           },
         );
 
         // Zero extra gh calls: only the first 10 references are looked up during spec generation.
-        assert.deepEqual(issueViewNumsDuringPrepare, refNumbers.slice(0, 10));
+        assert.deepEqual(capture.issueViewNums, refNumbers.slice(0, 10));
         // Brief inlines the first 6 trusted referenced issues (all 3 unused closed slots carry over).
         for (const num of trustedInLookupCap.slice(0, 6)) {
-          assert.ok(brief.includes(`Ref body #${num}.`), `brief should inline #${num}`);
+          assert.ok(capture.brief.includes(`Ref body #${num}.`), `brief should inline #${num}`);
         }
         for (const num of [...trustedInLookupCap.slice(6), beyondLookupCap]) {
-          assert.ok(!brief.includes(`Ref body #${num}.`), `brief should omit #${num}`);
+          assert.ok(!capture.brief.includes(`Ref body #${num}.`), `brief should omit #${num}`);
         }
-        assert.match(brief, /Linked but not loaded \(over the limit;[^\n]*: #308, #309, #310, #311$/m);
-        assert.match(brief, /count limit/);
-        assert.match(brief, /first 10 references/);
+        assert.match(capture.brief, /Linked but not loaded \(over the limit;[^\n]*: #308, #309, #310, #311$/m);
+        assert.match(capture.brief, /count limit/);
+        assert.match(capture.brief, /first 10 references/);
         // Spec file includes all 9 trusted references fetched within MAX_REFERENCE_LOOKUPS, excludes untrusted and #311.
         for (const num of trustedInLookupCap) {
-          assert.ok(spec.includes(`Ref body #${num}.`), `spec file should include #${num}`);
+          assert.ok(capture.spec.includes(`Ref body #${num}.`), `spec file should include #${num}`);
         }
-        assert.ok(!spec.includes(`Ref body #${untrustedNum}.`), "spec file must exclude untrusted issue");
-        assert.ok(!spec.includes(`Ref body #${beyondLookupCap}.`), "spec file must not include #311");
-        assert.match(spec, /untrusted author, so not spec\): #302/);
-        assert.match(spec, /Linked but not loaded \(over the limit;[^\n]*: #311$/m);
-        assert.doesNotMatch(brief, writeItYourself);
+        assert.ok(!capture.spec.includes(`Ref body #${untrustedNum}.`), "spec file must exclude untrusted issue");
+        assert.ok(!capture.spec.includes(`Ref body #${beyondLookupCap}.`), "spec file must not include #311");
+        assert.match(capture.spec, /untrusted author, so not spec\): #302/);
+        assert.match(capture.spec, /Linked but not loaded \(over the limit;[^\n]*: #311$/m);
+        assert.doesNotMatch(capture.brief, writeItYourself);
       });
 
       it("includes closing issues past the brief cap in the spec file, and drops it without retrying if one fails", async () => {
@@ -19042,68 +19073,45 @@ describe("t3 workflows PR review convergence and budgets", () => {
         const state: FakeGhState = {
           ...ghWith([
             ticket(176, { labels: ["ready-for-agent"], body: formatPlannedFiles(["feature.txt"]) }),
-            ...closingNumbers.slice(1).map((num) => ticket(num, { body: `Closing body #${num}.` })),
+            ...closingNumbers.slice(1).map((num) =>
+              ticket(num, {
+                body: num === 323 ? `Closing body #${num}. ${issueLink(999, 999)}` : `Closing body #${num}.`,
+              }),
+            ),
           ]),
         };
-        const journal = new Map<string, unknown>();
-        let brief = "";
-        let spec = "";
-        let issueViewNumsDuringPrepare: number[] = [];
-        let callsBeforePrepare = 0;
-        let readCalls: (() => FakeGhState["calls"]) | undefined;
-        await withFakeWorkflowHarness(
-          state,
-          {
-            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
-            onStep: (name) => {
-              if (name === "prepare-review-worktree-1" && readCalls) {
-                callsBeforePrepare = readCalls().length;
-              }
-            },
-            onAgentTry: (name, agentOpts, readGh, writeGh) => {
-              if (!name.startsWith("review")) return implementedWith({})(agentOpts, readGh, writeGh);
-              brief = String(agentOpts.brief);
-              const file = specPath(brief);
-              spec = file ? fs.readFileSync(file, "utf8") : "";
-              issueViewNumsDuringPrepare = readGh()
-                .calls.slice(callsBeforePrepare)
-                .filter((c) => c.args[0] === "issue" && c.args[1] === "view")
-                .map((c) => Number(c.args[2]));
-              throw new Error("server restarted");
-            },
-            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
-          },
-          async (ctx) => {
-            readCalls = () => ctx.readGh().calls;
-            await implementPr700(ctx);
-            const updated = ctx.readGh();
-            updated.prs!["700"]!.body = closingNumbers.map((n) => `Closes #${n}`).join(", ") + ".";
-            ctx.writeGh(updated);
 
-            const run = () =>
-              ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal, pauseOnThrow: true });
+        let capture!: PrepareCapture;
+        await withCustomSpecPr(
+          state,
+          `${closingNumbers.map((n) => `Closes #${n}`).join(", ")}.`,
+          (next) => {
+            capture = next;
+            throw new Error("server restarted");
+          },
+          async (run, journal, ctx) => {
             await assert.rejects(run(), /server restarted/);
-            const firstSpecPath = specPath(brief)!;
+            const firstSpecPath = specPath(capture.brief)!;
             assert.ok(firstSpecPath, "expected spec file on first prepare");
             for (const num of closingNumbers.slice(1)) {
-              assert.ok(spec.includes(`Closing body #${num}.`), `spec file should include #${num}`);
+              assert.ok(capture.spec.includes(`Closing body #${num}.`), `spec file should include #${num}`);
             }
-            assert.doesNotMatch(spec, /over the limit/);
-            assert.match(brief, /Linked but not loaded \(over the limit;[^\n]*: #323$/m);
+            assert.doesNotMatch(capture.spec, /over the limit/);
+            assert.match(capture.brief, /Linked but not loaded \(over the limit;[^\n]*: #323$/m);
             // `writeParentSpecsForReview` precedes `writeReviewSpecForReview` and reads the first 3;
-            // the spec writer reads each closing issue once without retrying #323.
-            assert.deepEqual(issueViewNumsDuringPrepare.slice(-closingNumbers.length), closingNumbers);
-            assert.equal(issueViewNumsDuringPrepare.filter((n) => n === 323).length, 1);
+            // the spec writer reads each closing issue once without retrying #323 or fetching linked comments from it.
+            assert.deepEqual(capture.issueViewNums.slice(-closingNumbers.length), closingNumbers);
+            assert.equal(capture.issueViewNums.filter((n) => n === 323).length, 1);
+            assert.deepEqual(capture.commentApiCalls, []);
 
             // A failed 4th closing issue read drops the spec file without retrying #323.
             journal.delete("step:prepare-review-worktree-1");
-            brief = "";
             ctx.writeGh({ ...ctx.readGh(), failIssueViewFor: [323] });
             await assert.rejects(run(), /server restarted/);
-            assert.match(brief, writeItYourself);
-            assert.equal(specPath(brief), undefined);
+            assert.match(capture.brief, writeItYourself);
+            assert.equal(specPath(capture.brief), undefined);
             assert.ok(!fs.existsSync(firstSpecPath));
-            assert.equal(issueViewNumsDuringPrepare.filter((n) => n === 323).length, 1);
+            assert.equal(capture.issueViewNums.filter((n) => n === 323).length, 1);
           },
         );
       });
