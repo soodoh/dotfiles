@@ -1,7 +1,7 @@
 /**
  * What an agent working on one PR found for work outside it. Follow-ups wait in the workflow store
- * until the PR merges. New issues are filed once a trusted review verifies them, at once when a CI
- * fix asks for a rerun or for the owner (`fileNewIssuesAtOnce`), or on merge if no review runs:
+ * until the PR merges. New issues are filed once a trusted or Renovate review verifies them, at once
+ * when a CI fix asks for a rerun or for the owner (`fileNewIssuesAtOnce`), or on merge if no review runs:
  * - Follow-ups: facts another open ticket needs. They become one handoff comment on each ticket,
  *   where the next brief for that ticket picks them up (see `formatIssueCommentSections`).
  * - New issues: existing defects no ticket covers. Each becomes one `needs-triage` issue. A review
@@ -481,7 +481,6 @@ export function fileNewIssuesAtOnce(
       ? (i: PendingNewIssue) => findTicketWithSameTitle(i.title, titles) !== undefined
       : () => true;
     const current = recordedIn(saved);
-    if (!current.some((i) => isUnfiled(i) && due(i))) return;
     const newIssues = yield* fileNewIssues(policy, prNumber, current, due);
     if (newIssues.every((item, i) => item === current[i])) return;
     yield* entry.set({ ...saved.value, newIssues });

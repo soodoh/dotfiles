@@ -18483,7 +18483,7 @@ describe("t3 workflows PR review convergence and budgets", () => {
 
     const filedIssues = (state: FakeGhState) => Object.values(state.issues).filter((i) => i.number !== 176);
 
-    it("files each defect implement and review report as one needs-triage issue at merge, and not again on replay", async () => {
+    it("files each defect implement and review report once as a needs-triage issue, not during review 1 and not again on replay", async () => {
       let filedBeforeMerge = -1;
       let reviewBrief = "";
       const journal = new Map<string, unknown>();
