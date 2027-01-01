@@ -70,6 +70,9 @@ function buildFollowUpsGuidance(
     recordedNewIssues.length > 0
       ? `\n- Already recorded for this PR. Each becomes its own issue, so do not return them again${filesIssuesAtOnce ? " (except the flake you return `rerun_ci` or `needs_info` for)" : ""}, however you would word them, and do not fix them in this PR unless the owner asks:\n${recordedNewIssues.map((title) => `  - ${title}`).join("\n")}`
       : "";
+  const whenFiled = filesIssuesAtOnce
+    ? "Once review verifies it, at once when you return `rerun_ci` or `needs_info`, or when this PR merges if no review runs"
+    : "Once review verifies it (or when this PR merges if no review runs)";
   return `### Follow-ups for Other Tickets
 When your work turns up a fact that a specific other open ticket in \`${policy.repo}\` needs (a requirement its criteria miss, a contract its code must honor, a limit this PR leaves in place), return it in \`followUps\` as \`{ issueNumber, note }\`. When this PR merges, the workflow posts the note on that ticket for the agent that implements it. Do not post it yourself.
 - Check the ticket with \`gh issue view <number> -R ${policy.repo}\`: it must be open, and not an issue this PR closes.
@@ -77,7 +80,7 @@ When your work turns up a fact that a specific other open ticket in \`${policy.r
 - Friction still goes in \`runNotes\`. Leave \`followUps\` out when you have none.
 
 ### Existing Defects No Ticket Covers
-When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. When this PR merges${filesIssuesAtOnce ? ", or at once when you return `rerun_ci` or `needs_info`" : ""}, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
+When you find a reproducible defect in existing behavior that this PR does not fix and no open ticket covers, return it in \`newIssues\` as \`{ title, body }\`. ${whenFiled}, the workflow files it as a \`${WORKFLOW_LABELS.needsTriage}\` issue. Do not file it yourself.
 - Search open issues first: \`gh issue list -R ${policy.repo} --search "<words from the defect>"\`. When one covers the defect, use \`followUps\` instead if you have something to add to it.
 - Report defects only: no feature ideas, refactors, or tooling friction, and nothing this PR causes or its ticket asks for.
 - A test that fails and then passes without a code change is a defect, not tooling friction, even when you cannot reproduce it. When this PR did not cause it and no open ticket covers it, return it in \`newIssues\`; noting it in \`runNotes\` is not enough. In place of steps to reproduce, its \`body\` gives the test name, the failure message, where it failed (the command or CI run, and the commit), how many reruns passed, and the likely cause if known. A failure that a network or runner outage explains stays in \`runNotes\`.
@@ -100,9 +103,10 @@ An issue can be opened after a defect was recorded. Search open issues for each 
  */
 function buildRevisedNewIssuesGuidance(file: string, baseRefName: string): string {
   const baseRef = `origin/${baseRefName}`;
-  return `### Recorded Defects Already Fixed on the PR or Base
-A defect is filed as recorded, even after a later commit of this PR or on \`${baseRef}\` fixed all or part of it. \`${file}\` holds the body of each title listed under "Already recorded for this PR". Check each one against both the PR head and \`${baseRef}\` (this worktree is at the PR head and may not include newer \`${baseRef}\` commits; inspect \`${baseRef}\` with \`git show ${baseRef}:<path>\` or \`git log HEAD..${baseRef} -- <path>\`): its symptom, cause and steps.
+  return `### Recorded Defects Already Fixed on the PR or Base (or Caused by This PR)
+Each unfiled defect is filed once this review finishes unless you drop or revise it, even if a commit on this PR or on \`${baseRef}\` fixed all or part of it, or the PR itself introduced it. \`${file}\` holds the body of each title listed under "Already recorded for this PR". Check each one against both the PR head and \`${baseRef}\` (this worktree is at the PR head and may not include newer \`${baseRef}\` commits; inspect \`${baseRef}\` with \`git show ${baseRef}:<path>\` or \`git log HEAD..${baseRef} -- <path>\`): its symptom, cause and steps.
 - Return each one that no longer matches in \`revisedNewIssues\` as \`{ title, body? }\`, with the title as listed. Leave \`body\` out when this PR or \`${baseRef}\` has already fixed all of it (nothing of it remains after fixes on either branch): the workflow then does not file it. For one marked as already filed, it comments on that issue when this PR merges instead.
+- When a recorded defect does not reproduce on \`${baseRef}\` (i.e. this PR caused it), report it as a \`blocking\` finding to be fixed in this PR; if it is unfiled, also return it in \`revisedNewIssues\` without \`body\` so the workflow does not file it as a separate issue.
 - When only part of it remains, give the whole new \`body\` (under ${MAX_NEW_ISSUE_BODY_CHARS} characters), which replaces the recorded one. The title stays, so say in the body what of it no longer happens.
 - Leave out each one that still matches on both, and leave \`revisedNewIssues\` out when all do.`;
 }
