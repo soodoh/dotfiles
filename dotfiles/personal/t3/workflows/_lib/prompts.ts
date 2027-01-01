@@ -482,7 +482,7 @@ ${outdatedDocsRule("your `summary`")}
 - If blocked on an irreversible ambiguity or operator preference, return \`outcome: "needs_info"\` with a single concrete \`question\`.
 - If blocked by another open issue, return \`outcome: "self_blocked"\` with \`blockerIssueNumbers\`.
 - When \`tdd\` asks you to confirm test seams with the user, take them from the ticket's acceptance criteria and the repo's testing docs, list them in \`summary\` with one line each, and proceed.
-- When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale.
+- When the implement workflow runs \`code-review\`, use \`origin/${policy.defaultBranch}\` as the fixed point. Local \`${policy.defaultBranch}\` may be stale. Keep both \`code-review\` sub-agents read-only: tell them to inspect the diff and code without editing files or running builds, tests, or verification checks (you run the checks).
 ${visualGuidance}
 
 ${buildFollowUpsGuidance(policy)}
