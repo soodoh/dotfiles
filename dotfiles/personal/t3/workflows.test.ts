@@ -20181,6 +20181,403 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.match(oversizedBrief, /cut to fit this brief/);
       assert.match(oversizedBrief, /Handoff 0 start\./);
     });
+
+    it("preserves a 16,000-char newIssues body untruncated in the filed issue and recorded-issues file, and advertises 16000 in briefs", async () => {
+      const title = "Multi-step reproduction exceeds 4k";
+      const start = "START-16K\n";
+      const end = "\nEND-16K";
+      const body16k = `${start}${"a".repeat(16_000 - start.length - end.length)}${end}`;
+      assert.equal(body16k.length, 16_000);
+      let recorded = "";
+      let reviewBrief = "";
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              assert.match(String(agentOpts.brief), /In `body` \(under 16000 characters\)/);
+              return implementedWith({ newIssues: [{ title, body: body16k }] })(agentOpts, readGh, writeGh);
+            }
+            reviewBrief = String(agentOpts.brief);
+            const file = recordedIssuesFile(reviewBrief);
+            assert.ok(file, "review should receive recorded issues file");
+            recorded = fs.readFileSync(file, "utf8");
+            return passingReview();
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal((await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome, "completed");
+          const filed = filedIssues(readGh()).find((i) => i.title === title);
+          assert.ok(filed, "expected defect issue to be filed");
+          assert.ok(filed.body.startsWith(`${body16k}\n\n---\n`), "filed body should remain untruncated up to 16,000 chars");
+          assert.doesNotMatch(filed.body, /\.\.\.\[truncated\]/);
+          assert.ok(recorded.includes(`## ${title}\n\n${body16k}\n`), "recorded-issues file should remain untruncated");
+          assert.doesNotMatch(recorded, /\.\.\.\[truncated\]/);
+          assert.match(reviewBrief, /In `body` \(under 16000 characters\)/);
+          assert.match(reviewBrief, /whole new `body` \(under 16000 characters\)/);
+        },
+      );
+    });
+
+    it("closes open fenced code blocks on truncation across filed issues, recorded-issues file, and handoff comments", async () => {
+      const overflowingFixture = (prefix: string, fill: string, tail = "\nDROPPED-AFTER-16K", totalBeforeCut = 16_000) => {
+        const cut = `${prefix}${fill.repeat(totalBeforeCut - prefix.length)}`;
+        assert.equal(cut.length, totalBeforeCut);
+        return { cut, full: `${cut}${tail}` };
+      };
+
+      const backtick = overflowingFixture("Repro:\n```ts\nDo(Ki", "a", "ll())\n```\nAfter");
+      const tildePrefix = "Repro:\n~~~foo`bar\n```\n";
+      const tildeCut = `${tildePrefix}${"b".repeat(16_000 - tildePrefix.length - 1)}\n`;
+      assert.equal(tildeCut.length, 16_000);
+      const tilde = { cut: tildeCut, full: `${tildeCut}after` };
+      const fourTick = overflowingFixture("````md\n```\n````text\n    ````\n", "c", "\n````");
+      const closedAtCut = overflowingFixture("```js\n", "d", "\noverflow", 16_000 - "\n```  ".length);
+      const closedCut = `${closedAtCut.cut}\n\`\`\`  `;
+      assert.equal(closedCut.length, 16_000);
+      const closedFixture = { cut: closedCut, full: `${closedCut}\noverflow` };
+      const listFence = overflowingFixture("5. Reproduce:\n   ```ts\n   Do(Ki", "g", "ll())\n   ```");
+      const listFenceEnded = overflowingFixture("5. Reproduce:\n   ```ts\n   code\nDone.\n", "h");
+      const blockquoteFence = overflowingFixture("> ```ts\n> Do(Ki", "j", "ll())\n> ```");
+      const u2028Fence = overflowingFixture("```foo\u2028bar\n", "k");
+      const nonOpening = overflowingFixture("```foo`bar\n    ```\n", "e");
+      const alreadyClosed = overflowingFixture("```\nok\n```\n", "f");
+      const note = overflowingFixture("Note:\n```ts\n", "n", "\n```\nmore", 1_500);
+      const line1Note = overflowingFixture("```ts\n", "m", "\n```\nmore", 1_500);
+      const crNote = overflowingFixture("Note:\r```ts\r", "r", "\r```\rmore", 1_500);
+
+      const titles = {
+        backtick: "Backtick fence cut mid-line",
+        tilde: "Tilde fence cut at newline",
+        fourTick: "Four-backtick fence stays open",
+        closedAtCut: "Closing fence ends at cut",
+        listFence: "List-item fence cut mid-line",
+        listFenceEnded: "List-item fence ended by unindented line",
+        blockquoteFence: "Blockquote fence cut mid-line",
+        blockquoteFenceNl: "Blockquote fence cut at newline",
+        u2028Fence: "Info string with line separator",
+        nonOpening: "Non-opening fence lines",
+        alreadyClosed: "Closed fence truncated later",
+        lazyOrderedFence: "Wrapped ordered list-item fence",
+        lazyBulletFence: "Wrapped bullet list-item fence",
+        lazyWidth4Fence: "Wrapped width-4 list-item fence",
+        lazyBqListFence: "Wrapped blockquote list-item fence",
+        lazyListSibling: "Wrapped item 1 before item 2 fence",
+        bqThenItem2: "Blockquote before item 2 fence",
+        item1ThenItem2Paren: "Item 1 before item 2 paren fence",
+        indentedThenItem2: "Indented code before item 2 fence",
+        setextThenItem2: "Setext heading before item 2 fence",
+        htmlThenItem2: "Single-line HTML comment before item 2 fence",
+        tableThenItem2: "GFM table before item 2 fence",
+        emptyBulletBlank: "Empty bullet item before blank and 5-space fence",
+        emptyOrderedBlank: "Empty ordered item before blank and 5-space fence",
+        paraIndentedThenItem2Paren: "Paragraph with indented line blocks item 2 paren",
+        htmlCommentFence: "HTML comment containing backticks",
+        htmlDetailsFence: "HTML details block containing backticks",
+        htmlPreFence: "HTML pre block containing backticks",
+        htmlCustomTagFence: "HTML custom element containing backticks",
+        listCol3TabOpen: "List col-3 tab-indented fence open",
+        bqCol1TabOpen: "Blockquote col-1 tab-indented fence open",
+        bqCol2TabClose: "Blockquote col-2 tab-indented fence close",
+        bqTabListFence: "Blockquote tab-indented list fence",
+      };
+      const bodyOf = (state: FakeGhState, title: string) => {
+        const issue = filedIssues(state).find((i) => i.title === title);
+        assert.ok(issue, `missing filed issue ${title}`);
+        return issue.body;
+      };
+
+      const runWith = async (
+        implDefects: ReadonlyArray<{ title: string; body: string }>,
+        reviewDefects: ReadonlyArray<{ title: string; body: string }>,
+        notes: ReadonlyArray<{ issueNumber: number; note: string }>,
+        check: (state: FakeGhState, recordedFile: string) => void,
+      ) => {
+        let seenRecorded = "";
+        await withFakeWorkflowHarness(
+          ghWith([ticket(176, { labels: ["ready-for-agent"] }), ...(notes.length > 0 ? [ticket(177)] : [])]),
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (!name.startsWith("review")) {
+                return implementedWith({ newIssues: implDefects })(agentOpts, readGh, writeGh);
+              }
+              const file = recordedIssuesFile(String(agentOpts.brief));
+              if (file) seenRecorded = fs.readFileSync(file, "utf8");
+              const review = passingReview(notes.length > 0 ? notes : undefined);
+              return reviewDefects.length > 0
+                ? { ...review, value: { ...review.value, newIssues: reviewDefects } }
+                : review;
+            },
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async ({ readGh, writeGh, runWorkflow }) => {
+            await implementPr700({ readGh, writeGh, runWorkflow });
+            assert.equal((await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome, "completed");
+            check(readGh(), seenRecorded);
+          },
+        );
+      };
+
+      await runWith(
+        [
+          { title: titles.backtick, body: backtick.full },
+          { title: titles.tilde, body: tilde.full },
+        ],
+        [
+          { title: titles.fourTick, body: fourTick.full },
+          { title: titles.closedAtCut, body: closedFixture.full },
+        ],
+        [
+          { issueNumber: 177, note: note.full },
+          { issueNumber: 177, note: line1Note.full },
+          { issueNumber: 177, note: crNote.full },
+          { issueNumber: 177, note: "Second note after code." },
+        ],
+        (state, seenRecorded) => {
+          const backtickBody = bodyOf(state, titles.backtick);
+          assert.ok(backtickBody.startsWith(`${backtick.cut}\n\`\`\`\n...[truncated]\n\n---\n`));
+          assert.match(backtickBody, /^<!-- filed-from-pr: 700 backtick fence cut mid line -->$/m);
+
+          const tildeBody = bodyOf(state, titles.tilde);
+          assert.ok(tildeBody.startsWith(`${tilde.cut}~~~\n...[truncated]\n\n---\n`));
+          assert.match(tildeBody, /^<!-- filed-from-pr: 700 tilde fence cut at newline -->$/m);
+
+          const fourTickBody = bodyOf(state, titles.fourTick);
+          assert.ok(fourTickBody.startsWith(`${fourTick.cut}\n\`\`\`\`\n...[truncated]\n\n---\n`));
+          assert.match(fourTickBody, /^<!-- filed-from-pr: 700 four backtick fence stays open -->$/m);
+
+          const closedAtCutBody = bodyOf(state, titles.closedAtCut);
+          assert.ok(closedAtCutBody.startsWith(`${closedFixture.cut}\n...[truncated]\n\n---\n`));
+          assert.match(closedAtCutBody, /^<!-- filed-from-pr: 700 closing fence ends at cut -->$/m);
+
+          assert.ok(
+            seenRecorded.includes(`## ${titles.backtick}\n\n${backtick.cut}\n\`\`\`\n...[truncated]\n\n## ${titles.tilde}\n\n`),
+            "recorded-issues file should close open fence before next section",
+          );
+          assert.ok(
+            seenRecorded.includes(`## ${titles.tilde}\n\n${tilde.cut}~~~\n...[truncated]\n`),
+            "recorded-issues file should close open tilde fence",
+          );
+
+          const comment = handoffs(state, 177)[0]?.body ?? "";
+          assert.ok(
+            comment.includes(
+              `- **review:** ${note.cut.replaceAll("\n", "\n  ")}\n  \`\`\`\n  ...[truncated]\n` +
+                `- **review:** ${line1Note.cut.replaceAll("\n", "\n  ")} ...[truncated]\n` +
+                `- **review:** ${crNote.cut.replaceAll("\r", "\n  ")}\n  \`\`\`\n  ...[truncated]\n` +
+                `- **review:** Second note after code.`,
+            ),
+            `unexpected handoff comment:\n${comment}`,
+          );
+        },
+      );
+
+      // Container-nested fences (list items, blockquotes) and non-ASCII line separators (CommonMark §2.2).
+      await runWith(
+        [
+          { title: titles.listFence, body: listFence.full },
+          { title: titles.listFenceEnded, body: listFenceEnded.full },
+        ],
+        [
+          { title: titles.blockquoteFence, body: blockquoteFence.full },
+          { title: titles.u2028Fence, body: u2028Fence.full },
+        ],
+        [],
+        (state, seenRecorded) => {
+          const listBody = bodyOf(state, titles.listFence);
+          assert.ok(
+            listBody.startsWith(`${listFence.cut}\n   \`\`\`\n...[truncated]\n\n---\n`),
+            `list-item fence must close with item indentation:\n${listBody.slice(-120)}`,
+          );
+          assert.match(listBody, /^<!-- filed-from-pr: 700 list item fence cut mid line -->$/m);
+          assert.ok(
+            seenRecorded.includes(`## ${titles.listFence}\n\n${listFence.cut}\n   \`\`\`\n...[truncated]\n\n## ${titles.listFenceEnded}\n\n`),
+            "recorded-issues file should close list-item fence with item indentation",
+          );
+          assert.ok(bodyOf(state, titles.listFenceEnded).startsWith(`${listFenceEnded.cut} ...[truncated]\n\n---\n`));
+          assert.ok(
+            bodyOf(state, titles.blockquoteFence).startsWith(`${blockquoteFence.cut}\n> \`\`\`\n...[truncated]\n\n---\n`),
+            "blockquote fence must close inside blockquote",
+          );
+          assert.ok(
+            bodyOf(state, titles.u2028Fence).startsWith(`${u2028Fence.cut}\n\`\`\`\n...[truncated]\n\n---\n`),
+            "opening fence with U+2028 in info string must still close",
+          );
+        },
+      );
+
+      // Non-opening fence lines (backtick in backtick info string, 4-space indent) and already-closed
+      // fences must not emit a spurious closing fence when truncated later.
+      await runWith(
+        [
+          { title: titles.nonOpening, body: nonOpening.full },
+          { title: titles.alreadyClosed, body: alreadyClosed.full },
+        ],
+        [],
+        [],
+        (state) => {
+          assert.ok(bodyOf(state, titles.nonOpening).startsWith(`${nonOpening.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.alreadyClosed).startsWith(`${alreadyClosed.cut} ...[truncated]\n\n---\n`));
+        },
+      );
+
+      // Lazy paragraph continuation in list items and trailing newline inside a blockquote fence.
+      const lazyOrderedFence = overflowingFixture("5. Reproduce...\nwith a long argument:\n   ```ts\n   Do(Ki", "a");
+      const lazyBulletFence = overflowingFixture("- Reproduce...\nwith a long argument:\n  ```ts\n  Do(Ki", "b");
+      const lazyWidth4Fence = overflowingFixture("10. Reproduce...\nwrapped:\n    ```ts\n    Do(Ki", "c");
+      const lazyBqListFence = overflowingFixture("> 5. Reproduce...\n> wrapped:\n>    ```ts\n>    Do(Ki", "d");
+      const bqNlPrefix = "> ```ts\n> Do(Ki";
+      const bqNlCut = `${bqNlPrefix}${"e".repeat(16_000 - bqNlPrefix.length - 1)}\n`;
+      assert.equal(bqNlCut.length, 16_000);
+      const bqFenceNl = { cut: bqNlCut, full: `${bqNlCut}> after` };
+      await runWith(
+        [
+          { title: titles.lazyOrderedFence, body: lazyOrderedFence.full },
+          { title: titles.lazyBulletFence, body: lazyBulletFence.full },
+        ],
+        [
+          { title: titles.lazyWidth4Fence, body: lazyWidth4Fence.full },
+          { title: titles.lazyBqListFence, body: lazyBqListFence.full },
+        ],
+        [],
+        (state) => {
+          assert.ok(bodyOf(state, titles.lazyOrderedFence).startsWith(`${lazyOrderedFence.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.lazyBulletFence).startsWith(`${lazyBulletFence.cut}\n  \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.lazyWidth4Fence).startsWith(`${lazyWidth4Fence.cut}\n    \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.lazyBqListFence).startsWith(`${lazyBqListFence.cut}\n>    \`\`\`\n...[truncated]\n\n---\n`));
+        },
+      );
+
+      // Non-1. ordered list openers after wrapped siblings, closed containers, and non-paragraph blocks.
+      const lazyListSibling = overflowingFixture("1. First step wrapped\nonto second line.\n2. Second step:\n   ```ts\n   Do(Ki", "f");
+      const bqThenItem2 = overflowingFixture("> quote\n2. Reproduce:\n   ```ts\n   Do(Ki", "g");
+      const item1ThenItem2Paren = overflowingFixture("1. foo\n2) bar\n   ```ts\n   Do(Ki", "h");
+      const indentedThenItem2 = overflowingFixture("Before.\n\n    indented code\n2. Reproduce:\n   ```ts\n   Do(Ki", "i");
+      await runWith(
+        [
+          { title: titles.lazyListSibling, body: lazyListSibling.full },
+          { title: titles.bqThenItem2, body: bqThenItem2.full },
+        ],
+        [
+          { title: titles.item1ThenItem2Paren, body: item1ThenItem2Paren.full },
+          { title: titles.indentedThenItem2, body: indentedThenItem2.full },
+        ],
+        [],
+        (state) => {
+          assert.ok(bodyOf(state, titles.lazyListSibling).startsWith(`${lazyListSibling.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.bqThenItem2).startsWith(`${bqThenItem2.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.item1ThenItem2Paren).startsWith(`${item1ThenItem2Paren.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.indentedThenItem2).startsWith(`${indentedThenItem2.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+        },
+      );
+
+      const setextThenItem2 = overflowingFixture("Steps\n===\n2. Reproduce:\n   ```ts\n   Do(Ki", "j");
+      const htmlThenItem2 = overflowingFixture("<!-- note -->\n2. Reproduce:\n   ```ts\n   Do(Ki", "k");
+      const tableThenItem2 = overflowingFixture("| a | b |\n| - | - |\n| 1 | 2 |\n2. Reproduce:\n   ```ts\n   Do(Ki", "l");
+      const paraIndentedThenItem2Paren = overflowingFixture("para\n    indented\n2) not a list\n   ```ts\n   code", "m");
+      await runWith(
+        [
+          { title: titles.setextThenItem2, body: setextThenItem2.full },
+          { title: titles.htmlThenItem2, body: htmlThenItem2.full },
+        ],
+        [
+          { title: titles.tableThenItem2, body: tableThenItem2.full },
+          { title: titles.paraIndentedThenItem2Paren, body: paraIndentedThenItem2Paren.full },
+        ],
+        [],
+        (state) => {
+          assert.ok(bodyOf(state, titles.setextThenItem2).startsWith(`${setextThenItem2.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.htmlThenItem2).startsWith(`${htmlThenItem2.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.tableThenItem2).startsWith(`${tableThenItem2.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.paraIndentedThenItem2Paren).startsWith(`${paraIndentedThenItem2Paren.cut}\n\`\`\`\n...[truncated]\n\n---\n`));
+        },
+      );
+
+      // Empty list items closed by a blank line must not strip spaces from a 5-space indented code block,
+      // and blockquote cuts at a trailing newline must emit a clean closing fence.
+      const emptyBulletBlank = overflowingFixture("-\n\n     ```ts\n     indented code", "n");
+      const emptyOrderedBlank = overflowingFixture("1.\n\n     ```ts\n     indented code", "o");
+      const htmlCommentFence = overflowingFixture("<!--\nExample:\n```ts\n-->\nmore", "p");
+      await runWith(
+        [
+          { title: titles.emptyBulletBlank, body: emptyBulletBlank.full },
+          { title: titles.emptyOrderedBlank, body: emptyOrderedBlank.full },
+        ],
+        [
+          { title: titles.blockquoteFenceNl, body: bqFenceNl.full },
+          { title: titles.htmlCommentFence, body: htmlCommentFence.full },
+        ],
+        [],
+        (state) => {
+          assert.ok(bodyOf(state, titles.emptyBulletBlank).startsWith(`${emptyBulletBlank.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.emptyOrderedBlank).startsWith(`${emptyOrderedBlank.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.blockquoteFenceNl).startsWith(`${bqFenceNl.cut}> \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.htmlCommentFence).startsWith(`${htmlCommentFence.cut} ...[truncated]\n\n---\n`));
+        },
+      );
+
+      // HTML blocks (types 1, 6, 7) containing literal triple backticks must not open fenced code blocks.
+      const htmlDetailsFence = overflowingFixture("<details>\n<summary>Notes</summary>\n```ts\n\nmore", "q");
+      const htmlPreFence = overflowingFixture("<pre>\n```\n</pre>\nmore", "r");
+      const htmlCustomTagFence = overflowingFixture("<my-widget>\n```ts\n</my-widget>\n\nmore", "s");
+      const listCol3TabOpen = overflowingFixture("1. Reproduce:\n   \t```ts\n   \tcode", "t");
+      await runWith(
+        [
+          { title: titles.htmlDetailsFence, body: htmlDetailsFence.full },
+          { title: titles.htmlPreFence, body: htmlPreFence.full },
+        ],
+        [
+          { title: titles.htmlCustomTagFence, body: htmlCustomTagFence.full },
+          { title: titles.listCol3TabOpen, body: listCol3TabOpen.full },
+        ],
+        [],
+        (state) => {
+          assert.ok(bodyOf(state, titles.htmlDetailsFence).startsWith(`${htmlDetailsFence.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.htmlPreFence).startsWith(`${htmlPreFence.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.htmlCustomTagFence).startsWith(`${htmlCustomTagFence.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.listCol3TabOpen).startsWith(`${listCol3TabOpen.cut}\n   \`\`\`\n...[truncated]\n\n---\n`));
+        },
+      );
+
+      // Tab-stop indentation at col % 4 !== 0 in containers and in formatHandoffComment (continuationCol = 2).
+      const bqCol1TabOpen = overflowingFixture(">\t```ts\n>\tcode", "u");
+      const bqCol2TabClose = overflowingFixture("> ```ts\n> code\n> \t```\n> more", "v");
+      const bqTabListFence = overflowingFixture("> \t1. Reproduce:\n> \t   ```ts\n> \t   Do(Ki", "w");
+      const handoffTabClose = overflowingFixture("Repro:\n```ts\ncode\n\t```\nmore", "x", "\ntail", 1_500);
+      const handoffTabOpen = overflowingFixture("Repro:\n\t```ts\n\tcode", "y", "\ntail", 1_500);
+      const handoffLine1TableTab = overflowingFixture("a | b\n\t--- | ---\n2. a\n   ```ts\n   code", "z", "\ntail", 1_500);
+      await runWith(
+        [
+          { title: titles.bqCol1TabOpen, body: bqCol1TabOpen.full },
+          { title: titles.bqCol2TabClose, body: bqCol2TabClose.full },
+        ],
+        [{ title: titles.bqTabListFence, body: bqTabListFence.full }],
+        [
+          { issueNumber: 177, note: handoffTabClose.full },
+          { issueNumber: 177, note: handoffTabOpen.full },
+          { issueNumber: 177, note: handoffLine1TableTab.full },
+        ],
+        (state) => {
+          assert.ok(bodyOf(state, titles.bqCol1TabOpen).startsWith(`${bqCol1TabOpen.cut}\n> \`\`\`\n...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.bqCol2TabClose).startsWith(`${bqCol2TabClose.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(state, titles.bqTabListFence).startsWith(`${bqTabListFence.cut}\n>      \`\`\`\n...[truncated]\n\n---\n`));
+          const comment = handoffs(state, 177)[0]?.body ?? "";
+          assert.ok(
+            comment.includes(
+              `- **review:** ${handoffTabClose.cut.replaceAll("\n", "\n  ")} ...[truncated]\n` +
+                `- **review:** ${handoffTabOpen.cut.replaceAll("\n", "\n  ")}\n  \`\`\`\n  ...[truncated]\n` +
+                `- **review:** ${handoffLine1TableTab.cut.replaceAll("\n", "\n  ")}\n     \`\`\`\n  ...[truncated]`,
+            ),
+            `unexpected tab handoff comment:\n${comment}`,
+          );
+        },
+      );
+    });
   });
 
   describe("holding tickets whose planned files overlap with work in progress", () => {

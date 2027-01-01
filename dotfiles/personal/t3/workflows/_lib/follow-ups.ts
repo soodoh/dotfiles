@@ -84,7 +84,7 @@ export const MAX_FOLLOW_UP_NOTE_CHARS = 1_500;
 const MAX_HANDOFF_NOTES_CHARS = 6_000;
 /** Per PR, counting every round of a stage together, except that a report filed at once counts alone. */
 export const MAX_NEW_ISSUES_PER_STAGE = 2;
-export const MAX_NEW_ISSUE_BODY_CHARS = 4_000;
+export const MAX_NEW_ISSUE_BODY_CHARS = 16_000;
 /** GitHub rejects titles over 256 characters. */
 const MAX_NEW_ISSUE_TITLE_CHARS = 200;
 /**
@@ -188,14 +188,468 @@ export function isHandoffComment(body: string): boolean {
 
 const cleanTitle = (title: string) => title.replace(/\s+/g, " ").trim().slice(0, MAX_NEW_ISSUE_TITLE_CHARS);
 
-const truncate = (text: string, maxChars: number) =>
-  text.length > maxChars ? `${text.slice(0, maxChars)} ...[truncated]` : text;
+type FenceContainer =
+  | { readonly kind: "blockquote"; readonly prefix: string }
+  | { readonly kind: "list"; readonly width: number; readonly prefix: string; hasContent: boolean };
+
+type HtmlBlockType = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+
+type EndFenceState =
+  | { readonly kind: "open"; readonly closingFence: string }
+  | { readonly kind: "closedOnLastLine" }
+  | { readonly kind: "none" };
+
+const HTML_TYPE_6_TAGS =
+  "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
+const HTML_TYPE_1_START = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const HTML_TYPE_1_END = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_TYPE_2_START = /^<!--/;
+const HTML_TYPE_2_END = /-->/;
+const HTML_TYPE_3_START = /^<\?/;
+const HTML_TYPE_3_END = /\?>/;
+const HTML_TYPE_4_START = /^<![A-Z]/;
+const HTML_TYPE_4_END = />/;
+const HTML_TYPE_5_START = /^<!\[CDATA\[/;
+const HTML_TYPE_5_END = /\]\]>/;
+const HTML_TYPE_6_START = new RegExp(`^<\\/?(?:${HTML_TYPE_6_TAGS})(?:[ \\t>]|\\/>|$)`, "i");
+// CommonMark §6.6 open/closing tag alone on the line (optional trailing spaces/tabs).
+const HTML_TYPE_7_START =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>|<\/[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$/;
+
+function matchHtmlBlockStart(nonspaceRest: string, allowType7: boolean): HtmlBlockType | null {
+  if (HTML_TYPE_1_START.test(nonspaceRest)) return 1;
+  if (HTML_TYPE_2_START.test(nonspaceRest)) return 2;
+  if (HTML_TYPE_3_START.test(nonspaceRest)) return 3;
+  if (HTML_TYPE_4_START.test(nonspaceRest)) return 4;
+  if (HTML_TYPE_5_START.test(nonspaceRest)) return 5;
+  if (HTML_TYPE_6_START.test(nonspaceRest)) return 6;
+  if (allowType7 && HTML_TYPE_7_START.test(nonspaceRest)) return 7;
+  return null;
+}
+
+function htmlBlockEnds(type: 1 | 2 | 3 | 4 | 5, line: string): boolean {
+  switch (type) {
+    case 1:
+      return HTML_TYPE_1_END.test(line);
+    case 2:
+      return HTML_TYPE_2_END.test(line);
+    case 3:
+      return HTML_TYPE_3_END.test(line);
+    case 4:
+      return HTML_TYPE_4_END.test(line);
+    case 5:
+      return HTML_TYPE_5_END.test(line);
+  }
+}
+
+function splitTableRow(line: string): string[] | null {
+  const trimmed = line.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (!trimmed || trimmed === "|") return null;
+  let i = trimmed[0] === "|" ? 1 : 0;
+  const cells: string[] = [];
+  let cell = "";
+  let escaped = false;
+  let lastWasUnescapedPipe = false;
+  for (; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    lastWasUnescapedPipe = false;
+    if (escaped) {
+      cell += ch;
+      escaped = false;
+    } else if (ch === "\\") {
+      cell += ch;
+      escaped = true;
+    } else if (ch === "|") {
+      cells.push(cell);
+      cell = "";
+      lastWasUnescapedPipe = true;
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || !lastWasUnescapedPipe) cells.push(cell);
+  return cells;
+}
+
+function matchTableDelimiterCols(nonspaceRest: string): number | null {
+  const trimmed = nonspaceRest.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (!trimmed.includes("|") && !trimmed.includes(":")) return null;
+  const cells = splitTableRow(trimmed);
+  if (!cells || cells.length === 0) return null;
+  return cells.every((c) => /^[ \t]*:?-+:?[ \t]*$/.test(c)) ? cells.length : null;
+}
+
+/**
+ * Consume up to 3 columns of leading spaces/tabs from `line` starting at `startCol` (CommonMark §2.2
+ * 4-column tab stops). Returns `null` when indentation reaches 4 or more columns.
+ */
+function consumeUpTo3Cols(
+  line: string,
+  startCol: number,
+): { readonly rest: string; readonly col: number; readonly consumed: number } | null {
+  let idx = 0;
+  let col = startCol;
+  while (idx < line.length) {
+    const ch = line[idx];
+    if (ch === " ") {
+      if (col - startCol >= 3) return null;
+      col += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const nextCol = col + (4 - (col % 4));
+      if (nextCol - startCol > 3) return null;
+      col = nextCol;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return { rest: line.slice(idx), col, consumed: col - startCol };
+}
+
+function isThematicBreak(line: string, startCol: number): boolean {
+  const nonspace = consumeUpTo3Cols(line, startCol);
+  return nonspace !== null && /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(nonspace.rest);
+}
+
+function consumeIndent(
+  line: string,
+  startCol: number,
+  targetWidth: number,
+): { readonly rest: string; readonly col: number } | null {
+  let idx = 0;
+  let col = startCol;
+  while (idx < line.length && col - startCol < targetWidth) {
+    const ch = line[idx];
+    if (ch === " ") {
+      col += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const nextCol = col + (4 - (col % 4));
+      if (nextCol - startCol > targetWidth) {
+        return { rest: " ".repeat(nextCol - startCol - targetWidth) + line.slice(idx + 1), col: startCol + targetWidth };
+      }
+      col = nextCol;
+      idx += 1;
+    } else {
+      return null;
+    }
+  }
+  return col - startCol >= targetWidth ? { rest: line.slice(idx), col } : null;
+}
+
+function matchBlockquote(line: string, startCol: number): { readonly rest: string; readonly col: number } | null {
+  const nonspace = consumeUpTo3Cols(line, startCol);
+  if (!nonspace || nonspace.rest[0] !== ">") return null;
+  const after = nonspace.rest.slice(1);
+  const col = nonspace.col + 1;
+  if (after[0] === " ") return { rest: after.slice(1), col: col + 1 };
+  if (after[0] === "\t") {
+    const nextCol = col + (4 - (col % 4));
+    return { rest: " ".repeat(nextCol - col - 1) + after.slice(1), col: col + 1 };
+  }
+  return { rest: after, col };
+}
+
+function matchListOpener(
+  line: string,
+  startCol: number,
+): { readonly width: number; readonly rest: string; readonly col: number; readonly canInterrupt: boolean } | null {
+  if (isThematicBreak(line, startCol)) return null;
+  const nonspace = consumeUpTo3Cols(line, startCol);
+  if (!nonspace) return null;
+  const match = /^([-+*]|\d{1,9}[.)])([\s\S]*)$/.exec(nonspace.rest);
+  if (!match) return null;
+  const rawMarker = match[1]!;
+  const afterMarker = match[2]!;
+  if (afterMarker.length > 0 && afterMarker[0] !== " " && afterMarker[0] !== "\t") return null;
+  const markerEndCol = nonspace.col + rawMarker.length;
+  let idx = 0;
+  let col = markerEndCol;
+  while (idx < afterMarker.length && (afterMarker[idx] === " " || afterMarker[idx] === "\t")) {
+    col += afterMarker[idx] === " " ? 1 : 4 - (col % 4);
+    idx += 1;
+  }
+  const empty = idx === afterMarker.length;
+  const postSpaces = col - markerEndCol;
+  // Per CommonMark §5.2, blank content or 5+ columns after the marker yields width = marker + 1.
+  const width = nonspace.consumed + rawMarker.length + (empty || postSpaces >= 5 ? 1 : Math.max(postSpaces, 1));
+  const rest = empty || postSpaces >= 5
+    ? " ".repeat(Math.max(0, postSpaces - 1)) + afterMarker.slice(idx)
+    : afterMarker.slice(idx);
+  const marker = rawMarker.at(-1)!;
+  const isBullet = marker === "-" || marker === "+" || marker === "*";
+  return { width, rest, col: startCol + width, canInterrupt: !empty && (isBullet || /^0*1[.)]$/.test(rawMarker)) };
+}
+
+/**
+ * CommonMark §4.5 fenced code block state at the end of `text`, tracking enclosing blockquotes and
+ * list items (§5.1–§5.2), HTML blocks (§4.6), GFM tables, and 4-column tab stops (§2.2) so closing
+ * fences carry the container prefix that keeps them inside. Pass `firstLineHasText` when the caller
+ * prepends prose before line 0 and `continuationCol` when it indents lines 1+ (e.g. a handoff bullet).
+ */
+function endFenceState(
+  text: string,
+  { firstLineHasText = false, continuationCol = 0 }: { readonly firstLineHasText?: boolean; readonly continuationCol?: number } = {},
+): EndFenceState {
+  const containers: FenceContainer[] = [];
+  let open: { readonly char: "`" | "~"; readonly length: number; readonly depth: number } | null = null;
+  let htmlBlock: { readonly type: HtmlBlockType; readonly depth: number } | null = null;
+  let closedOnLastLine = false;
+  let inParagraph = false;
+  let inTable = false;
+  let paraTableCols: number | null = null;
+  const lines = text.replace(/(?:\r?\n|\r)$/, "").split(/\r?\n|\r/);
+  for (let i = 0; i < lines.length; i++) {
+    closedOnLastLine = false;
+    if (i === 0 && firstLineHasText) {
+      inParagraph = true;
+      inTable = false;
+      // Line 0 is prefixed with prose (e.g. "- **review:** "), so leading "|" is not an outer table pipe.
+      paraTableCols = splitTableRow(`x ${lines[0]!}`)?.length ?? null;
+      continue;
+    }
+    let rest = lines[i]!;
+    let col = i === 0 ? 0 : continuationCol;
+    let matched = 0;
+    let blank = false;
+    for (; matched < containers.length; matched++) {
+      const container = containers[matched]!;
+      if (container.kind === "blockquote") {
+        const bq = matchBlockquote(rest, col);
+        if (!bq) break;
+        rest = bq.rest;
+        col = bq.col;
+      } else if (/^[ \t]*$/.test(rest)) {
+        // Per CommonMark §5.2, an empty list item closes on a blank line.
+        if (!container.hasContent) break;
+        rest = "";
+        blank = true;
+      } else {
+        const indented = consumeIndent(rest, col, container.width);
+        if (!indented) break;
+        rest = indented.rest;
+        col = indented.col;
+        if (!/^[ \t]*$/.test(rest)) container.hasContent = true;
+      }
+    }
+    if (!blank && /^[ \t]*$/.test(rest)) blank = true;
+
+    // Fenced code blocks and HTML blocks cannot lazily continue past a closed container.
+    if (open !== null && open.depth > matched) open = null;
+    if (htmlBlock !== null && htmlBlock.depth > matched) htmlBlock = null;
+
+    if (open !== null) {
+      containers.splice(matched);
+      if (blank) continue;
+      const nonspace = consumeUpTo3Cols(rest, col);
+      const match = nonspace ? /^(`+|~+)[ \t]*$/.exec(nonspace.rest) : null;
+      if (!match) continue;
+      const fence = match[1]!;
+      if (fence[0] === open.char && fence.length >= open.length) {
+        open = null;
+        closedOnLastLine = true;
+        inParagraph = false;
+        inTable = false;
+        paraTableCols = null;
+      }
+      continue;
+    }
+
+    if (htmlBlock !== null) {
+      containers.splice(matched);
+      if (blank) {
+        if (htmlBlock.type === 6 || htmlBlock.type === 7) {
+          htmlBlock = null;
+          inParagraph = false;
+          inTable = false;
+          paraTableCols = null;
+        }
+      } else if (htmlBlock.type !== 6 && htmlBlock.type !== 7 && htmlBlockEnds(htmlBlock.type, rest)) {
+        htmlBlock = null;
+        inParagraph = false;
+        inTable = false;
+        paraTableCols = null;
+      }
+      continue;
+    }
+
+    if (blank) {
+      containers.splice(matched);
+      inParagraph = false;
+      inTable = false;
+      paraTableCols = null;
+      continue;
+    }
+
+    // Defer closing unmatched containers until we know the line is not a lazy paragraph continuation.
+    let allMatched = matched === containers.length;
+    const maybeLazy = inParagraph && !allMatched;
+    let startedBlock = false;
+    let stopLine = false;
+    const commitBlock = () => {
+      if (startedBlock) return;
+      containers.splice(matched);
+      startedBlock = true;
+      inTable = false;
+      paraTableCols = null;
+    };
+
+    let nonspace: ReturnType<typeof consumeUpTo3Cols> = null;
+    while (true) {
+      nonspace = consumeUpTo3Cols(rest, col);
+      if (!nonspace) break;
+
+      const bq = matchBlockquote(rest, col);
+      if (bq) {
+        commitBlock();
+        containers.push({ kind: "blockquote", prefix: "> " });
+        rest = bq.rest;
+        col = bq.col;
+        inParagraph = false;
+        allMatched = true;
+        continue;
+      }
+      if (/^#{1,6}(?:[ \t]|$)/.test(nonspace.rest)) {
+        commitBlock();
+        inParagraph = false;
+        stopLine = true;
+        break;
+      }
+      const opener = /^(`{3,}|~{3,})([\s\S]*)$/.exec(nonspace.rest);
+      if (opener) {
+        const fence = opener[1]!;
+        const info = opener[2]!;
+        const char = fence[0] as "`" | "~";
+        // Per CommonMark, backtick info strings cannot contain backticks.
+        if (!(char === "`" && info.includes("`"))) {
+          commitBlock();
+          open = { char, length: fence.length, depth: containers.length };
+          inParagraph = false;
+          stopLine = true;
+          break;
+        }
+      }
+      const htmlType = matchHtmlBlockStart(nonspace.rest, !inParagraph);
+      if (htmlType !== null) {
+        commitBlock();
+        if (!(htmlType !== 6 && htmlType !== 7 && htmlBlockEnds(htmlType, nonspace.rest))) {
+          htmlBlock = { type: htmlType, depth: containers.length };
+        }
+        inParagraph = false;
+        stopLine = true;
+        break;
+      }
+      if (allMatched && inParagraph && !startedBlock && /^(?:=+|-+)[ \t]*$/.test(nonspace.rest)) {
+        inParagraph = false;
+        inTable = false;
+        paraTableCols = null;
+        stopLine = true;
+        break;
+      }
+      if (isThematicBreak(rest, col)) {
+        commitBlock();
+        inParagraph = false;
+        stopLine = true;
+        break;
+      }
+      const list = matchListOpener(rest, col);
+      if (list && (!allMatched || !inParagraph || list.canInterrupt)) {
+        commitBlock();
+        containers.push({
+          kind: "list",
+          width: list.width,
+          prefix: " ".repeat(list.width),
+          hasContent: !/^[ \t]*$/.test(list.rest),
+        });
+        rest = list.rest;
+        col = list.col;
+        inParagraph = false;
+        allMatched = true;
+        continue;
+      }
+      if (
+        allMatched &&
+        inParagraph &&
+        !startedBlock &&
+        paraTableCols !== null &&
+        matchTableDelimiterCols(nonspace.rest) === paraTableCols
+      ) {
+        inParagraph = false;
+        inTable = true;
+        paraTableCols = null;
+        stopLine = true;
+        break;
+      }
+      break;
+    }
+
+    if (stopLine) continue;
+    if (/^[ \t]*$/.test(rest)) {
+      if (!startedBlock) containers.splice(matched);
+      inParagraph = false;
+      inTable = false;
+      paraTableCols = null;
+    } else if (!nonspace) {
+      if (!startedBlock && inParagraph) {
+        // An indented line (>= 4 columns) cannot interrupt an open paragraph (direct or lazy).
+        paraTableCols = null;
+      } else {
+        if (!startedBlock) containers.splice(matched);
+        inParagraph = false;
+        inTable = false;
+        paraTableCols = null;
+      }
+    } else if (!startedBlock && !allMatched && inTable) {
+      // A GFM table cannot lazily continue past a closed container; this starts a new paragraph.
+      containers.splice(matched);
+      inTable = false;
+      inParagraph = true;
+      paraTableCols = splitTableRow(nonspace.rest)?.length ?? null;
+    } else if (inTable && !startedBlock) {
+      paraTableCols = null;
+    } else {
+      if (!startedBlock && !maybeLazy) containers.splice(matched);
+      inParagraph = true;
+      inTable = false;
+      paraTableCols = splitTableRow(nonspace.rest)?.length ?? null;
+    }
+  }
+  if (open !== null) {
+    const containerPrefix = containers.slice(0, open.depth).map((c) => c.prefix).join("");
+    return { kind: "open", closingFence: `${containerPrefix}${open.char.repeat(open.length)}` };
+  }
+  return closedOnLastLine ? { kind: "closedOnLastLine" } : { kind: "none" };
+}
+
+const truncate = (
+  text: string,
+  maxChars: number,
+  {
+    firstLineHasText = false,
+    continuationCol = 0,
+  }: { readonly firstLineHasText?: boolean; readonly continuationCol?: number } = {},
+) => {
+  if (text.length <= maxChars) return text;
+  const prefix = text.slice(0, maxChars);
+  const endsWithLineEnding = /(?:\r?\n|\r)$/.test(prefix);
+  const state = endFenceState(prefix, { firstLineHasText, continuationCol });
+  if (state.kind === "open") {
+    return `${prefix}${endsWithLineEnding ? "" : "\n"}${state.closingFence}\n...[truncated]`;
+  }
+  return state.kind === "closedOnLastLine"
+    ? `${prefix}${endsWithLineEnding ? "" : "\n"}...[truncated]`
+    : `${prefix} ...[truncated]`;
+};
 
 function formatHandoffComment(prNumber: number, notes: PendingFollowUps["notes"]): string {
   const lines: string[] = [];
   let usedChars = 0;
   for (const { stage, note } of notes) {
-    const bounded = truncate(note, MAX_FOLLOW_UP_NOTE_CHARS);
+    const bounded = truncate(note.replace(/\r\n|\r/g, "\n"), MAX_FOLLOW_UP_NOTE_CHARS, {
+      firstLineHasText: true,
+      continuationCol: 2,
+    });
     if (usedChars + bounded.length > MAX_HANDOFF_NOTES_CHARS) {
       lines.push(`- _(${notes.length - lines.length} more note(s) left out to keep this comment short.)_`);
       break;
