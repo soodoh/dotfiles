@@ -188,50 +188,212 @@ export function isHandoffComment(body: string): boolean {
 
 const cleanTitle = (title: string) => title.replace(/\s+/g, " ").trim().slice(0, MAX_NEW_ISSUE_TITLE_CHARS);
 
-/** CommonMark §4.5 fenced code block state at the end of `text`. */
-function unclosedFenceState(text: string): { readonly closingFence: string | null; readonly closedOnLastLine: boolean } {
-  let open: { readonly char: "`" | "~"; readonly length: number } | null = null;
-  let closedOnLastLine = false;
-  for (const line of text.split(/\r?\n|\r/)) {
-    closedOnLastLine = false;
-    if (open === null) {
-      const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-      if (!match) continue;
-      const fence = match[1]!;
-      const info = match[2]!;
-      const char = fence[0] as "`" | "~";
-      // Per CommonMark, backtick info strings cannot contain backticks.
-      if (char === "`" && info.includes("`")) continue;
-      open = { char, length: fence.length };
+type FenceContainer =
+  | { readonly kind: "blockquote"; readonly prefix: string }
+  | { readonly kind: "list"; readonly marker: string; readonly width: number; readonly prefix: string };
+
+type EndFenceState =
+  | { readonly kind: "open"; readonly closingFence: string }
+  | { readonly kind: "closedOnLastLine" }
+  | { readonly kind: "none" };
+
+const isThematicBreak = (line: string) => /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line);
+
+function consumeIndent(
+  line: string,
+  startCol: number,
+  targetWidth: number,
+): { readonly rest: string; readonly col: number } | null {
+  let idx = 0;
+  let col = startCol;
+  while (idx < line.length && col - startCol < targetWidth) {
+    const ch = line[idx];
+    if (ch === " ") {
+      col += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const nextCol = col + (4 - (col % 4));
+      if (nextCol - startCol > targetWidth) {
+        return { rest: " ".repeat(nextCol - startCol - targetWidth) + line.slice(idx + 1), col: startCol + targetWidth };
+      }
+      col = nextCol;
+      idx += 1;
     } else {
-      const match = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
+      return null;
+    }
+  }
+  return col - startCol >= targetWidth ? { rest: line.slice(idx), col } : null;
+}
+
+function matchBlockquote(line: string, startCol: number): { readonly rest: string; readonly col: number } | null {
+  let idx = 0;
+  let col = startCol;
+  while (idx < line.length && line[idx] === " " && col - startCol < 3) {
+    idx += 1;
+    col += 1;
+  }
+  if (line[idx] !== ">") return null;
+  idx += 1;
+  col += 1;
+  if (line[idx] === " ") {
+    idx += 1;
+    col += 1;
+  } else if (line[idx] === "\t") {
+    const nextCol = col + (4 - (col % 4));
+    return { rest: " ".repeat(nextCol - col - 1) + line.slice(idx + 1), col: col + 1 };
+  }
+  return { rest: line.slice(idx), col };
+}
+
+function matchListOpener(
+  line: string,
+  startCol: number,
+): { readonly marker: string; readonly width: number; readonly rest: string; readonly col: number; readonly canInterrupt: boolean } | null {
+  if (isThematicBreak(line)) return null;
+  const match = /^( {0,3})([-+*]|\d{1,9}[.)])([\s\S]*)$/.exec(line);
+  if (!match) return null;
+  const leadingSpaces = match[1]!.length;
+  const rawMarker = match[2]!;
+  const afterMarker = match[3]!;
+  if (afterMarker.length > 0 && afterMarker[0] !== " " && afterMarker[0] !== "\t") return null;
+  const markerEndCol = startCol + leadingSpaces + rawMarker.length;
+  let idx = 0;
+  let col = markerEndCol;
+  while (idx < afterMarker.length && (afterMarker[idx] === " " || afterMarker[idx] === "\t")) {
+    col += afterMarker[idx] === " " ? 1 : 4 - (col % 4);
+    idx += 1;
+  }
+  const empty = idx === afterMarker.length;
+  const postSpaces = col - markerEndCol;
+  // Per CommonMark §5.2, blank content or 5+ columns after the marker yields width = marker + 1.
+  const width = leadingSpaces + rawMarker.length + (empty || postSpaces >= 5 ? 1 : Math.max(postSpaces, 1));
+  const rest = empty || postSpaces >= 5
+    ? " ".repeat(Math.max(0, postSpaces - 1)) + afterMarker.slice(idx)
+    : afterMarker.slice(idx);
+  const marker = rawMarker.at(-1)!;
+  const isBullet = marker === "-" || marker === "+" || marker === "*";
+  return { marker, width, rest, col: startCol + width, canInterrupt: !empty && (isBullet || /^0*1[.)]$/.test(rawMarker)) };
+}
+
+/**
+ * CommonMark §4.5 fenced code block state at the end of `text`, tracking enclosing blockquotes and
+ * list items (§5.1–§5.2) so closing fences carry the container prefix that keeps them inside.
+ * Pass `firstLineHasText` when the caller prepends prose before line 0 (e.g. a handoff bullet).
+ */
+function endFenceState(text: string, firstLineHasText = false): EndFenceState {
+  const containers: FenceContainer[] = [];
+  let open: { readonly char: "`" | "~"; readonly length: number; readonly depth: number } | null = null;
+  let closedOnLastLine = false;
+  let inParagraph = false;
+  const lines = text.split(/\r?\n|\r/);
+  for (let i = 0; i < lines.length; i++) {
+    closedOnLastLine = false;
+    if (i === 0 && firstLineHasText) {
+      inParagraph = true;
+      continue;
+    }
+    let rest = lines[i]!;
+    let col = 0;
+    let matched = 0;
+    for (; matched < containers.length; matched++) {
+      const container = containers[matched]!;
+      if (container.kind === "blockquote") {
+        const bq = matchBlockquote(rest, col);
+        if (!bq) break;
+        rest = bq.rest;
+        col = bq.col;
+      } else {
+        const indented = consumeIndent(rest, col, container.width);
+        if (indented) {
+          rest = indented.rest;
+          col = indented.col;
+        } else if (/^[ \t]*$/.test(rest)) {
+          rest = "";
+        } else {
+          break;
+        }
+      }
+    }
+    const popped = containers.splice(matched);
+    // A fenced code block cannot lazily continue past a closed container.
+    if (open !== null && open.depth > matched) open = null;
+
+    if (open !== null) {
+      const match = /^ {0,3}(`+|~+)[ \t]*$/.exec(rest);
       if (!match) continue;
       const fence = match[1]!;
       if (fence[0] === open.char && fence.length >= open.length) {
         open = null;
         closedOnLastLine = true;
+        inParagraph = false;
+      }
+      continue;
+    }
+
+    let siblingMarker = popped[0]?.kind === "list" ? popped[0].marker : undefined;
+    while (true) {
+      const bq = matchBlockquote(rest, col);
+      if (bq) {
+        containers.push({ kind: "blockquote", prefix: "> " });
+        rest = bq.rest;
+        col = bq.col;
+        siblingMarker = undefined;
+        inParagraph = false;
+        continue;
+      }
+      const list = matchListOpener(rest, col);
+      if (list && (!inParagraph || list.canInterrupt || siblingMarker === list.marker)) {
+        containers.push({ kind: "list", marker: list.marker, width: list.width, prefix: " ".repeat(list.width) });
+        rest = list.rest;
+        col = list.col;
+        siblingMarker = undefined;
+        inParagraph = false;
+        continue;
+      }
+      break;
+    }
+
+    const opener = /^ {0,3}(`{3,}|~{3,})([\s\S]*)$/.exec(rest);
+    if (opener) {
+      const fence = opener[1]!;
+      const info = opener[2]!;
+      const char = fence[0] as "`" | "~";
+      // Per CommonMark, backtick info strings cannot contain backticks.
+      if (!(char === "`" && info.includes("`"))) {
+        open = { char, length: fence.length, depth: containers.length };
+        inParagraph = false;
+        continue;
       }
     }
+    inParagraph = !/^[ \t]*$/.test(rest) && !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) && !isThematicBreak(rest);
   }
-  return { closingFence: open ? open.char.repeat(open.length) : null, closedOnLastLine };
+  if (open !== null) {
+    const containerPrefix = containers.slice(0, open.depth).map((c) => c.prefix).join("");
+    return { kind: "open", closingFence: `${containerPrefix}${open.char.repeat(open.length)}` };
+  }
+  return closedOnLastLine ? { kind: "closedOnLastLine" } : { kind: "none" };
 }
 
-const truncate = (text: string, maxChars: number) => {
+const truncate = (
+  text: string,
+  maxChars: number,
+  { firstLineHasText = false }: { readonly firstLineHasText?: boolean } = {},
+) => {
   if (text.length <= maxChars) return text;
   const prefix = text.slice(0, maxChars);
-  const { closingFence, closedOnLastLine } = unclosedFenceState(prefix);
-  if (closingFence !== null) {
+  const state = endFenceState(prefix, firstLineHasText);
+  if (state.kind === "open") {
     const newline = prefix.endsWith("\n") || prefix.endsWith("\r") ? "" : "\n";
-    return `${prefix}${newline}${closingFence}\n...[truncated]`;
+    return `${prefix}${newline}${state.closingFence}\n...[truncated]`;
   }
-  return closedOnLastLine ? `${prefix}\n...[truncated]` : `${prefix} ...[truncated]`;
+  return state.kind === "closedOnLastLine" ? `${prefix}\n...[truncated]` : `${prefix} ...[truncated]`;
 };
 
 function formatHandoffComment(prNumber: number, notes: PendingFollowUps["notes"]): string {
   const lines: string[] = [];
   let usedChars = 0;
   for (const { stage, note } of notes) {
-    const bounded = truncate(note, MAX_FOLLOW_UP_NOTE_CHARS);
+    const bounded = truncate(note.replace(/\r\n|\r/g, "\n"), MAX_FOLLOW_UP_NOTE_CHARS, { firstLineHasText: true });
     if (usedChars + bounded.length > MAX_HANDOFF_NOTES_CHARS) {
       lines.push(`- _(${notes.length - lines.length} more note(s) left out to keep this comment short.)_`);
       break;
