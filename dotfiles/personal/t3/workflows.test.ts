@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
@@ -4544,8 +4544,8 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
-  // `test-slot.sh` can wait up to 5 minutes and full checks like `mise run check` can take up to 45 minutes (#767, #853).
-  it("gives implement and fix agents a 75-minute timeout and background-completion guidance for test-slot.sh checks", () => {
+  // `test-slot.sh` can wait up to 30 minutes and full checks like `mise run check` can take up to 45 minutes (#767, #853, #867).
+  it("gives implement and fix agents a 90-minute timeout and background-completion guidance for test-slot.sh checks", () => {
     const assertCompletionLine = (line: string, id: string, requireBackgroundTask: boolean) => {
       assert.match(line, /to completion/, id);
       assert.doesNotMatch(line, /in the foreground/i, id);
@@ -4562,9 +4562,10 @@ describe("t3 workflow prompt skill references", () => {
       assert.equal(rules.size, 1, policy.id);
       const [rule] = rules;
       for (const part of [
-        /75-minute timeout/,
+        /wait up to 30 minutes for a free slot/,
+        /give the command a 90-minute timeout/,
         /background task/,
-        /explicitly on that background command/,
+        /set the 90-minute timeout explicitly on that background command/,
         /completion wakeup/,
         /stopped by its time limit is not a test failure: rerun the steps that did not finish/,
       ]) {
@@ -6810,6 +6811,100 @@ describe("test-slot.sh", () => {
       const lateFailure = spawnSync(script, ["sh", "-c", "exit 3"], { env: noWait, encoding: "utf8" });
       assert.equal(lateFailure.status, 3);
       assert.match(lateFailure.stderr, /\ntest-slot: FAILED \(exit 3\)\n$/);
+    });
+  });
+
+  it("defaults max wait to 1800s when T3_TEST_SLOT_MAX_WAIT is unset and respects overrides", { skip: !hasFlock }, async () => {
+    await withSlotDir(async (_dir, env) => {
+      const slotDir = env.T3_TEST_SLOT_DIR!;
+      async function waitNotice(runEnv: NodeJS.ProcessEnv): Promise<{ stderr: string; status: number | null }> {
+        const holder = spawn(
+          "sh",
+          ["-c", 'mkdir -p "$1" && exec 9>"$1/1.lock" && flock 9 && echo locked && cat >/dev/null', "sh", slotDir],
+          { stdio: ["pipe", "pipe", "inherit"] },
+        );
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onData = (chunk: Buffer) => {
+              if (chunk.toString().includes("locked")) {
+                cleanup();
+                resolve();
+              }
+            };
+            const onError = (err: Error) => {
+              cleanup();
+              reject(err);
+            };
+            const onExit = (code: number | null) => {
+              cleanup();
+              reject(new Error(`lock holder exited early (${code})`));
+            };
+            const timer = setTimeout(() => {
+              cleanup();
+              reject(new Error("timed out waiting for lock holder"));
+            }, 5_000);
+            const cleanup = () => {
+              clearTimeout(timer);
+              holder.stdout?.off("data", onData);
+              holder.off("error", onError);
+              holder.off("exit", onExit);
+            };
+            holder.stdout!.on("data", onData);
+            holder.once("error", onError);
+            holder.once("exit", onExit);
+          });
+
+          const waiter = spawn(script, ["true"], { env: runEnv, stdio: ["ignore", "ignore", "pipe"] });
+          let stderr = "";
+          let released = false;
+          const release = () => {
+            if (!released) {
+              released = true;
+              holder.stdin?.end();
+            }
+          };
+          const status = await new Promise<number | null>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              release();
+              waiter.kill("SIGTERM");
+              reject(new Error(`timed out waiting for test-slot.sh notice; stderr=${JSON.stringify(stderr)}`));
+            }, 10_000);
+            waiter.stderr!.on("data", (chunk: Buffer) => {
+              stderr += chunk.toString();
+              if (stderr.includes("\n")) release();
+            });
+            waiter.once("error", (err) => {
+              clearTimeout(timer);
+              release();
+              reject(err);
+            });
+            waiter.once("close", (code) => {
+              clearTimeout(timer);
+              release();
+              resolve(code);
+            });
+          });
+          return { stderr, status };
+        } finally {
+          holder.stdin?.end();
+          if (holder.exitCode === null && holder.signalCode === null) {
+            holder.kill("SIGTERM");
+            await new Promise<void>((resolve) => holder.once("close", () => resolve()));
+          }
+        }
+      }
+
+      const unsetEnv = { ...env, T3_TEST_SLOTS: "1" };
+      delete unsetEnv.T3_TEST_SLOT_MAX_WAIT;
+      const defaultWait = await waitNotice(unsetEnv);
+      assert.equal(defaultWait.status, 0);
+      assert.match(defaultWait.stderr, /^test-slot: 1 test runs are already going; waiting up to 1800s for a free slot\n/);
+      assert.match(defaultWait.stderr, /\ntest-slot: passed \(exit 0\)\n$/);
+
+      const overrideWait = await waitNotice({ ...unsetEnv, T3_TEST_SLOT_MAX_WAIT: "12" });
+      assert.equal(overrideWait.status, 0);
+      assert.match(overrideWait.stderr, /^test-slot: 1 test runs are already going; waiting up to 12s for a free slot\n/);
+      assert.match(overrideWait.stderr, /\ntest-slot: passed \(exit 0\)\n$/);
     });
   });
 
