@@ -2816,24 +2816,24 @@ process.exit(2);
     const openstudy = getRepoPolicy("openstudy")!;
     assert.deepEqual(openstudy.reviewRubricPaths, [
       "docs/agents/",
+      ".agents/skills/domain-modeling/",
       "docs/web-runtime.md",
       "docs/web-runtime/",
     ]);
+    const rubricFiles = [
+      "docs/agents/workflow.md",
+      ".agents/skills/domain-modeling/SKILL.md",
+      ".agents/skills/domain-modeling/ADR-FORMAT.md",
+      ".agents/skills/domain-modeling/GLOSSARY-FORMAT.md",
+      "docs/web-runtime.md",
+      "docs/web-runtime/app-api.md",
+    ];
     assert.deepEqual(
       findElevatedPaths(
-        [
-          "docs/agents/workflow.md",
-          "docs/web-runtime.md",
-          "docs/web-runtime/app-api.md",
-          "docs/self-hosting.md",
-        ],
+        [...rubricFiles, "docs/self-hosting.md"],
         openstudy,
       ),
-      [
-        "docs/agents/workflow.md",
-        "docs/web-runtime.md",
-        "docs/web-runtime/app-api.md",
-      ],
+      rubricFiles,
     );
 
     const pr = {
@@ -2853,11 +2853,6 @@ process.exit(2);
       labels: [],
     };
     const dir = "/wt/review-pr-321-abc-r1-base-rubric";
-    const rubricFiles = [
-      "docs/agents/workflow.md",
-      "docs/web-runtime.md",
-      "docs/web-runtime/app-api.md",
-    ];
     const brief = buildReviewBrief(openstudy, pr, ["docs/self-hosting.md"], "", false, pr.headRefOid, {
       baseRubric: { dir, files: [...rubricFiles, "docs/self-hosting.md"] },
     });
