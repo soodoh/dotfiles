@@ -4592,6 +4592,23 @@ describe("t3 workflow prompt skill references", () => {
     }
   });
 
+  // Implement's pre-PR code-review Spec sub-agent ran an unslotted full suite (#869).
+  it("tells implement agents to keep pre-PR code-review sub-agents read-only without running checks", () => {
+    for (const policy of MANAGED_REPOS) {
+      const brief = buildImplementBrief(policy, issue);
+      const line = lineWith(brief, "When the implement workflow runs `code-review`") ?? "";
+      for (const part of [
+        /both `code-review` sub-agents read-only/,
+        /inspect the diff and code/,
+        /without editing files/,
+        /(?:without\b.*\brunning|run no) builds.*tests.*verification checks/,
+        /you run the checks/,
+      ]) {
+        assert.match(line, part, policy.id);
+      }
+    }
+  });
+
   // Triage and review worktrees are not installed, and the main checkout can hold another version (#622).
   it("tells only triage and review agents how to read a dependency's source without installing", () => {
     const noteIn = (brief: string) => lineWith(brief, "npm pack");
