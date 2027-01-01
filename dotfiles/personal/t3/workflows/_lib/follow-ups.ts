@@ -84,7 +84,7 @@ export const MAX_FOLLOW_UP_NOTE_CHARS = 1_500;
 const MAX_HANDOFF_NOTES_CHARS = 6_000;
 /** Per PR, counting every round of a stage together, except that a report filed at once counts alone. */
 export const MAX_NEW_ISSUES_PER_STAGE = 2;
-export const MAX_NEW_ISSUE_BODY_CHARS = 4_000;
+export const MAX_NEW_ISSUE_BODY_CHARS = 16_000;
 /** GitHub rejects titles over 256 characters. */
 const MAX_NEW_ISSUE_TITLE_CHARS = 200;
 /**
@@ -188,8 +188,44 @@ export function isHandoffComment(body: string): boolean {
 
 const cleanTitle = (title: string) => title.replace(/\s+/g, " ").trim().slice(0, MAX_NEW_ISSUE_TITLE_CHARS);
 
-const truncate = (text: string, maxChars: number) =>
-  text.length > maxChars ? `${text.slice(0, maxChars)} ...[truncated]` : text;
+/** CommonMark §4.5 fenced code block state at the end of `text`. */
+function unclosedFenceState(text: string): { readonly closingFence: string | null; readonly closedOnLastLine: boolean } {
+  let open: { readonly char: "`" | "~"; readonly length: number } | null = null;
+  let closedOnLastLine = false;
+  for (const line of text.split(/\r?\n|\r/)) {
+    closedOnLastLine = false;
+    if (open === null) {
+      const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (!match) continue;
+      const fence = match[1]!;
+      const info = match[2]!;
+      const char = fence[0] as "`" | "~";
+      // Per CommonMark, backtick info strings cannot contain backticks.
+      if (char === "`" && info.includes("`")) continue;
+      open = { char, length: fence.length };
+    } else {
+      const match = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
+      if (!match) continue;
+      const fence = match[1]!;
+      if (fence[0] === open.char && fence.length >= open.length) {
+        open = null;
+        closedOnLastLine = true;
+      }
+    }
+  }
+  return { closingFence: open ? open.char.repeat(open.length) : null, closedOnLastLine };
+}
+
+const truncate = (text: string, maxChars: number) => {
+  if (text.length <= maxChars) return text;
+  const prefix = text.slice(0, maxChars);
+  const { closingFence, closedOnLastLine } = unclosedFenceState(prefix);
+  if (closingFence !== null) {
+    const newline = prefix.endsWith("\n") || prefix.endsWith("\r") ? "" : "\n";
+    return `${prefix}${newline}${closingFence}\n...[truncated]`;
+  }
+  return closedOnLastLine ? `${prefix}\n...[truncated]` : `${prefix} ...[truncated]`;
+};
 
 function formatHandoffComment(prNumber: number, notes: PendingFollowUps["notes"]): string {
   const lines: string[] = [];

@@ -20050,6 +20050,188 @@ describe("t3 workflows PR review convergence and budgets", () => {
       assert.match(oversizedBrief, /cut to fit this brief/);
       assert.match(oversizedBrief, /Handoff 0 start\./);
     });
+
+    it("preserves a 16,000-char newIssues body untruncated in the filed issue and recorded-issues file, and advertises 16000 in briefs", async () => {
+      const title = "Multi-step reproduction exceeds 4k";
+      const start = "START-16K\n";
+      const end = "\nEND-16K";
+      const body16k = `${start}${"a".repeat(16_000 - start.length - end.length)}${end}`;
+      assert.equal(body16k.length, 16_000);
+      let recorded = "";
+      let reviewBrief = "";
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              assert.match(String(agentOpts.brief), /In `body` \(under 16000 characters\)/);
+              return implementedWith({ newIssues: [{ title, body: body16k }] })(agentOpts, readGh, writeGh);
+            }
+            reviewBrief = String(agentOpts.brief);
+            const file = recordedIssuesFile(reviewBrief);
+            assert.ok(file, "review should receive recorded issues file");
+            recorded = fs.readFileSync(file, "utf8");
+            return passingReview();
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal((await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome, "completed");
+          const filed = filedIssues(readGh()).find((i) => i.title === title);
+          assert.ok(filed, "expected defect issue to be filed");
+          assert.ok(filed.body.startsWith(`${body16k}\n\n---\n`), "filed body should remain untruncated up to 16,000 chars");
+          assert.doesNotMatch(filed.body, /\.\.\.\[truncated\]/);
+          assert.ok(recorded.includes(`## ${title}\n\n${body16k}\n`), "recorded-issues file should remain untruncated");
+          assert.doesNotMatch(recorded, /\.\.\.\[truncated\]/);
+          assert.match(reviewBrief, /In `body` \(under 16000 characters\)/);
+          assert.match(reviewBrief, /whole new `body` \(under 16000 characters\)/);
+        },
+      );
+    });
+
+    it("closes open fenced code blocks on truncation across filed issues, recorded-issues file, and handoff comments", async () => {
+      const makeOver = (prefix: string, fill: string, tail = "\nDROPPED-AFTER-16K", totalBeforeCut = 16_000) => {
+        const cut = `${prefix}${fill.repeat(totalBeforeCut - prefix.length)}`;
+        assert.equal(cut.length, totalBeforeCut);
+        return { cut, full: `${cut}${tail}` };
+      };
+
+      const backtick = makeOver("Repro:\n```ts\nDo(Ki", "a", "ll())\n```\nAfter");
+      const tildePrefix = "Repro:\n~~~foo`bar\n```\n";
+      const tildeCut = `${tildePrefix}${"b".repeat(16_000 - tildePrefix.length - 1)}\n`;
+      assert.equal(tildeCut.length, 16_000);
+      const tildeFull = { cut: tildeCut, full: `${tildeCut}after` };
+      const fourTick = makeOver("````md\n```\n````text\n    ````\n", "c", "\n````");
+      const closedHead = "```js\n";
+      const closedEnd = "\n```  ";
+      const closedAtCut = {
+        cut: `${closedHead}${"d".repeat(16_000 - closedHead.length - closedEnd.length)}${closedEnd}`,
+        full: `${closedHead}${"d".repeat(16_000 - closedHead.length - closedEnd.length)}${closedEnd}\noverflow`,
+      };
+      const nonOpening = makeOver("```foo`bar\n    ```\n", "e");
+      const alreadyClosed = makeOver("```\nok\n```\n", "f");
+      const note = makeOver("Note:\n```ts\n", "n", "\n```\nmore", 1_500);
+
+      let recorded = "";
+      const titles = {
+        backtick: "Backtick fence cut mid-line",
+        tilde: "Tilde fence cut at newline",
+        fourTick: "Four-backtick fence stays open",
+        closedAtCut: "Closing fence ends at cut",
+        nonOpening: "Non-opening fence lines",
+        alreadyClosed: "Closed fence truncated later",
+      };
+
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] }), ticket(177)]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              return implementedWith({
+                newIssues: [
+                  { title: titles.backtick, body: backtick.full },
+                  { title: titles.tilde, body: tildeFull.full },
+                ],
+              })(agentOpts, readGh, writeGh);
+            }
+            const file = recordedIssuesFile(String(agentOpts.brief));
+            assert.ok(file, "review should receive recorded issues file");
+            recorded = fs.readFileSync(file, "utf8");
+            const review = passingReview([
+              { issueNumber: 177, note: note.full },
+              { issueNumber: 177, note: "Second note after code." },
+            ]);
+            return {
+              ...review,
+              value: {
+                ...review.value,
+                newIssues: [
+                  { title: titles.fourTick, body: fourTick.full },
+                  { title: titles.closedAtCut, body: closedAtCut.full },
+                ],
+              },
+            };
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal((await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome, "completed");
+
+          const state = readGh();
+          const bodyOf = (title: string) => {
+            const issue = filedIssues(state).find((i) => i.title === title);
+            assert.ok(issue, `missing filed issue ${title}`);
+            return issue.body;
+          };
+
+          const backtickBody = bodyOf(titles.backtick);
+          assert.ok(backtickBody.startsWith(`${backtick.cut}\n\`\`\`\n...[truncated]\n\n---\n`));
+          assert.match(backtickBody, /^<!-- filed-from-pr: 700 backtick fence cut mid line -->$/m);
+
+          const tildeBody = bodyOf(titles.tilde);
+          assert.ok(tildeBody.startsWith(`${tildeFull.cut}~~~\n...[truncated]\n\n---\n`));
+          assert.match(tildeBody, /^<!-- filed-from-pr: 700 tilde fence cut at newline -->$/m);
+
+          const fourTickBody = bodyOf(titles.fourTick);
+          assert.ok(fourTickBody.startsWith(`${fourTick.cut}\n\`\`\`\`\n...[truncated]\n\n---\n`));
+          assert.match(fourTickBody, /^<!-- filed-from-pr: 700 four backtick fence stays open -->$/m);
+
+          const closedAtCutBody = bodyOf(titles.closedAtCut);
+          assert.ok(closedAtCutBody.startsWith(`${closedAtCut.cut}\n...[truncated]\n\n---\n`));
+          assert.match(closedAtCutBody, /^<!-- filed-from-pr: 700 closing fence ends at cut -->$/m);
+
+          assert.ok(
+            recorded.includes(`## ${titles.backtick}\n\n${backtick.cut}\n\`\`\`\n...[truncated]\n\n## ${titles.tilde}\n\n`),
+            "recorded-issues file should close open fence before next section",
+          );
+          assert.ok(
+            recorded.includes(`## ${titles.tilde}\n\n${tildeFull.cut}~~~\n...[truncated]\n`),
+            "recorded-issues file should close open tilde fence",
+          );
+
+          const comment = handoffs(state, 177)[0]?.body ?? "";
+          assert.ok(
+            comment.includes(`- **review:** ${note.cut.replaceAll("\n", "\n  ")}\n  \`\`\`\n  ...[truncated]\n- **review:** Second note after code.`),
+            "handoff comment should close open fence with list indentation before next note",
+          );
+        },
+      );
+
+      // Non-opening fence lines (backtick in backtick info string, 4-space indent) and already-closed
+      // fences must not emit a spurious closing fence when truncated later.
+      await withFakeWorkflowHarness(
+        ghWith([ticket(176, { labels: ["ready-for-agent"] })]),
+        {
+          onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+          onAgentTry: (name, agentOpts, readGh, writeGh) => {
+            if (!name.startsWith("review")) {
+              return implementedWith({
+                newIssues: [
+                  { title: titles.nonOpening, body: nonOpening.full },
+                  { title: titles.alreadyClosed, body: alreadyClosed.full },
+                ],
+              })(agentOpts, readGh, writeGh);
+            }
+            return passingReview();
+          },
+          onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+        },
+        async ({ readGh, writeGh, runWorkflow }) => {
+          await implementPr700({ readGh, writeGh, runWorkflow });
+          assert.equal((await runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1")).outcome, "completed");
+
+          const state = readGh();
+          const bodyOf = (title: string) => filedIssues(state).find((i) => i.title === title)!.body;
+          assert.ok(bodyOf(titles.nonOpening).startsWith(`${nonOpening.cut} ...[truncated]\n\n---\n`));
+          assert.ok(bodyOf(titles.alreadyClosed).startsWith(`${alreadyClosed.cut} ...[truncated]\n\n---\n`));
+        },
+      );
+    });
   });
 
   describe("holding tickets whose planned files overlap with work in progress", () => {
