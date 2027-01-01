@@ -585,6 +585,7 @@ export const MANAGED_REPOS: ReadonlyArray<RepoPolicy> = [
     trivialFiles: ["bun.lock", "skills-lock.json"],
     reviewRubricPaths: [
       "docs/agents/",
+      ".agents/skills/domain-modeling/",
       "docs/web-runtime.md",
       "docs/web-runtime/",
     ],
