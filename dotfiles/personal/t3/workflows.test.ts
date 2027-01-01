@@ -3650,6 +3650,9 @@ for (const [number, kind, state, title, login = "soodoh"] of [
   [43, "issues", "OPEN", "Fourth referenced"],
   [44, "issues", "OPEN", "Outsider issue", "random-user"],
   [45, "pull", "OPEN", "Outsider PR", "random-user"],
+  [46, "issues", "OPEN", "Fifth referenced"],
+  [47, "issues", "OPEN", "Sixth referenced"],
+  [48, "issues", "OPEN", "Seventh referenced"],
 ]) {
   payloads[number] = {
     number, title, state,
@@ -3777,16 +3780,43 @@ process.stdout.write(JSON.stringify(payloads[num]));
       );
       assert.match(dependent.context, /^#### Unmerged dependencies\n- #38: Define thread terms \(OPEN\)$/m);
       assert.doesNotMatch(dependent.context, /Already merged|Body of #38|#40\b|referenced \(not closed/);
-      assert.match(dependent.context, /Linked but not loaded[^\n]*: #999$/m);
+      assert.match(dependent.context, /Linked but not loaded \(lookup failed;[^\n]*: #999$/m);
+      assert.doesNotMatch(dependent.context, /over the limit/);
 
-      // Referenced issues have their own cap, so they never crowd out the closed ones.
-      const many = await runEffectAsync(
-        loadLinkedIssuesForReview(stead, [298], pr("Closes #298. From #32, #41, #42, #43.")),
+      // Unused closed-issue slots carry over to referenced issues up to 6 total.
+      const zeroClosed = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [], pr("From #32, #41, #42, #43, #46, #47, #48, #999.")),
       );
-      assert.match(many.context, /Original #298 body\./);
-      assert.match(many.context, /Body of #42\./);
-      assert.doesNotMatch(many.context, /Body of #43\./);
-      assert.match(many.context, /Linked but not loaded[^\n]*: #43$/m);
+      for (const num of [32, 41, 42, 43, 46, 47]) {
+        assert.match(zeroClosed.context, new RegExp(`Body of #${num}\\.`));
+      }
+      assert.doesNotMatch(zeroClosed.context, /Body of #48\./);
+      assert.match(zeroClosed.context, /Linked but not loaded \(lookup failed;[^\n]*: #999$/m);
+      assert.match(zeroClosed.context, /Linked but not loaded \(over the limit;[^\n]*: #48$/m);
+
+      // 1 closed leaves 5 slots for referenced issues; a 6th is marked over the limit.
+      const oneClosed = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [298], pr("Closes #298. From #32, #41, #42, #43, #46, #47.")),
+      );
+      assert.match(oneClosed.context, /Original #298 body\./);
+      for (const num of [32, 41, 42, 43, 46]) {
+        assert.match(oneClosed.context, new RegExp(`Body of #${num}\\.`));
+      }
+      assert.doesNotMatch(oneClosed.context, /Body of #47\./);
+      assert.match(oneClosed.context, /Linked but not loaded \(over the limit;[^\n]*: #47$/m);
+
+      // When all 3 closed slots are used, referenced issues stay capped at 3 and never crowd out closed ones.
+      const threeClosed = await runEffectAsync(
+        loadLinkedIssuesForReview(stead, [298, 297, 32], pr("Closes #298, #297, #32. From #41, #42, #43, #46.")),
+      );
+      assert.match(threeClosed.context, /Original #298 body\./);
+      assert.match(threeClosed.context, /Original #297 body\./);
+      assert.match(threeClosed.context, /Body of #32\./);
+      for (const num of [41, 42, 43]) {
+        assert.match(threeClosed.context, new RegExp(`Body of #${num}\\.`));
+      }
+      assert.doesNotMatch(threeClosed.context, /Body of #46\./);
+      assert.match(threeClosed.context, /Linked but not loaded \(over the limit;[^\n]*: #46$/m);
 
       // Anyone can open an issue or PR here, and a mention must not carry their text to an agent.
       const outsider = await runEffectAsync(
@@ -3802,7 +3832,13 @@ process.stdout.write(JSON.stringify(payloads[num]));
 
       // Closed issues over the cap are named rather than silently cut.
       const overflow = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 41]));
-      assert.match(overflow.context, /Linked but not loaded[^\n]*: #41$/m);
+      assert.match(overflow.context, /Linked but not loaded \(over the limit;[^\n]*: #41$/m);
+      assert.doesNotMatch(overflow.context, /lookup failed/);
+
+      // A failed lookup on a 4th closing issue is reported as a lookup failure, not over the limit.
+      const overflowFailed = await runEffectAsync(loadLinkedIssuesForReview(stead, [298, 297, 32, 999]));
+      assert.match(overflowFailed.context, /Linked but not loaded \(lookup failed;[^\n]*: #999$/m);
+      assert.doesNotMatch(overflowFailed.context, /over the limit/);
 
       // Renovate bodies quote upstream changelogs, whose numbers are not this repo's.
       const renovate = await runEffectAsync(
@@ -18921,6 +18957,172 @@ describe("t3 workflows PR review convergence and budgets", () => {
         );
         // The harness decodes nothing, so check that the saved result without the field would.
         assert.equal(schema?.fields.specFile?.kind, "optional");
+      });
+
+      type PrepareCapture = {
+        brief: string;
+        spec: string;
+        issueViewNums: number[];
+        commentApiCalls: ReadonlyArray<ReadonlyArray<string>>;
+      };
+      const withCustomSpecPr = async (
+        state: FakeGhState,
+        prBody: string,
+        onReview: (capture: PrepareCapture) => Record<string, unknown>,
+        drive: (run: () => Promise<{ outcome: string }>, journal: Map<string, unknown>, ctx: Context) => Promise<void>,
+      ) => {
+        const journal = new Map<string, unknown>();
+        let callsBeforePrepare = 0;
+        let readCalls: (() => FakeGhState["calls"]) | undefined;
+        await withFakeWorkflowHarness(
+          state,
+          {
+            onPrWait: () => ({ state: "open", checks: "passing", mergeability: "mergeable" }),
+            onStep: (name) => {
+              if (name === "prepare-review-worktree-1" && readCalls) {
+                callsBeforePrepare = readCalls().length;
+              }
+            },
+            onAgentTry: (name, agentOpts, readGh, writeGh) => {
+              if (!name.startsWith("review")) return implementedWith({})(agentOpts, readGh, writeGh);
+              const brief = String(agentOpts.brief);
+              const file = specPath(brief);
+              const prepareCalls = readGh().calls.slice(callsBeforePrepare);
+              return onReview({
+                brief,
+                spec: file ? fs.readFileSync(file, "utf8") : "",
+                issueViewNums: prepareCalls
+                  .filter((c) => c.args[0] === "issue" && c.args[1] === "view")
+                  .map((c) => Number(c.args[2])),
+                commentApiCalls: prepareCalls
+                  .filter((c) => c.args[0] === "api" && String(c.args[1] ?? "").includes("/issues/comments/"))
+                  .map((c) => c.args),
+              });
+            },
+            onAsk: (name) => assert.fail(`unexpected ask ${name}`),
+          },
+          async (ctx) => {
+            readCalls = () => ctx.readGh().calls;
+            await implementPr700(ctx);
+            const updated = ctx.readGh();
+            updated.prs!["700"]!.body = prBody;
+            ctx.writeGh(updated);
+            await drive(
+              () => ctx.runWorkflow(registerPrLifecycleWorkflow({}), { repo, prNumber: 700 }, "run-1", { journal, pauseOnThrow: true }),
+              journal,
+              ctx,
+            );
+          },
+        );
+      };
+
+      it("writes all already-fetched trusted referenced issues up to the lookup cap without extra gh calls or untrusted text", async () => {
+        const refNumbers = [301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311];
+        const untrustedNum = 302;
+        const beyondLookupCap = 311;
+        const trustedInLookupCap = refNumbers.filter((n) => n !== untrustedNum && n !== beyondLookupCap);
+        const state: FakeGhState = {
+          ...ghWith([
+            ticket(176, { labels: ["ready-for-agent"], body: formatPlannedFiles(["feature.txt"]) }),
+            ...refNumbers.map((num) =>
+              ticket(num, {
+                author: num === untrustedNum ? "outsider" : "soodoh",
+                body: `Ref body #${num}.`,
+              }),
+            ),
+          ]),
+        };
+
+        let capture!: PrepareCapture;
+        await withCustomSpecPr(
+          state,
+          `Part of ${refNumbers.map((n) => `#${n}`).join(", ")}.`,
+          (next) => {
+            capture = next;
+            return passingReview();
+          },
+          async (run) => {
+            assert.equal((await run()).outcome, "completed");
+          },
+        );
+
+        // Zero extra gh calls: only the first 10 references are looked up during spec generation.
+        assert.deepEqual(capture.issueViewNums, refNumbers.slice(0, 10));
+        // Brief inlines the first 6 trusted referenced issues (all 3 unused closed slots carry over).
+        for (const num of trustedInLookupCap.slice(0, 6)) {
+          assert.ok(capture.brief.includes(`Ref body #${num}.`), `brief should inline #${num}`);
+        }
+        for (const num of [...trustedInLookupCap.slice(6), beyondLookupCap]) {
+          assert.ok(!capture.brief.includes(`Ref body #${num}.`), `brief should omit #${num}`);
+        }
+        assert.match(capture.brief, /Linked but not loaded \(over the limit;[^\n]*: #308, #309, #310, #311$/m);
+        assert.match(capture.brief, /count limit/);
+        assert.match(capture.brief, /first 10 references/);
+        // Spec file includes all 9 trusted references fetched within MAX_REFERENCE_LOOKUPS, excludes untrusted and #311.
+        for (const num of trustedInLookupCap) {
+          assert.ok(capture.spec.includes(`Ref body #${num}.`), `spec file should include #${num}`);
+        }
+        assert.ok(!capture.spec.includes(`Ref body #${untrustedNum}.`), "spec file must exclude untrusted issue");
+        assert.ok(!capture.spec.includes(`Ref body #${beyondLookupCap}.`), "spec file must not include #311");
+        assert.match(capture.spec, /untrusted author, so not spec\): #302/);
+        assert.match(capture.spec, /Linked but not loaded \(over the limit;[^\n]*: #311$/m);
+        assert.doesNotMatch(capture.brief, writeItYourself);
+      });
+
+      it("includes closing issues past the brief cap in the spec file, and drops it without retrying if one fails", async () => {
+        const closingNumbers = [176, 321, 322, 323];
+        const state: FakeGhState = {
+          ...ghWith([
+            ticket(176, { labels: ["ready-for-agent"], body: formatPlannedFiles(["feature.txt"]) }),
+            ...closingNumbers.slice(1).map((num) =>
+              ticket(num, {
+                body: num === 323 ? `Closing body #${num}. ${issueLink(999, 999)}` : `Closing body #${num}.`,
+              }),
+            ),
+          ]),
+        };
+
+        let capture!: PrepareCapture;
+        await withCustomSpecPr(
+          state,
+          `${closingNumbers.map((n) => `Closes #${n}`).join(", ")}.`,
+          (next) => {
+            capture = next;
+            throw new Error("server restarted");
+          },
+          async (run, journal, ctx) => {
+            await assert.rejects(run(), /server restarted/);
+            const firstSpecPath = specPath(capture.brief)!;
+            assert.ok(firstSpecPath, "expected spec file on first prepare");
+            for (const num of closingNumbers.slice(1)) {
+              assert.ok(capture.spec.includes(`Closing body #${num}.`), `spec file should include #${num}`);
+            }
+            assert.doesNotMatch(capture.spec, /over the limit/);
+            assert.match(capture.brief, /Linked but not loaded \(over the limit;[^\n]*: #323$/m);
+            // `writeParentSpecsForReview` precedes `writeReviewSpecForReview` and reads the first 3;
+            // the spec writer reads each closing issue once without retrying #323 or fetching linked comments from it.
+            assert.deepEqual(capture.issueViewNums.slice(-closingNumbers.length), closingNumbers);
+            assert.equal(capture.issueViewNums.filter((n) => n === 323).length, 1);
+            assert.deepEqual(capture.commentApiCalls, []);
+
+            // A failed 4th closing issue read drops the spec file without retrying #323.
+            journal.delete("step:prepare-review-worktree-1");
+            ctx.writeGh({ ...ctx.readGh(), failIssueViewFor: [323] });
+            await assert.rejects(run(), /server restarted/);
+            assert.match(capture.brief, writeItYourself);
+            assert.equal(specPath(capture.brief), undefined);
+            assert.ok(!fs.existsSync(firstSpecPath));
+            assert.equal(capture.issueViewNums.filter((n) => n === 323).length, 1);
+
+            // If an earlier closing issue fails lookup, #323 must not slip into `closed` and trigger comment lookups.
+            journal.delete("step:prepare-review-worktree-1");
+            ctx.writeGh({ ...ctx.readGh(), failIssueViewFor: [176] });
+            await assert.rejects(run(), /server restarted/);
+            assert.match(capture.brief, writeItYourself);
+            assert.equal(specPath(capture.brief), undefined);
+            assert.deepEqual(capture.commentApiCalls, []);
+          },
+        );
       });
     });
 

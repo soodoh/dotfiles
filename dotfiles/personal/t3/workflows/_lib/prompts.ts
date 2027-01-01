@@ -515,6 +515,8 @@ export const MAX_LINKED_ISSUE_COMMENTS_CHARS = 20_000;
 const MAX_SPEC_ISSUE_COMMENTS_CHARS = 250_000;
 /** Separate from the owner-comment budget, so neither crowds out the other. */
 const MAX_HANDOFF_COMMENTS_CHARS = 40_000;
+/** Referenced numbers looked up to tell issues from PRs; one `gh` call each. */
+export const MAX_REFERENCE_LOOKUPS = 10;
 /** An issue the PR only refers to is background, and it can be a spec of 100,000 characters. */
 export const MAX_REFERENCED_ISSUE_CHARS = 10_000;
 /** T3 refuses to start a thread whose first message is over 120,000 characters; this leaves it a margin. */
@@ -1342,7 +1344,7 @@ function buildReviewSpecStep(
   if (!specFile) {
     return `Write the \`### PR Description\` and \`### Linked Issue Context\` sections of this brief to \`REVIEW_DIR/spec.md\`. When there is no linked issue (e.g. Renovate PRs), say so in \`spec.md\`; the PR description is then the whole spec.${extras}`;
   }
-  return `The workflow already wrote the PR description and the Linked Issue Context to \`${specFile}\`. Do not copy or rewrite it: give its path to every sub-agent. When a part of this brief's Linked Issue Context is cut short or left out for its size, \`${specFile}\` has the full text, so read it there instead of fetching it again.${extras}`;
+  return `The workflow already wrote the PR description and the Linked Issue Context to \`${specFile}\`. Do not copy or rewrite it: give its path to every sub-agent. When a part of this brief's Linked Issue Context is cut short or left out for its size, or a trusted linked issue (or trusted referenced issue within the first ${MAX_REFERENCE_LOOKUPS} references) is omitted from this brief for the count limit, \`${specFile}\` has the full text, so read it there instead of fetching it again.${extras}`;
 }
 
 function buildReviewOwnerDecisionsSection(extras: ReviewBriefExtras): string {

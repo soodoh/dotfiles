@@ -114,6 +114,7 @@ import {
   formatReviewSpec,
   hasFailedLinkedCommentLookup,
   issueViewCommand,
+  MAX_REFERENCE_LOOKUPS,
   ownerPrCommentsContentKey,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
@@ -314,10 +315,8 @@ export function formatReviewRisk(risk: ReviewRisk | undefined): string {
   return risk ? `**Risk (elevated paths): ${risk.level}.** ${risk.rationale}` : "";
 }
 
-/** Cap on closed issues and, separately, on referenced ones. */
+/** Cap on closed issues in the brief; unused closed-issue slots carry over to referenced ones (up to `2 * MAX_ISSUES_PER_KIND` total). */
 const MAX_ISSUES_PER_KIND = 3;
-/** Referenced numbers looked up to tell issues from PRs; one `gh` call each. */
-const MAX_REFERENCE_LOOKUPS = 10;
 
 /**
  * Linked Issue Context for a review: the issues the PR closes and the comments their bodies link,
@@ -348,7 +347,7 @@ export function loadLinkedIssuesForReview(
 
 /**
  * `loadLinkedIssuesForReview`, also saying whether a lookup failed and left text out. `uncut` drops the
- * size limits, and makes no lookup that can fail the caller.
+ * size and count limits (within `MAX_REFERENCE_LOOKUPS`), and makes no lookup that can fail the caller.
  */
 function collectLinkedIssues(
   policy: RepoPolicy,
@@ -362,21 +361,32 @@ function collectLinkedIssues(
     const closed: GhIssueWithComments[] = [];
     const labelSet = new Set<string>();
     const linkedNumbers: number[] = [];
+    const failedLookups: number[] = [];
+    const overLimit: number[] = [];
     for (const num of closingNumbers) {
-      const inBrief = linkedNumbers.length < MAX_ISSUES_PER_KIND;
+      const withinCap = linkedNumbers.length < MAX_ISSUES_PER_KIND;
       let issue = yield* tryViewIssueWithComments(policy.repo, num);
       // A second failed read fails the step, rather than review the PR without its ticket. The uncut
       // text is only a copy, so it is given up instead.
-      if (!issue && inBrief) {
+      if (!issue && withinCap) {
         issue = uncut
           ? yield* tryViewIssueWithComments(policy.repo, num)
           : yield* viewIssueWithComments(policy.repo, num);
-        if (!issue) lookupFailed = true;
       }
       if (issue?.url.includes("/pull/")) continue;
       linkedNumbers.push(num);
-      if (!issue || !inBrief) continue;
-      closed.push(issue);
+      if (!issue) {
+        lookupFailed = true;
+        failedLookups.push(num);
+        continue;
+      }
+      if (!uncut && !withinCap) {
+        overLimit.push(num);
+        continue;
+      }
+      // Only issues within `MAX_ISSUES_PER_KIND` enter `closed`, so `uncut` adds no extra `gh api`
+      // comment lookups for 4th+ closing issues even when an earlier closing issue failed lookup.
+      if (withinCap) closed.push(issue);
       chunks.push(formatLinkedIssueContext(policy, issue, { uncut }));
       for (const label of issue.labels) {
         labelSet.add(label);
@@ -394,33 +404,38 @@ function collectLinkedIssues(
     const referencedChunks: string[] = [];
     const unmerged: string[] = [];
     const untrusted: number[] = [];
-    const notLoaded = [
-      ...linkedNumbers.slice(MAX_ISSUES_PER_KIND),
-      ...referenced.slice(MAX_REFERENCE_LOOKUPS),
-    ];
+    overLimit.push(...referenced.slice(MAX_REFERENCE_LOOKUPS));
+    const maxReferenced = uncut
+      ? Infinity
+      : Math.max(MAX_ISSUES_PER_KIND, 2 * MAX_ISSUES_PER_KIND - closed.length);
     const listNumbers = (numbers: ReadonlyArray<number>) =>
       [...numbers].sort((a, b) => a - b).map((num) => `#${num}`).join(", ");
     for (const num of referenced.slice(0, MAX_REFERENCE_LOOKUPS)) {
       const found = yield* tryViewIssueWithComments(policy.repo, num);
       if (!found) {
         lookupFailed = true;
-        notLoaded.push(num);
+        failedLookups.push(num);
       } else if (found.url.includes("/pull/")) {
         if (found.state !== "OPEN") continue;
         const title = isTrustedIssueAuthor(found, policy) ? `: ${found.title}` : " (title withheld: untrusted author)";
         unmerged.push(`- #${found.number}${title} (${found.state})`);
       } else if (!isTrustedIssueAuthor(found, policy)) {
         untrusted.push(num);
-      } else if (referencedChunks.length < MAX_ISSUES_PER_KIND) {
+      } else if (referencedChunks.length < maxReferenced) {
         referencedChunks.push(formatLinkedIssueContext(policy, found, { referenced: true, uncut }));
       } else {
-        notLoaded.push(num);
+        overLimit.push(num);
       }
     }
     if (unmerged.length > 0) chunks.push(`#### Unmerged dependencies\n${unmerged.join("\n")}`);
-    if (notLoaded.length > 0) {
+    if (failedLookups.length > 0) {
       chunks.push(
-        `Linked but not loaded (lookup failed or over the limit; \`${issueViewCommand(policy, "<N>")}\` reads one): ${listNumbers(notLoaded)}`,
+        `Linked but not loaded (lookup failed; \`${issueViewCommand(policy, "<N>")}\` reads one): ${listNumbers(failedLookups)}`,
+      );
+    }
+    if (overLimit.length > 0) {
+      chunks.push(
+        `Linked but not loaded (over the limit; \`${issueViewCommand(policy, "<N>")}\` reads one): ${listNumbers(overLimit)}`,
       );
     }
     if (untrusted.length > 0) {
@@ -539,9 +554,9 @@ function writeParentSpecsForReview(
 }
 
 /**
- * Writes the PR's description and linked issue text, without the brief's size limits, beside the review
- * worktree. Yields the file, or `undefined` when a lookup or the write fails: the reviewer then writes
- * the spec itself, from the brief.
+ * Writes the PR's description and linked issue text, without the brief's size and count limits
+ * (within `MAX_REFERENCE_LOOKUPS`), beside the review worktree. Yields the file, or `undefined` when
+ * a lookup or the write fails: the reviewer then writes the spec itself, from the brief.
  */
 function writeReviewSpecForReview(
   policy: RepoPolicy,
