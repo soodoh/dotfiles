@@ -341,7 +341,7 @@ export const WORKFLOW_RESUME_AFTER: ReadonlyArray<string> = [
 const MAX_RATE_LIMIT_AGENT_RETRIES = 2;
 const DEFAULT_AGENT_TIMEOUT = "45 minutes";
 const DEFAULT_ANTIGRAVITY_QUIET_MS = 5 * 60_000;
-const LONG_CHECK_QUIET_MS = 55 * 60_000;
+const LONG_CHECK_QUIET_MS = 90 * 60_000;
 
 function parseDurationMs(duration: string): number | null {
   const match =
@@ -380,10 +380,11 @@ function providerRouteIdOf(model: T3WorkflowTypes.AgentModel): ProviderRouteId |
  * runs omit `quiet` (both fresh and continued threads tagged `claudeAgent`) so genuinely idle
  * turns receive immediate correction prompts. Coding stages that run long verification checks
  * opt in with `longChecks: true` (for Claude's 10-minute foreground Bash limit as well as
- * Antigravity), extending the cap to 55 minutes on both providers: a full check can take 45
- * minutes after waiting 5 for a test slot. `quiet` is clamped to `timeout / 4`, so the three quiet
- * periods around two correction prompts fit inside the cumulative step `timeout`. A coding stage
- * therefore needs a timeout of at least 220 minutes to get the full grace.
+ * Antigravity), extending the cap to 90 minutes on both providers: matching `TEST_SLOT_NOTE`'s
+ * 90-minute ceiling for a full check of 45–60 minutes after waiting up to 30 for a test slot.
+ * `quiet` is clamped to `timeout / 4`, so the three quiet periods around two correction prompts
+ * fit inside the cumulative step `timeout`. A coding stage therefore needs a timeout of at least
+ * 360 minutes to get the full grace.
  */
 export function resolveAgentQuiet(options: {
   readonly timeout?: string;
@@ -551,8 +552,8 @@ export interface RunAgentBaseInput<A> {
   readonly issue?: T3WorkflowTypes.IssueAddressByUrl;
   readonly timeout?: string;
   /**
-   * Extends `quiet` grace up to 55 minutes (still clamped to `timeout / 4`, so it takes a timeout
-   * of 220 minutes) and enables it on Claude as well as Antigravity so backgrounded verification
+   * Extends `quiet` grace up to 90 minutes (still clamped to `timeout / 4`, so it takes a timeout
+   * of 360 minutes) and enables it on Claude as well as Antigravity so backgrounded verification
    * checks finish without reminders.
    */
   readonly longChecks?: boolean;

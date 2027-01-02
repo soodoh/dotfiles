@@ -356,9 +356,9 @@ export function registerImplementWorkflow(
       );
 
       const tier = tierOfLabels(candidate.labels);
-      // A run of the full check alone can take 45 minutes, and large tickets need more than one.
-      // Anything from 220 minutes up leaves the 55-minute quiet grace of `longChecks` unclamped.
-      const agentTimeout = tier === "strong" ? "270 minutes" : "240 minutes";
+      // A queued full check can wait up to 30 minutes and run 45–60 more, and large tickets need
+      // more than one. Anything from 360 minutes up leaves the 90-minute quiet grace of `longChecks` unclamped.
+      const agentTimeout = tier === "strong" ? "390 minutes" : "360 minutes";
       let previousLaunchContentKey: string | null = null;
 
       const baseImplementAgent = {
