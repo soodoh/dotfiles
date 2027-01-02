@@ -25,11 +25,13 @@ registry.toTickets = registerToTicketsWorkflow(registry);
 registry.implement = registerImplementWorkflow(registry);
 registry.prLifecycle = registerPrLifecycleWorkflow(registry);
 // Runs journaled on an earlier version replay on it; new runs start on the latest.
+const toTicketsV1 = registerToTicketsWorkflow(registry, 1);
 const implementV1 = registerImplementWorkflow(registry, 1);
 const implementV2 = registerImplementWorkflow(registry, 2);
 const implementV3 = registerImplementWorkflow(registry, 3);
 const implementV4 = registerImplementWorkflow(registry, 4);
 const implementV5 = registerImplementWorkflow(registry, 5);
+const implementV6 = registerImplementWorkflow(registry, 6);
 const prLifecycleV1 = registerPrLifecycleWorkflow(registry, 1);
 const prLifecycleV2 = registerPrLifecycleWorkflow(registry, 2);
 const prLifecycleV3 = registerPrLifecycleWorkflow(registry, 3);
@@ -63,12 +65,14 @@ registry.cleanup = registerCleanupWorkflow();
 export default [
   registry.triage,
   registry.toTickets,
+  toTicketsV1,
   registry.implement,
   implementV1,
   implementV2,
   implementV3,
   implementV4,
   implementV5,
+  implementV6,
   registry.prLifecycle,
   prLifecycleV1,
   prLifecycleV2,

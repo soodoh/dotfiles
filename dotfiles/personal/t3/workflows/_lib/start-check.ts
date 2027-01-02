@@ -12,7 +12,7 @@
  * Every path that starts `implement` asks `createStartCheck` first, so a held ticket costs no run.
  * `implement` asks again with `holdOverlappingRun`, which settles two paths starting overlapping
  * tickets at the same moment. A ticket with no planned files passes the first check; `implement`
- * estimates them (`stages/estimate-files.ts`) before it asks again.
+ * estimates them, or old ones again (`stages/estimate-files.ts`), before it asks again.
  */
 import {
   canHoldTickets,

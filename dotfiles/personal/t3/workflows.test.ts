@@ -17,7 +17,13 @@ import {
   normalizeGitNumstatPath,
   parseProductGitDiff,
 } from "./workflows/_lib/arch-review-state.ts";
-import { extractPlannedFiles, findFileOverlap, formatPlannedFiles } from "./workflows/_lib/planned-files.ts";
+import {
+  extractPlannedFiles,
+  extractPlannedFilesTime,
+  findFileOverlap,
+  formatPlannedFiles,
+  replacePlannedFiles,
+} from "./workflows/_lib/planned-files.ts";
 import {
   agentFixBudgets,
   canAutoFixRenovatePr,
@@ -6796,6 +6802,17 @@ describe("t3 workflows planned files", () => {
     assert.deepEqual(findFileOverlap([lib, "Cargo.lock"], [lib, "Cargo.lock"], stead), []);
     assert.deepEqual(findFileOverlap([lib], [lib], openbudget), [lib]);
   });
+
+  it("replaces a ticket's list without removing text that only quotes one", () => {
+    const text = [
+      '<!-- planned-files: ["quoted.ts"] --> is the format.',
+      "<!-- planned-files: [ opens a list.",
+      "Keep this line.",
+    ].join("\n");
+    const body = replacePlannedFiles(`${text}\n\n<!-- planned-files: ["src/old.ts"] -->\r\n`, ["src/new.ts"]);
+    assert.ok(body.startsWith(`${text}\n\n<!-- planned-files: ["src/new.ts"] listed-at: `), body);
+    assert.doesNotMatch(body, /src\/old\.ts/);
+  });
 });
 
 describe("test-slot.sh", () => {
@@ -7127,14 +7144,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 38);
-      assert.equal(mod.default.length, 38);
+      assert.equal(registered.length, 40);
+      assert.equal(mod.default.length, 40);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "cleanup",
         "dispatcher",
+        "implement",
         "implement",
         "implement",
         "implement",
@@ -7169,13 +7187,15 @@ describe("t3 workflow loader contract", () => {
         "smoke",
         "sweep",
         "to-tickets",
+        "to-tickets",
         "triage",
       ]);
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 38);
-      assert.ok([1, 2, 3, 4, 5, 6].every((v) => keys.has(`implement@${v}`)));
+      assert.equal(keys.size, 40);
+      assert.ok([1, 2, 3, 4, 5, 6, 7].every((v) => keys.has(`implement@${v}`)));
+      assert.ok([1, 2].every((v) => keys.has(`to-tickets@${v}`)));
       assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
@@ -20905,6 +20925,41 @@ describe("t3 workflows PR review convergence and budgets", () => {
       );
     });
 
+    const draftedAt = "2026-12-24T03:00:00Z";
+    const approvedAt = "2026-12-27T03:00:00Z";
+    for (const [version, listedAt] of [[2, draftedAt], [1, approvedAt]] as const) {
+      it(`dates a new ticket's list ${version === 2 ? "from its drafting" : "from its filing on version 1"} when approval takes days`, async (t) => {
+        t.mock.timers.enable({ apis: ["Date"], now: Date.parse(draftedAt) });
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          gh([ticket(50, [], { labels: ["spec", "spec:confirm", "ready-for-agent"] })]),
+          {
+            onAsk: () => {
+              t.mock.timers.setTime(Date.parse(approvedAt));
+              return { _tag: "Some", value: { choice: "create" } };
+            },
+            onAgentTry: () => ({
+              outcome: "done",
+              thread: { threadId: "t-plan" },
+              value: {
+                summary: "Slices",
+                runNotes: "",
+                tickets: [
+                  { draftId: "T1", title: "Slice", body: "Build it.", blockedBy: [], strongTier: false, plannedFiles: ["src/a.ts"] },
+                ],
+              },
+            }),
+          },
+          async ({ runWorkflow, readGh }) => {
+            const toTickets = registerToTicketsWorkflow(registry, version);
+            await runWorkflow(toTickets, { repo, issueNumber: 50 }, "run-spec", { journal });
+            assert.equal(extractPlannedFilesTime(readGh().issues["100"]!.body), Date.parse(listedAt));
+            assert.equal(journal.has("step:record-plan-time"), version === 2);
+          },
+        );
+      });
+    }
+
     it("starts planning a spec too long for T3's first message, with all of it in a file", async () => {
       // GitHub caps a body and a comment at 65,536 characters each.
       const body = `Spec start\n${"b".repeat(58_000)}\nSpec end`;
@@ -21663,6 +21718,128 @@ describe("t3 workflows PR review convergence and budgets", () => {
             const held = await ctx.runWorkflow(implement(), { repo, issueNumber: 81 }, first.id);
             assert.ok(held.outcome === "skipped");
             assert.match(held.reason, /ticket #80/);
+          },
+        );
+      });
+    });
+
+    describe("tickets with an old list of planned files", () => {
+      const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000);
+      const listedTicket = (number: number, body: string): FakeGhIssueState =>
+        ticket(number, [], { body: `Details.\n\n${body}` });
+      const oldList = (files: string[]) => formatPlannedFiles(files, hoursAgo(25));
+      /** #70 runs and plans to change `src/new.ts`, which #80's old list does not name. */
+      const running = () => ticket(70, ["src/new.ts"], { labels: ["ready-for-agent", "agent-working"] });
+      /** Answers the estimate with `estimate`; `implement` fails, so a run that reaches it stops. */
+      const agents = (estimate: () => unknown) => {
+        const launched: string[] = [];
+        const briefs: string[] = [];
+        return {
+          launched,
+          briefs,
+          onAgentTry: (name: string, agentOpts: Record<string, unknown>) => {
+            if (!name.endsWith("-fallback")) launched.push(name);
+            if (!name.startsWith("estimate-files")) return { outcome: "failed", reason: "reached the agent" };
+            briefs.push(String(agentOpts.brief));
+            return estimate();
+          },
+        };
+      };
+      const estimated = (...plannedFiles: string[]) => ({
+        outcome: "done",
+        thread: { threadId: "t-estimate" },
+        value: { plannedFiles, summary: "Read the code." },
+      });
+
+      const oldLists = {
+        "is more than a day old": oldList(["src/a.ts"]),
+        "has no recorded time": `<!-- planned-files: ["src/a.ts"] -->`,
+        "is in the older arch-review format": `<!-- arch-review-files: ["src/a.ts"] -->`,
+      };
+      for (const [name, list] of Object.entries(oldLists)) {
+        it(`estimates a ticket again when its list ${name}, and holds it for an overlap only the new list shows`, async () => {
+          const fake = agents(() => estimated("src/a.ts", "src/new.ts"));
+          await withFakeWorkflowHarness(
+            gh([running(), listedTicket(80, list)]),
+            { existingRuns: [implementRun(70)], onAgentTry: fake.onAgentTry },
+            async (ctx) => {
+              const held = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+              assert.ok(held.outcome === "skipped");
+              assert.match(held.reason, /held by file overlap with ticket #70/);
+              assert.deepEqual(fake.launched, ["estimate-files"]);
+              assert.match(fake.briefs[0]!, /## Earlier list[\s\S]*- `src\/a\.ts`/);
+              assert.match(fake.briefs[0]!, /search the current code for other places/);
+
+              const { body } = ctx.readGh().issues["80"]!;
+              assert.match(body, /^Details\.\n\n<!-- planned-files: .*-->$/);
+              assert.deepEqual(extractPlannedFiles(body), ["src/a.ts", "src/new.ts"]);
+              const listedAt = extractPlannedFilesTime(body);
+              assert.ok(listedAt !== null && Date.now() - listedAt < 60_000, body);
+            },
+          );
+        });
+      }
+
+      it("starts a ticket with a list from the last day without an estimate", async () => {
+        const fake = agents(() => estimated("src/new.ts"));
+        const list = formatPlannedFiles(["src/a.ts"], hoursAgo(23));
+        await withFakeWorkflowHarness(
+          gh([running(), listedTicket(80, list)]),
+          { existingRuns: [implementRun(70)], onAgentTry: fake.onAgentTry },
+          async (ctx) => {
+            const ran = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+            assert.ok(ran.outcome === "stopped");
+            assert.deepEqual(fake.launched, ["implement-agent"]);
+            assert.equal(ctx.readGh().issues["80"]!.body, `Details.\n\n${list}`);
+          },
+        );
+      });
+
+      const failures = {
+        "the agent fails": () => ({ outcome: "failed", reason: "agent crashed" }),
+        "the agent names no file": () => estimated(),
+      };
+      for (const [name, estimate] of Object.entries(failures)) {
+        it(`checks the overlap with the old list and leaves a Run Note when ${name}`, async () => {
+          const fake = agents(estimate);
+          const list = oldList(["src/a.ts"]);
+          await withFakeWorkflowHarness(
+            gh([listedTicket(80, list)], [openPr(600, 70, ["src/a.ts"])]),
+            { onAgentTry: fake.onAgentTry },
+            async (ctx) => {
+              const held = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+              assert.ok(held.outcome === "skipped");
+              assert.match(held.reason, /held by file overlap with PR #600/);
+              assert.equal(ctx.readGh().issues["80"]!.body, `Details.\n\n${list}`);
+              const notes = [...ctx.storeMap.entries()]
+                .filter(([key]) => key.startsWith("run-notes/"))
+                .map(([, value]) => (value as { notes: string }).notes);
+              assert.equal(notes.length, 1);
+              assert.match(notes[0]!, /^Planned-file refresh failed; the old list stays: /);
+            },
+          );
+        });
+      }
+
+      it("does not estimate an old list again in a run journaled on version 6", async () => {
+        const fake = agents(() => estimated("src/new.ts"));
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          gh([running(), listedTicket(80, oldList(["src/a.ts"]))]),
+          { existingRuns: [implementRun(70)], onAgentTry: fake.onAgentTry },
+          async ({ runWorkflow }) => {
+            const ran = await runWorkflow(
+              registerImplementWorkflow(registry, 6),
+              { repo, issueNumber: 80 },
+              "run-v6",
+              { journal },
+            );
+            assert.ok(ran.outcome === "stopped");
+            assert.deepEqual(fake.launched, ["implement-agent"]);
+            assert.deepEqual(
+              [...journal.keys()].filter((key) => /planned-files|estimate|reload-issue|recheck/.test(key)),
+              [],
+            );
           },
         );
       });

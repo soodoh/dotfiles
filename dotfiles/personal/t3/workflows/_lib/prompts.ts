@@ -314,12 +314,25 @@ function visualPlannedFilesNote(policy: RepoPolicy): string {
   return ` For a change to rendered UI, also list the visual test files and reference images that render it, and the docs that describe those captures: search the visual suites (reference images are under ${folders}) for each changed component and for the screens that show it. List only the reference images the change would alter, and only the docs it would need to update.`;
 }
 
-/** For a ticket with no planned files, about to start. `issueContext` is its text and its parent spec's. */
+/**
+ * For a ticket about to start with no planned files, or with old ones, which are `previousFiles`.
+ * `issueContext` is its text and its parent spec's.
+ */
 export function buildFileEstimateBrief(
   policy: RepoPolicy,
   issueNumber: number,
   issueContext: string,
+  previousFiles: ReadonlyArray<string> = [],
 ): string {
+  const earlierList =
+    previousFiles.length === 0
+      ? ""
+      : `
+
+### Earlier list
+The ticket's list below was written a while ago, and the code may have changed since. Start from it, then search the current code for other places with the pattern or symbol the ticket changes, such as copies or callers added since. Your list replaces it, so keep each file that still applies.
+
+${previousFiles.map((file) => `- \`${file}\``).join("\n")}`;
   return fitIssueContext(policy, issueContext, (context) => `${UNATTENDED_PREAMBLE}
 
 ## Stage: Estimate planned files (${policy.repo}#${issueNumber})
@@ -327,7 +340,7 @@ Work out which files the ticket below will change. Another agent implements it: 
 
 - Read the ticket, its parent spec if one follows it, and the codebase.
 - List in \`plannedFiles\` ${PLANNED_FILES_RULE}.${visualPlannedFilesNote(policy)} ${PLANNED_FILES_USE}
-- Return an empty list only if you cannot tell which files it will change, and say why in \`summary\`.
+- Return an empty list only if you cannot tell which files it will change, and say why in \`summary\`.${earlierList}
 
 ${context}`);
 }
