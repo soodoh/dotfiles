@@ -3318,7 +3318,7 @@ process.exit(2);
     // Mentions that earlier pre-brief triage comments were superseded rather than dropping them silently.
     assert.match(
       reviewBrief,
-      /2 earlier comment\(s\) superseded by the Triage Agent Brief; run `gh api repos\/soodoh\/openbudget\/issues\/297\/comments --jq '\.\[\]\.body'`/,
+      /2 earlier comment\(s\) superseded by the Triage Agent Brief; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/297\/comments --jq '\.\[\]\.body'`/,
     );
 
     // Earlier superseded triage notes/brief, workflow telemetry/status, minimized, and untrusted comments are excluded.
@@ -3445,7 +3445,7 @@ process.exit(2);
     assert.doesNotMatch(fallbackContext, /Old discussion comment/);
     assert.match(
       fallbackContext,
-      /Earlier issue comments omitted to fit prompt budget; run `gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
+      /Earlier issue comments omitted to fit prompt budget; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
     );
     const firstIdx = fallbackContext.indexOf("First kept clarification");
     const secondIdx = fallbackContext.indexOf("Second kept clarification");
@@ -3481,7 +3481,7 @@ process.exit(2);
     assert.match(boundedContext, /Bottom-of-brief acceptance criterion survives truncation\./);
     assert.match(
       boundedContext,
-      /gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'/,
+      /gh api --paginate repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'/,
     );
     const briefSection = boundedContext.split("##### Triage Agent Brief\n")[1] ?? "";
     assert.ok(
@@ -3525,7 +3525,7 @@ process.exit(2);
     assert.match(tightFollowUpContext, /##### Follow-up Issue Comments/);
     assert.match(
       tightFollowUpContext,
-      /Follow-up issue comments omitted to fit prompt budget; run `gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
+      /Follow-up issue comments omitted to fit prompt budget; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
     );
     assert.doesNotMatch(tightFollowUpContext, /First follow-up note\./);
     assert.doesNotMatch(tightFollowUpContext, /Second follow-up note/);
@@ -3556,7 +3556,7 @@ process.exit(2);
     assert.doesNotMatch(allFilteredContext, /No triage Agent Brief or issue comments/i);
     assert.match(
       allFilteredContext,
-      /2 comment\(s\) .*omitted; run `gh api repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
+      /2 comment\(s\) .*omitted; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/401\/comments --jq '\.\[\]\.body'`/,
     );
   });
 
@@ -3957,7 +3957,7 @@ process.stdout.write(JSON.stringify(payloads[num]));
       for (const newestChars of [2_000, 6_000]) {
         const context = referenced(issue([...older, comment("new", filled("newest", newestChars)), ...handoffs]));
         assert.match(context, whole("newest"));
-        assert.match(context, /Earlier issue comments omitted[^\n]*gh api repos\/soodoh\/openbudget\/issues\/551/);
+        assert.match(context, /Earlier issue comments omitted[^\n]*gh api --paginate repos\/soodoh\/openbudget\/issues\/551/);
         assert.doesNotMatch(context, /older-0\./);
       }
     });
@@ -5143,7 +5143,7 @@ describe("t3 workflows duplicate-ticket guards", () => {
     assert.doesNotMatch(triageLongBrief, /Earliest continuation/);
     assert.match(
       triageLongBrief,
-      /Earlier issue comments omitted[^\n]*`gh api repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
+      /Earlier issue comments omitted[^\n]*`gh api --paginate repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
     );
 
     const planLongBrief = buildToTicketsPlanBrief(policy, long);
@@ -5235,7 +5235,7 @@ describe("t3 workflows duplicate-ticket guards", () => {
     assert.match(linkedCtx, /##### Triage Agent Brief/);
     assert.match(
       linkedCtx,
-      /2 earlier comment\(s\) superseded by the Triage Agent Brief; run `gh api repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
+      /2 earlier comment\(s\) superseded by the Triage Agent Brief; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
     );
     assert.doesNotMatch(linkedCtx, /Part 2: Continuation/);
     assert.ok(linkedCtx.includes(newerTrustedBodies[4]));
@@ -5249,7 +5249,7 @@ describe("t3 workflows duplicate-ticket guards", () => {
     assert.ok(defaultBoundedComments.length <= MAX_LINKED_ISSUE_COMMENTS_CHARS);
     assert.match(
       defaultBoundedComments,
-      /truncated; run `gh api repos\/soodoh\/openbudget\/issues\/420\/comments --jq '\.\[\]\.body'`/,
+      /truncated; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/420\/comments --jq '\.\[\]\.body'`/,
     );
 
     // Runaway spec threads exceeding the spec comment budget still keep comment #0 intact first
@@ -5272,7 +5272,7 @@ describe("t3 workflows duplicate-ticket guards", () => {
     assert.doesNotMatch(runawayPlanBrief, /Appendix 4 overflow/);
     assert.match(
       runawayPlanBrief,
-      /Later issue comments omitted to fit prompt budget; run `gh api repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
+      /Later issue comments omitted to fit prompt budget; run `gh api --paginate repos\/soodoh\/openbudget\/issues\/419\/comments --jq '\.\[\]\.body'`/,
     );
   });
 
