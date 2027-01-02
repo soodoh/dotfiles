@@ -7144,14 +7144,15 @@ describe("t3 workflow loader contract", () => {
     try {
       const mod = await import(`./workflows/agent-workflows.ts?test=${Date.now()}`);
       assert.ok(Array.isArray(mod.default), "agent-workflows.ts must default-export workflow array");
-      assert.equal(registered.length, 38);
-      assert.equal(mod.default.length, 38);
+      assert.equal(registered.length, 40);
+      assert.equal(mod.default.length, 40);
 
       const names = registered.map((w) => w.name).sort();
       assert.deepEqual(names, [
         "arch-review",
         "cleanup",
         "dispatcher",
+        "implement",
         "implement",
         "implement",
         "implement",
@@ -7186,13 +7187,15 @@ describe("t3 workflow loader contract", () => {
         "smoke",
         "sweep",
         "to-tickets",
+        "to-tickets",
         "triage",
       ]);
 
       // Verify unique (name, version) pairs and expected triggers.
       const keys = new Set(registered.map((w) => `${w.name}@${w.version}`));
-      assert.equal(keys.size, 38);
-      assert.ok([1, 2, 3, 4, 5, 6].every((v) => keys.has(`implement@${v}`)));
+      assert.equal(keys.size, 40);
+      assert.ok([1, 2, 3, 4, 5, 6, 7].every((v) => keys.has(`implement@${v}`)));
+      assert.ok([1, 2].every((v) => keys.has(`to-tickets@${v}`)));
       assert.ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].every((v) => keys.has(`pr-lifecycle@${v}`)));
       assert.equal(registered.find((w) => w.name === "dispatcher")?.triggers.length, 1);
       assert.equal(registered.find((w) => w.name === "sweep")?.triggers.length, 1);
