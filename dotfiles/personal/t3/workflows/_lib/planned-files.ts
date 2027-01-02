@@ -20,15 +20,16 @@ export function normalizeRepoPaths(files: ReadonlyArray<string>): ReadonlyArray<
 
 /**
  * `arch-review-files` is what `arch-review` wrote before every ticket shared one format. Older lists
- * also have no `listed-at` time.
+ * also have no `listed-at` time. The array holds no comment marker, so a match can't start at a
+ * quoted one and run on to a later list.
  */
-const LIST = String.raw`<!--\s*(?:planned-files|arch-review-files):\s*(\[[\s\S]*?\])(?:\s+listed-at:\s*(\S+?))?\s*-->`;
+const LIST = String.raw`<!--\s*(?:planned-files|arch-review-files):\s*(\[(?:(?!<!--|-->)[\s\S])*?\])(?:\s+listed-at:\s*(\S+?))?\s*-->`;
 const LIST_ANYWHERE = new RegExp(LIST, "g");
-/** A list that stands on lines of its own, unlike one the ticket's text only quotes. */
+/** A list that stands on lines of its own, unlike one quoted within a line of text. */
 const LIST_LINES = new RegExp(`^[ \\t]*${LIST}[ \\t\r]*$`, "gm");
 
 /** The last list in the body counts. */
-const countingList = (body: string) => [...body.matchAll(LIST_ANYWHERE)].at(-1);
+const lastList = (body: string) => [...body.matchAll(LIST_ANYWHERE)].at(-1);
 
 /** The line that records a ticket's planned files and when they were listed. Goes at the end of the issue body. */
 export function formatPlannedFiles(files: ReadonlyArray<string>, listedAt = new Date()): string {
@@ -42,7 +43,7 @@ export function replacePlannedFiles(body: string, files: ReadonlyArray<string>):
 
 /** A ticket's planned files; empty when its body records none. */
 export function extractPlannedFiles(body: string): ReadonlyArray<string> {
-  const list = countingList(body)?.[1];
+  const list = lastList(body)?.[1];
   if (!list) return [];
   try {
     const parsed = JSON.parse(list) as unknown;
@@ -55,7 +56,7 @@ export function extractPlannedFiles(body: string): ReadonlyArray<string> {
 
 /** When a ticket's planned files were listed, in epoch milliseconds; null when the list records no time. */
 export function extractPlannedFilesTime(body: string): number | null {
-  const time = Date.parse(countingList(body)?.[2] ?? "");
+  const time = Date.parse(lastList(body)?.[2] ?? "");
   return Number.isNaN(time) ? null : time;
 }
 

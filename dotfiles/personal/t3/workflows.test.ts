@@ -22,6 +22,7 @@ import {
   extractPlannedFilesTime,
   findFileOverlap,
   formatPlannedFiles,
+  replacePlannedFiles,
 } from "./workflows/_lib/planned-files.ts";
 import {
   agentFixBudgets,
@@ -6800,6 +6801,17 @@ describe("t3 workflows planned files", () => {
     const lib = "crates/stead-harness/src/lib.rs";
     assert.deepEqual(findFileOverlap([lib, "Cargo.lock"], [lib, "Cargo.lock"], stead), []);
     assert.deepEqual(findFileOverlap([lib], [lib], openbudget), [lib]);
+  });
+
+  it("replaces a ticket's list without removing text that only quotes one", () => {
+    const text = [
+      '<!-- planned-files: ["quoted.ts"] --> is the format.',
+      "<!-- planned-files: [ opens a list.",
+      "Keep this line.",
+    ].join("\n");
+    const body = replacePlannedFiles(`${text}\n\n<!-- planned-files: ["src/old.ts"] -->\r\n`, ["src/new.ts"]);
+    assert.ok(body.startsWith(`${text}\n\n<!-- planned-files: ["src/new.ts"] listed-at: `), body);
+    assert.doesNotMatch(body, /src\/old\.ts/);
   });
 });
 
@@ -20909,6 +20921,41 @@ describe("t3 workflows PR review convergence and budgets", () => {
         },
       );
     });
+
+    const draftedAt = "2026-12-24T03:00:00Z";
+    const approvedAt = "2026-12-27T03:00:00Z";
+    for (const [version, listedAt] of [[2, draftedAt], [1, approvedAt]] as const) {
+      it(`dates a new ticket's list ${version === 2 ? "from its drafting" : "from its filing on version 1"} when approval takes days`, async (t) => {
+        t.mock.timers.enable({ apis: ["Date"], now: Date.parse(draftedAt) });
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          gh([ticket(50, [], { labels: ["spec", "spec:confirm", "ready-for-agent"] })]),
+          {
+            onAsk: () => {
+              t.mock.timers.setTime(Date.parse(approvedAt));
+              return { _tag: "Some", value: { choice: "create" } };
+            },
+            onAgentTry: () => ({
+              outcome: "done",
+              thread: { threadId: "t-plan" },
+              value: {
+                summary: "Slices",
+                runNotes: "",
+                tickets: [
+                  { draftId: "T1", title: "Slice", body: "Build it.", blockedBy: [], strongTier: false, plannedFiles: ["src/a.ts"] },
+                ],
+              },
+            }),
+          },
+          async ({ runWorkflow, readGh }) => {
+            const toTickets = registerToTicketsWorkflow(registry, version);
+            await runWorkflow(toTickets, { repo, issueNumber: 50 }, "run-spec", { journal });
+            assert.equal(extractPlannedFilesTime(readGh().issues["100"]!.body), Date.parse(listedAt));
+            assert.equal(journal.has("step:record-plan-time"), version === 2);
+          },
+        );
+      });
+    }
 
     it("starts planning a spec too long for T3's first message, with all of it in a file", async () => {
       // GitHub caps a body and a comment at 65,536 characters each.

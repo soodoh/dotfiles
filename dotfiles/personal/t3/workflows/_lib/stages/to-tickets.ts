@@ -140,9 +140,10 @@ export function formatChildTicketBody(
   body: string,
   parentIssueNumber: number,
   plannedFiles: ReadonlyArray<string> = [],
+  listedAt?: Date,
 ): string {
   const withParent = withParentSpecLine(body, parentIssueNumber);
-  return plannedFiles.length > 0 ? `${withParent}\n\n${formatPlannedFiles(plannedFiles)}` : withParent;
+  return plannedFiles.length > 0 ? `${withParent}\n\n${formatPlannedFiles(plannedFiles, listedAt)}` : withParent;
 }
 
 function withParentSpecLine(body: string, parentIssueNumber: number): string {
@@ -370,7 +371,11 @@ export function planMilestoneGating(
   return { ok: true, byDraft };
 }
 
-export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
+/**
+ * Version 2 dates the new tickets' planned files from when they were drafted, not from when they were
+ * filed, which can be days later after the owner's approval.
+ */
+export function registerToTicketsWorkflow(registry: WorkflowRegistry, version: 1 | 2 = 2) {
   const { workflow, step, ask, within, title, tags, subject, stop, skip, start, runs, store } = T3;
 
   const DraftTicketSchema = Schema.Struct({
@@ -479,7 +484,7 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
   return workflow(
     "to-tickets",
     {
-      version: 1,
+      version,
       payload: IssueTargetPayloadSchema(),
       resumeAfter: WORKFLOW_RESUME_AFTER,
       concurrency: 32,
@@ -609,6 +614,10 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
       }
 
       const plan = draftAttempt.value;
+      const draftedAt =
+        version >= 2
+          ? yield* step("record-plan-time", { returns: Schema.String }, Effect.sync(() => new Date().toISOString()))
+          : undefined;
 
       const draftExternalBlockers = yield* loadExternalBlockers(
         policy,
@@ -834,7 +843,12 @@ export function registerToTicketsWorkflow(registry: WorkflowRegistry) {
           continue;
         }
         const labels = buildChildTicketLabels(ticket, parentBeforeCreate.labels);
-        const body = formatChildTicketBody(ticket.body, issue.number, ticket.plannedFiles);
+        const body = formatChildTicketBody(
+          ticket.body,
+          issue.number,
+          ticket.plannedFiles,
+          draftedAt ? new Date(draftedAt) : undefined,
+        );
         const gating = gatingByDraft?.get(ticket.draftId);
         const createdIssue = yield* step(
           `create-sub-issue-${idx}`,

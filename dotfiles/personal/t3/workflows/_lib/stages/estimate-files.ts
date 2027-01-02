@@ -37,7 +37,7 @@ export function estimatePlannedFiles(
   const retry = { times: 2, schedule: Schedule.exponential("2 seconds") };
   const isListed = (body: string) =>
     run.refresh ? hasRecentPlannedFiles(body) : extractPlannedFiles(body).length > 0;
-  const fallback =
+  const failureNote =
     run.refresh && extractPlannedFiles(issue.body).length > 0
       ? "Planned-file refresh failed; the old list stays"
       : "Planned-file estimate failed; the ticket can start without a list";
@@ -52,7 +52,7 @@ export function estimatePlannedFiles(
         stage: "implement",
         targetRef: `#${issue.number}`,
         outcome: "estimate-failed",
-        notes: `${fallback}: ${reason.slice(0, 400)}`,
+        notes: `${failureNote}: ${reason.slice(0, 400)}`,
         fixRounds: 0,
       }),
     );
