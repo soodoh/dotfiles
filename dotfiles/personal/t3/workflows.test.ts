@@ -3439,7 +3439,7 @@ process.exit(2);
       ],
     };
     const fallbackContext = formatLinkedIssueContext(openbudget, fallbackIssue, {
-      maxCommentChars: 360,
+      maxCommentChars: 375,
     });
     assert.match(fallbackContext, /##### Issue Comments/);
     assert.doesNotMatch(fallbackContext, /Old discussion comment/);
