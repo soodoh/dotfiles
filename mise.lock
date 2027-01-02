@@ -1838,7 +1838,7 @@ version = "2.0.0"
 backend = "npm:yaml-language-server"
 
 [[tools."pipx:freehand-ai"]]
-version = "0.2.1"
+version = "0.2.2"
 backend = "pipx:freehand-ai"
 
 [[tools."pipx:yamllint"]]
