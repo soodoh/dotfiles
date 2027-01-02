@@ -880,7 +880,7 @@ function withoutHandoffs(policy: RepoPolicy, issue: GhIssueWithComments): GhIssu
 }
 
 function issueCommentsCommand(policy: RepoPolicy, issue: Pick<GhIssueSummary, "number">): string {
-  return `gh api repos/${policy.repo}/issues/${issue.number}/comments --jq '.[].body'`;
+  return `gh api --paginate repos/${policy.repo}/issues/${issue.number}/comments --jq '.[].body'`;
 }
 
 function latestTriageBriefIndex(comments: ReadonlyArray<GhComment>): number {
