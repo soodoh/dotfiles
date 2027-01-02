@@ -3920,6 +3920,109 @@ process.stdout.write(JSON.stringify(payloads[num]));
     );
   });
 
+  describe("a referenced issue over its limit", () => {
+    const openbudget = getRepoPolicy("openbudget")!;
+    const comment = (id: string, body: string) => ({
+      id,
+      author: "soodoh",
+      body,
+      createdAt: "2026-12-10T10:00:00Z",
+      url: `https://github.com/soodoh/openbudget/issues/551#${id}`,
+    });
+    const filled = (name: string, chars: number) => `Start ${name}. ${"x".repeat(chars)} End ${name}.`;
+    const whole = (name: string) => new RegExp(`Start ${name}\\. x+ End ${name}\\.`);
+    const older = Array.from({ length: 8 }, (_, i) => comment(`o${i}`, filled(`older-${i}`, 1_500)));
+    const handoffs = Array.from({ length: 3 }, (_, i) =>
+      comment(`h${i}`, `### Handoff from PR #${600 + i}\n\n- **review:** ${filled(`handoff-${i}`, 1_800)}`),
+    );
+    const issue = (comments: ReturnType<typeof comment>[], body = "Short body.") => ({
+      number: 551,
+      title: "Long spec",
+      body,
+      url: "https://github.com/soodoh/openbudget/issues/551",
+      state: "OPEN",
+      author: "soodoh",
+      labels: [],
+      updatedAt: "2026-12-10T09:00:00Z",
+      comments,
+    });
+    const referenced = (subject: ReturnType<typeof issue>) => {
+      const context = formatLinkedIssueContext(openbudget, subject, { referenced: true });
+      assert.ok(context.length <= 10_000, `${context.length} characters`);
+      assert.match(context, /left out[^\n]*gh issue view 551 -R soodoh\/openbudget --json title,body,comments/);
+      return context;
+    };
+
+    it("keeps the newest owner comment whole ahead of older ones and handoff notes", () => {
+      for (const newestChars of [2_000, 6_000]) {
+        const context = referenced(issue([...older, comment("new", filled("newest", newestChars)), ...handoffs]));
+        assert.match(context, whole("newest"));
+        assert.match(context, /Earlier issue comments omitted[^\n]*gh api repos\/soodoh\/openbudget\/issues\/551/);
+        assert.doesNotMatch(context, /older-0\./);
+      }
+    });
+
+    it("keeps the newest owner comment under a very long body", () => {
+      const context = referenced(
+        issue([comment("new", filled("newest", 2_000)), ...handoffs], filled("body", 58_000)),
+      );
+      assert.match(context, /Start body\./);
+      assert.match(context, /End body\./);
+      assert.match(context, whole("newest"));
+    });
+
+    it("gives the room a short comment and no handoff leave to the body", () => {
+      const context = referenced(issue([comment("new", "Decision.")], filled("body", 58_000)));
+      assert.ok(context.length > 9_500, `${context.length} characters`);
+    });
+
+    it("fills the room left over with handoff notes", () => {
+      const context = referenced(issue([...handoffs, comment("new", "Decision.")], filled("body", 6_000)));
+      assert.match(context, whole("body"));
+      assert.match(context, /Decision\.[\s\S]*##### Handoff Notes \(background\)[\s\S]*End handoff-2\./);
+    });
+
+    it("keeps the newest follow-up to a Triage Agent Brief, and the brief in the room left", () => {
+      const brief = comment("brief", `## Agent Brief\n\n${filled("brief", 25_000)}`);
+      const context = referenced(
+        issue([comment("stale", "Superseded."), brief, comment("new", filled("newest", 2_000)), ...handoffs]),
+      );
+      assert.match(context, /##### Triage Agent Brief\n[\s\S]*Start brief\.[\s\S]*End brief\./);
+      assert.match(context, /##### Follow-up Issue Comments\n/);
+      assert.match(context, whole("newest"));
+      assert.doesNotMatch(context, /Superseded\./);
+
+      const crowded = referenced(issue([brief, comment("new", filled("newest", 8_600))]));
+      assert.match(crowded, whole("newest"));
+      assert.match(crowded, /Triage Agent Brief omitted[^\n]*gh api/);
+    });
+
+    it("changes with an edit inside a left-out comment or handoff note", () => {
+      const subject = issue([...older, comment("new", filled("newest", 2_000)), ...handoffs]);
+      const context = referenced(subject);
+      for (const id of ["o0", "h0"]) {
+        const comments = subject.comments.map((each) =>
+          each.id === id ? { ...each, body: each.body.replace("xxx", "xyx") } : each,
+        );
+        assert.notEqual(referenced({ ...subject, comments }), context);
+      }
+    });
+
+    it("renders as a closed issue does when within the limit or uncut", () => {
+      const short = issue([comment("new", "Decision.")]);
+      const long = issue([...older, ...handoffs], filled("body", 20_000));
+      for (const [subject, uncut] of [[short, false], [long, true]] as const) {
+        assert.equal(
+          formatLinkedIssueContext(openbudget, subject, { referenced: true, uncut }),
+          formatLinkedIssueContext(openbudget, subject, { uncut }).replace(
+            "Long spec",
+            "Long spec — referenced (not closed by this PR)",
+          ),
+        );
+      }
+    });
+  });
+
   it("tells only a conflict fix to follow the rules the merge brings in", () => {
     const pr = {
       number: 407,
