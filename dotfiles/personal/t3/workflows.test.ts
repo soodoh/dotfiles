@@ -4676,7 +4676,7 @@ describe("t3 workflow prompt skill references", () => {
         ),
         new RegExp(`\`gh api --paginate repos/${escapedRepo}/pulls/<pr>/files --jq '\\.\\[\\]\\.filename'\``),
         new RegExp(
-          `handles files >1 MB without base64 decoding.*\`gh api -H 'Accept: application/vnd\\.github\\.raw\\+json' repos/${escapedRepo}/contents/<path>\\?ref=<headSha>\``,
+          `handles files >1 MB without base64 decoding.*\`gh api -H 'Accept: application/vnd\\.github\\.raw' repos/${escapedRepo}/contents/<path>\\?ref=<headSha>\``,
         ),
         /PR's `head` SHA.*`<headSha>`/,
         new RegExp(`\`gh pr diff <pr> -R ${escapedRepo}\` \\(accepts only the PR number, not path arguments\\)`),
@@ -4690,6 +4690,7 @@ describe("t3 workflow prompt skill references", () => {
       ]) {
         assert.match(section, part, policy.id);
       }
+      assert.doesNotMatch(section, /application\/vnd\.github\.raw\+json/, policy.id);
     }
   });
 
@@ -5199,8 +5200,9 @@ describe("t3 workflows duplicate-ticket guards", () => {
     assert.match(dupSection, /`gh api --paginate repos\/soodoh\/openbudget\/pulls\/<pr>\/files --jq '\.\[\]\.filename'`/);
     assert.match(
       dupSection,
-      /handles files >1 MB without base64 decoding.*`gh api -H 'Accept: application\/vnd\.github\.raw\+json' repos\/soodoh\/openbudget\/contents\/<path>\?ref=<headSha>`/,
+      /handles files >1 MB without base64 decoding.*`gh api -H 'Accept: application\/vnd\.github\.raw' repos\/soodoh\/openbudget\/contents\/<path>\?ref=<headSha>`/,
     );
+    assert.doesNotMatch(dupSection, /application\/vnd\.github\.raw\+json/);
     assert.match(dupSection, /`gh pr diff <pr> -R soodoh\/openbudget` \(accepts only the PR number, not path arguments\)/);
 
     const standaloneBrief = buildTriageBrief(policy, { ...issue(427, "Standalone dup", "x"), comments: [] }, true, {
