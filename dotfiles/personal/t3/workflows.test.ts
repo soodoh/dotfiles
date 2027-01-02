@@ -3418,7 +3418,7 @@ process.exit(2);
         {
           id: "f1",
           author: "soodoh",
-          body: "Old discussion comment that exceeds the small test budget and should be dropped first when newer comments fill it.",
+          body: "Old discussion comment that exceeds the small test budget and should be dropped first when newer comments fill it. Superseded.",
           createdAt: "2026-12-14T01:00:00Z",
           url: "https://github.com/soodoh/openbudget/issues/401#issuecomment-1",
         },
@@ -3439,7 +3439,7 @@ process.exit(2);
       ],
     };
     const fallbackContext = formatLinkedIssueContext(openbudget, fallbackIssue, {
-      maxCommentChars: 375,
+      maxCommentChars: 371,
     });
     assert.match(fallbackContext, /##### Issue Comments/);
     assert.doesNotMatch(fallbackContext, /Old discussion comment/);
