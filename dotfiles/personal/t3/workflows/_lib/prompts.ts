@@ -212,7 +212,7 @@ function formatOpenPrList(items: ReadonlyArray<OpenPrRef>): string {
 
 const prFilesCmd = (repo: string) => `gh api --paginate repos/${repo}/pulls/<pr>/files --jq '.[].filename'`;
 const prHeadFileCmd = (repo: string) =>
-  `gh api -H 'Accept: application/vnd.github.raw+json' repos/${repo}/contents/<path>?ref=<headSha>`;
+  `gh api -H 'Accept: application/vnd.github.raw' repos/${repo}/contents/<path>?ref=<headSha>`;
 const prFullDiffCmd = (repo: string) => `gh pr diff <pr> -R ${repo}`;
 
 /**
