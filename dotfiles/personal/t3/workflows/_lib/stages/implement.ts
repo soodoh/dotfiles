@@ -36,7 +36,7 @@ import {
   restoreFailedLinkedComments,
   WORKFLOW_COMMENT_PREFIXES,
 } from "../prompts.ts";
-import { extractPlannedFiles } from "../planned-files.ts";
+import { extractPlannedFiles, hasRecentPlannedFiles } from "../planned-files.ts";
 import { resolvePrTitle } from "../pr-title.ts";
 import { recordRunNote } from "../run-notes.ts";
 import { holdOverlappingRun } from "../start-check.ts";
@@ -111,11 +111,12 @@ export function buildImplementPrBody(policy: RepoPolicy, input: {
  * claiming the ticket meanwhile, and makes one overlap check at a time in a repo. Version 4 leaves coding
  * slots free for PR fixes. Version 5 refreshes the ticket before each fresh implement agent starts.
  * Version 6 saves the owner's `clarify-implement` answer as an operator decision on the opened PR
- * before starting `pr-lifecycle`.
+ * before starting `pr-lifecycle`. Version 7 also estimates again a list that is old or records no
+ * time, before the overlap check.
  */
 export function registerImplementWorkflow(
   registry: WorkflowRegistry,
-  version: 1 | 2 | 3 | 4 | 5 | 6 = 6,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 = 7,
 ) {
   const { workflow, step, ask, title, tags, subject, stop, skip, start } = T3;
 
@@ -269,7 +270,16 @@ export function registerImplementWorkflow(
       if (notReady) return yield* skip(notReady);
 
       let candidate = issue;
-      if (version >= 3 && extractPlannedFiles(issue.body).length === 0) {
+      const needsEstimate =
+        version >= 7
+          ? // A step, so a replay takes the same path however much time has passed.
+            yield* step(
+              "check-planned-files-age",
+              { returns: Schema.Boolean },
+              Effect.sync(() => !hasRecentPlannedFiles(issue.body)),
+            )
+          : version >= 3 && extractPlannedFiles(issue.body).length === 0;
+      if (needsEstimate) {
         // The estimate can wait and run for long: no other run may take the ticket meanwhile.
         yield* step(
           "mark-working-for-estimate",
@@ -279,6 +289,7 @@ export function registerImplementWorkflow(
         yield* estimatePlannedFiles(policy, issue, {
           runId: run.id,
           preferredProvider: payload.preferredProvider,
+          refresh: version >= 7,
         });
         candidate = yield* step(
           "reload-issue",

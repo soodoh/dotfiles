@@ -17,7 +17,12 @@ import {
   normalizeGitNumstatPath,
   parseProductGitDiff,
 } from "./workflows/_lib/arch-review-state.ts";
-import { extractPlannedFiles, findFileOverlap, formatPlannedFiles } from "./workflows/_lib/planned-files.ts";
+import {
+  extractPlannedFiles,
+  extractPlannedFilesTime,
+  findFileOverlap,
+  formatPlannedFiles,
+} from "./workflows/_lib/planned-files.ts";
 import {
   agentFixBudgets,
   canAutoFixRenovatePr,
@@ -21663,6 +21668,128 @@ describe("t3 workflows PR review convergence and budgets", () => {
             const held = await ctx.runWorkflow(implement(), { repo, issueNumber: 81 }, first.id);
             assert.ok(held.outcome === "skipped");
             assert.match(held.reason, /ticket #80/);
+          },
+        );
+      });
+    });
+
+    describe("tickets with an old list of planned files", () => {
+      const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000);
+      const listedTicket = (number: number, body: string): FakeGhIssueState =>
+        ticket(number, [], { body: `Details.\n\n${body}` });
+      const oldList = (files: string[]) => formatPlannedFiles(files, hoursAgo(25));
+      /** #70 runs and plans to change `src/new.ts`, which #80's old list does not name. */
+      const running = () => ticket(70, ["src/new.ts"], { labels: ["ready-for-agent", "agent-working"] });
+      /** Answers the estimate with `estimate`; `implement` fails, so a run that reaches it stops. */
+      const agents = (estimate: () => unknown) => {
+        const launched: string[] = [];
+        const briefs: string[] = [];
+        return {
+          launched,
+          briefs,
+          onAgentTry: (name: string, agentOpts: Record<string, unknown>) => {
+            if (!name.endsWith("-fallback")) launched.push(name);
+            if (!name.startsWith("estimate-files")) return { outcome: "failed", reason: "reached the agent" };
+            briefs.push(String(agentOpts.brief));
+            return estimate();
+          },
+        };
+      };
+      const estimated = (...plannedFiles: string[]) => ({
+        outcome: "done",
+        thread: { threadId: "t-estimate" },
+        value: { plannedFiles, summary: "Read the code." },
+      });
+
+      const oldLists = {
+        "is more than a day old": oldList(["src/a.ts"]),
+        "has no recorded time": `<!-- planned-files: ["src/a.ts"] -->`,
+        "is in the older arch-review format": `<!-- arch-review-files: ["src/a.ts"] -->`,
+      };
+      for (const [name, list] of Object.entries(oldLists)) {
+        it(`estimates a ticket again when its list ${name}, and holds it for an overlap only the new list shows`, async () => {
+          const fake = agents(() => estimated("src/a.ts", "src/new.ts"));
+          await withFakeWorkflowHarness(
+            gh([running(), listedTicket(80, list)]),
+            { existingRuns: [implementRun(70)], onAgentTry: fake.onAgentTry },
+            async (ctx) => {
+              const held = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+              assert.ok(held.outcome === "skipped");
+              assert.match(held.reason, /held by file overlap with ticket #70/);
+              assert.deepEqual(fake.launched, ["estimate-files"]);
+              assert.match(fake.briefs[0]!, /## Earlier list[\s\S]*- `src\/a\.ts`/);
+              assert.match(fake.briefs[0]!, /search the current code for other places/);
+
+              const { body } = ctx.readGh().issues["80"]!;
+              assert.match(body, /^Details\.\n\n<!-- planned-files: .*-->$/);
+              assert.deepEqual(extractPlannedFiles(body), ["src/a.ts", "src/new.ts"]);
+              const listedAt = extractPlannedFilesTime(body);
+              assert.ok(listedAt !== null && Date.now() - listedAt < 60_000, body);
+            },
+          );
+        });
+      }
+
+      it("starts a ticket with a list from the last day without an estimate", async () => {
+        const fake = agents(() => estimated("src/new.ts"));
+        const list = formatPlannedFiles(["src/a.ts"], hoursAgo(23));
+        await withFakeWorkflowHarness(
+          gh([running(), listedTicket(80, list)]),
+          { existingRuns: [implementRun(70)], onAgentTry: fake.onAgentTry },
+          async (ctx) => {
+            const ran = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+            assert.ok(ran.outcome === "stopped");
+            assert.deepEqual(fake.launched, ["implement-agent"]);
+            assert.equal(ctx.readGh().issues["80"]!.body, `Details.\n\n${list}`);
+          },
+        );
+      });
+
+      const failures = {
+        "the agent fails": () => ({ outcome: "failed", reason: "agent crashed" }),
+        "the agent names no file": () => estimated(),
+      };
+      for (const [name, estimate] of Object.entries(failures)) {
+        it(`checks the overlap with the old list and leaves a Run Note when ${name}`, async () => {
+          const fake = agents(estimate);
+          const list = oldList(["src/a.ts"]);
+          await withFakeWorkflowHarness(
+            gh([listedTicket(80, list)], [openPr(600, 70, ["src/a.ts"])]),
+            { onAgentTry: fake.onAgentTry },
+            async (ctx) => {
+              const held = await ctx.runWorkflow(registerImplementWorkflow(registry), { repo, issueNumber: 80 });
+              assert.ok(held.outcome === "skipped");
+              assert.match(held.reason, /held by file overlap with PR #600/);
+              assert.equal(ctx.readGh().issues["80"]!.body, `Details.\n\n${list}`);
+              const notes = [...ctx.storeMap.entries()]
+                .filter(([key]) => key.startsWith("run-notes/"))
+                .map(([, value]) => (value as { notes: string }).notes);
+              assert.equal(notes.length, 1);
+              assert.match(notes[0]!, /^Planned-file refresh failed; the old list stays: /);
+            },
+          );
+        });
+      }
+
+      it("does not estimate an old list again in a run journaled on version 6", async () => {
+        const fake = agents(() => estimated("src/new.ts"));
+        const journal = new Map<string, unknown>();
+        await withFakeWorkflowHarness(
+          gh([running(), listedTicket(80, oldList(["src/a.ts"]))]),
+          { existingRuns: [implementRun(70)], onAgentTry: fake.onAgentTry },
+          async ({ runWorkflow }) => {
+            const ran = await runWorkflow(
+              registerImplementWorkflow(registry, 6),
+              { repo, issueNumber: 80 },
+              "run-v6",
+              { journal },
+            );
+            assert.ok(ran.outcome === "stopped");
+            assert.deepEqual(fake.launched, ["implement-agent"]);
+            assert.deepEqual(
+              [...journal.keys()].filter((key) => /planned-files|estimate|reload-issue|recheck/.test(key)),
+              [],
+            );
           },
         );
       });

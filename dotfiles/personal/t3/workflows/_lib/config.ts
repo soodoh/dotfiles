@@ -155,6 +155,9 @@ export const TRIAGE_LIMIT = 4;
 /** Planned-file estimates for unlisted tickets running at once, across every repo. */
 export const ESTIMATE_LIMIT = 4;
 
+/** A ticket's planned files listed longer ago than this are estimated again before it starts. */
+export const PLANNED_FILES_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 export const MAX_AUTO_TICKETS = 8;
 
 export const WORKFLOW_LABELS = {
